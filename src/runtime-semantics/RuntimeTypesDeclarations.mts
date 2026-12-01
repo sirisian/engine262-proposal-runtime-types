@@ -35,6 +35,8 @@ import { JSStringValue, TypedString, TypedBigInt } from '../value.mts';
 import type { Arguments, ReferenceRecord } from '../value.mts';
 import { ClaimEnumerator, MergesInheritedArms } from '../abstract-ops/runtime-types.mts';
 import { CreateArrayFromList } from '../abstract-ops/all.mts';
+import { CheckedPropertyKeyOf } from '../type-system/symbol-key-dependencies.mts';
+import { addMemberContract, type MemberContract } from '../type-system/member-contracts.mts';
 import { IsAssignable, IsSubtype, SameType } from '../type-system/relations.mts';
 import { TypedNumberValue } from '../value.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
@@ -79,7 +81,7 @@ import { ThrowCompletion } from '../completion.mts';
 import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity } from '../execution-context/Environment.mts';
 import { intrinsicDeclarationName } from '../type-system/records.mts';
 import { libraryTypeRecord } from '../type-system/records.mts';
-import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, OwnClassMemberContractsOf } from './ClassDefinitionEvaluation.mts';
+import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, OwnInstanceDeclarationsOf } from './ClassDefinitionEvaluation.mts';
  import { Evaluate_PropertyName } from './PropertyName.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
 import { InitializeBoundName } from './BindingInitialization.mts';
@@ -2651,13 +2653,15 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
     // Static symbol keys are symbolic checking identities. The evaluated
     // declaration registry supplies actual String/Symbol keys, including
     // computed keys, without rerunning key expressions or reading getters.
-    const evaluated = OwnClassMemberContractsOf(ctor).filter((member) => !member.static);
+    const evaluated = OwnInstanceDeclarationsOf(ctor);
     const properties = new Map(own.Properties.filter((property) => typeof property.key === 'string')
       .map((property) => [property.key as string | SymbolValue, property]));
     const fields = new Set<string | SymbolValue>(own.Fields.filter((key) => typeof key === 'string'));
-    for (const key of new Set(evaluated.map((member) => member.key))) {
-      const members = evaluated.filter((member) => member.key === key);
-      const field = members.find((member) => member.kind === 'field');
+    for (const [key, members] of evaluated) {
+      // Ordinary fields live on the instance. A generated accessor contributes
+      // a prototype pair under its public name and a separate private slot.
+      const data = members.filter((member) => member.Declaration?.type === 'FieldDefinition' && !member.Declaration.accessor);
+      const field = data.find((member) => member.type) ?? data.at(-1);
       if (field) {
         fields.add(key);
         // A field declaration's runtime contract has its evaluated key and
@@ -2668,9 +2672,18 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
           optional: false, readonly: !!field.readonly, ...(!field.type ? { writeType: anyType } : {}) });
         continue;
       }
-      if (properties.has(key)) continue;
-      const method = members.find((member) => member.kind === 'method');
-      if (method) {
+      // A computed declaration can install a different descriptor under a
+      // statically named key. Reuse the checked shape only if it saw them all.
+      if (properties.has(key) && members.every(({ Declaration }) => {
+        const name = Declaration && 'ClassElementName' in Declaration ? Declaration.ClassElementName : undefined;
+        return name?.type !== 'PropertyName' || CheckedPropertyKeyOf(name) === key;
+      })) continue;
+      const lastMethod = members.findLastIndex((member) => member.kind === 'method');
+      const lastAccessor = members.findLastIndex((member) => member.kind !== 'method');
+      if (lastMethod > lastAccessor) {
+        const arms: MemberContract[] = [];
+        for (const member of members.slice(lastAccessor + 1)) addMemberContract(arms, member);
+        const method = arms[0]!;
         const untyped = { Parameters: [], Return: null, Untyped: true, ThisType: SelfThisTypeRecord };
         const type = method.type ? instantiate(method.type) : undefined;
         properties.set(key, { key, type: type?.Kind === 'function' ? { ...type,
@@ -2679,10 +2692,11 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
         optional: false, readonly: false });
         continue;
       }
-      const getter = members.find((member) => member.kind === 'get');
-      const setter = members.find((member) => member.kind === 'set');
-      const read = getter?.type?.Kind === 'function' ? getter.type.Signatures[0]?.Return : undefined;
-      const write = setter?.type?.Kind === 'function' ? setter.type.Signatures[0]?.Parameters[0]?.Type : undefined;
+      const pair = members.slice(lastMethod + 1);
+      const getter = pair.findLast((member) => member.kind === 'get' || member.kind === 'field');
+      const setter = pair.findLast((member) => member.kind === 'set' || (member.kind === 'field' && !member.readonly));
+      const read = getter?.kind === 'field' ? getter.type : getter?.type?.Kind === 'function' ? getter.type.Signatures[0]?.Return : null;
+      const write = setter?.kind === 'field' ? setter.type : setter?.type?.Kind === 'function' ? setter.type.Signatures[0]?.Parameters[0]?.Type : null;
       properties.set(key, { key, type: getter ? read ? instantiate(read) : anyType : builtinTypeRecord('undefined')!,
         optional: false, readonly: !setter, ...(setter ? { writeType: write ? instantiate(write) : anyType } : {}) });
     }

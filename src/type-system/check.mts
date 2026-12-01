@@ -11953,14 +11953,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * field or an accessor has no arms to add to.
    */
   const declaresMethod = (declaration: ParseNode, key: string | SymbolValue, isStatic: boolean): boolean | undefined => {
+    let method: boolean | undefined;
     for (const element of classBodyOf(declaration)) {
       if (!!(element as { static?: boolean }).static !== isStatic) continue;
       const name = nodeField<ParseNode.ClassElementName>(element, 'ClassElementName');
-      if (name && name.type !== 'PrivateIdentifier' && classElementKey(name) === key) {
-        return memberKind(element) === 'method' && !declaresCaseGroup(declaration, key, isStatic);
-      }
+      if (!name || name.type === 'PrivateIdentifier' || classElementKey(name) !== key) continue;
+      if (element.type === 'FieldDefinition' && !element.accessor) return false;
+      method = memberKind(element) === 'method';
     }
-    return undefined;
+    return method && !declaresCaseGroup(declaration, key, isStatic);
   };
 
   const inheritedMethodType = (cls: ParseNode, key: string | SymbolValue, isStatic: boolean,
@@ -12239,6 +12240,54 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return substituteFreeTypeParameters(type, new Map(captures.map((capture) => [capture.Declaration.BindingIdentifier.name, capture.Type])));
   };
 
+  // A computed public key can supply a missing named interface member or
+  // replace a prototype descriptor. Only defer a mismatch it could affect.
+  const interfaceMemberKeyMayVary = (cls: ParseNode, key: string | SymbolValue, readOnly = false): boolean => {
+    const seen = new Set<ParseNode>();
+    let prototypeMayVary: boolean | undefined;
+    for (let at: ParseNode | undefined = cls; at && !seen.has(at); at = heritageClassOf(at)) {
+      seen.add(at);
+      let dataMayVary: boolean | undefined;
+      let hasPrototype = false;
+      let definitePair = false;
+      let readMayVary = false;
+      let writeMayVary = false;
+      for (const element of classBodyOf(at)) {
+        if (!('ClassElementName' in element) || element.static) continue;
+        const name = element.ClassElementName;
+        if (!name || name.type === 'PrivateIdentifier') continue;
+        const known = classElementKey(name);
+        if (known !== undefined && known !== key) continue;
+        const uncertain = known === undefined;
+        if (uncertain && name.type === 'PropertyName') {
+          const possible = memberKeys({ Expression: name.ComputedPropertyName });
+          if (possible && !possible.includes(key)) continue;
+        }
+        if (element.type === 'FieldDefinition' && !element.accessor) {
+          dataMayVary = !!dataMayVary || uncertain;
+          continue;
+        }
+        hasPrototype = true;
+        const kind = memberKind(element);
+        const suppliesRead = kind !== 'set';
+        const suppliesWrite = kind !== 'get' && !(element.type === 'FieldDefinition' && element.readonly);
+        if (uncertain) {
+          if (!definitePair || suppliesRead) readMayVary = true;
+          if (!definitePair || suppliesWrite) writeMayVary = true;
+          if (kind === 'method') definitePair = false;
+        } else {
+          if (suppliesRead) readMayVary = false;
+          if (suppliesWrite) writeMayVary = false;
+          definitePair = kind !== 'method';
+        }
+      }
+      // An own data field at any level shadows the nearest prototype member.
+      if (dataMayVary !== undefined) return dataMayVary;
+      if (hasPrototype) prototypeMayVary ??= readMayVary || (!readOnly && writeMayVary);
+    }
+    return !!prototypeMayVary;
+  };
+
   const classMemberWalk = (n: ParseNode, want: 'instance' | 'static', privateNames = false) => {
     const cls = n as unknown as {
       BindingIdentifier?: { name: string } | null,
@@ -12379,6 +12428,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           continue;
         }
+        // A written member may replace a generated accessor or one of its halves.
+        accessorKeys.delete(key);
         if (md.PropertySetParameterList) {
           methods.delete(key);
           // A setter gives the property its WRITE type, which is what a store
@@ -12653,28 +12704,34 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       declaredClassFieldTypes.set(el, t ?? anyTypeRecord);
       if (key === undefined) continue;
       if (t || !annotated) {
-        const previous = fieldProperties.get(key);
-        if (previous && previous.writeType === undefined) continue;
-        if (previous) Properties.splice(Properties.indexOf(previous), 1);
-        Properties.push({
-          // #sec-object-types: "A write to a `readonly` member is a type error,
-          // AT COMPILE TIME WHERE THE TYPE OF THE BASE IS KNOWN and at run time
-          // otherwise." The flag comes from the declaration so that a
-          // `readonly` class FIELD is refused at compile time by
-          // `requireWritableMember`, as the same member on an object type or an
-          // interface is; the run time refuses the write either way.
-          key, type: t ?? anyTypeRecord, optional: false, readonly: (f as { readonly?: boolean }).readonly === true,
-          protected: (f as { protected?: boolean }).protected === true,
-          ...((f as { protected?: boolean }).protected ? { protectedOwner: n } : {}),
+        const readonly = !!el.readonly;
+        const property = {
+          key, type: t ?? anyTypeRecord, optional: false, readonly, protected: !!el.protected,
+          ...(el.protected ? { protectedOwner: n } : {}),
           ...(annotated ? {} : { writeType: anyTypeRecord as TypeRecord }),
-        });
-        fieldProperties.set(key, Properties.at(-1)!);
-        // An `accessor` is a FieldDefinition carrying the marker, and it is the
-        // one member kind whose OVERRIDE is invariant - recorded here because
-        // the Properties list keeps a type per key and no member kind.
-        if ((f as { accessor?: boolean }).accessor === true) {
+        };
+        if (el.accessor && !privateNames) {
+          // The backing is private. Its public pair is installed in class
+          // element order and can replace a method, getter or setter.
+          for (let i = Properties.length - 1; i >= 0; i -= 1) {
+            if (Properties[i]!.key === key && Properties[i] !== fieldProperties.get(key)) Properties.splice(i, 1);
+          }
+          methods.delete(key);
+          unusable.delete(key);
+          protectedKeys.delete(key); // The generated property carries its own access modifier.
+          getterKeys.add(key);
+          if (!readonly) {
+            setterKeys.add(key);
+            setterTypes.set(key, property.type);
+          }
           accessorKeys.add(key);
+        } else {
+          const previous = fieldProperties.get(key);
+          if (previous && previous.writeType === undefined) continue;
+          if (previous) Properties.splice(Properties.indexOf(previous), 1);
+          fieldProperties.set(key, property);
         }
+        Properties.push(property);
       }
     }
     // `construct` is set by the constructor branch and read by the tail's
@@ -12694,6 +12751,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       for (let i = Properties.length - 1; i >= 0; i -= 1) {
         if (Properties[i]!.key === key && Properties[i] !== field) Properties.splice(i, 1);
       }
+      acc.accessorKeys.delete(key);
       getterKeys.delete(key);
       setterKeys.delete(key);
       setterTypes.delete(key);
@@ -13556,7 +13614,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const instanceMethodKeys = ownMethodKeys(n, false, acc.methods, acc.fieldProperties);
     const inheritedMembers = baseStructure?.Kind === 'object' ? baseStructure.Properties : null;
     // Reading a prototype method yields the function itself. An inherited own
-    // field wins over it. A method masking a primitive-valued getter breaks
+    // field wins over it. A method masking a primitive-valued accessor breaks
     // the read contract even when the method returns the promised primitive.
     if (origin && inheritedMembers) {
       for (const key of acc.methods.keys()) {
@@ -13565,12 +13623,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (!property) continue;
         const readType = inferredPropertyType(property);
         if (!knownNonObject(readType)) continue;
-        const getter = declaredClassMember(origin.declaration, key, false);
-        if (getter?.kind !== 'getter') continue;
+        const accessor = declaredClassMember(origin.declaration, key, false);
+        if (!accessor || accessor.kind === 'field' || accessor.kind === 'method') continue;
         const method = declaredClassMember(n, key, false);
-        if (method?.kind === 'method' && method.owner === n && (IsCheckedCode(getter.node) || IsCheckedCode(method.node))
+        if (method?.kind === 'method' && method.owner === n && (IsCheckedCode(accessor.node) || IsCheckedCode(method.node))
             && constructionHasKnownFields(n)) {
-          reportType('rt-inherited-contract', method.node, 'method $1 replaces a getter whose read type $2 cannot admit a function',
+          reportType('rt-inherited-contract', method.node, 'method $1 replaces an accessor whose read type $2 cannot admit a function',
             typeof key === 'string' ? Value(key) : key, Value(displayType(readType)));
         }
       }
@@ -13713,7 +13771,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               ? baseStructure.Properties.find((o) => o.key === p.key && !inheritedLookupOnlyKeys.includes(o.key))
               : undefined);
           if (!own) {
-            if (!p.optional && !pendingApplication) {
+            if (!p.optional && !pendingApplication && !interfaceMemberKeyMayVary(n, p.key)) {
               // #sec-type-diagnostic-identity (round 5 follow-up, Q12): every member the implements target lists and the class fails is the implements contract's failure, in the wording it had.
               const completion = CreateTypeDiagnostic('rt-implements-contract', n, diagnosticPhase, '$1 is not assignable to $2', Value(`${className}, which declares no member ${displayPropertyKey(p.key as never)},`), Value(displayType(it))) as ThrowCompletion;
               errors.push(completion.Value as ObjectValue);
@@ -13742,7 +13800,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
           }
           if (own.type && p.type && !DeclaredMemberImplements(own, p)) {
-            report(own.type, p.type, root, 'rt-implements-contract');
+            const readFails = !DeclaredMemberImplements(own, { ...p, readonly: true });
+            if (!interfaceMemberKeyMayVary(n, p.key, readFails)) report(own.type, p.type, root, 'rt-implements-contract');
           }
         }
         // Index signatures govern own enumerable instance storage, including
@@ -20997,16 +21056,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return valueClassFieldsOf(type, new Set(), false)?.get(member.IdentifierName.name) ?? null;
   };
 
-  // Find the declaration supplying a known field, getter or method. A
+  // Find the declaration supplying the read of a known class member. A
   // setter-only descriptor masks the inherited getter, even though it has
   // no getter of its own. A computed key or decorator can hide the answer.
-  const declaredClassMember = (cls: ParseNode, name: string | SymbolValue, wantStatic: boolean): { kind: 'field' | 'getter' | 'method', type: Known, node: ParseNode, owner: ParseNode } | null => {
+  const declaredClassMember = (cls: ParseNode, name: string | SymbolValue, wantStatic: boolean): { kind: 'field' | 'getter' | 'accessor' | 'setter' | 'method', type: Known, node: ParseNode, owner: ParseNode } | null => {
     const seen = new Set<ParseNode>();
     for (let at: ParseNode | undefined = cls; at && !seen.has(at);) {
       seen.add(at);
       if ((nodeField<readonly unknown[] | null>(at, 'Decorators') ?? []).length > 0) return null;
       // Undefined continues the lookup. A setter-only descriptor stops it.
-      let found: { kind: 'getter' | 'method', type: Known, node: ParseNode, owner: ParseNode } | null | undefined;
+      let found: { kind: 'getter' | 'accessor' | 'setter' | 'method', type: Known, node: ParseNode, owner: ParseNode } | undefined;
       for (const element of classBodyOf(at)) {
         if (!!(element as { static?: boolean }).static !== wantStatic) continue;
         const elementName = nodeField<ParseNode.ClassElementName>(element, 'ClassElementName');
@@ -21018,12 +21077,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if ((nodeField<readonly unknown[] | null>(element, 'Decorators') ?? []).length > 0) return null;
         if (element.type === 'FieldDefinition') {
           const annotation = nodeField<ParseNode.TypeAnnotation | null>(element, 'TypeAnnotation');
-          return nodeField<boolean>(element, 'accessor') ? null : { kind: 'field', type: annotation ? resolveType(annotation.Type) : null, node: element, owner: at };
+          if (!element.accessor) return { kind: 'field', type: annotation ? resolveType(annotation.Type) : null, node: element, owner: at };
+          found = { kind: 'accessor', type: null, node: element, owner: at };
+          continue;
         }
         const kind = memberKind(element);
         if (element.type === 'AbstractMethodDefinition' || !kind) return null;
         if (kind === 'set') {
-          if (found?.kind !== 'getter') found = null;
+          if (found?.kind !== 'getter' && found?.kind !== 'accessor') {
+            found = { kind: 'setter', type: undefinedType, node: element, owner: at };
+          }
         } else {
           found = { kind: kind === 'get' ? 'getter' : 'method', type: null, node: element, owner: at };
         }

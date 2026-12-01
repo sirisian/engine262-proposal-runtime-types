@@ -156,3 +156,14 @@ test('the accessor context carries `access` over its own slot', () => {
   // A plain field has no pair, so it has no `access`.
   expect(evaluated('let t = "?"; function f(c) { t = typeof c.access; } value class A { @f a: uint8 = 1; } t;')).toBe('undefined');
 });
+
+test('computed accessor keys are evaluated once and the decorator receives the installed key', () => {
+  for (const keys of ['["first", "second"]', '[Symbol("first"), Symbol("second")]']) {
+    const head = 'const names = ' + keys + '; let calls = 0; function key() { return names[calls++]; } ';
+    expect(evaluated(head + 'let seen; function record(ctx) { seen = ctx.name; } '
+      + 'class C { @record accessor [key()]: uint8 = 7; } const c: any = new C(); '
+      + 'calls + "/" + (seen === names[0]) + "/" + String(c[names[0]]);')).toBe('1/true/7');
+    expect(evaluated(head + 'class C { accessor [key()]: uint8 = 7; } const c: any = new C(); '
+      + 'calls + "/" + String(c[names[0]]);')).toBe('1/7');
+  }
+});

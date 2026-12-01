@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { expectStaticTypeError, ok, evaluated } from '../harness.mts';
+import { expectStaticTypeError, ok, evaluated, expectThrown } from '../harness.mts';
 
 // #sec-interfaces-semantics
 test("rejects interface index bad", () => {
@@ -157,4 +157,47 @@ test('named arguments specialize operator contracts', () => {
   const head = 'interface I<A:type,B:type>{operator<(rhs:A):B;}';
   expectStaticTypeError(head + 'class C implements I.<B:boolean,A:uint8>{operator<(rhs:string):boolean{return true;}}');
   expect(ok(head + 'class C implements I.<B:boolean,A:uint8>{operator<(rhs:uint8):boolean{return true;}}')).toBe(true);
+});
+
+test('public accessor backing contributes no key to an interface index signature', () => {
+  const head = 'interface I { [key: string]: string; } ';
+  expect(evaluated(head + 'class B { accessor x: uint8 = 1; } class D extends B implements I {} '
+    + 'String(Reflect.ownKeys(new D()).length);')).toBe('0');
+  expect(evaluated('const key = Symbol(); interface I { [k: symbol]: string; } '
+    + 'class C<T: type> implements I { accessor [key]: T; } String(Reflect.ownKeys(new C.<uint8>()).length);')).toBe('0');
+  for (const body of ['accessor x: uint8 = 1; x: uint8 = 1;', 'x: uint8 = 1; accessor x: uint8 = 1;']) {
+    expectStaticTypeError(head + 'class C implements I {' + body + '}');
+  }
+});
+
+test('a named interface property uses the effective declaration for both strings and symbols', () => {
+  for (const key of ['x', '[k]']) {
+    const head = 'const k = Symbol(); interface I { ' + key + '(): string; } ';
+    const method = key + '(): string { return "method"; }';
+    const accessor = 'accessor ' + key + ': uint8 = 1;';
+    expect(evaluated(head + 'class C implements I {' + accessor + method + '} const c: I = new C(); '
+      + (key === 'x' ? 'c.x();' : 'c[k]();'))).toBe('method');
+    expectStaticTypeError(head + 'class C implements I {' + method + accessor + '}');
+  }
+});
+
+test('closed interface checks use a computed key once and still check real own storage', () => {
+  const head = 'const k = Symbol(); let calls = 0; function key() { calls++; return k; } interface I { [k: symbol]: string; } ';
+  expect(evaluated(head + 'class C implements I { accessor [key()]: uint8 = 1; } String(calls);')).toBe('1');
+  expectThrown(head + 'class C implements I { [key()]: uint8 = 1; }', 'incompatible field');
+});
+
+test('a computed name can supply or replace a named interface member at class definition', () => {
+  const head = 'let calls = 0; function key(k) { calls++; return k; } interface I { x: uint8; } ';
+  expect(evaluated(head + 'class B { accessor [key("x")]: uint8 = 1; } class C extends B implements I {} '
+    + 'String(calls);')).toBe('1');
+  expect(evaluated(head + 'class C implements I { x(): string { return "method"; } accessor [key("x")]: uint8 = 2; } '
+    + 'const c: I = new C(); String(c.x);')).toBe('2');
+  expectThrown(head + 'class C implements I { accessor x: uint8 = 2; [key("x")](): string { return "method"; } }', 'incompatible member x');
+  expectThrown(head + 'class C implements I { accessor [key("z")]: uint8 = 1; }', 'missing member x');
+  expectStaticTypeError(head + 'class C implements I { accessor [key("x")]: uint8 = 1; x(): uint8 { return 1; } }');
+  expectStaticTypeError(head + 'class B { x: string = "bad"; } class C extends B implements I { get [key("x")](): uint8 { return 1; } }');
+  expectStaticTypeError(head + 'const choice: any = true; class C implements I { accessor [choice ? "a" : "b"]: uint8 = 1; }');
+  expectStaticTypeError('interface I { readonly x: uint8; } function key() { return "x"; } '
+    + 'class C implements I { get x(): string { return "bad"; } set [key()](v: any) {} }');
 });

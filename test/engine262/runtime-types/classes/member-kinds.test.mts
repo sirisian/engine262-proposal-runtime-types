@@ -84,6 +84,42 @@ test('only a known method masking a known primitive getter fails the read contra
   expect(evaluated('class B { get x() { return 1; } } class D extends B { x() {} } typeof new D().x;')).toBe('function');
 });
 
+test('a method cannot replace a setter-only or generated primitive read on a known chain', () => {
+  const masked = [
+    'class B { set x(v: uint8) {} } class D extends B { x() {} }',
+    'class B { get x(): () => string { throw 0; } } class M extends B { set x(v: any) {} } class D extends M { x() {} }',
+    'class B<T: type> { accessor x: T; } class D extends B.<uint8> { x(): uint8 { return 1; } }',
+    'class B { accessor [Symbol.iterator]: uint8 = 1; } class D extends B { *[Symbol.iterator]() { yield 1; } }',
+    'class B { x() {} accessor x: uint8 = 1; } class D extends B { x() {} }',
+    'class B { accessor x: uint8 = 1; set x(v: any) {} } class D extends B { x() {} }',
+  ];
+  for (const source of masked) {
+    expect(observeScript(source)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
+  }
+});
+
+test('effective prototype reads follow declaration order and instance fields keep precedence', () => {
+  const method = 'class D extends B { x(i: uint8): string { return "derived"; } } ';
+  const call = 'const d: D = new D(); d.x(1);';
+  expect(evaluated('class B { accessor x: (v: string) => string = v => v; } ' + method + call)).toBe('derived');
+  expect(evaluated('class B { accessor x: uint8 = 7; x(v: string): string { return v; } } ' + method + 'new D().x("base");')).toBe('base');
+  for (const declarations of ['x: uint8 = 7; accessor x: uint8 = 7;', 'accessor x: uint8 = 7; x: uint8 = 7;']) {
+    expect(evaluated('class B {' + declarations + '} ' + method + 'String(new D().x);')).toBe('7');
+  }
+  expect(evaluated('class B { constructor() { Object.defineProperty(this, "x", {value: 4}); } accessor x: uint8 = 2; } '
+    + method + 'String(new D().x);')).toBe('4');
+  expect(evaluated('class B { set x(v) {} } class D extends B { x() { return 3; } } String(new D().x());')).toBe('3');
+});
+
+test('visibility follows the effective method or generated accessor', () => {
+  const read = (body: string) => 'class C {' + body + '} const c: C = new C(); typeof c.x;';
+  expect(evaluated(read('protected x(): string { return "m"; } accessor x: uint8 = 1;'))).toBe('number');
+  expect(evaluated(read('protected accessor x: uint8 = 1; x(): string { return "m"; }'))).toBe('function');
+  for (const body of ['x() {} protected accessor x: uint8 = 1;', 'accessor x: uint8 = 1; protected x() {}']) {
+    expect(observeScript(read(body))).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-protected-member' } });
+  }
+});
+
 test('JavaScript, a static member, a private name and an unseen base are not this rule\'s', () => {
   expect(evaluated('class B { get x() { return 1; } } class D extends B { x = 2; } String(new D().x);')).toBe('2');
   expect(evaluated('class B { static get x(): uint8 { return 1; } } class D extends B { static x: uint8 = 2; } String(D.x);')).toBe('2');

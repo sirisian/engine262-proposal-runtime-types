@@ -8,7 +8,7 @@ import { ClassParticipatesInTypes } from '../type-system/class-participation.mts
 import { displayType, typeParameterRecordsOf, parameterFromDeclaration, mentionsTypeParameter } from '../type-system/records.mts';
 import { CallDecorator, OpenDecorationContext, CloseDecorationContext, MergeInheritedOverloads } from '../abstract-ops/runtime-types.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
-import { GetTypeObject } from '../type-system/intern.mts';
+import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
 import { TakePendingPlacement } from '../abstract-ops/placement.mts';
 import { TakePendingLiteralFill } from '../abstract-ops/literal-fill.mts';
 import { ComputeClassLayout, IsValueType, type ClassControls, type ClassLayout, type FieldControls } from '../type-system/layout.mts';
@@ -203,14 +203,6 @@ function* ClassElementEvaluation(node: ParseNode.MethodDefinition | ParseNode.Ge
         fieldDefinition.Decorators = decorators;
         return fieldDefinition;
       } else {
-        // The GRAMMAR is open and nothing else. An
-        // `accessor` field desugars to a private typed field and a get/set pair
-        // whose backing participates in the memory layout, and none of
-        // that is built - so the declaration is REFUSED rather than evaluated as
-        // the plain field it currently resembles. A plain field would get and
-        // set, which is close enough to an accessor to read as support while
-        // reflecting as `ClassField` and occupying the wrong kind of slot.
-        // Refusing is the honest state.
         const plain = Q(yield* ClassFieldDefinitionEvaluation(node, object));
         if (surroundingAgent.feature('runtime-types')) {
           // Recorded for EVERY field and accessor, decorated or not - the same
@@ -218,36 +210,15 @@ function* ClassElementEvaluation(node: ParseNode.MethodDefinition | ParseNode.Ge
           // was unreflectable when the recording sat inside the decorator
           // block. Reuse the evaluated key; an accessor records its declared
           // name separately from its private backing slot.
-          const declaredKey = plain.LayoutName ?? plain.Name;
-          Q(yield* RecordMemberDeclarationFor(
-            node,
-            (node as { accessor?: boolean }).accessor === true ? 'ClassAccessor' : 'ClassField',
-            declaredKey,
-            object,
-          ));
-        }
-        if (surroundingAgent.feature('runtime-types')) {
-          // The decorators run AFTER the field definition is evaluated, because
-          // "a decorator runs when the declaration it decorates is evaluated"
-          // and a context that described a half-built field would be describing
-          // something the program never has.
-          // An `accessor` is a FieldDefinition
-          // carrying the marker, so this arm is where the two part, after the
-          // decision written in `memberContextKind`, which the method arm alone
-          // reaches.
-          //
-          // The KEY comes from the node rather than from the record: an
-          // accessor's record carries its BACKING Private Name, and
-          // the context must name what was declared, not the storage.
-          const isAccessor = (node as { accessor?: boolean }).accessor === true;
-          const accessorPair = (plain as { AccessorPair?: { Getter: Value, Setter: Value } }).AccessorPair;
-          const key = isAccessor
-            ? (Q(yield* Evaluate_PropertyName((node as ParseNode.FieldDefinition).ClassElementName)) as Value)
-            : (plain as { Name?: Value }).Name;
+          const key = plain.LayoutName ?? plain.Name;
+          const isAccessor = !!node.accessor;
+          Q(yield* RecordMemberDeclarationFor(node, isAccessor ? 'ClassAccessor' : 'ClassField', key, object, plain));
+          // The decorator receives the same evaluated name and generated pair.
+          const accessorPair = plain.AccessorPair;
           const memberReplacement = Q(yield* ApplyDecorators(node.Decorators, Q(yield* (isAccessor
             ? (k: Value, n: ParseNode, cn: Value, cc: Value) => ClassAccessorDecoratorContext(k, n, cn, cc, accessorPair)
             : ClassFieldDecoratorContext)(
-            key ?? Value.undefined, node, currentClassName ?? Value.undefined, object as Value, ctor,
+            key as Value, node, currentClassName ?? Value.undefined, object as Value, ctor,
           )), true));
           if (memberReplacement !== undefined) {
             if (isAccessor) {
@@ -2615,10 +2586,16 @@ export interface MemberDeclaration {
 }
 const memberDeclarations = new WeakMap<Value, Map<string, MemberDeclaration>>();
 const memberContracts = new WeakMap<Value, MemberContract[]>();
+const instanceDeclarations = new WeakMap<Value, Map<string | SymbolValue, MemberContract[]>>();
 
 /** Evaluated declaration keys and contracts, without reading instance values. */
 export function OwnClassMemberContractsOf(owner: Value): readonly MemberContract[] {
   return memberContracts.get(owner) ?? [];
+}
+
+/** Per-key declaration order distinguishes prototype accessor halves from own storage. */
+export function OwnInstanceDeclarationsOf(owner: Value): ReadonlyMap<string | SymbolValue, readonly MemberContract[]> {
+  return instanceDeclarations.get(owner) ?? new Map();
 }
 
 /**
@@ -2874,7 +2851,8 @@ export function* ClassDecoratorContext(className: Value, classCtor: Value): Valu
  * reflection reaches the class by - a member context is built with the home
  * object, and for an instance member that is the prototype.
  */
-function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value | PrivateName, home: ObjectValue): PlainEvaluator<void> {
+function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value | PrivateName, home: ObjectValue,
+  field?: ClassFieldDefinitionRecord): PlainEvaluator<void> {
   if (!surroundingAgent.feature('runtime-types') || (!(key instanceof JSStringValue) && !(key instanceof SymbolValue))) {
     return undefined;
   }
@@ -2911,8 +2889,19 @@ function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value |
   const contractKind = memberKind(node);
   if (contractKind) {
     const contracts = memberContracts.get(owner) ?? [];
-    addMemberContract(contracts, { key: key instanceof JSStringValue ? key.stringValue() : key,
-      Declaration: node, static: n.static === true, kind: contractKind, abstract: node.type === 'AbstractMethodDefinition', type: declaredType ?? null });
+    const fieldType = field?.TypeObject;
+    const contract: MemberContract = { key: key instanceof JSStringValue ? key.stringValue() : key,
+      Declaration: node, static: n.static === true, kind: contractKind, abstract: node.type === 'AbstractMethodDefinition',
+      type: isTypeObject(fieldType) ? fieldType.TypeRecord : declaredType ?? null,
+      ...(field ? { readonly: !!field.Readonly } : {}) };
+    addMemberContract(contracts, contract);
+    if (!contract.static) {
+      const declarations = instanceDeclarations.get(owner) ?? new Map<string | SymbolValue, MemberContract[]>();
+      const group = declarations.get(contract.key) ?? [];
+      group.push(contract);
+      declarations.set(contract.key, group);
+      instanceDeclarations.set(owner, declarations);
+    }
     memberContracts.set(owner, contracts);
   }
   if (!(key instanceof JSStringValue)) return undefined;
