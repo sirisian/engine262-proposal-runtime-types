@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectStaticTypeError, observeScript } from '../harness.mts';
 
 const CUSTOM = 'let xs: [string] = ["s"]; xs[Symbol.iterator] = function*(): uint8 { yield 1; };';
 for (const target of ['[].<uint8>', '[uint8]', '[1].<uint8>']) {
@@ -11,6 +11,17 @@ for (const target of ['[].<uint8>', '[uint8]', '[1].<uint8>']) {
 test('a call spread follows the custom iterator and its actual length', () => {
   expect(evaluated(`${CUSTOM} function take(x: uint8): uint8 { return x; } String(take(...xs));`)).toBe('1');
   expect(evaluated('let xs: [uint8] = [1]; xs[Symbol.iterator] = function*(): uint8 { yield 2; yield 3; }; function take(x: uint8, y: uint8): uint8 { return x + y; } String(take(...xs));')).toBe('5');
+});
+
+test('an empty array literal can supply a required argument through its iterator', () => {
+  const take = 'function take(x: string | uint8) { return String(x); } ';
+  expect(observeScript(take + 'take(...[]);')).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  expect(evaluatedSequence([
+    'Array.prototype[Symbol.iterator] = function* () { yield "supplied"; };',
+    take + 'take(...[]);',
+  ])).toBe('supplied');
+  expect(observeScript(take + 'function use(xs: Composite.<[]>) { take(...xs); }'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-call-argument' } });
 });
 
 for (const target of ['[].<string>', '[string]', '[2].<string>']) {

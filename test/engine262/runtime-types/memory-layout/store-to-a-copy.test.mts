@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectThrown, observeScript } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * #sec-store-to-a-copy. Binding, passing and iterating copy a value type class,
@@ -258,6 +258,24 @@ test('a store to the result of a method or a getter of a class held by reference
   // The refusal names the declaration.
   expect(observeScript(`${P}class Shape { o: P; get origin(): P { return this.o; } } function nudge(s: Shape) { s.origin.x = 1; }`).diagnostic)
     .toMatchObject({ rule: 'rt-store-to-copy' });
+});
+
+test('a visible dynamic subclass can shadow a getter or method with an own property', () => {
+  const base = `${P}class B { p: P; get inner(): P { return this.p; } at(): P { return this.p; } } `;
+  const derived = 'class Mid extends B {} dynamic class D extends Mid {} ';
+  const receiver = 'const d = new D(); const q = new P(); ';
+  for (const [member, install] of [
+    ['inner', 'Object.defineProperty(d, "inner", { value: q });'],
+    ['at()', 'Object.defineProperty(d, "at", { value: function (): ref P { return ref q; } });'],
+  ]) {
+    const consumer = `function write(b: B) { b.${member}.x = 4; } `;
+    const use = `${receiver}${install} write(d); String(q.x);`;
+    expect(evaluatedSequence([base + consumer + derived, use])).toBe('4');
+    expect(evaluated(`${base}${derived}${receiver}${install} let b: B = new B(); b = d; b.${member}.x++; String(q.x);`)).toBe('1');
+    // An exact default construction and a sealed sibling still answer copies.
+    lost(`${base}${derived}const b: B = new B(); b.${member}.x = 4;`);
+    lost(`${base}${derived}class S extends B {} function write(b: S) { b.${member}.x = 4; }`);
+  }
 });
 
 test('a result whose function is not certain is not judged', () => {

@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectStaticTypeError, expectThrown } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * The README's accessors section: "Replacing an inherited field with an
@@ -58,6 +58,30 @@ test('a class held by reference keeps a member\'s kind along its chain', () => {
   expectStaticTypeError('class B { get x(): uint8 { return 1; } } class D extends B { x = 2; }');
   // In checked code a class of the pinned edition is judged too.
   expectStaticTypeError('const n: uint8 = 1; class B { get x() { return 1; } } class D extends B { x = 2; }');
+});
+
+test('a method cannot supply the primitive read contract of an inherited getter', () => {
+  for (const source of [
+    'class B { get x(): uint8 { throw 0; } } class D extends B { x(): uint8 { return 1; } }',
+    'class B { get x(): uint8 | string { return 1; } set x(v: any) {} } class M extends B {} class D extends M { x() {} }',
+    'class B<T: type> { get x(): T { throw 0; } } class D extends B.<uint8> { x() {} }',
+    'class B { get [Symbol.iterator](): uint8 { return 1; } } class D extends B { *[Symbol.iterator]() { yield 1; } }',
+  ]) {
+    expect(observeScript(source)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
+  }
+});
+
+test('only a known method masking a known primitive getter fails the read contract', () => {
+  const getter = 'class B { get x(): uint8 { return 1; } } ';
+  const method = 'class D extends B { x(): string { return "ok"; } } ';
+  expect(evaluated('class B { get x(): () => string { return () => "base"; } } ' + method + 'const b: B = new D(); b.x();')).toBe('ok');
+  expect(evaluated('class B { readonly x: uint8 = 3; } ' + method + 'String(new D().x);')).toBe('3');
+  expect(evaluated(getter + 'class D extends B { x() {} get x(): uint8 { return 2; } } String(new D().x);')).toBe('2');
+  expect(evaluated(getter + 'const key = () => "x"; class D extends B { x() {} get [key()](): uint8 { return 5; } } String(new D().x);')).toBe('5');
+  // An ancestor can have already installed the instance property that the read selects.
+  expect(evaluated('const key = () => "x"; class A { [key()]: uint8 = 3; } class B extends A { get x(): uint8 { return 1; } } ' + method + 'String(new D().x);')).toBe('3');
+  expect(evaluated('class A { constructor() { Object.defineProperty(this, "x", { value: 7 }); } } class B extends A { get x(): uint8 { return 1; } } ' + method + 'String(new D().x);')).toBe('7');
+  expect(evaluated('class B { get x() { return 1; } } class D extends B { x() {} } typeof new D().x;')).toBe('function');
 });
 
 test('JavaScript, a static member, a private name and an unseen base are not this rule\'s', () => {

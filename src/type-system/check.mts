@@ -13503,6 +13503,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // override, where the base is a class of the program.
     const instanceMethodKeys = ownMethodKeys(n, false, acc.methods, acc.fieldProperties);
     const inheritedMembers = baseStructure?.Kind === 'object' ? baseStructure.Properties : null;
+    // Reading a prototype method yields the function itself. An inherited own
+    // field wins over it. A method masking a primitive-valued getter breaks
+    // the read contract even when the method returns the promised primitive.
+    if (origin && inheritedMembers) {
+      for (const key of acc.methods.keys()) {
+        if (inheritedFields.includes(key)) continue;
+        const property = inheritedMembers.find((p) => p.key === key);
+        if (!property) continue;
+        const readType = inferredPropertyType(property);
+        if (!knownNonObject(readType)) continue;
+        const getter = declaredClassMember(origin.declaration, key, false);
+        if (getter?.kind !== 'getter') continue;
+        const method = declaredClassMember(n, key, false);
+        if (method?.kind === 'method' && method.owner === n && (IsCheckedCode(getter.node) || IsCheckedCode(method.node))
+            && constructionHasKnownFields(n)) {
+          reportType('rt-inherited-contract', method.node, 'method $1 replaces a getter whose read type $2 cannot admit a function',
+            typeof key === 'string' ? Value(key) : key, Value(displayType(readType)));
+        }
+      }
+    }
     const withArms = withInheritedArms(Properties, instanceMethodKeys, inheritedMembers, origin?.declaration, false);
     const effectiveDeclaredProperties = [...withArms];
     const receiver: TypeRecord = {
@@ -20155,6 +20175,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return false;
   };
 
+  // An unknown field name or user initialization can install an own property
+  // over a prototype getter or method, including in an ancestor of its owner.
+  const constructionHasKnownFields = (cls: ParseNode): boolean => {
+    if (!declaresNoConstructor(cls)) return false;
+    for (let at: ParseNode | undefined = cls; at; at = heritageClassOf(at)) {
+      if (nodeField<readonly unknown[]>(at, 'Decorators')?.length) return false;
+      for (const element of classBodyOf(at)) {
+        if (nodeField<boolean>(element, 'static')) continue;
+        if (nodeField<readonly unknown[]>(element, 'Decorators')?.length) return false;
+        if (element.type !== 'FieldDefinition') continue;
+        if (element.ClassElementName.type !== 'PrivateIdentifier' && classElementKey(element.ClassElementName) === undefined) return false;
+        if (element.Initializer && !inertScalarRead(element.Initializer)) return false;
+      }
+    }
+    return true;
+  };
+
   /**
    * #sec-object-literal-conversion: whether an object literal fills instances
    * of the class _declaration_ declares - no class of its chain declares a
@@ -20502,8 +20539,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const held = copyTypeHeld(lookupDeclared((root as ParseNode.IdentifierReference).name));
     if (held) copyStoreRoots.set(target, held);
   };
-  /** A caller-side read known to finish without executing program code. */
-  const inertCopyCallArgument = (arg: ParseNode): boolean => {
+  /** A scalar expression known to finish without executing program code. */
+  const inertScalarRead = (arg: ParseNode): boolean => {
     const expr = patternExpression(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg);
     if (!expr) return false;
     if (['NumericLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(expr.type)) return true;
@@ -20545,7 +20582,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const held = copyTypeHeld(lookupDeclared((receiver as ParseNode.IdentifierReference).name));
     // A getter, call, spread iterator or even an uninitialized binding can make
     // evaluating the arguments observable before the method body starts.
-    if (held && valueClassFieldsOf(held) !== null && call.Arguments.every(inertCopyCallArgument)) copyCallRoots.set(callee, held);
+    if (held && valueClassFieldsOf(held) !== null && call.Arguments.every(inertScalarRead)) copyCallRoots.set(callee, held);
   };
 
   /** The classes the program declares, in any scope. */
@@ -20892,28 +20929,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return valueClassFieldsOf(type, new Set(), false)?.get(member.IdentifierName.name) ?? null;
   };
 
-  /**
-   * #sec-store-to-a-copy, a store to a RESULT. "A function copied what it
-   * returned" (#sec-value-type-copying), and a getter is a function, so
-   * `pick(0).x = 1` and `b.inner.x = 1` store to a copy that nothing names.
-   * No read can follow, so the store is lost whatever else the program does.
-   *
-   * It is certain only where the function that runs is one of the program's.
-   * A built-in may answer the value it was given - `a.sort()[0] = 9` writes
-   * `a` - and a function declared to return `ref` answers a location. So the
-   * callee must be a function declaration or a `const` bound to a function
-   * the program wrote, a static method of a class named where it is called,
-   * or a method or getter of a value type class reached through storage whose
-   * declared type is that class. Such storage holds a value of the class or of
-   * a subclass that adds no storage (SubclassAddsStorageOver), and a subclass
-   * that adds none cannot have declared the member a field. A value of a
-   * reference class may be of a subclass that does (which a store reaches),
-   * and so may `this` and a name narrowed to the class; none is judged.
-   */
-  const declaredClassMember = (cls: ParseNode, name: string, wantStatic: boolean): { kind: 'field' | 'getter' | 'method', type: Known, node: ParseNode, owner: ParseNode } | null => {
-    for (let at: ParseNode | undefined = cls; at;) {
+  // Find the declaration supplying a known field, getter or method. A
+  // setter-only descriptor masks the inherited getter, even though it has
+  // no getter of its own. A computed key or decorator can hide the answer.
+  const declaredClassMember = (cls: ParseNode, name: string | SymbolValue, wantStatic: boolean): { kind: 'field' | 'getter' | 'method', type: Known, node: ParseNode, owner: ParseNode } | null => {
+    const seen = new Set<ParseNode>();
+    for (let at: ParseNode | undefined = cls; at && !seen.has(at);) {
+      seen.add(at);
       if ((nodeField<readonly unknown[] | null>(at, 'Decorators') ?? []).length > 0) return null;
-      let found: { kind: 'field' | 'getter' | 'method', type: Known, node: ParseNode, owner: ParseNode } | null = null;
+      // Undefined continues the lookup. A setter-only descriptor stops it.
+      let found: { kind: 'getter' | 'method', type: Known, node: ParseNode, owner: ParseNode } | null | undefined;
       for (const element of classBodyOf(at)) {
         if (!!(element as { static?: boolean }).static !== wantStatic) continue;
         const elementName = nodeField<ParseNode.ClassElementName>(element, 'ClassElementName');
@@ -20927,12 +20952,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const annotation = nodeField<ParseNode.TypeAnnotation | null>(element, 'TypeAnnotation');
           return nodeField<boolean>(element, 'accessor') ? null : { kind: 'field', type: annotation ? resolveType(annotation.Type) : null, node: element, owner: at };
         }
-        if (element.type !== 'MethodDefinition') return null;
-        const method = element as ParseNode.MethodDefinition;
-        if (method.PropertySetParameterList) continue;
-        found = { kind: method.UniqueFormalParameters ? 'method' : 'getter', type: null, node: element, owner: at };
+        const kind = memberKind(element);
+        if (element.type === 'AbstractMethodDefinition' || !kind) return null;
+        if (kind === 'set') {
+          if (found?.kind !== 'getter') found = null;
+        } else {
+          found = { kind: kind === 'get' ? 'getter' : 'method', type: null, node: element, owner: at };
+        }
       }
-      if (found) return found;
+      if (found !== undefined) return found;
       const base: ParseNode | undefined = heritageClassOf(at);
       if (nodeField<{ ClassHeritage?: unknown } | null>(at, 'ClassTail')?.ClassHeritage && !base) return null;
       at = base;
@@ -21010,17 +21038,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return false;
   };
 
+  // An ordinary default constructor cannot return an instance of a subclass.
+  // A type annotation on a parameter or a mutable binding gives no such proof.
+  const defaultConstructionOf = (receiver: ParseNode, cls: ParseNode): boolean => {
+    let value: ParseNode | undefined = receiver;
+    if (receiver.type === 'IdentifierReference') {
+      const binding = ResolveBindingDeclaration(receiver, receiver.name);
+      if (binding?.kind !== 'const' || binding.node.type !== 'LexicalBinding'
+          || binding.node.BindingIdentifier?.name !== receiver.name || binding.node.Ref) return false;
+      value = patternExpression(binding.initializer ?? undefined);
+    }
+    return value?.type === 'NewExpression' && stableClassOrigin(value.MemberExpression)?.declaration === cls
+      && constructionHasKnownFields(cls);
+  };
+
   /**
    * Whether this call, or this read of a getter, is certain to answer a copy
    * made by a function of the program's, and the class that declares the
    * member, where the function is a member's.
    *
-   * Question D, D6: a method or a getter is judged by the class that declares
-   * it, held by reference or a value: along every chain the checker sees, no
-   * subclass replaces a getter with a field (#sec-class-member-kinds), and a
-   * method or a getter that overrides keeps its result's contract, which is a
-   * copy. A class held by reference was not judged, since a subclass could
-   * declare the member a field, which a store would reach.
+   * For an instance member, its declared result and the visible alternatives
+   * must all imply a by-value return. A dynamic descendant may supply an
+   * own data property or a different function even with an empty class body.
    */
   const answersItsOwnCopy = (origin: ParseNode): { kind: 'call' | 'getter', member?: { name: string, owner: ParseNode } } | null => {
     if (hasDirectEval) return null;
@@ -21043,7 +21082,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const name = member.IdentifierName!.name;
     const receiver = patternExpression(member.MemberExpression as ParseNode);
     if (!receiver) return null;
-    const answer = (selected: ReturnType<typeof declaredClassMember>) => (selected?.kind === wanted && !answersALocation(selected.node)
+    const answer = (selected: ReturnType<typeof declaredClassMember>) => (selected?.kind === wanted && selected.node.type === 'MethodDefinition' && !answersALocation(selected.node)
       ? { kind: wanted === 'method' ? 'call' as const : 'getter' as const, member: { name, owner: selected.owner } } : null);
     if (receiver.type === 'IdentifierReference') {
       const className = (receiver as ParseNode.IdentifierReference).name;
@@ -21068,7 +21107,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // Every overload the chain declares may be the one a call selects, so
     // each answers a copy or the call is not judged.
     if (selected.kind === 'method' && (methodOverloadsOf(cls, name) ?? [selected.node]).some(answersALocation)) return null;
-    if (memberMayBeReplaced(cls, name, selected.kind)) return null;
+    const subclasses = classesBelow(cls);
+    // A dynamic subclass can install an own property over either descriptor,
+    // even if it declares no member of this name.
+    if (!nodeField<readonly string[]>(cls, 'ClassModifiers')?.includes('value')
+        && subclasses.some((below) => nodeField<readonly string[]>(below, 'ClassModifiers')?.includes('dynamic'))
+        && !defaultConstructionOf(receiver, cls)) return null;
+    if (memberMayBeReplaced(subclasses, name, selected.kind)) return null;
     return answer(selected);
   };
   /**
@@ -21115,7 +21160,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * where the checker sees them. A computed key the checker cannot read may be
    * the name, and is judged as the member it may be.
    */
-  const memberMayBeReplaced = (cls: ParseNode, name: string, kind: 'field' | 'getter' | 'method'): boolean => classesBelow(cls).some((below) => classBodyOf(below).some((element) => {
+  const memberMayBeReplaced = (subclasses: readonly ParseNode[], name: string, kind: 'field' | 'getter' | 'method'): boolean => subclasses.some((below) => classBodyOf(below).some((element) => {
     if (!instanceElementMayBeNamed(element, name)) return false;
     const method = element.type === 'MethodDefinition' ? element as ParseNode.MethodDefinition : undefined;
     if (method?.PropertySetParameterList) return false;
