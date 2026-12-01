@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, expectThrown } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * The exact folds stopped at an exponent of 4096 and left a larger power to the
@@ -35,4 +35,27 @@ test('at a rational and an integer type, the refusal is named as written where i
 test('a power past the budget still declines, and nothing hangs', () => {
   // 10 ** 100000 has some 330,000 bits: it is left to the type's arithmetic.
   expect(evaluated('const b: bigint = 10n ** 100000n; String(b.toString().length);')).toBe('100001');
+});
+
+test('a power past the fold budget is refused when its magnitude proves binary float overflow', () => {
+  for (const type of ['float16', 'float32', 'float64', 'float128']) {
+    for (const expression of ['2 ** 70000', '(-2) ** 70001']) {
+      const source = `function f(): ${type} { return ${expression}; }`;
+      expect(observeScript(source), source).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-numeric-range' } });
+    }
+  }
+  expectStaticTypeError('const k = 2 ** 70000; function f(x: float64) { return x * k; }');
+  expectStaticTypeError('const b = 0x2, n = 70_000; const q: float128 = b ** n;');
+  expectStaticTypeError('const q: float64 = 2.0 ** 7e4;');
+});
+
+test('the overflow proof respects finite powers, underflow, and explicit conversion', () => {
+  for (const [power, expected] of [['0 ** 70000', '0'], ['1 ** 70000', '1'], ['(-1) ** 70001', '-1'], ['2 ** -70000', '0']]) {
+    expect(evaluated(`const q: float64 = ${power}; String(q);`)).toBe(expected);
+  }
+  expect(evaluated('const q: float64 = (-0) ** 70001; String(1 / q);')).toBe('-Infinity');
+  expect(evaluated('const q: float128 = 2 ** 2000; String(q > float128(0));')).toBe('true');
+  expect(evaluated('String((2 ** 70000) := float64);')).toBe('Infinity');
+  expect(evaluated('const q: float64 = ((1e40 + 2.0) - 1e40) ** 70000; String(q);')).toBe('0');
+  expect(evaluated('const q: float64 = 2 ** ((1e40 + 70000.0) - 1e40); String(q);')).toBe('1');
 });

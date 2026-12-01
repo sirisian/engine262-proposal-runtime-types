@@ -13,7 +13,7 @@ import { setNodeParent } from '../parse.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
 import { type PrimitiveOperatorEntry, ContractFactsOf, NumericArmRank, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription } from '../abstract-ops/runtime-types.mts';
 import { SameValue, ToBoolean } from '../abstract-ops/all.mts';
-import { DecimalPartsRepresentable, DecimalValueRepresentable, ParseDecimalDigits } from '../intrinsics/Decimal.mts';
+import { DecimalPartsRepresentable, DecimalValueRepresentable, ParseDecimalDigits, ReduceDecimal } from '../intrinsics/Decimal.mts';
 import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mts';
 import { fromRational as Float128FromRational } from '../intrinsics/Float128Arithmetic.mts';
 import { TV } from '../static-semantics/TemplateStrings.mts';
@@ -2150,12 +2150,12 @@ function fractionalLiteralValue(node: ParseNode): number | null {
   return null;
 }
 
-function signedLiteralValue(node: ParseNode): bigint | null {
+function signedLiteralValue(node: ParseNode, read = exactBigIntOf): bigint | null {
   let sign = 1n;
   let n: ParseNode | undefined = node;
   while (n) {
     if (n.type === 'NumericLiteral') {
-      const v = exactBigIntOf(n as ParseNode.NumericLiteral);
+      const v = read(n as ParseNode.NumericLiteral);
       return v === null ? null : sign * v;
     }
     if (n.type === 'ParenthesizedExpression') {
@@ -2721,6 +2721,24 @@ function integerAsRational(v: bigint | null): Rat | null {
   return v === null ? null : { num: v, den: 1n };
 }
 
+const binaryFloatFormats = {
+  16: [11, -14, 15], 32: [24, -126, 127], 64: [53, -1022, 1023], 128: [113, -16382, 16383],
+} as const;
+
+/** A lower bound on an integer power, without constructing the power. */
+function integerPowerOverflowsFloat(node: ParseNode.ExponentiationExpression, width: 16 | 32 | 64 | 128): boolean {
+  // A subexpression can round before the power. Only use literal operands
+  // here, after any adopting const references have been inlined by the caller.
+  const base = literalOperand(node.UpdateExpression) && signedLiteralValue(node.UpdateExpression, integerOfLiteral);
+  const exponent = literalOperand(node.ExponentiationExpression) && signedLiteralValue(node.ExponentiationExpression, integerOfLiteral);
+  if (base === null || exponent === null || exponent <= 0n || exactPowerFits(base, exponent)) return false;
+  const magnitude = base < 0n ? -base : base;
+  // A b-bit integer has magnitude at least 2**(b-1); finite values in this
+  // format all have magnitude less than 2**(emax+1).
+  const minimumExponent = BigInt(magnitude.toString(2).length - 1) * exponent;
+  return minimumExponent > BigInt(binaryFloatFormats[width][2]);
+}
+
 /**
  * Whether the binary float of _width_ bits has the value _num_/_den_ exactly,
  * subnormals included.
@@ -2728,7 +2746,7 @@ function integerAsRational(v: bigint | null): Rat | null {
 function binaryFloatHoldsExactly(num: bigint, den: bigint, width: 16 | 32 | 64 | 128): boolean {
   if (num === 0n) return true;
   if (den <= 0n || (den & (den - 1n)) !== 0n) return false;
-  const [precision, emin, emax] = ({ 16: [11, -14, 15], 32: [24, -126, 127], 64: [53, -1022, 1023], 128: [113, -16382, 16383] } as const)[width];
+  const [precision, emin, emax] = binaryFloatFormats[width];
   let m = num < 0n ? -num : num;
   // num/den is m * 2**e.
   let e = -(den.toString(2).length - 1);
@@ -22871,6 +22889,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       negative = negative !== inner.negative;
     }
     if (exactOfLiteralText(core)) return LiteralOverflowsBinaryFloat(core, width) ? LiteralOperandText(core, negative) : null;
+    if (core.type === 'ExponentiationExpression') {
+      const closed = copyConstantExpression(core, constClosedInitializer);
+      if (closed?.type === 'ExponentiationExpression' && integerPowerOverflowsFloat(closed, width)) {
+        return LiteralOperandText(core, negative);
+      }
+    }
     if (width === 64 || width === 128) {
       // At a binary64 or a binary128 the Number of an expression past its
       // range is already the infinity, so the expression is folded exactly
@@ -33194,13 +33218,33 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return undefined;
   };
+  // Strict equality and switch compare decimal magnitudes. A literal type
+  // and Object.is retain the written exponent, even for equal magnitudes.
+  const mayCompareAsDecimal = (type: TypeRecord): boolean => type.Kind === 'any'
+    || (type.Kind === 'union' ? type.Members.some((member) => member.Kind === 'any' || decimalWidthOf(member) !== undefined)
+      : decimalWidthOf(type) !== undefined);
+  const decimalEqualityKey = (operand: ParseNode, width: 32 | 64 | 128 | undefined): string | null => {
+    const closed = copyConstantExpression(operand, constClosedInitializer);
+    if (!closed) return null;
+    // An erased or mixed peer supplies its width at execution. Retain the
+    // spelling in this case: different decimals can round to the same Number.
+    if (width === undefined) return literalOperand(closed) ? `literal(${LiteralOperandText(closed)})` : null;
+    const value = foldDecimalConstant(closed, undefined, bitwiseConstantValue, width);
+    if (!value) return null;
+    const reduced = ReduceDecimal(value.sig, value.exp);
+    return `decimal${width}(${reduced.significand}e${reduced.exponent})`;
+  };
+  const decimalTestKey = (place: string, value: string): string => `(${place} === ${value})`;
   /**
    * #sec-narrowing-flow: a test over plain bindings with no effects has one
    * canonical form, recorded as failed or succeeded on each edge, so a later
    * identical test before any write to those bindings is decided.
    */
-  const testCanon = (node: ParseNode, allowBare = false): { key: string, places: string[] } | null => {
+  const testCanon = (node: ParseNode, allowBare = false): { key: string, places: string[], negated: boolean, display?: string } | null => {
     const places = new Set<string>();
+    const root = unparenthesized(node);
+    let negated = false;
+    let display: string | undefined;
     const ser = (n: ParseNode | null | undefined): string | null => {
       const core = n ? unparenthesized(n) ?? n : null;
       if (!core) return null;
@@ -33222,6 +33266,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return l !== null && r !== null ? `(${l} ${e.operator as string} ${r})` : null;
         }
         case 'EqualityExpression': {
+          if (core.operator === '===' || core.operator === '!==') {
+            const left = unparenthesized(core.EqualityExpression);
+            const right = unparenthesized(core.RelationalExpression);
+            for (const [subject, operand] of [[left, right], [right, left]] as const) {
+              const place = narrowableName(subject);
+              if (place === null || !isNumericConstantExpression(operand)) continue;
+              const type = lookup(place) ?? staticType(subject);
+              if (!type || !mayCompareAsDecimal(type)) continue;
+              if (!dataValuePlace(subject)
+                  || declaredOperator(type, core.operator) || primitiveBlockDeclares(core.operator, type)) return null;
+              const value = decimalEqualityKey(operand, decimalWidthOf(type));
+              if (value === null) {
+                // A named operand can still use the ordinary two-binding test.
+                if (operand.type === 'IdentifierReference') continue;
+                return null;
+              }
+              places.add(place);
+              const key = decimalTestKey(place, value);
+              if (core === root) display = LiteralOperandText(core);
+              if (core.operator === '===') return key;
+              if (core !== root) return `!${key}`;
+              negated = true;
+              return key;
+            }
+          }
           const l = ser(e.EqualityExpression as ParseNode);
           const r = l === null ? null : ser(e.RelationalExpression as ParseNode);
           return l !== null && r !== null ? `(${l} ${e.operator as string} ${r})` : null;
@@ -33248,11 +33317,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (key === null || places.size === 0) return null;
     // A bare binding is a truthiness test whose facts already decide it.
     if (!allowBare && places.has(key)) return null;
-    return { key, places: [...places] };
+    return { key, places: [...places], negated, display };
   };
-  const recordedOutcome = (canon: { key: string, places: string[] }): boolean | undefined => {
-    if (canon.places.every((place) => !!lookup(`${place}.\u0000testF:${canon.key}`))) return false;
-    if (canon.places.every((place) => !!lookup(`${place}.\u0000testT:${canon.key}`))) return true;
+  const recordedOutcome = (canon: { key: string, places: string[], negated?: boolean }): boolean | undefined => {
+    if (canon.places.every((place) => !!lookup(`${place}.\u0000testF:${canon.key}`))) return !!canon.negated;
+    if (canon.places.every((place) => !!lookup(`${place}.\u0000testT:${canon.key}`))) return !canon.negated;
     return undefined;
   };
   const singletonPairFact = (a: ParseNode, operator: string, b: ParseNode): NarrowingFact | undefined => {
@@ -37002,13 +37071,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // interval is as exact as any other's.
     if (!canon && !ordered && !textual && !decimal && !pointed && !packed && !related) return result;
     if (repeated !== undefined && errors.length === errorsBefore) {
-      pushImpossibleTest(repeated ? 'never-fails' : 'never-succeeds', canon?.key ?? ordered?.label ?? textual?.label ?? decimal?.label ?? pointed?.label ?? packed?.label ?? related!.label, test);
+      pushImpossibleTest(repeated ? 'never-fails' : 'never-succeeds', canon?.display ?? canon?.key ?? ordered?.label ?? textual?.label ?? decimal?.label ?? pointed?.label ?? packed?.label ?? related!.label, test);
     }
     const resume = flowLive ? captureFlow() : undefined;
     const record = (facts: FlowFacts | undefined, outcome: boolean): FlowFacts | undefined => {
       if (!facts) return facts;
       restoreFlow(facts);
-      for (const place of canon?.places ?? []) declareNarrowed(`${place}.\u0000test${outcome ? 'T' : 'F'}:${canon!.key}`, anyTypeRecord);
+      if (canon) {
+        const mark = outcome !== canon.negated ? 'T' : 'F';
+        for (const place of canon.places) declareNarrowed(`${place}.\u0000test${mark}:${canon.key}`, anyTypeRecord);
+      }
       if (ordered) recordOrderedEdge(ordered, outcome);
       if (textual) recordStringEdge(textual, outcome);
       if (decimal) recordDecimalEdge(decimal, outcome);
@@ -49028,6 +49100,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         if (subject && subject.Kind !== 'literal') {
           const testedLabelValues: Value[] = [];
+          const testedDecimals = new Set<string>();
+          const decimalPeer = mayCompareAsDecimal(subject);
+          const decimalWidth = decimalWidthOf(subject);
+          const decimalPlace = decimalPeer && dataValuePlace(expression) ? narrowableName(expression) : null;
           let remainingForLabels: Known = subject;
           const clauses = [
             ...((n.CaseBlock as unknown as { CaseClauses_a?: readonly ParseNode[] | null }).CaseClauses_a ?? []),
@@ -49039,6 +49115,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               continue;
             }
             let labelType = singleValueOperandType(label) ?? staticType(label);
+            const adoptingDecimal = decimalPeer && isNumericConstantExpression(label);
+            if (adoptingDecimal) {
+              const value = decimalEqualityKey(label, decimalWidth);
+              if (value !== null) {
+                if (testedDecimals.has(value) || (decimalPlace !== null
+                    && recordedOutcome({ key: decimalTestKey(decimalPlace, value), places: [decimalPlace] }) === false)) {
+                  pushImpossibleTest('never-succeeds', LiteralOperandText(label), label);
+                  continue;
+                }
+                testedDecimals.add(value);
+                if (decimalWidth !== undefined) continue;
+              }
+            }
             // Question AN, AN1: beside a `bigint`, a label that denotes an
             // integer is that integer, so `case 3:` is `case 3n:` and is judged
             // as that label is below.
@@ -49104,11 +49193,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // boolean or bigint literal outside what is left (#sec-narrowfrom).
             if (labelType && labelType.Kind === 'literal' && !isEnumType(subject as TypeRecord)) {
               const value = (labelType as { Value?: Value }).Value;
-              if (value !== undefined && testedLabelValues.some((earlier) => SameValue(earlier, value))) {
-                pushImpossibleTest('never-succeeds', displayType(labelType as TypeRecord), (node as ParseNode));
-                continue;
+              if (value !== undefined && !adoptingDecimal) {
+                if (testedLabelValues.some((earlier) => SameValue(earlier, value))) {
+                  pushImpossibleTest('never-succeeds', displayType(labelType as TypeRecord), (node as ParseNode));
+                  continue;
+                }
+                testedLabelValues.push(value);
               }
-              if (value !== undefined) testedLabelValues.push(value);
               const base = (labelType as { Base?: TypeRecord }).Base;
               const numeric = base?.Kind === 'primitive' && base.Name === 'number';
               // A label whose base is disjoint from the discriminant keeps the

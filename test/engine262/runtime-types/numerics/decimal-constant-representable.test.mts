@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, expectThrown } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * A decimal holds a literal exactly or not at all (#sec-literalvalueintype):
@@ -48,4 +48,40 @@ test('an equality and a case label find such a constant equal to nothing', () =>
   expectThrown('function g(x: decimal32) { switch (x) { case 12345679: return 1; } return 0; }', 'the "12345679" test can never succeed');
   expectThrown('function g(x: decimal64) { switch (x) { case 1e400 * 1: return 1; } return 0; }', 'the "1e400 * 1" test can never succeed');
   expectStaticTypeError('function g(x: decimal32) { if (x === 12345679) return 1; return 0; }');
+});
+
+test('strict decimal tests and switch labels exclude a folded magnitude at the comparison width', () => {
+  for (const type of ['decimal32', 'decimal64', 'decimal128']) {
+    for (const body of [
+      'if (x === 0.1 + 0.2) return 1; if (0.300 === x) return 2;',
+      'if (x === 0.1 + 0.2) return 1; if (x === 0.1 + 0.2) return 2;',
+      'switch (x) { case 0.10 + 0.20: return 1; case 0.3: return 2; }',
+      'if (x === 0.1 + 0.2) return 1; switch (x) { case 0.30: return 2; }',
+      'const k = 0.1 + 0.2; if (x === k) return 1; if (x === 0.3) return 2;',
+    ]) {
+      const source = `function f(x: ${type}) { ${body} return 3; }`;
+      expect(observeScript(source), source).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-impossible-test' } });
+    }
+  }
+});
+
+test('decimal equality keeps adjacent values, assignments, and cohort identity distinct', () => {
+  const probe = (body: string) => `function f(x: decimal128) { ${body} return 3; } String(f(decimal128.parse("9007199254740993")));`;
+  expect(evaluated(probe('if (x === 9007199254740992) return 1; if (x === 9007199254740993) return 2;'))).toBe('2');
+  expect(evaluated(probe('switch (x) { case 9007199254740992: return 1; case 9007199254740993: return 2; }'))).toBe('2');
+  expect(evaluated(probe('if (x === 0.1 + 0.2) return 1; x = 0.30; if (x === 0.300) return 2;'))).toBe('2');
+  expect(evaluated('function f(x: decimal128) { if (x === 1.0) return Object.is(x, 1.0); return false; } String(f(decimal128.parse("1.00"))) + "/" + String(f(decimal128.parse("1.0")));')).toBe('false/true');
+  expect(evaluated('let n = 0; class C { get x(): decimal128 { n++; return n === 1 ? 0.4 : 0.3; } } function f(c: C) { if (c.x === 0.1 + 0.2) return 1; if (c.x === 0.30) return 2; return 3; } String(f(new C()));')).toBe('2');
+  expect(evaluated('function f(x: decimal32) { if (x === (1.0 + 0.00000001) - 1.0) return 1; if (x === 0.00000001) return 2; return 3; } String(f(decimal32.parse("0.00000001")));')).toBe('2');
+});
+
+test('a possible decimal peer cannot identify distinct constants by their Number values', () => {
+  for (const type of ['decimal64 | decimal128', 'decimal128 | null', 'float64 | decimal128', 'any']) {
+    for (const body of [
+      'if (x === 9007199254740992) return 1; if (x === 9007199254740993) return 2;',
+      'switch (x) { case 9007199254740992: return 1; case 9007199254740993: return 2; }',
+    ]) {
+      expect(evaluated(`function f(x: ${type}) { ${body} return 3; } String(f(decimal128.parse("9007199254740993")));`)).toBe('2');
+    }
+  }
 });
