@@ -1,5 +1,5 @@
 // Generated from proposal-runtime-types/diagnostics.json.
-// Catalog SHA-256: ada9679904c42cbfd4c69fe67ea51bfb46321c21d0e1c934ff100279039f57c7
+// Catalog SHA-256: 4fa40f17d7e83c74ffd959664aef7d0191817e14c7b6e94b258afe9c65b98168
 export const TypeDiagnosticCatalog = [
   {
     "code": "RT_DEFAULT_EVALUATION",
@@ -2612,6 +2612,31 @@ export const TypeDiagnosticCatalog = [
     ]
   },
   {
+    "code": "RT_SEALED_HERITAGE",
+    "rule": "rt-sealed-heritage",
+    "status": "provisional",
+    "applicability": "always",
+    "phases": [
+      "static",
+      "pre-evaluation"
+    ],
+    "errorClass": "StaticTypeError",
+    "specification": [
+      "sec-sealed-classes"
+    ],
+    "explanation": "A class directly extends a sealed superclass outside its declaring module.",
+    "arguments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "relatedLocations": [
+      "declaration",
+      "origin"
+    ]
+  },
+  {
     "code": "RT_AMBIGUOUS_RESULT",
     "rule": "rt-ambiguous-result",
     "status": "provisional",
@@ -2940,4 +2965,4 @@ export const TypeDiagnosticCatalog = [
 ] as const;
 export type TypeDiagnosticCode = typeof TypeDiagnosticCatalog[number]['code'];
 export type TypeDiagnosticRule = typeof TypeDiagnosticCatalog[number]['rule'];
-export const TypeDiagnosticCatalogHash = 'ada9679904c42cbfd4c69fe67ea51bfb46321c21d0e1c934ff100279039f57c7';
+export const TypeDiagnosticCatalogHash = '4fa40f17d7e83c74ffd959664aef7d0191817e14c7b6e94b258afe9c65b98168';

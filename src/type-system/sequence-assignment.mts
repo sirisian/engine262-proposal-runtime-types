@@ -20,6 +20,8 @@
 export interface Slot {
   readonly Rest: boolean;
   readonly Optional: boolean;
+  /** Positional call fallback once every actual argument has been consumed. */
+  readonly OmitAtEnd?: boolean;
 }
 
 /**
@@ -78,7 +80,7 @@ export function SequenceAssignment(
     while (i + limit < n && admits(i + limit, k) && (slot.Rest || limit < 1)) {
       limit += 1;
     }
-    const least = (slot.Rest || slot.Optional) ? 0 : 1;
+    const least = (slot.Rest || slot.Optional || (i === n && slot.OmitAtEnd)) ? 0 : 1;
     let result: number[] | null = null;
     for (let m = limit; m >= least; m -= 1) {
       // A collected contract can constrain a whole run (tuple positions or

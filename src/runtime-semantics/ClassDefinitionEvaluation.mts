@@ -59,14 +59,14 @@ import {
   ClassFieldDefinitionEvaluation_decorator,
 } from './all.mts';
 import { ArgumentListEvaluation } from './ArgumentListEvaluation.mts';
-import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, RegisterClassTypeEnvironment } from './RuntimeTypesDeclarations.mts';
+import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment } from './RuntimeTypesDeclarations.mts';
 import { Evaluate_PropertyName } from './PropertyName.mts';
 import { TakeEvaluatedMethodKey, BeginPartialMemberAddition } from './MethodDefinitionEvaluation.mts';
 import {
   surroundingAgent,
   OrdinaryFunctionCreate,
   RegisterClassOperator, AddClassOperator, BeginPartialOperatorAddition, RegisterOrdinaryConversion, RegisterOrdinaryConstructors,
-  DeclarativeEnvironmentRecord,
+  DeclarativeEnvironmentRecord, ModuleEnvironmentRecord,
   PrivateEnvironmentRecord,
 
   CreateDataPropertyOrThrow, HasProperty, InitializeFieldOrAccessor, InitializePrivateMethods, IsPropertyKey, markBuiltinFunctionAsConstructor, PrivateElementFind, PrivateGet, PrivateSet, Set, Throw,
@@ -600,6 +600,9 @@ const INITIALIZABLE_CONTEXTS: readonly string[] = [
 /** The constructor each class node last evaluated to (#sec-typed-classes). */
 export const classConstructorOfNode = new WeakMap<object, ObjectValue>();
 
+// This belongs to the direct constructor, independently of instance sealing.
+const sealedClassModules = new WeakMap<Value, ModuleEnvironmentRecord>();
+
 /**
  * What a `static` `readonly` field is recorded with in its class's
  * [[ReadonlyFields]] in place of a declaring constructor: no running function
@@ -611,6 +614,16 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   const { ClassHeritage, ClassBody } = ClassTail;
   // 1. Let env be the LexicalEnvironment of the running execution context.
   const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
+  const declaringModule = (): ModuleEnvironmentRecord | undefined => {
+    // A specialization may be demanded in an importer. Its family owns the
+    // lexical environment. A Script parsed by eval has its own source.
+    let source: ParseNode = ClassTail;
+    while (source.parent) source = source.parent;
+    if (source.type !== 'Module') return undefined;
+    let scope = family ? ClassTypeEnvironmentOf(family) : env;
+    while (scope && !(scope instanceof ModuleEnvironmentRecord)) scope = scope.OuterEnv ?? undefined;
+    return scope;
+  };
   // 2. Let classScope be NewDeclarativeEnvironment(env).
   const classScope = new DeclarativeEnvironmentRecord(env);
   // proposal-runtime-types #sec-generic-parameters-as-values: the class's type
@@ -707,6 +720,11 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       // built from a `uint8`. `extends Box.<U>` in `class S<U>` is unaffected:
       // that heritage already evaluates to a specialization.
       if (surroundingAgent.feature('runtime-types')) {
+        const owner = sealedClassModules.get(superclass as Value);
+        if (owner && declaringModule() !== owner) {
+          SetCurrentClassName(outerClassName);
+          return Throw.TypeError('cannot extend a sealed class outside its declaring module');
+        }
         const genericHeritage = GenericClassDeclarationOf(superclass as Value);
         if (genericHeritage !== undefined) {
           const defaulted = Q(yield* DefaultSpecializationOf(genericHeritage, superclass as Value));
@@ -861,7 +879,14 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
     }
   }
   if (surroundingAgent.feature('runtime-types')) {
-    RegisterClassTypeEnvironment(F, classScope, outerPrivateEnvironment, { family, key: applicationKey, declaration: (ClassTail as { parent?: ParseNode.ClassDeclaration | ParseNode.ClassExpression }).parent });
+    const declaration = ClassTail.parent as ParseNode.ClassDeclaration | ParseNode.ClassExpression;
+    RegisterClassTypeEnvironment(F, classScope, outerPrivateEnvironment, { family, key: applicationKey, declaration });
+    const owner = family && sealedClassModules.get(family);
+    if (owner) sealedClassModules.set(F, owner);
+    else if (declaration?.ClassModifiers?.includes('sealed')) {
+      const module = declaringModule();
+      if (module) sealedClassModules.set(F, module);
+    }
   }
   __ts_cast__<Mutable<DefaultConstructorBuiltinFunction>>(F);
   F.HostInitialName = className;

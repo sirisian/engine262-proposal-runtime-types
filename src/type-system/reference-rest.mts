@@ -1,6 +1,7 @@
 import type { ParameterRecord, TypeRecord } from './records.mts';
-import { restElementType } from './records.mts';
-import { SequenceAssignment } from './sequence-assignment.mts';
+import { makePrimitive, restElementType } from './records.mts';
+import { IsAssignable } from './relations.mts';
+import { SequenceAssignment, type Slot } from './sequence-assignment.mts';
 
 /** The leaf contracts of a collected reference sequence, without expanding extents. */
 export function referenceRestTypes(type: TypeRecord): TypeRecord[] {
@@ -50,15 +51,24 @@ export interface ReferenceForwarding {
   readonly empty: readonly number[];
 }
 
+export type ArgumentPlacement = 'positional' | 'named';
+
+const undefinedType = makePrimitive('undefined');
+
+export function admitsMissingValue(p: ParameterRecord): boolean {
+  return !p.Rest && !p.Optional && !p.Ref && p.Type.Kind !== 'reference'
+    && IsAssignable(undefinedType, p.Type);
+}
+
 /** Same parameter-level greediness, with complete contracts for ref rests. */
-export function PlanReferenceArguments(parameters: readonly ParameterRecord[]) {
+export function PlanReferenceArguments(parameters: readonly ParameterRecord[], placement: ArgumentPlacement = 'named') {
   const types = parameters.map((p) => p.Rest ? restElementType(p.Type) : p.Type);
   const contracts = parameters.flatMap((p, k) => (p.Rest && p.Ref ? referenceRestTypes(p.Type) : [types[k]])
     .map((type) => ({ type, byReference: p.Ref === true || type.Kind === 'reference' })));
   const match = (length: number, admits: (index: number, type: TypeRecord, byReference: boolean, optional?: boolean) => boolean, forwarding?: ReferenceForwarding) => {
     // Each cache belongs to one immutable admission matrix and argument list.
     const memo = new Map<TypeRecord, Map<string, readonly TypeRecord[] | null>>();
-    const counts = SequenceAssignment(parameters, length, (i, k) => {
+    const distribute = (slots: readonly Slot[]) => SequenceAssignment(slots, length, (i, k) => {
       const p = parameters[k];
       if (forwarding?.entries.has(i) && !(p.Rest && p.Ref)) return false;
       if (p.Rest && p.Ref) return true;
@@ -67,6 +77,23 @@ export function PlanReferenceArguments(parameters: readonly ParameterRecord[]) {
       const p = parameters[k];
       return !p.Rest || !p.Ref || admitsReferenceRun(p.Type, start, count, (i, type) => admits(i, type, true), memo) !== null;
     }, forwarding ? { boundaries: forwarding.empty, admits: (k) => parameters[k].Rest && parameters[k].Ref === true } : undefined);
+    let counts = distribute(parameters);
+    let omittedPlain = false;
+    if (counts === 'unmatched' && placement === 'positional'
+        && (length < parameters.length || parameters.some((p) => p.Rest)) && parameters.some(admitsMissingValue)) {
+      // Retain any ordinary distribution, including the giveback of a rest.
+      // Only the retry admits a zero count for a plain trailing value slot.
+      const streaming = !parameters.slice(0, -1).some((p) => p.Rest);
+      const slots = parameters.map((p) => {
+        if (admitsMissingValue(p)) return { ...p, OmitAtEnd: true };
+        // The ordinary iterator binder consumes the next value even for an
+        // optional formal. A fallback must reproduce that receiving position.
+        if (streaming && p.Optional && !p.Rest) return { ...p, Optional: false, OmitAtEnd: true };
+        return p;
+      });
+      counts = distribute(slots);
+      omittedPlain = true;
+    }
     if (counts === 'unmatched') return null;
     const receivers: { type: TypeRecord, byReference: boolean, parameter: ParameterRecord }[] = [];
     let at = 0;
@@ -78,7 +105,7 @@ export function PlanReferenceArguments(parameters: readonly ParameterRecord[]) {
       positions.forEach((type) => receivers.push({ type, byReference: parameter.Ref === true || type.Kind === 'reference', parameter }));
       at += taken;
     });
-    return { counts, receivers };
+    return { counts, receivers, omittedPlain };
   };
   const assign = (length: number, admits: Parameters<typeof match>[1], forwarding?: ReferenceForwarding): number[] | null => match(length, admits, forwarding)?.counts ?? null;
   return { contracts, assign, match };

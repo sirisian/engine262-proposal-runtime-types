@@ -110,7 +110,7 @@ import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassN
 import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadataValueFromType, MetaTypeNamedByArgument, fitsNumericType, KeyTypesOf, IndexedAccessTypeRecord, SubstituteTypeArguments, spreadElementsOf, packElementAdmits, packConstraintRefuses } from './runtime.mts';
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { resolveOverloadByTypes, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
-import { PlanReferenceArguments } from './reference-rest.mts';
+import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
 import { BindNamedArguments, type ArgumentItem } from './named-arguments.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
@@ -11874,6 +11874,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
+  // A common concrete positional prefix can leave both declarations relying
+  // on absent value parameters. Ask the resolver so actual ranks, required
+  // reference rests and ordinary arity preference all apply to the witness.
+  const ambiguousOnOmittedTail = (a: readonly ParameterRecord[], b: readonly ParameterRecord[]): boolean => {
+    if (!a.some(admitsMissingValue) || !b.some(admitsMissingValue)) return false;
+    const requiredEnd = (params: readonly ParameterRecord[]) => params.findLastIndex((p) =>
+      !p.Optional && !p.Rest && !admitsMissingValue(p)) + 1;
+    const end = Math.max(requiredEnd(a), requiredEnd(b));
+    if (!a.slice(end).some(admitsMissingValue) || !b.slice(end).some(admitsMissingValue)) return false;
+    const candidates = [{ Parameters: a, Function: Value.undefined }, { Parameters: b, Function: Value.undefined }];
+    return [a, b].some((params) => {
+      const prefix = params.slice(0, end);
+      if (prefix.some((p) => p.Rest || p.Type.Kind === 'any' || mentionsTypeParameter(p.Type))) return false;
+      const witness = prefix.map((p): TypeRecord => p.Ref ? { Kind: 'reference', Target: p.Type } : p.Type);
+      return resolveOverloadByTypes(candidates as never, witness).Kind === 'ambiguous';
+    });
+  };
+
   /**
    * #sec-overload-resolution: "Two signatures declared for one name must not be
    * ambiguous for any argument list", and declaring one "viable for the same
@@ -12092,9 +12110,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const membersOf = (t: TypeRecord): readonly TypeRecord[] => (t.Kind === 'union' ? (t as { Members: readonly TypeRecord[] }).Members : [t]);
     const name = typeof key === 'string' ? Value(key) : key;
     for (const mine of own) {
-      if (!plain(mine)) continue;
       for (const theirs of kept) {
-        if (!plain(theirs)) continue;
+        if (!(mine as DeclaredOverload).Untyped && !(theirs as DeclaredOverload).Untyped
+            && !mine.TypeParameters?.length && !theirs.TypeParameters?.length
+            && ((!mine.Return && !theirs.Return) || (mine.Return && theirs.Return && SameType(mine.Return, theirs.Return)))
+            && [...mine.Parameters, ...theirs.Parameters].every((p) => p.Type)
+            && ambiguousOnOmittedTail(mine.Parameters, theirs.Parameters)) {
+          reportType('rt-overload-declaration', cls, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
+          return;
+        }
+        if (!plain(mine) || !plain(theirs)) continue;
         const a = mine.Parameters as readonly ParameterRecord[];
         const b = theirs.Parameters as readonly ParameterRecord[];
         const witnesses: TypeRecord[][] = [];
@@ -12208,7 +12233,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           ], args).Kind === 'ambiguous';
         });
       }
-      if (!overlap && ap.length === 0 && bp.length === 0) overlap = ambiguousForSomeArguments(pa, pb);
+      if (!overlap && ap.length === 0 && bp.length === 0) overlap = ambiguousOnOmittedTail(pa, pb) || ambiguousForSomeArguments(pa, pb);
       if (overlap) {
         reportType('rt-overload-declaration', root, '$1 is declared twice with overlapping parameter types and return type', Value(name));
         return;
@@ -44186,7 +44211,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const named = args.some((a) => a.type === 'NamedArgument') || objectSpreads;
     const spread = args.some((a, i) => a.type === 'AssignmentRestElement' && expanded[i] === null);
     const slots = params.map((pr) => ({
-      ...pr, Optional: pr.Optional || pr.Initial !== undefined || (!named && IsAssignable(undefinedType, pr.Type)),
+      ...pr, Optional: pr.Optional || pr.Initial !== undefined,
     }));
     let unknownPosition = false;
     const items = args.flatMap<ArgumentItem<ParseNode>>((arg, index) => {
@@ -44201,12 +44226,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return unknownPosition ? [] : [{ value: arg }];
     });
     const placed = BindNamedArguments(slots, items, (remaining, values) => {
-      const unambiguous = remaining.every((parameter) => !parameter.Rest && !parameter.Optional);
+      const unambiguous = remaining.every((p) => !p.Rest && !p.Optional && (named || !admitsMissingValue(p)));
       return assignArguments(remaining, values.map((value, index) => {
         const position = remaining[index]?.Type;
         return (unambiguous && position && !mentionsTypeParameter(position)
           ? staticTypeIn(value, position) : staticType(value)) ?? anyTypeRecord;
-      }));
+      }), named ? 'named' : 'positional');
     });
     const { groups } = placed;
     if (placed.error === 'unknown-name') {
@@ -51345,6 +51370,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 knownNonObject(prototype) && !(erasedForJudgment(prototype)?.Kind === 'primitive'
                   && (erasedForJudgment(prototype) as { Name?: string }).Name === 'null'));
             };
+            const origin = heritageOriginOf(n);
+            if (origin?.declaration.ClassModifiers?.includes('sealed')) {
+              const owner = importedDeclarationSourceModule(origin.declaration) ?? origin.module;
+              const current = foreignDeclaration(n) ? importedDeclarationSourceModule(n) : moduleCheckInputs.get(root)?.sourceModule;
+              if (owner && current && owner !== current) {
+                reportType('rt-sealed-heritage', heritage, 'cannot extend a sealed class outside its declaring module');
+              }
+            }
             if (operandParticipates(heritage) && invalidBase(staticType(heritage))) {
               reportType('rt-superclass-contract', (node as ParseNode), 'a typed superclass must be a constructor with an Object-or-null prototype, or null');
             }
@@ -51363,19 +51396,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               // (#sec-parameterized-types), which is not the constructor value a
               // deferred body may read (#sec-class-value-origin-order), so a
               // generic class nothing reassigns needs no stable origin here.
-              let origin: ClassOrigin | undefined = heritageOriginOf(n);
-              if (!origin) {
+              let genericOrigin = origin;
+              if (!genericOrigin) {
                 let name: ParseNode = heritage;
                 while (name.type === 'ParenthesizedExpression') name = name.Expression;
                 const declared = name.type === 'IdentifierReference' ? ResolveWrittenBindingDeclaration(name, name.name) : undefined;
                 if (declared?.kind === 'class' && declared.node.type === 'ClassDeclaration' && name.type === 'IdentifierReference'
-                  && lexicalUnassigned(name, name.name) === true) origin = { declaration: declared.node } as ClassOrigin;
+                  && lexicalUnassigned(name, name.name) === true) genericOrigin = { declaration: declared.node } as ClassOrigin;
               }
-              const baseDeclaration = origin?.declaration;
+              const baseDeclaration = genericOrigin?.declaration;
               const baseList = (baseDeclaration as { TypeParameters?: ParseNode.TypeParameters | null } | undefined)?.TypeParameters;
               let nested = false;
               for (let at = (n as { parent?: ParseNode }).parent; at && !nested; at = (at as { parent?: ParseNode }).parent) nested = at === baseDeclaration;
-              if (origin && !origin.arguments && !nested && baseList?.ListKind === 'parameters') {
+              if (genericOrigin && !genericOrigin.arguments && !nested && baseList?.ListKind === 'parameters') {
                 const missing = baseList.TypeParameterList.find((tp) => !tp.IsVariadic && !tp.TypeParameterDefault);
                 if (missing) {
                   reportType('rt-generic-argument', (node as ParseNode), 'the type parameter $1 of $2 has no argument and no default', Value(missing.BindingIdentifier.name), Value(baseDeclaration!.BindingIdentifier?.name ?? '(anonymous class)'));

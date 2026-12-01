@@ -17,8 +17,8 @@ import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } f
 import type { ParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
 import { anyType, mentionsTypeParameter } from './records.mts';
 import { slotReceiving } from './sequence-assignment.mts';
-import { PlanReferenceArguments } from './reference-rest.mts';
-import { BindNamedArguments, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
+import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
+import { BindNamedArguments, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
 import { ArrayWithMembers, ClassImplements, InterfaceExtends, IsAssignable, IsSubtype, SameType } from './relations.mts';
 import { RuntimeTypeOf, ConstraintAdmits, IsOfType } from './runtime.mts';
 
@@ -120,8 +120,8 @@ export function describeParameters(
 }
 
 /**
- * The least number of arguments a signature accepts: its parameters up to the
- * first that is optional, defaulted, or rest. This is the signature's contribution
+ * The reflected arity counts the parameters up to the
+ * first that is optional, defaulted, or rest. It is the signature's contribution
  * to the overloaded function's `length`.
  */
 export function minimumArity(params: readonly OverloadParameter[]): number {
@@ -141,14 +141,9 @@ export function minimumArity(params: readonly OverloadParameter[]): number {
  *
  * Per #sec-bindarguments. Viability WAS an
  * arity count: at least the minimum, and no more than the parameter count
- * unless the LAST parameter was a rest. That is the single-trailing-rest rule,
- * and it answers wrongly for every list this feature admits - a rest in the
- * middle made the count an upper bound again, and a second rest was invisible.
- *
- * The assignment is the answer to both questions at once: whether the list can
- * be satisfied, and which parameter receives each argument. A list with at most
- * one rest, which is every signature written before this feature, takes the
- * direct path and never reaches the matcher.
+ * unless the last parameter was a rest. Ordinary fixed lists with at most a
+ * trailing value rest bind supplied arguments in order. A non-final or
+ * reference rest needs the type-directed distribution.
  */
 /**
  * Exported for the CALL CHECK, which asks the same question this file's
@@ -159,9 +154,14 @@ export function minimumArity(params: readonly OverloadParameter[]): number {
  * would be a second thing to disagree with the run time - and the run time's own
  * path calls `SequenceAssignment`, which this wraps.
  */
-export function assignArguments(params: readonly OverloadParameter[], argTypes: readonly TypeRecord[]): number[] | null {
+export function assignArguments(params: readonly OverloadParameter[], argTypes: readonly TypeRecord[], placement: ArgumentPlacement = 'named'): number[] | null {
   const restCount = params.filter((p) => p.Rest).length;
-  if (restCount <= 1 && !params.some((p) => p.Rest && p.Ref)) {
+  if (placement === 'positional' && !params.slice(0, -1).some((p) => p.Rest) && !params.some((p) => p.Rest && p.Ref)) {
+    if ((argTypes.length > params.length && !params.at(-1)?.Rest)
+        || params.slice(argTypes.length).some((p) => !p.Optional && !p.Rest && !admitsMissingValue(p))) return null;
+    return params.map((p, i) => p.Rest ? Math.max(0, argTypes.length - i) : Number(i < argTypes.length));
+  }
+  if (placement === 'named' && restCount <= 1 && !params.some((p) => p.Rest && p.Ref)) {
     // The familiar rule, stated as an assignment so that both callers read the
     // same shape: fixed parameters take one each, the rest takes what is left
     // after the parameters that follow it are satisfied.
@@ -190,7 +190,7 @@ export function assignArguments(params: readonly OverloadParameter[], argTypes: 
       return 1;
     });
   }
-  return PlanReferenceArguments(params).assign(argTypes.length, (i, target, byReference, optional) => {
+  return PlanReferenceArguments(params, placement).assign(argTypes.length, (i, target, byReference, optional) => {
     const source = argTypes[i];
     if (optional && !byReference && target.Kind !== 'reference' && source.Kind === 'primitive' && source.Name === 'undefined') return true;
     if (byReference || target.Kind === 'reference') {
@@ -459,7 +459,7 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
  * positions and the owning declared parameter.
  */
 type Receiver = NonNullable<ReturnType<ReturnType<typeof PlanReferenceArguments>['match']>>['receivers'];
-type RankedSignature = { sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
+type RankedSignature = { omittedPlain?: boolean, sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
 type ArgumentNames = readonly Pick<ArgumentItem<unknown>, 'name' | 'referenceRun'>[];
 
 /** A borrow is invariant at a ref position and decays only at a value position. */
@@ -481,7 +481,7 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
     if ((ref || target.Kind === 'reference') && referenceAdmits && !referenceAdmits(i, target)) return false;
     return receivingTier(argTypes[i], valueTypes[i], target, ref, optional) !== null;
   };
-  if (items) {
+  if (items?.some((item) => item.name !== undefined)) {
     const parameters = sig.Parameters.map((p) => ({ ...p, Optional: p.Optional || p.Initial !== undefined }));
     const placed = BindNamedArguments(parameters, items.map((item, i) => ({ ...item, value: i })),
       (remaining, indices) => PlanReferenceArguments(remaining).assign(indices.length,
@@ -505,16 +505,17 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
     return { sig, tiers: positions.map((p) => p.tier), receivers: positions.map((p) => p.receiver),
       indices: positions.map((p) => p.index), groups: placed.groups };
   }
-  if (sig.Untyped) return { sig, tiers: argTypes.map(() => Tier.CatchAll), receivers: [], indices: argTypes.map((_, i) => i) };
-  const plan = PlanReferenceArguments(sig.Parameters);
-  const matched = plan.match(argTypes.length, (i, target, ref, optional) => {
-    if ((ref || target.Kind === 'reference') && referenceAdmits && !referenceAdmits(i, target)) return false;
-    return receivingTier(argTypes[i], valueTypes[i], target, ref, optional) !== null;
-  });
+  if (sig.Untyped && (!items || (!items.some((item) => item.referenceRun) && !EmptyReferenceRunsOf(items).length))) {
+    return { sig, tiers: argTypes.map(() => Tier.CatchAll), receivers: [], indices: argTypes.map((_, i) => i) };
+  }
+  const matched = PlanReferenceArguments(sig.Parameters, 'positional').match(argTypes.length, admits,
+    items ? PositionalReferenceRuns(items) : undefined);
   if (matched === null) return null;
-  const tiers = matched.receivers.map(({ type, byReference, parameter }, i) =>
-    receivingTier(argTypes[i], valueTypes[i], type, byReference, !parameter.Rest && parameter.Optional)!);
-  return { sig, tiers, receivers: matched.receivers, indices: argTypes.map((_, i) => i) };
+  const tiers = matched.receivers.map(({ type, byReference, parameter }, i) => sig.Untyped ? Tier.CatchAll
+    : receivingTier(argTypes[i], valueTypes[i], type, byReference, !parameter.Rest && parameter.Optional)!);
+  let offset = 0;
+  const groups = items ? matched.counts.map((count) => Array.from({ length: count }, () => offset++)) : undefined;
+  return { sig, tiers, receivers: matched.receivers, indices: argTypes.map((_, i) => i), groups, omittedPlain: matched.omittedPlain };
 }
 
 /**
@@ -777,7 +778,11 @@ function selectRankedOverloads(candidates: readonly RankedSignature[], contextua
       || compareFamilyConstraints(a, b);
   // Specificity is a partial order: retain every undominated candidate so an
   // incomparable signature cannot disappear merely because it was declared first.
-  const best = viable.filter((candidate) => !viable.some((other) => compare(other, candidate) < 0));
+  let best = viable.filter((candidate) => !viable.some((other) => compare(other, candidate) < 0));
+  // Only supplied arguments have ranks. Among the survivors a syntactic
+  // catch-all is last, and an already fitting arity keeps its existing call.
+  if (best.length > 1 && best.some(({ sig }) => !sig.Untyped)) best = best.filter(({ sig }) => !sig.Untyped);
+  if (best.length > 1 && best.some((candidate) => !candidate.omittedPlain)) best = best.filter((candidate) => !candidate.omittedPlain);
   if (best.length !== 1) {
     // Every candidate here already passed the contextual test above, so this
     // separates only what that test could not: signatures carrying NO declared

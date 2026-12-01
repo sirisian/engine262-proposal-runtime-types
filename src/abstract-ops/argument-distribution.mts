@@ -7,7 +7,7 @@ import type { PlainEvaluator } from '../evaluator.mts';
 import { IsOfType, RuntimeTypeOf } from '../type-system/runtime.mts';
 import { SameType } from '../type-system/relations.mts';
 import type { ParameterRecord, TypeRecord } from '../type-system/records.mts';
-import { PlanReferenceArguments, type ReferenceForwarding } from '../type-system/reference-rest.mts';
+import { PlanReferenceArguments, type ArgumentPlacement, type ReferenceForwarding } from '../type-system/reference-rest.mts';
 import { GetValue } from './reference-operations.mts';
 import { CheckedConvertValue } from './runtime-types.mts';
 import { ScalarRestOwner } from '#self';
@@ -66,8 +66,8 @@ export function DeclaredReferenceLocationType(location: ReferenceRecord, scalarR
  * position. Reading it checks liveness; neither that read nor this partition
  * replaces the original reference or the callee's later checks.
  */
-export function* AssignRuntimeArguments(parameters: readonly ParameterRecord[], args: readonly Value[], forwarding?: ReferenceForwarding): PlainEvaluator<number[] | null> {
-  const plan = PlanReferenceArguments(parameters);
+export function* AssignRuntimeArguments(parameters: readonly ParameterRecord[], args: readonly Value[], forwarding?: ReferenceForwarding, placement: ArgumentPlacement = 'positional'): PlainEvaluator<number[] | null> {
+  const plan = PlanReferenceArguments(parameters, placement);
   const admitted: Map<TypeRecord, boolean[]>[] = [];
   const values: Value[] = [];
   for (const arg of args) {

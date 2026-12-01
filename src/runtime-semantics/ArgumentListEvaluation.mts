@@ -9,6 +9,7 @@ import { OutOfRange, isArray } from '../utils/language.mts';
 import { registerTemplateArgument } from '../type-system/template-argument.mts';
 import { TemplateStrings } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { admitsMissingValue } from '../type-system/reference-rest.mts';
 import { PrepareNamedArguments, CompleteNamedArguments, PositionalReferenceRuns, ReferenceRunsAdmitted, SetEmptyReferenceRuns, EmptyReferenceRunsOf, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { NamedCallArguments, NamedCallItemsOf, SetNamedParameterCounts, BuiltinNamedParametersOf } from '../abstract-ops/named-call.mts';
 import { assignArguments, resolveOverloadChecked } from '../type-system/overloads.mts';
@@ -454,18 +455,19 @@ export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], fu
   const parameters = names.map((Name, i) => ({
     Name, Rest: rests[i], Ref: refs[i], Optional: omittable[i], Type: (types[i] ?? anyType) as TypeRecord,
   }));
+  const placement = items.some((item) => item.name !== undefined) ? 'named' : 'positional';
   const plan = PrepareNamedArguments(parameters, items);
   let counts: readonly number[] | null = null;
   if (!plan.error && !selectedGroups) {
     const slots = plan.remaining.map(({ p }) => p);
     if (plan.positional.some((value) => value instanceof ReferenceValue) || slots.some((p) => p.Ref || p.Type.Kind === 'reference')) {
-      counts = Q(yield* AssignRuntimeArguments(slots, plan.positional, PositionalReferenceRuns(items)));
+      counts = Q(yield* AssignRuntimeArguments(slots, plan.positional, PositionalReferenceRuns(items), placement));
     } else {
       const argumentTypes = plan.positional.map((value): TypeRecord => {
         const type = RuntimeTypeOf(value);
         return value instanceof ObjectValue ? type : { Kind: 'literal', Base: type, Value: value };
       });
-      counts = assignArguments(slots, argumentTypes);
+      counts = assignArguments(slots, argumentTypes, placement);
     }
   }
   const placed = selectedGroups ? { groups: selectedGroups.map((group) => group.map((i) => items[i].value)), error: undefined } : CompleteNamedArguments(plan, counts);
@@ -486,7 +488,7 @@ export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], fu
   for (let i = 0; i < names.length; i += 1) {
     const values = placed.groups[i];
     if (values.length === 0 && !rests[i]) {
-      if (!omittable[i]) {
+      if (!omittable[i] && (placement === 'named' || !admitsMissingValue(parameters[i]))) {
         return Throw.TypeError('no argument for the required parameter $1', Value(names[i]));
       }
       // Native algorithms can distinguish absence from explicit undefined
@@ -495,7 +497,7 @@ export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], fu
       if (nativeOmissions && i > lastSupplied) continue;
       // Positional forwarding supplies no placeholder for an omitted default.
       // Its zero count reaches ordinary final binding without changing arity.
-      if (signature || items.some((item) => item.name !== undefined)) values.push(initials[i] ?? Value.undefined);
+      if (placement === 'named' || (signature && omittable[i])) values.push(initials[i] ?? Value.undefined);
     }
     for (let offset = 0; offset < values.length; offset += 1) {
       let value = values[offset];
