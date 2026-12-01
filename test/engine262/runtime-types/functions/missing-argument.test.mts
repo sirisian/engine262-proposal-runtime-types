@@ -14,6 +14,19 @@ import { expectThrown, ok } from '../harness.mts';
 
 const dead = (source: string) => `function __never() { ${source} }`;
 
+test('an omitted argument must satisfy the whole union', () => {
+  for (const source of [
+    'function f(a: string | uint8) {} f();',
+    'class C { m(a: boolean | uint8) {} } new C().m();',
+    'type U = string | null; function f(a: U) {} f();',
+    'function f<T: type>(a: T) {} f.<string | uint8>();',
+  ]) {
+    expectThrown(dead(source), 'supplies no argument for "a"');
+  }
+  expect(ok(dead('type U = string | uint8 | undefined; function f(a: U) {} f();'))).toBe(true);
+  expect(ok(dead('function f<T: type>(a: T) {} f.<string | undefined>();'))).toBe(true);
+});
+
 test('a parameter requiring a value must be supplied', () => {
   expectThrown(dead('function f(a: uint8, b: uint8) {} f(uint8(1));'), 'supplies no argument');
   expectThrown(dead('function f(a: uint8) {} f();'), 'supplies no argument');

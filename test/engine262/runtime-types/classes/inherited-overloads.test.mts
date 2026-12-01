@@ -50,6 +50,65 @@ test('an arm with the same parameter types overrides, and the method stays the f
     .toBe('(this: its receiver, a: string) => string & (this: its receiver, a: uint.<8>) => uint.<8>');
 });
 
+test('same-spelled parameter aliases retain the bindings of each class', () => {
+  for (const member of ['', 'static ']) {
+    const receiver = member ? 'B' : 'new B()';
+    expect(evaluated(`
+      type T = uint8;
+      class A { ${member}f(a: T): string { return "A"; } }
+      {
+        class B extends A {
+          ${member}f(a: T): string { return "B"; }
+          ${member}base(): string { return super.f(1); }
+        }
+        type T = string;
+        const b: any = ${receiver}; b.f(1) + b.f("s") + b.base();
+      }
+    `)).toBe('ABA');
+  }
+  // Both methods refer to one forward alias. Defining the classes reads no
+  // value from that binding and leaves the original overriding method in place.
+  expect(evaluated(`
+    class A { f(a: T | null): string { return "A"; } }
+    class B extends A { f(a: T | null): string { return "B"; } }
+    const f: any = B.prototype.f;
+    type T = string;
+    [f.name, f.length, f.toString().includes("return"), new B().f("s")].join("/");
+  `)).toBe('f/1/true/B');
+  expect(evaluated(`
+    class Box<T: type> { value: T; }
+    class A { f(a: Box.<string>): string { return "A"; } }
+    class B extends A { f(a: Box.<string>): string { return "B"; } }
+    String(B.prototype.f.toString().includes("return"));
+  `)).toBe('true');
+  expect(evaluated(`
+    const NS = Object.freeze({ T: uint8 });
+    class A { f(a: NS.T): string { return "A"; } }
+    class B extends A { f(a: NS.T): string { return "B"; } }
+    String(B.prototype.f.toString().includes("return")) + new B().f(1);
+  `)).toBe('trueB');
+  // Signature publication already reads an accessor. Testing whether one
+  // method overrides another must not introduce a further read.
+  const reads = (name: string) => evaluated(`
+    const log = { count: 0 };
+    const NS = Object.freeze({ get T() { log.count++; return uint8; } });
+    class A { f(a: NS.T): string { return "A"; } }
+    class B extends A { ${name}(a: NS.T): string { return "B"; } }
+    String(log.count);
+  `);
+  expect(reads('f')).toBe(reads('other'));
+  // The alias is declared by the same syntax in two separate activations.
+  expect(evaluated(`
+    function layer(Base, Kind: type, tag: string) {
+      type T = Kind;
+      return class extends Base { f(a: T): string { return tag; } };
+    }
+    class Empty {}
+    const A = layer(Empty, uint8, "A"); const B = layer(A, string, "B");
+    const b: any = new B(); b.f(1) + b.f("s");
+  `)).toBe('AB');
+});
+
 test('an unannotated method is the override of every arm, as in JavaScript', () => {
   expect(evaluated('class A { f(a: uint8): string { return "A"; } } class B extends A { f(a) { return "B"; } } const b: any = new B(); b.f(1) + b.f("s");')).toBe('BB');
   // A typed arm over an untyped base method keeps it as the catch-all.

@@ -1,4 +1,4 @@
-import { CreateBuiltinFunction, RecordClassConstructors } from '../abstract-ops/function-operations.mts';
+import { CreateBuiltinFunction, InstallValueClassPrivateMethods, RecordClassConstructors } from '../abstract-ops/function-operations.mts';
 import type { ExecutionContext } from '../execution-context/ExecutionContext.mts';
 import { Assert } from '../abstract-ops/notational-conventions.mts';
 import { GenericMapTypeOf } from '../abstract-ops/generic-map.mts';
@@ -4030,6 +4030,8 @@ export function* DefaultValueOf(t: TypeRecord): PlainEvaluator<Value | undefined
           .properties?.get(Value('prototype'))?.Value;
         if (elements instanceof ObjectValue && classPrototype instanceof ObjectValue) {
           X(elements.SetPrototypeOf(classPrototype));
+          RecordClassConstructors(elements, ctorValue);
+          InstallValueClassPrivateMethods(elements);
         }
         return elements;
       }
@@ -4138,6 +4140,7 @@ export function* DefaultValueOf(t: TypeRecord): PlainEvaluator<Value | undefined
       // that what recognises an instance of a typed class recognises a default
       // (RecordClassConstructors).
       RecordClassConstructors(instance, constructor);
+      InstallValueClassPrivateMethods(instance);
       // A field the class declares `readonly` is `readonly` in a default too,
       // recorded with the constructor that declares it, as
       // InitializeInstanceElements records it for an instance a constructor

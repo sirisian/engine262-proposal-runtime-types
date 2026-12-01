@@ -20484,6 +20484,35 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const held = copyTypeHeld(lookupDeclared((root as ParseNode.IdentifierReference).name));
     if (held) copyStoreRoots.set(target, held);
   };
+  /** A caller-side read known to finish without executing program code. */
+  const inertCopyCallArgument = (arg: ParseNode): boolean => {
+    const expr = patternExpression(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg);
+    if (!expr) return false;
+    if (['NumericLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(expr.type)) return true;
+    if (expr.type === 'UnaryExpression' && expr.UnaryExpression.type === 'NumericLiteral') {
+      return expr.operator === '-' || (expr.operator === '+' && typeof expr.UnaryExpression.value === 'number');
+    }
+    if (expr.type !== 'IdentifierReference' || !knownNonObject(lookupDeclared(expr.name))) return false;
+    const binding = ResolveBindingDeclaration(expr, expr.name);
+    if (!binding) return false;
+    const declaration = binding.node;
+    for (let at: ParseNode | undefined = expr; at; at = at.parent ?? undefined) {
+      if (at.type === 'WithStatement' || CAPTURING.test(at.type)) return false;
+      if (binding.kind === 'parameter' && at.type === 'FunctionBody' && at.parent === declaration) {
+        const formals = nodeField<readonly ParseNode[]>(declaration, 'FormalParameters')
+          ?? nodeField<readonly ParseNode[]>(declaration, 'UniqueFormalParameters')
+          ?? nodeField<readonly ParseNode[]>(declaration, 'ArrowParameters') ?? [];
+        return formals.some((p) => p.type === 'SingleNameBinding' && !p.Ref && p.BindingIdentifier.name === expr.name);
+      }
+      // An earlier declaration in an enclosing statement list has initialized
+      // the cell. Switch cases and nested function activations cannot prove that.
+      if ((at.type === 'Block' || at.type === 'FunctionBody') && declaration.type === 'LexicalBinding'
+          && declaration.BindingIdentifier?.name === expr.name && !declaration.Ref && declaration.parent?.parent === at) {
+        return declaration.parent.location.endIndex <= expr.location.startIndex;
+      }
+    }
+    return false;
+  };
   /**
    * Recorded where a call is checked: a call, as a statement, of a method named
    * on a binding, `p.step()`, and the copy type the binding holds. Whether the
@@ -20496,7 +20525,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const receiver = (callee as ParseNode.MemberExpression).MemberExpression as ParseNode;
     if (receiver.type !== 'IdentifierReference') return;
     const held = copyTypeHeld(lookupDeclared((receiver as ParseNode.IdentifierReference).name));
-    if (held && valueClassFieldsOf(held) !== null) copyCallRoots.set(callee, held);
+    // A getter, call, spread iterator or even an uninitialized binding can make
+    // evaluating the arguments observable before the method body starts.
+    if (held && valueClassFieldsOf(held) !== null && call.Arguments.every(inertCopyCallArgument)) copyCallRoots.set(callee, held);
   };
 
   /** The classes the program declares, in any scope. */
@@ -20589,12 +20620,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   const pureMethodBody = (type: TypeRecord, cls: ParseNode, method: ParseNode.MethodDefinition, visiting: Set<ParseNode>): 'stores' | 'reads' | false => {
     let stores = false;
-    if ((nodeField<readonly unknown[] | null>(method, 'Decorators') ?? []).length > 0) return false;
+    if (method.Decorators?.length || method.WhereClauses?.length || method.TypeParameters) return false;
     const parameters = method.UniqueFormalParameters ?? [];
     // A parameter is a name the call binds: not a pattern, which reads what it
     // destructures, not `ref`, which names the caller's storage, and with no
     // default, which is code of its own.
     if (!parameters.every((parameter) => parameter.type === 'SingleNameBinding' && !parameter.Initializer && !nodeField<boolean>(parameter, 'Ref'))) return false;
+    // A user-defined conversion or checked predicate at a boundary is part of the call.
+    if (!inertScalarAnnotations(parameters) || !inertScalarAnnotations(method.TypeAnnotation)) return false;
     // What a read gives, where it is one: its declared type, `null` where that
     // is not known, and `undefined` where the expression is not a read of this
     // kind. Types are read from declarations, since the walk's scopes are gone.
@@ -45425,8 +45458,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return;
             }
             const wanted = pr.Type as Known;
-            if (!wanted || wanted.Kind === 'any'
-              || NarrowFrom(wanted as TypeRecord, undefinedType) !== wanted) {
+            if (!wanted || IsAssignable(undefinedType, wanted as TypeRecord)) {
               return;
             }
             // #sec-type-diagnostic-identity: a parameter the call leaves without an

@@ -12,11 +12,13 @@ import { MetadataStorageKey, MetadataKey, MetadataKeys, MetadataEntries } from '
 import { isRegExpObject } from '../intrinsics/RegExp.mts';
 import type { CapturedTypeContext } from '../type-system/runtime.mts';
 import { RawOperatorResultType } from '../type-system/operator-result.mts';
-import { ObserveStructuralValue, AdvanceStructuralValue, type StructuralValueObservations, OrdinaryDataObservationValid, type OrdinaryDataObservation, publishedReturnTypeOfFunction, instantiateGenericCapture, SubstituteTypeArguments, MayRequireCallableMaterialization, MayRequireTupleDefaults, ObserveSequenceLength, ObserveSequenceElement, type SequenceObservation, type StructuralStorageAdmission, type TupleDefaultConstruction, type UnionMemberAdmission } from '../type-system/runtime.mts';
+import { ObserveStructuralValue, AdvanceStructuralValue, type StructuralValueObservations, OrdinaryDataReadSupported, OrdinaryDataObservationValid, type OrdinaryDataObservation, publishedReturnTypeOfFunction, instantiateGenericCapture, SubstituteTypeArguments, MayRequireCallableMaterialization, MayRequireTupleDefaults, ObserveSequenceLength, ObserveSequenceElement, type SequenceObservation, type StructuralStorageAdmission, type TupleDefaultConstruction, type UnionMemberAdmission } from '../type-system/runtime.mts';
 import { primitiveMembership } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, NewTypeParameterEnvironment, instantiateTypeInFrame, SpecializedFunctionSignatureOf, retainAdoptedParameterScope, RetainFunctionTypeParameterEnvironment } from '../type-system/runtime.mts';
 import { GenericWhereVerified } from '../type-system/generic-where.mts';
 import { sourceTextOf } from '../parser/TokensOf.mts';
+import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, RefBindingHolder, type EnvironmentRecord } from '../execution-context/Environment.mts';
+import { ResolveBindingDeclaration } from '../type-system/compile-time-evaluability.mts';
 import { Q, X, EnsureCompletion, isEvaluator, Await, Completion, NormalCompletion, ReturnCompletion, type ThrowCompletion } from '../completion.mts';
 import { SoAStorageOf, RequireSoAReferenceLive } from '../intrinsics/SoA.mts';
 import { ConsumeEvaluationSteps, IsBudgetExhausted, EnterTypeComputation, ExitTypeComputation, BeginTypeEvaluation, EndTypeEvaluation } from '../type-system/budget.mts';
@@ -7073,23 +7075,103 @@ function DeclaresSignature(fn: Value): boolean {
     || ((annotated.FormalParameters as readonly ParseNode[] | undefined) ?? []).some((p) => !!(p as { TypeAnnotation?: unknown }).TypeAnnotation);
 }
 
-/**
- * Whether two functions' written parameter lists are one signature as
- * written: as many parameters, each annotated with the same text or neither.
- * Read without resolving a type, since a class is defined before a type it
- * names may be; an arm this misses is told apart at the call by
- * DispatchSignaturesOf, which compares the resolved types.
- */
+/** A qualified name on an immutable binding can follow permanent own data properties without invoking accessors. */
+function ImmutableTypePath(value: Value | undefined, members: readonly ParseNode.IdentifierName[]): boolean {
+  for (const member of members) {
+    if (!(value instanceof ObjectValue) || !OrdinaryDataReadSupported(value)) return false;
+    const desc = value.properties.get(Value(member.name));
+    if (!desc || desc.Writable !== Value.false || desc.Configurable !== Value.false || desc.Value === undefined) return false;
+    value = desc.Value;
+  }
+  return true;
+}
+
+/** Compare captured bindings without evaluating annotations or reading uninitialized aliases. */
+function WrittenTypeBindings(fn: Value, type: ParseNode.Type): readonly object[] | undefined {
+  const method = fn as { Environment?: EnvironmentRecord, TypeParameterFrame?: Map<string, TypeRecord> };
+  const bindings: object[] = [];
+  const visit = (t: ParseNode.Type): boolean => {
+    switch (t.type) {
+      case 'PredefinedType': case 'LiteralType': case 'PatternType': case 'RangeType':
+        return true;
+      case 'UnionType': case 'IntersectionType':
+        return t.Types.every(visit);
+      case 'ParenthesizedType': case 'ReferenceType': case 'SharedType': case 'KeyOfType':
+        return visit(t.Type);
+      case 'IndexedAccessType':
+        return visit(t.ObjectType) && visit(t.IndexType);
+      case 'ArrayType':
+        return (!t.ArrayExtent || t.ArrayExtent.type === 'NumericLiteral') && (t.TypeArguments?.TypeArgumentList.every(visit) ?? true);
+      case 'TupleType':
+        return t.TupleElementList.every((e) => !e.Initializer && visit(e.Type));
+      case 'FunctionType':
+        return !t.TypeParameters && t.FunctionTypeParameterList.every((p) => {
+          const parameterType = p.TypeAnnotation?.Type ?? p.Type;
+          return !p.Initializer && (!parameterType || visit(parameterType));
+        }) && visit(t.ReturnType);
+      case 'ObjectType':
+        return t.TypeMemberList.every((m) => m.type === 'IndexSignature'
+          ? visit(m.KeyTypeAnnotation.Type) && visit(m.ValueTypeAnnotation.Type)
+          : !m.MethodSignature && !m.Initializer && m.PropertyName?.type !== 'PropertyName'
+            && !!m.TypeAnnotation && visit(m.TypeAnnotation.Type));
+      case 'TypeReference': {
+        const ref = t.TypeName.IdentifierReference;
+        const name = ref.name;
+        const declaration = ResolveBindingDeclaration(ref, name);
+        if (declaration?.kind === 'type-parameter' || method.TypeParameterFrame?.has(name)) return false;
+        const key = Value(name);
+        for (let env = method.Environment; env; env = env.OuterEnv ?? undefined) {
+          if (!(env instanceof DeclarativeEnvironmentRecord || env instanceof GlobalEnvironmentRecord)) return false;
+          if (env.TypeParameterList?.some((p) => p.BindingIdentifier.name === name)) return false;
+          const binding = RefBindingHolder(env, key)?.bindings.get(key);
+          if (binding) {
+            if (binding.refLocation || (t.TypeArguments && declaration?.kind !== 'class' && declaration?.kind !== 'type')) return false;
+            if (t.TypeName.MemberNames.length && (binding.mutable || binding.indirect || !binding.initialized
+                || !ImmutableTypePath(binding.value, t.TypeName.MemberNames))) return false;
+            bindings.push(binding);
+            return t.TypeArguments?.TypeArgumentList.every(visit) ?? true;
+          }
+          if (env instanceof GlobalEnvironmentRecord && !declaration && !t.TypeName.MemberNames.length && builtinTypeRecord(name)) {
+            // An object-backed name can run a getter. Only use the intrinsic
+            // shortcut when the global object's prototype chain has no such lookup.
+            for (let obj: Value = env.ObjectRecord.BindingObject; obj instanceof ObjectValue;) {
+              if (obj.HasProperty !== ObjectValue.prototype.HasProperty || obj.GetOwnProperty !== ObjectValue.prototype.GetOwnProperty
+                  || obj.Get !== ObjectValue.prototype.Get || obj.GetPrototypeOf !== ObjectValue.prototype.GetPrototypeOf) return false;
+              const desc = obj.properties.get(key);
+              if (desc) {
+                if (desc.Value === undefined) return false;
+                break;
+              }
+              obj = (obj as OrdinaryObject).Prototype;
+            }
+            bindings.push(env);
+            return t.TypeArguments?.TypeArgumentList.every(visit) ?? true;
+          }
+        }
+        return false;
+      }
+      default:
+        // Computed types and other unproved forms are compared at dispatch.
+        return false;
+    }
+  };
+  return visit(type) ? bindings : undefined;
+}
+
+/** A plain override needs the same written types in the same captured bindings. */
 function SameWrittenParameters(a: Value, b: Value): boolean {
   const pa = ((a as AnnotatedFunction).FormalParameters as readonly ParseNode[] | undefined) ?? [];
   const pb = ((b as AnnotatedFunction).FormalParameters as readonly ParseNode[] | undefined) ?? [];
   if (pa.length !== pb.length) return false;
   return pa.every((p, i) => {
-    const x = (p as { TypeAnnotation?: ParseNode | null }).TypeAnnotation;
-    const y = (pb[i] as { TypeAnnotation?: ParseNode | null }).TypeAnnotation;
+    const x = (p as { TypeAnnotation?: ParseNode.TypeAnnotation | null }).TypeAnnotation;
+    const y = (pb[i] as { TypeAnnotation?: ParseNode.TypeAnnotation | null }).TypeAnnotation;
     if (!x || !y) return !x && !y;
     const tx = sourceTextOf(x);
-    return tx !== undefined && tx === sourceTextOf(y);
+    if (tx === undefined || tx !== sourceTextOf(y)) return false;
+    const left = WrittenTypeBindings(a, x.Type);
+    const right = WrittenTypeBindings(b, y.Type);
+    return !!left && !!right && left.length === right.length && left.every((binding, j) => binding === right[j]);
   });
 }
 

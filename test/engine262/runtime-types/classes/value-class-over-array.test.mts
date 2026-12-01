@@ -88,6 +88,54 @@ test('it is placed on a buffer as its base is', () => {
     .toBe('70true');
 });
 
+test('copies, defaults and placement preserve private members from each class evaluation', () => {
+  const classes = `
+    let constructions = 0, reads = 0;
+    value class Base extends [2].<uint8> {
+      #tag() { return 2; }
+      base() { return this.#tag(); }
+    }
+    value class Child extends Base {
+      constructor() { super(); constructions++; }
+      get #tag() { reads++; return 3; }
+      child() { return this.#tag; }
+      branded() { return #tag in this; }
+    }
+  `;
+  for (const [declaration, count] of [
+    ['const q = new Child();', 1],
+    ['const src = new Child(); const q: Child = src;', 1],
+    ['let q: Child;', 0],
+    ['const q = new(new ArrayBuffer(2)) Child();', 1],
+  ] as const) {
+    expect(evaluated(`${classes}${declaration}
+      [constructions, reads, q.branded(), q.base(), q.child(), reads, Child.byteLength].join("/");
+    `)).toBe(`${count}/0/true/2/3/1/2`);
+  }
+  expect(evaluated(`
+    value class Q<T: type extends value> extends [2].<T> {
+      #code() { return 7; }
+      read() { return this.#code(); }
+    }
+    function pass(q: Q.<uint8>): Q.<uint8> { return q; }
+    let d: Q.<uint8>; const p = new(new ArrayBuffer(2)) Q.<uint8>();
+    [pass(new Q.<uint8>()).read(), d.read(), p.read()].join("/");
+  `)).toBe('7/7/7');
+});
+
+test('a field-wise default also has its class private methods and accessors', () => {
+  expect(evaluated(`
+    value class P {
+      n: uint8 = 9;
+      #read() { return this.n; }
+      get #value() { return this.#read(); }
+      read() { return this.#value; }
+    }
+    let p: P;
+    String(p.read());
+  `)).toBe('0');
+});
+
 test('an instance reports its class, and a store to a copy of one is seen', () => {
   const G = 'value class G extends [4].<uint8> { sum() { return this[0] + this[1] + this[2] + this[3]; } } ';
   // #sec-runtimetypeof: "a class instance reports the ~nominal~ type of its class". The array

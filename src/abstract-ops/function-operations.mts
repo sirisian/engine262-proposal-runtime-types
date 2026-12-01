@@ -567,6 +567,15 @@ export function RecordClassConstructors(O: ObjectValue, constructor: unknown): v
   (O.ConstructedBy as unknown[]).push(...chain);
 }
 
+/** Install the declared methods and accessors on a fresh value built without InitializeInstanceElements. */
+export function InstallValueClassPrivateMethods(instance: ObjectValue): void {
+  for (const constructor of instance.ConstructedBy) {
+    for (const method of constructor.PrivateMethods ?? []) {
+      instance.PrivateElements.push(method);
+    }
+  }
+}
+
 /** https://arai-a.github.io/ecma262-compare/snapshot.html?pr=2417#sec-initializefieldoraccessor */
 export function* InitializeFieldOrAccessor(receiver: ObjectValue, elementRecord: ClassElementDefinitionRecord): PlainEvaluator<void> {
   Assert(elementRecord.Kind === 'field' || elementRecord.Kind === 'accessor');

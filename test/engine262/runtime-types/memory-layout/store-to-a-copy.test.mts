@@ -73,6 +73,31 @@ const M = 'value class M { n: uint8 = 0; m: uint8 = 0; bump(): void { this.n = t
   + 'twice(): void { this.bump(); this.bump(); } swap(): void { const t = this.n; this.n = this.m; this.m = t; } total(): uint8 { return this.n + this.m; } '
   + 'logs(): void { console.log(this.n); this.n = 1; } fails(): void { throw new Error("no"); } loops(): void { for (let i: uint8 = 0; i < 2; i += 1) this.n += 1; } '
   + 'elsewhere(o: { v: uint8 }): void { o.v = this.n; } } const ms: [2].<M>; ';
+
+test('argument evaluation is observable even when only the receiver is written', () => {
+  const counters = 'let count = 0; function next(): uint8 { count++; return 4; } ';
+  for (const call of ['p.set(next(), 2)', 'p.set(b: (next()), a: 1)', 'p.set(source.n, 2)', 'p.set(...args())']) {
+    expect(evaluated(`${M}${counters}
+      const source = { get n() { return next(); } };
+      function* args() { yield next(); yield 2; }
+      function f() { const p = ms[0]; ${call}; }
+      f(); String(count);
+    `), call).toBe('1');
+  }
+  expect(evaluated(`${M}
+    function stop(): uint8 { throw new RangeError("argument"); }
+    function f() { const p = ms[0]; try { p.set(stop(), 2); } catch (e) { return e.name; } }
+    f();
+  `)).toBe('RangeError');
+  lost(`${M}function f() { const p = ms[0]; p.set(b: (2), a: 1); }`);
+  lost(`${M}function f(v: uint8) { const p = ms[0]; p.set(v, 2); }`);
+  lost(`${M}function f() { const v: uint8 = 1; const p = ms[0]; p.set(v, 2); }`);
+  expect(evaluated(`${M}
+    function f() { const p = ms[0]; try { p.set(v, 2); let v: uint8 = 1; } catch (e) { return e.name; } }
+    f();
+  `)).toBe('ReferenceError');
+});
+
 test('a call of a method that only stores to the value, on a copy nothing reads after it, is refused', () => {
   lost(`${M}function f() { const p = ms[0]; p.bump(); }`);
   lost(`${M}function f() { const p = ms[0]; p.set(1, 2); }`);

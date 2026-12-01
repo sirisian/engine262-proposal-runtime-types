@@ -27,6 +27,7 @@ import { compare as float128Compare } from '../intrinsics/Float128Arithmetic.mts
 import { PlacementBackingOf, RequirePlacementLive } from './placement.mts';
 import { OrdinaryObjectCreate, OrdinaryGetPrototypeOf } from './all.mts';
 import { ReadonlyElementTargetOf, StampTypedArray } from './array-view.mts';
+import { InstallValueClassPrivateMethods } from './function-operations.mts';
 import {
   Assert,
   surroundingAgent,
@@ -608,6 +609,14 @@ function* copyValueAggregate(v: ObjectValue): PlainEvaluator<ObjectValue | undef
   const slots = v as unknown as AggregateStorage;
   const length = Q(yield* LengthOfArrayLike(v));
   const copy = X(ArrayCreate(length, OrdinaryGetPrototypeOf(v as never) as ObjectValue));
+  // The array holds the elements. Its value class and its bases supply the
+  // private methods, with the private names of these particular class evaluations.
+  for (const constructor of v.ConstructedBy) {
+    if ((constructor as { ValueArrayBase?: TypeRecord | null }).ValueArrayBase) {
+      copy.ConstructedBy.push(constructor);
+    }
+  }
+  InstallValueClassPrivateMethods(copy);
   for (let index = 0; index < length; index += 1) {
     const key = Value(String(index));
     // "The copy is of the value's layout ...; it runs no constructor and no

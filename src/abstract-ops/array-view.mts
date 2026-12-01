@@ -13,7 +13,7 @@ import { ToIndexType } from './runtime-types.mts';
 import { OrdinaryGetPrototypeOf } from './objects.mts';
 import { isArrayExoticObject } from './array-objects.mts';
 import { BufferElementType, PlacedInstance } from './placement.mts';
-import { RecordClassConstructors } from './function-operations.mts';
+import { InstallValueClassPrivateMethods, RecordClassConstructors } from './function-operations.mts';
 import type { ArrayBufferObject } from './arraybuffer-objects.mts';
 import { MakeTypedArrayWithBufferWitnessRecord, IsTypedArrayOutOfBounds } from './typedarray-objects.mts';
 import type { FunctionObject } from '#self';
@@ -125,6 +125,7 @@ export function PlacedArray(arrayType: TypeRecord, buffer: ArrayBufferObject, by
   }
   if (options.classConstructor !== undefined) {
     RecordClassConstructors(array, options.classConstructor);
+    InstallValueClassPrivateMethods(array);
   }
   StampTypedArray(array, element);
   (array as { TypedExtent?: number }).TypedExtent = extent;
