@@ -243,9 +243,8 @@ test('a result that is not a copy is not judged', () => {
  * by the class that declares it, as one of a value class is. Along every chain
  * the checker sees a field cannot replace an inherited accessor
  * (member-kinds.test.mts), and an override keeps its result's contract, so
- * what the class declares holds for every value typed as the class. Its
- * instances are sealed with every member declared, so none is given an own
- * property over the member.
+ * the declared member can establish a copy when initialization and the
+ * visible subclasses leave that descriptor in place.
  */
 test('a store to the result of a method or a getter of a class held by reference is refused', () => {
   lost(`${P}class B { p: P; get inner(): P { return this.p; } } const b: B = new B(); b.inner.x = 4;`);
@@ -254,7 +253,6 @@ test('a store to the result of a method or a getter of a class held by reference
   lost(`${P}class B { p: P; get inner(): P { return this.p; } } class H { b: B = new B(); } const h: H = new H(); h.b.inner.x = 4;`);
   // An override keeps the contract, so the base's declaration answers for it.
   lost(`${P}class B { p: P; at(): P { return this.p; } } class D extends B { at(): P { return this.p; } } const b: B = new D(); b.at().x = 4;`);
-  lost(`${P}class B { p: P; at(): P { return this.p; } } class D extends B { at: () => P = () => this.p; } const b: B = new D(); b.at().x = 4;`);
   // The refusal names the declaration.
   expect(observeScript(`${P}class Shape { o: P; get origin(): P { return this.o; } } function nudge(s: Shape) { s.origin.x = 1; }`).diagnostic)
     .toMatchObject({ rule: 'rt-store-to-copy' });
@@ -275,6 +273,43 @@ test('a visible dynamic subclass can shadow a getter or method with an own prope
     // An exact default construction and a sealed sibling still answer copies.
     lost(`${base}${derived}const b: B = new B(); b.${member}.x = 4;`);
     lost(`${base}${derived}class S extends B {} function write(b: S) { b.${member}.x = 4; }`);
+  }
+});
+
+test('a typed callable field or getter can supply a built-in that returns the stored value', () => {
+  const base = `${P}const holder = { p: new P() }; class B { p: P; at(): P { return this.p; } } `;
+  const native = 'Reflect.get.bind(null, holder, "p")';
+  const write = 'function write(b: B) { b.at().x = 4; } ';
+  for (const element of [
+    `at: () => P = ${native};`,
+    `get at(): () => P { return ${native}; }`,
+  ]) {
+    expect(evaluated(`${base}class D extends B { ${element} } ${write}write(new D()); String(holder.p.x);`)).toBe('4');
+  }
+  const field = 'class D extends B { at: () => P = () => holder.p; } ';
+  expect(evaluated(`${base}${field}${write}const d = new D(); write(d); String(holder.p.x);`)).toBe('0');
+  expect(evaluated(`${base}${field}${write}const d = new D(); d.at = ${native}; write(d); String(holder.p.x);`)).toBe('4');
+  lost(`${base}${field}const b: B = new B(); b.at().x = 4;`);
+});
+
+test('a constructor or field initializer can install an own property before sealing', () => {
+  const members = 'p: P; get inner(): P { return this.p; } at(): P { return this.p; }';
+  for (const [key, read, value] of [
+    ['inner', 'inner', 'holder.p'],
+    ['at', 'at()', 'Reflect.get.bind(null, holder, "p")'],
+  ]) {
+    const install = `Object.defineProperty(this, "${key}", { value: ${value} })`;
+    const state = `${P}const holder = { p: new P() }; `;
+    const write = `function write(b: B) { b.${read}.x = 4; } `;
+    for (const declarations of [
+      `class B { ${members} constructor() { ${install}; } } class D extends B {}`,
+      `class B { ${members} } class D extends B { constructor() { super(); ${install}; } }`,
+      `class B { ${members} } class D extends B { initialized = ${install}; }`,
+    ]) {
+      expect(evaluated(`${state}${declarations} ${write}const d = new D(); write(d); String(Object.isSealed(d)) + "/" + String(holder.p.x);`)).toBe('true/4');
+    }
+    const sibling = `class B { ${members} } class D extends B { initialized = ${install}; } class S extends B {} `;
+    lost(`${state}${sibling}function write(s: S) { s.${read}.x = 4; }`);
   }
 });
 

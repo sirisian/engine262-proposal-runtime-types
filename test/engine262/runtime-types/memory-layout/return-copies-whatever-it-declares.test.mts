@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, observeScript } from '../harness.mts';
+import { evaluated, evaluatedSequence, observeScript } from '../harness.mts';
 
 /**
  * #sec-value-type-copying: "Assigning a value of a value type, passing one as
@@ -49,8 +49,17 @@ test('an `any` override no longer gives a subclass the base\'s own field', () =>
   expect(evaluated(`${H} hh.at().x = 1; String(hh.p.x);`)).toBe('0');
   expect(evaluated(`${H} hh.q.x = 1; String(hh.p.x);`)).toBe('0');
   const S = `${P} class Shape { o: Point = new Point(); get origin(): Point { return this.o; } } class R extends Shape { get origin(): any { return this.o; } } `;
-  // Typed as `Shape`, the store is refused by the getter's declaration
-  // (Question D, D6); through `any` it runs, and is to the copy.
-  expect(observeScript(`${S} function nudge(s: Shape) { s.origin.x = 1; return String(s.o.x); } nudge(new R());`).diagnostic).toMatchObject({ rule: 'rt-store-to-copy' });
+  // The block-local Point constructor is known even when the field initializer
+  // runs later. Its default construction leaves the getter in place.
+  expect(observeScript(`{ ${S} function nudge(s: Shape) { s.origin.x = 1; return String(s.o.x); } nudge(new R()); }`).diagnostic).toMatchObject({ rule: 'rt-store-to-copy' });
   expect(evaluated(`${S} function nudge(s: any) { s.origin.x = 1; return String(s.o.x); } nudge(new R());`)).toBe('0');
+});
+
+test('a deferred initializer can call a replacement constructor with the receiver', () => {
+  const declarations = 'value class Point { x: int32 = 0; constructor(owner?: any) {} } const Original = Point; const holder = { p: new Point() }; '
+    + 'class Shape { p: Point = new Point(this); get origin(): Point { return this.p; } } '
+    + 'function nudge(s: Shape) { s.origin.x = 1; }';
+  const replacement = 'value class Replacement extends Original { constructor(owner: any) { super(); Object.defineProperty(owner, "origin", { value: holder.p }); } } '
+    + 'Point = Replacement; nudge(new Shape()); String(holder.p.x);';
+  expect(evaluatedSequence([declarations, replacement])).toBe('1');
 });

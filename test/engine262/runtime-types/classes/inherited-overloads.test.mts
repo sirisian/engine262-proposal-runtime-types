@@ -192,6 +192,39 @@ test('an interface a class implements is checked against the set, by the checker
     .toMatchObject(rule('rt-duplicate-member'));
 });
 
+test('a partial installed before the subclass contributes instance and static overloads', () => {
+  const part = 'partial class B { n(s: string): string { return "p"; } static n(s: string): string { return "P"; } } ';
+  const derived = 'class D extends B { n(i: uint8): string { return "d"; } static n(i: uint8): string { return "D"; } via() { return super.n("s"); } } ';
+  const declarations = 'class B {} ' + part + derived;
+  expect(evaluated(declarations + 'const d: D = new D(); const saved = d.n; d.n("s") + d.n(1) + D.n("s") + D.n(1) + d.via() + saved.call(d, "s");')).toBe('pdPDpp');
+  expect(evaluated('function run() { ' + declarations + 'return new D().n("s"); } run();')).toBe('p');
+  expectStaticTypeError(declarations + 'new D().n(true);');
+  expectStaticTypeError(declarations + 'D.n(true);');
+  // A later, conditional, or shadowing partial cannot establish an installed arm.
+  for (const prefix of ['class B {} ' + derived + part, 'class B {} if (false) { ' + part + '} ' + derived,
+    'class B {} { class B {} ' + part + '} ' + derived]) {
+    expectStaticTypeError(prefix + 'new D().n("s");');
+  }
+});
+
+test('a matching class application and a method descriptor supply the inherited arm', () => {
+  const generic = 'class B<T: type> {} partial class B<string> { n(v: T): string { return "p"; } static n(v: T): string { return "P"; } } ';
+  const derived = ' { n(i: uint8): string { return "d"; } static n(i: uint8): string { return "D"; } } ';
+  expect(evaluated(generic + 'class D extends B.<string>' + derived + 'new D().n("s") + D.n("s");')).toBe('pP');
+  expectStaticTypeError(generic + 'class D extends B.<boolean>' + derived + 'new D().n("s");');
+  expectStaticTypeError('class B {} partial class B { get n(): (s: string) => string { return s => s; } } class D extends B' + derived + 'new D().n("s");');
+  expect(evaluated('class B {} const Alias = B; partial class Alias { n(s: string): string { return "p"; } } class M extends B {} class D extends M' + derived + 'new D().n("s");')).toBe('p');
+});
+
+test('a previously summarized intermediate class still inherits an installed method', () => {
+  const declarations = 'class B {} class M extends B {} partial class B { static n(v: string): string { return "base"; } } ';
+  expect(evaluated(declarations + 'class D extends M { static n(v: uint8): string { return "derived"; } } D.n("s");')).toBe('base');
+  const symbol = 'class Base {} const B = Base; partial class B { [Symbol.iterator](v: string): string { return "base"; } } ';
+  expect(evaluated(symbol + 'class D extends B { [Symbol.iterator](v: uint8): string { return "derived"; } } new D()[Symbol.iterator]("s");')).toBe('base');
+  expect(observeScript('class Animal {} class Dog extends Animal {} class B {} partial class B { n(a: Animal): string { return "base"; } } '
+    + 'class D extends B { n(d: Dog): uint8 { return 1; } }')).toMatchObject(rule('rt-inherited-contract'));
+});
+
 test('a partial class leaves the methods the class defined as they are', () => {
   expect(evaluated('class A { m(a: string): string { return "A"; } } class B extends A { m(a: uint8): string { return "B"; } } '
     + 'const m = B.prototype.m; partial class B { n(): string { return "n"; } } String(B.prototype.m === m) + new B().n();')).toBe('truen');

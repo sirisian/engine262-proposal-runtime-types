@@ -69,6 +69,14 @@ export function PartialBindings(type: TypeRecord, part: PartialStructureContribu
   return bindings;
 }
 
+/** Resolve a matching part's self type and captured parameters for this application. */
+export function BoundPartialStructure(
+  type: Extract<TypeRecord, { Kind: 'nominal' }>, part: PartialStructureContribution, bindings: ReadonlyMap<string, TypeRecord>,
+): TypeRecord | null {
+  const template = part.Structure();
+  return template && substituteTypeParameters(instantiatePartialClassSelf(template, part.Declaration, type), bindings);
+}
+
 /** #sec-partial-classes: all matching extensions contribute, with no winner. */
 export function MergePartialStructures(
   type: TypeRecord,
@@ -108,8 +116,7 @@ export function MergePartialStructures(
       if (operators.has(key)) collision(key);
       operators.add(key);
     }
-    const template = part.Structure();
-    const added = template && substituteTypeParameters(instantiatePartialClassSelf(template, part.Declaration, type), bindings);
+    const added = BoundPartialStructure(type, part, bindings);
     if (!added) continue;
     if (added.Kind === 'object') for (const property of added.Properties) lookupOnly.delete(property.key);
     if (!structure) {
