@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 import { evaluated, evaluatedSequence, expectThrown, observeScript } from '../harness.mts';
+import { observeModuleSequence } from '../module-observer.mts';
 
 /**
  * #sec-store-to-a-copy. Binding, passing and iterating copy a value type class,
@@ -72,7 +73,7 @@ test('a copy that is used is the program\'s own, and is untouched', () => {
 const M = 'value class M { n: uint8 = 0; m: uint8 = 0; bump(): void { this.n = this.n + 1; } set(a: uint8, b: uint8): void { if (a > b) { this.n = a; } else { this.m = b; } } '
   + 'twice(): void { this.bump(); this.bump(); } swap(): void { const t = this.n; this.n = this.m; this.m = t; } total(): uint8 { return this.n + this.m; } '
   + 'logs(): void { console.log(this.n); this.n = 1; } fails(): void { throw new Error("no"); } loops(): void { for (let i: uint8 = 0; i < 2; i += 1) this.n += 1; } '
-  + 'elsewhere(o: { v: uint8 }): void { o.v = this.n; } } const ms: [2].<M>; ';
+  + 'elsewhere(o: { v: uint8 }): void { o.v = this.n; } } const seed: M = new M(); const ms: [2].<M>; ';
 
 test('argument evaluation is observable even when only the receiver is written', () => {
   const counters = 'let count = 0; function next(): uint8 { count++; return 4; } ';
@@ -80,47 +81,47 @@ test('argument evaluation is observable even when only the receiver is written',
     expect(evaluated(`${M}${counters}
       const source = { get n() { return next(); } };
       function* args() { yield next(); yield 2; }
-      function f() { const p = ms[0]; ${call}; }
+      function f() { const p = seed; ${call}; }
       f(); String(count);
     `), call).toBe('1');
   }
   expect(evaluated(`${M}
     function stop(): uint8 { throw new RangeError("argument"); }
-    function f() { const p = ms[0]; try { p.set(stop(), 2); } catch (e) { return e.name; } }
+    function f() { const p = seed; try { p.set(stop(), 2); } catch (e) { return e.name; } }
     f();
   `)).toBe('RangeError');
-  lost(`${M}function f() { const p = ms[0]; p.set(b: (2), a: 1); }`);
-  lost(`${M}function f(v: uint8) { const p = ms[0]; p.set(v, 2); }`);
-  lost(`${M}function f() { const v: uint8 = 1; const p = ms[0]; p.set(v, 2); }`);
+  lost(`${M}function f() { const p = seed; p.set(b: (2), a: 1); }`);
+  lost(`${M}function f(v: uint8) { const p = seed; p.set(v, 2); }`);
+  lost(`${M}function f() { const v: uint8 = 1; const p = seed; p.set(v, 2); }`);
   expect(evaluated(`${M}
-    function f() { const p = ms[0]; try { p.set(v, 2); let v: uint8 = 1; } catch (e) { return e.name; } }
+    function f() { const p = seed; try { p.set(v, 2); let v: uint8 = 1; } catch (e) { return e.name; } }
     f();
   `)).toBe('ReferenceError');
 });
 
 test('a call of a method that only stores to the value, on a copy nothing reads after it, is refused', () => {
-  lost(`${M}function f() { const p = ms[0]; p.bump(); }`);
-  lost(`${M}function f() { const p = ms[0]; p.set(1, 2); }`);
-  lost(`${M}function f() { const p = ms[0]; p.twice(); }`);
-  lost(`${M}function f() { const p = ms[0]; p.swap(); }`);
-  lost(`${M}function f(p: M) { p.bump(); }`);
-  lost(`${M}function f() { for (const p of ms) p.bump(); }`);
+  lost(`${M}function f() { const p = seed; p.bump(); }`);
+  lost(`${M}function f() { const p = seed; p.set(1, 2); }`);
+  lost(`${M}function f() { const p = seed; p.twice(); }`);
+  lost(`${M}function f() { const p = seed; p.swap(); }`);
+  expect(evaluated(`${M}function f(p: M) { p.bump(); } f(seed); String(seed.n);`)).toBe('0');
+  expect(evaluated(`${M}function f() { for (const p of ms) p.bump(); } f(); String(ms[0].n);`)).toBe('0');
   // A store the call then reads is read, and the call is the store that is lost.
-  lost(`${M}function f() { const p = ms[0]; p.n = 3; p.bump(); }`);
-  lost(`${P}function f(p: P): void { p.x = 1; p.step(); }`);
-  expectThrown(`${M}function f() { const p = ms[0]; p.bump(); }`, 'is a copy and nothing reads it after this call, which only stores to it, so the call is lost');
+  lost(`${M}function f() { const p = seed; p.n = 3; p.bump(); }`);
+  expect(evaluated(`${P}function f(p: P): void { p.x = 1; p.step(); } const seed: P = new P(); f(seed); String(seed.x);`)).toBe('0');
+  expectThrown(`${M}function f() { const p = seed; p.bump(); }`, 'is a copy and nothing reads it after this call, which only stores to it, so the call is lost');
 });
 
 test('a call that may do more than store to the value, or whose value is read, is the program\'s own', () => {
   // A call made for another effect: output, a throw, a loop that may not end, a store elsewhere.
   for (const call of ['p.logs()', 'p.fails()', 'p.loops()', 'p.elsewhere({ v: 0 })']) {
-    expect(evaluated(`${M}function f() { const p = ms[0]; ${call}; } 'ok';`), call).toBe('ok');
+    expect(evaluated(`${M}function f() { const p = seed; ${call}; } 'ok';`), call).toBe('ok');
   }
   // A method that only reads is not a store.
-  expect(evaluated(`${M}function f() { const p = ms[0]; p.total(); } 'ok';`)).toBe('ok');
+  expect(evaluated(`${M}function f() { const p = seed; p.total(); } 'ok';`)).toBe('ok');
   // The copy is read afterwards, stored back, or is not a copy.
-  expect(evaluated(`${M}function f(): uint8 { const p = ms[0]; p.bump(); return p.n; } String(f());`)).toBe('1');
-  expect(evaluated(`${M}function f() { const p = ms[0]; p.bump(); ms[0] = p; } f(); String(ms[0].n);`)).toBe('1');
+  expect(evaluated(`${M}function f(): uint8 { const p = seed; p.bump(); return p.n; } String(f());`)).toBe('1');
+  expect(evaluated(`${M}function f() { const p = seed; p.bump(); ms[0] = p; } f(); String(ms[0].n);`)).toBe('1');
   expect(evaluated(`${M}function f(ref p: M) { p.bump(); } f(ref ms[0]); String(ms[0].n);`)).toBe('1');
   expect(evaluated(`${M}function f() { ms[0].bump(); } f(); String(ms[0].n);`)).toBe('1');
   expect(evaluated(`${M}function f() { const p = new M(); p.bump(); } f(); 'ok';`)).toBe('ok');
@@ -128,7 +129,7 @@ test('a call that may do more than store to the value, or whose value is read, i
   expect(evaluated(`${M}value class N extends M { bump(): void { console.log(this.n); } } function f() { const p = ms[0]; p.bump(); } 'ok';`)).toBe('ok');
   // An overload may be the one the call selects, whichever is declared last.
   for (const body of ['step(): void { this.x += 1; } step(n: uint8): void { console.log(n); }', 'step(n: uint8): void { console.log(n); } step(): void { this.x += 1; }']) {
-    expect(evaluated(`value class O { x: uint8 = 0; ${body} } function g(os: [].<O>) { const p = os[0]; p.step(1); } 'ok';`), body).toBe('ok');
+    expect(evaluated(`value class O { x: uint8 = 0; ${body} } const initial: O = new O(); function g() { const p = initial; p.step(1); } 'ok';`), body).toBe('ok');
   }
 });
 
@@ -199,14 +200,14 @@ test('a store to the result of a function of the program\'s is refused', () => {
 test('a store to the result of a method or a getter of a value type class is refused', () => {
   lost(`${P}value class B { p: P; get(): P { return this.p; } } const b: B = new B(); b.get().x = 4;`);
   lost(`${P}value class B { p: P; get inner(): P { return this.p; } } const b: B = new B(); b.inner.x = 4;`);
-  lost(`${P}value class B { p: P; get inner(): P { return this.p; } } function f(b: B) { b.inner.x = 4; }`);
+  expect(evaluated(`${P}value class B { p: P; get inner(): P { return this.p; } } function f(b: B) { b.inner.x = 4; } const b = new B(); f(b); String(b.p.x);`)).toBe('0');
   lost(`${P}value class B { p: P; get inner(): P { return this.p; } } const checked: uint8 = 0; const b = new B(); b.inner.x = 4;`);
   // A setter beside the getter does not run: the store is to the getter's result.
   lost(`${P}value class B { p: P; get inner(): P { return this.p; } set inner(v: P) { this.p = v; } } const b: B = new B(); b.inner.x = 4;`);
-  // The receiver is reached through storage declared to hold that class.
-  lost(`${P}value class B { p: P; get inner(): P { return this.p; } } class E { b: B; } const e: E = new E(); e.b.inner.x = 4;`);
-  lost(`${P}value class B { p: P; get inner(): P { return this.p; } } const bs: [].<B> = [new B()]; bs[0].inner.x = 4;`);
-  lost(`${P}value class B { p: P; get inner(): P { return this.p; } } const bs: [2].<B>; bs[1].inner.x = 4;`);
+  // A mutable field or array element may hold a subclass.
+  expect(evaluated(`${P}value class B { p: P; get inner(): P { return this.p; } } class E { b: B; } const e: E = new E(); e.b.inner.x = 4; String(e.b.p.x);`)).toBe('0');
+  expect(evaluated(`${P}value class B { p: P; get inner(): P { return this.p; } } const bs: [].<B> = [new B()]; bs[0].inner.x = 4; String(bs[0].p.x);`)).toBe('0');
+  expect(evaluated(`${P}value class B { p: P; get inner(): P { return this.p; } } const bs: [2].<B>; bs[1].inner.x = 4; String(bs[1].p.x);`)).toBe('0');
   // A static method of a class named where it is called.
   lost(`${PS}class B { static first(): P { return ps[0]; } } B.first().x = 4;`);
 });
@@ -239,22 +240,18 @@ test('a result that is not a copy is not judged', () => {
 });
 
 /**
- * Question D, D6: a getter or a method of a class held by reference is judged
- * by the class that declares it, as one of a value class is. Along every chain
- * the checker sees a field cannot replace an inherited accessor
- * (member-kinds.test.mts), and an override keeps its result's contract, so
- * the declared member can establish a copy when initialization and the
- * visible subclasses leave that descriptor in place.
+ * A getter or method of a class held by reference can return a discarded
+ * copy. The receiver and the selected declaration must both be established.
  */
 test('a store to the result of a method or a getter of a class held by reference is refused', () => {
   lost(`${P}class B { p: P; get inner(): P { return this.p; } } const b: B = new B(); b.inner.x = 4;`);
   lost(`${P}class B { p: P; at(): P { return this.p; } } const b: B = new B(); b.at().x = 4;`);
-  lost(`${P}class B { p: P; get inner(): P { return this.p; } } function f(b: B) { b.inner.x = 4; }`);
-  lost(`${P}class B { p: P; get inner(): P { return this.p; } } class H { b: B = new B(); } const h: H = new H(); h.b.inner.x = 4;`);
-  // An override keeps the contract, so the base's declaration answers for it.
+  expect(evaluated(`${P}class B { p: P; get inner(): P { return this.p; } } function f(b: B) { b.inner.x = 4; } const b = new B(); f(b); String(b.p.x);`)).toBe('0');
+  expect(evaluated(`${P}class B { p: P; get inner(): P { return this.p; } } class H { b: B = new B(); } const h: H = new H(); h.b.inner.x = 4; String(h.b.p.x);`)).toBe('0');
+  // The base annotation admits D directly. Its own override returns a copy.
   lost(`${P}class B { p: P; at(): P { return this.p; } } class D extends B { at(): P { return this.p; } } const b: B = new D(); b.at().x = 4;`);
   // The refusal names the declaration.
-  expect(observeScript(`${P}class Shape { o: P; get origin(): P { return this.o; } } function nudge(s: Shape) { s.origin.x = 1; }`).diagnostic)
+  expect(observeScript(`${P}class Shape { o: P; get origin(): P { return this.o; } } const s: Shape = new Shape(); s.origin.x = 1;`).diagnostic)
     .toMatchObject({ rule: 'rt-store-to-copy' });
 });
 
@@ -270,10 +267,68 @@ test('a visible dynamic subclass can shadow a getter or method with an own prope
     const use = `${receiver}${install} write(d); String(q.x);`;
     expect(evaluatedSequence([base + consumer + derived, use])).toBe('4');
     expect(evaluated(`${base}${derived}${receiver}${install} let b: B = new B(); b = d; b.${member}.x++; String(q.x);`)).toBe('1');
-    // An exact default construction and a sealed sibling still answer copies.
+    // An exact construction selects B's own declaration. A sibling annotation still admits descendants.
     lost(`${base}${derived}const b: B = new B(); b.${member}.x = 4;`);
-    lost(`${base}${derived}class S extends B {} function write(b: S) { b.${member}.x = 4; }`);
+    expect(evaluated(`${base}${derived}class S extends B {} function write(b: S) { b.${member}.x = 4; } const s = new S(); write(s); String(s.p.x);`)).toBe('0');
   }
+});
+
+test('a subclass supplied by a later Script can make a write through a result observable', () => {
+  const base = `${P}const holder = { p: new P() }; class B { p: P; get inner(): P { return this.p; } at(): P { return this.p; } } `;
+  for (const [key, read, value] of [
+    ['inner', 'inner', 'holder.p'],
+    ['at', 'at()', 'Reflect.get.bind(null, holder, "p")'],
+  ]) {
+    const select = `Object.defineProperty(d, "${key}", { value: ${value} });`;
+    const use = `dynamic class D extends B {} const d = new D(); ${select} `;
+    expect(evaluatedSequence([base + `function write(b: B) { b.${read}.x = 4; }`, use + 'write(d); String(holder.p.x);'])).toBe('4');
+    expect(evaluatedSequence([base + `function write(bs: [].<B>) { bs[0].${read}.x = 4; }`, use + 'write([d]); String(holder.p.x);'])).toBe('4');
+    // The constructor name, too, may be reassigned before this function runs.
+    const writer = `function write(): void { const b: B = new B(); b.${read}.x = 4; }`;
+    const later = `dynamic class D extends B { constructor() { super(); Object.defineProperty(this, "${key}", { value: ${value} }); } }`;
+    expect(evaluatedSequence([base + writer, later + 'B = D; write(); String(holder.p.x);'])).toBe('4');
+  }
+});
+
+test('static initialization and a mutable ancestor can replace a descriptor on an exact receiver', () => {
+  for (const [key, read, value] of [
+    ['inner', 'inner', 'holder.p'],
+    ['at', 'at()', 'Reflect.get.bind(null, holder, "p")'],
+  ]) {
+    const state = `${P}const holder = { p: new P() }; `;
+    const members = 'get inner(): P { return holder.p; } at(): P { return holder.p; }';
+    const use = `const b: B = new B(); b.${read}.x = 4; String(holder.p.x);`;
+    const install = `Object.defineProperty(this.prototype, "${key}", { value: ${value} })`;
+    for (const init of [`static { ${install}; }`, `static registration = ${install};`]) {
+      expect(evaluated(`${state}class B { p: P; ${members} ${init} } ${use}`)).toBe('4');
+    }
+    expect(evaluated(`${state}class A { ${members} } class B extends A { p: P; }
+      Object.defineProperty(A.prototype, "${key}", { value: ${value} }); ${use}`)).toBe('4');
+  }
+});
+
+test('virtual calls on unread value copies preserve effects from a later Script', () => {
+  const base = 'let hits = 0; value class M { n: uint8; step(): void { this.n++; } twice(): void { this.step(); this.step(); } } ';
+  const child = 'value class D extends M { step(): void { hits++; } } ';
+  for (const [method, hits] of [['step', '1'], ['twice', '2']]) {
+    const consume = `function consume(p: M) { p.${method}(); } `;
+    expect(evaluatedSequence([base + consume, child + 'consume(new D()); String(hits);'])).toBe(hits);
+    const iterate = `function consume(ps: [].<M>) { for (const p of ps) p.${method}(); } `;
+    expect(evaluatedSequence([base + iterate, child + 'consume([new D()]); String(hits);'])).toBe(hits);
+    // An override on a different receiver cannot affect this initialized value.
+    lost(`${base}const seed: M = new M(); ${child}function consume(): void { const alias = seed; const p: M = alias; p.${method}(); }`);
+    expect(evaluated(`${base}${child}const seed: D = new D(); function consume(): void { const p: M = seed; p.${method}(); } consume(); String(hits);`)).toBe(hits);
+  }
+});
+
+test('a separately evaluated module can dispatch through an open child of a sealed root', async () => {
+  const base = `${P}export const holder = { p: new P() }; export sealed class B { p: P; get inner(): P { return this.p; } }
+    export class Open extends B {} export function write(b: B) { b.inner.x = 4; }`;
+  const main = `import { Open, holder, write } from "base"; dynamic class D extends Open {}
+    const d = new D(); Object.defineProperty(d, "inner", { value: holder.p }); write(d);
+    if (holder.p.x !== 4) throw new Error("The getter shadow did not receive the write");`;
+  const done = (name: string) => ({ status: 'fulfilled', bodyEntries: [name] });
+  expect(await observeModuleSequence({ base, main }, ['base', 'main'])).toMatchObject([done('base'), done('main')]);
 });
 
 test('a typed callable field or getter can supply a built-in that returns the stored value', () => {
@@ -309,7 +364,7 @@ test('a constructor or field initializer can install an own property before seal
       expect(evaluated(`${state}${declarations} ${write}const d = new D(); write(d); String(Object.isSealed(d)) + "/" + String(holder.p.x);`)).toBe('true/4');
     }
     const sibling = `class B { ${members} } class D extends B { initialized = ${install}; } class S extends B {} `;
-    lost(`${state}${sibling}function write(s: S) { s.${read}.x = 4; }`);
+    expect(evaluated(`${state}${sibling}function write(s: S) { s.${read}.x = 4; } const s = new S(); write(s); String(s.p.x);`)).toBe('0');
   }
 });
 

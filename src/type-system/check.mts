@@ -11576,7 +11576,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const checkInheritedFieldRedeclarations = (cls: ParseNode): void => {
     if (checkedFieldRedeclarations.has(cls)) return;
     checkedFieldRedeclarations.add(cls);
-    classBases.set(cls, heritageClassOf(cls, true) ?? null);
     checkMemberKinds(cls);
     const inherited = new Map<string, string>();
     const seen = new Set<ParseNode>([cls]);
@@ -20143,7 +20142,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const valueClassFieldTypes = new Map<ParseNode, ReadonlyMap<string, TypeRecord> | null>();
   const copyStoreRoots = new Map<ParseNode, TypeRecord>();
-  /** Question BW, BW2': the callee of each call, as a statement, of a method on a binding that holds a copy. */
+  /** Question BW, BW2': the exact receiver type at a method call on a binding that holds a copy. */
   const copyCallRoots = new Map<ParseNode, TypeRecord>();
   const nodeField = <T,>(node: ParseNode | undefined, key: string): T | undefined => (node as unknown as Record<string, T | undefined> | undefined)?.[key];
 
@@ -20325,7 +20324,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // An unknown field name or user initialization can install an own property
   // over a prototype getter or method, including in an ancestor of its owner.
-  const constructionHasKnownFields = (cls: ParseNode, allowLibraryBase = false): boolean => {
+  const constructionHasKnownFields = (cls: ParseNode): boolean => {
     const seen = new Set<ParseNode>();
     for (let at: ParseNode | undefined = cls; at && seen.size < 32 && !seen.has(at); at = heritageClassOf(at)) {
       if (at.type !== 'ClassDeclaration' && at.type !== 'ClassExpression') return false;
@@ -20339,7 +20338,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (element.Initializer && !inertScalarRead(element.Initializer) && !transparentFieldConstruction(element)) return false;
       }
       const heritage: ParseNode | null = at.ClassTail.ClassHeritage;
-      if (!heritage || (allowLibraryBase && builtinClassHeritage(heritage))) return true;
+      if (!heritage) return true;
     }
     return false;
   };
@@ -20722,7 +20721,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   /**
    * Recorded where a call is checked: a call, as a statement, of a method named
-   * on a binding, `p.step()`, and the copy type the binding holds. Whether the
+   * on a binding, `p.step()`, and the class that supplied its value. Whether the
    * method stores only to the value is decided with the rest of the rule.
    */
   const noteCallForCopyRule = (call: ParseNode.CallExpression): void => {
@@ -20734,51 +20733,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const held = copyTypeHeld(lookupDeclared((receiver as ParseNode.IdentifierReference).name));
     // A getter, call, spread iterator or even an uninitialized binding can make
     // evaluating the arguments observable before the method body starts.
-    if (held && valueClassFieldsOf(held) !== null && call.Arguments.every(inertScalarRead)) copyCallRoots.set(callee, held);
+    if (!held || valueClassFieldsOf(held) === null || !call.Arguments.every(inertScalarRead)) return;
+    const actual = exactCopyReceiver(receiver);
+    if (actual && valueClassFieldsOf(actual) !== null) copyCallRoots.set(callee, actual);
   };
-
-  /** The classes the program declares, in any scope. */
-  let programClassNodes: ParseNode[] | undefined;
-  const programClasses = (): readonly ParseNode[] => {
-    if (!programClassNodes) {
-      const found: ParseNode[] = [];
-      const pending: ParseNode[] = [root as ParseNode];
-      const seen = new Set<ParseNode>();
-      while (pending.length > 0) {
-        const node = pending.pop()!;
-        if (seen.has(node)) continue;
-        seen.add(node);
-        if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') found.push(node);
-        pending.push(...childNodesOf(node));
-      }
-      programClassNodes = found;
-    }
-    return programClassNodes;
-  };
-  /**
-   * The classes the program declares whose chain may reach _cls_: those whose
-   * chain the checker sees reach it, and those with a base it cannot see,
-   * which may be _cls_ when the program runs. A base is resolved where its
-   * class is walked, in its own scope, and recorded (`classBases`); a class
-   * not walked yet is resolved here. A built-in base reaches no class of the
-   * program's.
-   */
-  const classBases = new Map<ParseNode, ParseNode | null>();
-  const classesBelow = (cls: ParseNode): readonly ParseNode[] => programClasses().filter((candidate) => {
-    if (candidate === cls) return false;
-    const visited = new Set<ParseNode>([candidate]);
-    for (let at: ParseNode = candidate; ;) {
-      const base: ParseNode | null | undefined = classBases.has(at) ? classBases.get(at) : heritageClassOf(at, true);
-      if (!base) {
-        const heritage = nodeField<{ ClassHeritage?: unknown } | null>(at, 'ClassTail')?.ClassHeritage;
-        return !!heritage && !builtinClassHeritage(heritage);
-      }
-      if (base === cls) return true;
-      if (visited.has(base)) return false;
-      visited.add(base);
-      at = base;
-    }
-  });
 
   /**
    * Question BW, BW2': whether a call of the method _name_ on a value of the
@@ -20792,13 +20750,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * Any other step is an effect the call may have been made for, and the call
    * is left alone: a store elsewhere, a call of another function, a `throw`, a
    * loop, a read of a member that runs code (a getter, or an operator a class
-   * declares). So is a method a class below _type_ declares again, which may
-   * run in its place. An exception the body's own operators may raise, as an
-   * integer division by zero does, is not counted, as it is not for the same
+   * declares). The caller has established the actual receiver. An exception
+   * the body's own operators may raise, such as integer division by zero,
+   * is not counted, as it is not for the same
    * store written out (#sec-store-to-a-copy).
    */
-  // By the receiver's type as well as the method, since a generic class's
-  // fields have the types its arguments give them.
+  // Nested calls on `this` have the same actual receiver as the outer call.
   const pureMethodVerdicts = new Map<TypeRecord, Map<ParseNode, 'stores' | 'reads' | false>>();
   const callStoresOnlyToItsValue = (type: TypeRecord, name: string): boolean => {
     const cls = programClassOf(type);
@@ -20807,12 +20764,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return pureMethodOf(type, cls, name, new Set()) === 'stores';
   };
   const pureMethodOf = (type: TypeRecord, cls: ParseNode, name: string, visiting: Set<ParseNode>): 'stores' | 'reads' | false => {
-    const member = declaredClassMember(cls, name, false);
+    const member = establishedInstanceMember(cls, name);
     if (member?.kind !== 'method' || member.node.type !== 'MethodDefinition') return false;
-    // The method a call selects is this one only where the chain declares no
-    // other overload of the name, and no class below declares the name again.
+    // Check every overload on the chain even for an own method.
     if (methodOverloadsOf(cls, name)?.length !== 1) return false;
-    if (classesBelow(cls).some((below) => classBodyOf(below).some((element) => instanceElementMayBeNamed(element, name)))) return false;
     const method = member.node as ParseNode.MethodDefinition;
     let verdicts = pureMethodVerdicts.get(type);
     if (!verdicts) pureMethodVerdicts.set(type, verdicts = new Map());
@@ -21130,50 +21085,57 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return declaration && (declaration.type === 'ClassDeclaration' || declaration.type === 'ClassExpression') ? declaration : null;
   };
 
-  /**
-   * The type an expression was DECLARED with, where the value it denotes is
-   * certain to have been admitted at a position of that type: a `new`, a name
-   * bound with an annotation or from such an expression, and a declared field
-   * or an array element of one. Null for everything else - a narrowed name,
-   * `this`, a call - and for a tuple position, which this does not read.
-   */
-  const declaredTypeOf = (expression: ParseNode | null | undefined, depth = 0): TypeRecord | null => {
-    const node = patternExpression(expression ?? undefined);
-    if (!node || depth > 8) return null;
-    const exact = (type: Known): TypeRecord | null => (type && (programClassOf(type) || type.Kind === 'array') ? type as TypeRecord : null);
-    if (node.type === 'NewExpression') return exact(staticType(node));
-    if (node.type === 'IdentifierReference') {
-      const name = (node as ParseNode.IdentifierReference).name;
-      const declaration = ResolveBindingDeclaration(node, name);
-      if (!declaration) return null;
-      let binding: ParseNode | undefined = declaration.node;
-      if (declaration.kind === 'parameter') {
-        const parameters = nodeField<unknown>(binding, 'FormalParameters') ?? nodeField<unknown>(binding, 'UniqueFormalParameters') ?? nodeField<unknown>(binding, 'ArrowParameters');
-        binding = (Array.isArray(parameters) ? parameters as ParseNode[] : []).find((parameter) => parameter.type === 'SingleNameBinding'
-          && (parameter as ParseNode.SingleNameBinding).BindingIdentifier.name === name);
-      } else if (declaration.kind !== 'const' && declaration.kind !== 'let') {
-        return null;
-      }
-      if (!binding || nodeField<boolean>(binding, 'Ref')) return null;
-      if (!nodeField<unknown>(binding, 'TypeAnnotation')) {
-        if (declaration.kind !== 'const') return null;
-        // What `new` constructs is of the class it names, and the binding's type is that class.
-        if (patternExpression(declaration.initializer ?? undefined)?.type === 'NewExpression') return exact(lookupDeclared(name));
-        return declaredTypeOf(declaration.initializer, depth + 1);
-      }
-      return exact(lookupDeclared(name));
+  // Establish the class that actually constructed the receiver. A nominal
+  // annotation also admits subclasses supplied by another Script or Module.
+  // Follow only immutable bindings that preserve the value without conversion.
+  const exactCopyReceiver = (expression: ParseNode, depth = 0): TypeRecord | null => {
+    const node = patternExpression(expression);
+    if (!node || hasDirectEval || depth >= 32) return null;
+    for (let at = node.parent; at; at = at.parent) {
+      if (at.type === 'WithStatement') return null;
     }
-    if (node.type !== 'MemberExpression' || (node as ParseNode.MemberExpression).PrivateIdentifier) return null;
-    const member = node as ParseNode.MemberExpression;
-    const baseNode = patternExpression(member.MemberExpression as ParseNode);
-    // Only a declared FIELD of `this` is read below, and a subclass cannot give a field another value type.
-    const baseType = baseNode?.type === 'ThisExpression' ? staticType(baseNode) : declaredTypeOf(baseNode, depth + 1);
-    if (!baseType) return null;
-    if (baseType.Kind === 'array') return member.Expression ? exact(baseType.Element) : null;
-    const cls = programClassOf(baseType);
-    if (!cls || !member.IdentifierName) return null;
-    const declared = declaredClassMember(cls, member.IdentifierName.name, false);
-    return declared?.kind === 'field' ? exact(declared.type) : null;
+    if (node.type === 'IdentifierReference') {
+      const binding = ResolveBindingDeclaration(node, node.name);
+      if (binding?.kind !== 'const' || binding.node.type !== 'LexicalBinding' || binding.node.Ref
+          || binding.node.BindingIdentifier?.name !== node.name || !binding.initializer) return null;
+      const actual = exactCopyReceiver(binding.initializer, depth + 1);
+      const annotation = binding.node.TypeAnnotation?.Type;
+      if (!actual || !annotation) return actual;
+      // Resolve each annotation at its own occurrence. A same-named class in
+      // the using scope, or a conversion at this binding, proves nothing.
+      if (annotation.type !== 'TypeReference' || annotation.TypeArguments || annotation.TypeName.MemberNames.length) return null;
+      const target = stableClassOrigin(annotation.TypeName.IdentifierReference);
+      if (!target || target.arguments || target.declaration.TypeParameters) return null;
+      for (let type: TypeRecord | undefined = actual; type?.Kind === 'nominal'; type = type.Base) {
+        if (type.Declaration === target.declaration) return actual;
+        const cls = programClassOf(type);
+        if (!cls || (IsValueTypeClass(type) && classBodyOf(cls).some((e) => e.type === 'FieldDefinition' && !e.static))) return null;
+      }
+      return null;
+    }
+    if (node.type !== 'NewExpression' || node.PlacementArguments) return null;
+    const origin = stableClassOrigin(node.MemberExpression);
+    const actual = staticType(node);
+    if (!origin || origin.arguments || origin.declaration.TypeParameters || actual?.Kind !== 'nominal'
+        || programClassOf(actual) !== origin.declaration || !sealedWithDeclaredMembers(actual)
+        || !constructionHasKnownFields(origin.declaration)) return null;
+    // The prototype freezes after static initialization and decoration. An
+    // initializer can replace even an own method or getter before that point.
+    if (classBodyOf(origin.declaration).some((element) => element.type === 'ClassStaticBlock'
+      || (element.type === 'FieldDefinition' && element.static && (element.TypeAnnotation || (element.Initializer && !inertScalarRead(element.Initializer))))
+      || nodeField<readonly unknown[]>(element, 'Decorators')?.length)) return null;
+    return actual;
+  };
+
+  // The constructed class must own the descriptor on its frozen prototype.
+  // A base's field is installed on the instance, ahead of that descriptor.
+  const establishedInstanceMember = (cls: ParseNode, name: string): ReturnType<typeof declaredClassMember> => {
+    const member = declaredClassMember(cls, name, false);
+    if (member?.owner !== cls) return null;
+    for (let at: ParseNode | undefined = cls; at; at = heritageClassOf(at)) {
+      if (classBodyOf(at).some((element) => element.type === 'FieldDefinition' && instanceElementMayBeNamed(element, name))) return null;
+    }
+    return member;
   };
 
   /**
@@ -21194,30 +21156,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return false;
   };
 
-  // An ordinary default constructor cannot return an instance of a subclass.
-  // A type annotation on a parameter or a mutable binding gives no such proof.
-  const defaultConstructionOf = (receiver: ParseNode, cls: ParseNode): boolean => {
-    let value: ParseNode | undefined = receiver;
-    if (receiver.type === 'IdentifierReference') {
-      const binding = ResolveBindingDeclaration(receiver, receiver.name);
-      if (binding?.kind !== 'const' || binding.node.type !== 'LexicalBinding'
-          || binding.node.BindingIdentifier?.name !== receiver.name || binding.node.Ref) return false;
-      value = patternExpression(binding.initializer ?? undefined);
-    }
-    return value?.type === 'NewExpression' && stableClassOrigin(value.MemberExpression)?.declaration === cls
-      && constructionHasKnownFields(cls);
-  };
-
   /**
    * Whether this call, or this read of a getter, is certain to answer a copy
    * made by a function of the program's, and the class that declares the
    * member, where the function is a member's.
    *
-   * For an instance member, its declared result and the visible alternatives
-   * must all imply a by-value return. A dynamic descendant may supply an
-   * own data property or a different function even with an empty class body.
+   * For an instance member, require the actual receiver and an own prototype
+   * declaration. A later subclass or partial can change an inherited selection.
    */
-  const answersItsOwnCopy = (origin: ParseNode): { kind: 'call' | 'getter', member?: { name: string, owner: ParseNode } } | null => {
+  const answersItsOwnCopy = (origin: ParseNode): { kind: 'call' | 'getter', member?: { name: string, owner: ParseNode }, instanceResults?: Known[] } | null => {
     if (hasDirectEval) return null;
     const wanted = origin.type === 'CallExpression' ? 'method' : 'getter';
     const selection = origin.type === 'CallExpression'
@@ -21247,27 +21194,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return answer(assignedNames.has(className) ? null : declaredClassMember(declaration.node, name, true));
       }
     }
-    const receiverType = declaredTypeOf(receiver);
-    const cls = programClassOf(receiverType);
+    const actual = exactCopyReceiver(receiver);
+    const cls = programClassOf(actual);
     if (!cls) return null;
-    // An extensible reference-class instance can shadow a prototype member at any time.
-    if (valueClassFieldsOf(receiverType) === null && !sealedWithDeclaredMembers(receiverType!, true)) return null;
-    // An own property a built-in base's constructor gives an instance hides a member of that name.
-    if (libraryOwnNames(receiverType).has(name)) return null;
-    const selected = declaredClassMember(cls, name, false);
+    const selected = establishedInstanceMember(cls, name);
     if (selected?.kind !== wanted) return null;
-    // Every overload the chain declares may be the one a call selects, so
-    // each answers a copy or the call is not judged.
-    if (selected.kind === 'method' && (methodOverloadsOf(cls, name) ?? [selected.node]).some(answersALocation)) return null;
-    // The seal is applied after initialization. Even a typed or value class's
-    // constructor or field initializer can first install an own descriptor.
-    if (!constructionHasKnownFields(cls, true)) return null;
-    if (!defaultConstructionOf(receiver, cls)) {
-      const subclasses = classesBelow(cls);
-      if (subclasses.some((below) => nodeField<readonly string[]>(below, 'ClassModifiers')?.includes('dynamic')
-          || !constructionHasKnownFields(below, true)) || memberMayBeReplaced(subclasses, name, selected.kind)) return null;
+    if (selected.kind === 'method') {
+      const overloads = methodOverloadsOf(cls, name);
+      if (!overloads?.length || overloads.some(answersALocation)) return null;
     }
-    return answer(selected);
+    const established = answer(selected);
+    if (!established) return null;
+    // A base-typed view can promise a value while the actual override returns
+    // `any`. Returning an ordinary object preserves its identity.
+    const structure = structureOf(actual);
+    const property = structure?.Kind === 'object' ? structure.Properties.find((p) => p.key === name) : undefined;
+    if (!property) return null;
+    const read = inferredPropertyType(property);
+    const results = selected.kind === 'getter' ? [read]
+      : read.Kind === 'function' ? read.Signatures.map((signature) => signature.Return) : [];
+    return results.length ? { ...established, instanceResults: results } : null;
   };
   /**
    * Whether a class element may be the public instance member _name_: it is
@@ -21299,24 +21245,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return found;
   };
-  /**
-   * Question D, D6: whether a class the checker sees below _cls_ declares
-   * _name_, which the chain of _cls_ declares a method or a getter of _kind_,
-   * as something a read or a call of which may answer a location, so that a
-   * store through the result may land. A callable field or getter can supply
-   * a native function that returns a stored value directly, even when its
-   * return type is a value class. A getter must still select a getter that
-   * returns a copy. An unresolved computed key may select either member.
-   */
-  const memberMayBeReplaced = (subclasses: readonly ParseNode[], name: string, kind: 'getter' | 'method'): boolean => subclasses.some((below) => classBodyOf(below).some((element) => {
-    if (!instanceElementMayBeNamed(element, name)) return false;
-    const method = element.type === 'MethodDefinition' ? element as ParseNode.MethodDefinition : undefined;
-    if (method?.PropertySetParameterList) return false;
-    if (kind === 'getter') return !method || !!method.UniqueFormalParameters || answersALocation(element);
-    if (method?.UniqueFormalParameters) return answersALocation(element);
-    return element.type === 'FieldDefinition' || !!method;
-  }));
-
   /** The call or getter read whose result a store's target lies within, where each step from it is into inline storage. */
   const storeToResult = (target: ParseNode.MemberExpression): { origin: ParseNode, kind: 'call' | 'getter', member?: { name: string, owner: ParseNode } } | null => {
     const path: ParseNode.MemberExpression[] = [];
@@ -21328,13 +21256,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (!base || (base.type !== 'CallExpression' && base.type !== 'MemberExpression')) return null;
       const answered = answersItsOwnCopy(base);
       if (answered) {
-        let reached: Known | 'length' = staticType(base);
-        if (!reached || !holdsCopyType(reached)) return null;
-        for (const step of path) {
-          reached = stepIntoCopy(reached as TypeRecord, step);
-          if (!reached || reached === 'length') return null;
-        }
-        return { origin: base, ...answered };
+        const inlinePath = (type: Known): boolean => {
+          if (!type || !holdsCopyType(type)) return false;
+          let reached = type;
+          for (const step of path) {
+            const next = stepIntoCopy(reached, step);
+            if (!next || next === 'length') return false;
+            reached = next;
+          }
+          return true;
+        };
+        if (!inlinePath(staticType(base)) || (answered.instanceResults && !answered.instanceResults.every(inlinePath))) return null;
+        return { origin: base, kind: answered.kind, member: answered.member };
       }
       if (base.type !== 'MemberExpression') return null;
       current = base;
@@ -21462,8 +21395,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (whole && path.length === 0 && asksOnlyPresence(use)) continue;
         // Question BW, BW2': a call, as a statement, of a method that does
         // nothing but store to the value is a store to the copy.
-        if (whole && path.length === 1 && user?.type === 'CallExpression' && (user as ParseNode.CallExpression).CallExpression === top && copyCallRoots.has(top)) {
-          if (!callStoresOnlyToItsValue(rootType, (top as ParseNode.MemberExpression).IdentifierName!.name)) {
+        const actual = copyCallRoots.get(top);
+        if (whole && path.length === 1 && user?.type === 'CallExpression' && (user as ParseNode.CallExpression).CallExpression === top && actual) {
+          if (!callStoresOnlyToItsValue(actual, (top as ParseNode.MemberExpression).IdentifierName!.name)) {
             whole = false;
             break;
           }
@@ -25593,24 +25527,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return get || set ? { get, set, arguments: indices } : null;
   };
 
-  /**
-   * Question AP, AP2: the built-in a class type's chain ends at, and the
-   * members it gives an instance (`LibraryInstanceMembersOf`), where the
-   * library lists it; null otherwise.
-   */
-  const libraryBaseOf = (type: Known): { name: string, members: NonNullable<ReturnType<typeof LibraryInstanceMembersOf>> } | null => {
-    const seen = new Set<object>();
-    for (let at: Known = type; at?.Kind === 'nominal' && !seen.has(at); at = (at as { Base?: Known }).Base ?? null) {
-      seen.add(at);
-      if (at.LibraryName !== undefined) {
-        const members = LibraryInstanceMembersOf(at.LibraryName);
-        return members ? { name: at.LibraryName, members } : null;
-      }
-    }
-    return null;
-  };
-  /** The own properties a built-in at the end of the chain of _type_ gives an instance, every one or some. */
-  const libraryOwnNames = (type: Known): ReadonlySet<string> => libraryBaseOf(type)?.members.own ?? new Set();
   /**
    * Question AP, AP2: the built-in members of a sealed class over a built-in
    * that a store cannot reach on every instance: a member no instance holds

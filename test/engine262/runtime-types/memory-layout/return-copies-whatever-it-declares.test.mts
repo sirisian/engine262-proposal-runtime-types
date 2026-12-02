@@ -51,8 +51,20 @@ test('an `any` override no longer gives a subclass the base\'s own field', () =>
   const S = `${P} class Shape { o: Point = new Point(); get origin(): Point { return this.o; } } class R extends Shape { get origin(): any { return this.o; } } `;
   // The block-local Point constructor is known even when the field initializer
   // runs later. Its default construction leaves the getter in place.
-  expect(observeScript(`{ ${S} function nudge(s: Shape) { s.origin.x = 1; return String(s.o.x); } nudge(new R()); }`).diagnostic).toMatchObject({ rule: 'rt-store-to-copy' });
+  expect(observeScript(`{ ${S} const s: Shape = new Shape(); s.origin.x = 1; }`).diagnostic).toMatchObject({ rule: 'rt-store-to-copy' });
+  expect(evaluated(`${S} function nudge(s: Shape) { s.origin.x = 1; return String(s.o.x); } nudge(new R());`)).toBe('0');
   expect(evaluated(`${S} function nudge(s: any) { s.origin.x = 1; return String(s.o.x); } nudge(new R());`)).toBe('0');
+});
+
+test('a known override returning any can return a live reference object', () => {
+  for (const [member, read] of [['get point()', 'point'], ['at()', 'at()']]) {
+    const types = `${P}const live = { x: 0 }; class B { p: Point; ${member}: Point { return this.p; } } `;
+    const use = `const b: B = new D(); b.${read}.x = 4; String(live.x);`;
+    expect(evaluated(types + `class D extends B { ${member}: any { return live; } } ` + use)).toBe('4');
+    expect(evaluated(types + `class D extends B { ${member}: any { return this.p; } } ` + use)).toBe('0');
+    expect(observeScript(types + `class D extends B { ${member}: Point { return this.p; } } ` + use).diagnostic)
+      .toMatchObject({ rule: 'rt-store-to-copy' });
+  }
 });
 
 test('a deferred initializer can call a replacement constructor with the receiver', () => {
