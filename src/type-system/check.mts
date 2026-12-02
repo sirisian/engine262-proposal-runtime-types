@@ -67,7 +67,8 @@ import { PublishedConstantBindings, type StringConstantEvidence } from './publis
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
 import { InferenceResources, type InferenceLimits, type InferenceComponent } from './inference-limits.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, ConsumeEvaluationSteps, IsBudgetExhausted, BudgetExhaustionKind } from './budget.mts';
-import { FindConstructorGrowth, LiteralConstructorEquation } from './constructor-growth.mts';
+import { FindConstructorGrowth, LiteralConstructorEquation, type ConstructorDependency } from './constructor-growth.mts';
+import { ModuleResultInference, ModuleResultDeclaration, RecordModuleResultOwner } from './module-result-inference.mts';
 import { ReusableCheckingContext, SnapshotCheckingContext, SameCheckingContext } from './checking-context.mts';
 import { displayPropertyKey,
   type SignatureRecord, type MetadataRecord, type TypeRecord, type Known,
@@ -1485,6 +1486,12 @@ export function SearchLiteralTypeOf(node: object): (TypeRecord & { Kind: 'primit
  * checker computes it over declarations, before any function object exists.
  */
 const publishedReturnTypes = new WeakMap<object, TypeRecord>();
+let linkedResults: ModuleResultInference | undefined;
+let priorLinkedReturns: Map<object, TypeRecord | undefined> | undefined;
+function rememberLinkedReturn(node: object): void {
+  if (priorLinkedReturns && !priorLinkedReturns.has(node)) priorLinkedReturns.set(node, publishedReturnTypes.get(node));
+}
+
 /**
  * Round 5 follow-up, Q21: a method or implementation that states no `where`
  * clause keeps the clauses of the member it overrides or implements, at run
@@ -1760,6 +1767,13 @@ function snapshotModuleInput<T>(input: T): T {
   });
 }
 
+function constructorGrowthError(declaration: ParseNode, phase: 'static' | 'pre-evaluation'): ObjectValue {
+  const name = (declaration as ParseNode.FunctionDeclaration).BindingIdentifier?.name ?? 'this function';
+  const completion = CreateTypeDiagnostic('rt-return-inference', declaration, phase,
+    'the return type of $1 has a constructor-preserving recursive dependency and cannot be inferred; write it', Value(name)) as ThrowCompletion;
+  return completion.Value as ObjectValue;
+}
+
 interface CyclicCheckEntry {
   module: ParseNode.Module;
   specifier?: string;
@@ -1802,8 +1816,17 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   const budgets = new Map<ParseNode.Module, InferenceResources>();
   const outerReads = cyclicNamespaceReads;
   const outerShells = linkingClassShells;
+  const outerResults = linkedResults, outerReturns = priorLinkedReturns;
+  const results = new ModuleResultInference(members.keys());
+  const savedReturns = new Map<object, TypeRecord | undefined>();
+  const invalidate = (module: ParseNode.Module): void => {
+    observed.delete(module);
+    pending.add(module);
+  };
   let complete = false;
   try {
+    linkedResults = results;
+    priorLinkedReturns = savedReturns;
     linkingClassShells = new Map();
     for (const { node, type } of classPublications) {
       const shell = type?.Kind === 'nominal' ? { ...type } : { Kind: 'nominal' as const, Declaration: node, Arguments: [] };
@@ -1819,28 +1842,34 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
       for (const producer of reads) depend(producer, entry.module);
     }
     for (const entry of entries) visit(entry.module);
-    // Set iteration includes dependants appended after the current entry.
-    for (const module of pending) {
-      pending.delete(module);
-      const inputs = members.get(module)!.inputs();
-      const snapshot = snapshotModuleInput(inputs);
-      const prior = observed.get(module);
-      if (prior && SameBindingContext(snapshot, prior.inputs) && [...prior.reads].every(([source, bindings]) =>
-        [...bindings].every(([name, value]) => SameBindingContext(snapshotModuleInput(moduleExportedTypes.get(source)?.get(name) ?? null), value)))) continue;
-      let budget = budgets.get(module);
-      if (!budget) budgets.set(module, budget = newInferenceResources());
-      const reads: NamespaceReads = new Map();
-      cyclicNamespaceReads = reads;
-      const errors = CheckModuleWithImports(module, inputs, undefined, budget);
-      const resourceError = errors.find(isCheckingResourceFailure);
-      if (resourceError) return [resourceError];
-      for (const bindings of reads.values()) {
-        for (const [name, value] of bindings) bindings.set(name, snapshotModuleInput(value));
+    do {
+      // Set iteration includes dependants appended after the current entry.
+      for (const module of pending) {
+        pending.delete(module);
+        const inputs = members.get(module)!.inputs();
+        const snapshot = snapshotModuleInput(inputs);
+        const prior = observed.get(module);
+        if (prior && SameBindingContext(snapshot, prior.inputs) && [...prior.reads].every(([source, bindings]) =>
+          [...bindings].every(([name, value]) => SameBindingContext(snapshotModuleInput(moduleExportedTypes.get(source)?.get(name) ?? null), value)))) continue;
+        let budget = budgets.get(module);
+        if (!budget) budgets.set(module, budget = newInferenceResources());
+        const reads: NamespaceReads = new Map();
+        cyclicNamespaceReads = reads;
+        const errors = CheckModuleWithImports(module, inputs, undefined, budget);
+        const resourceError = errors.find(isCheckingResourceFailure);
+        if (resourceError) return [resourceError];
+        for (const bindings of reads.values()) {
+          for (const [name, value] of bindings) bindings.set(name, snapshotModuleInput(value));
+        }
+        observed.set(module, { inputs: snapshot, reads, errors });
+        for (const producer of reads.keys()) depend(producer, module);
+        for (const consumer of dependants.get(module) ?? []) pending.add(consumer);
+        results.finishSource(module, (signature) => snapshotModuleInput([signature.ProvisionalReturn, signature.InferredReturn,
+          baselineGeneratorSignatures.has(signature)]), SameBindingContext, invalidate);
       }
-      observed.set(module, { inputs: snapshot, reads, errors });
-      for (const producer of reads.keys()) depend(producer, module);
-      for (const consumer of dependants.get(module) ?? []) pending.add(consumer);
-    }
+      const growing = results.prepare(invalidate);
+      if (growing) return [constructorGrowthError(growing, 'static')];
+    } while (pending.size);
     for (const { module } of entries) {
       const errors = observed.get(module)!.errors;
       if (errors.length) return errors;
@@ -1854,8 +1883,11 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   } finally {
     cyclicNamespaceReads = outerReads;
     linkingClassShells = outerShells;
+    linkedResults = outerResults;
+    priorLinkedReturns = outerReturns;
     if (!complete) {
       restorePartials();
+      for (const [node, type] of savedReturns) restoreSourceEntry(publishedReturnTypes, node, type);
       for (const { node, type, constructors, statics, contract } of classPublications) {
         restoreSourceEntry(publishedClassTypes, node, type);
         restoreSourceEntry(publishedConstructSignatures, node, constructors);
@@ -4095,6 +4127,7 @@ function checkCompletedDeclarationPasses(statementList: readonly ParseNode[] | n
       seen.add(node);
       if (Array.isArray(node)) pending.push(...node);
       else if (typeof (node as ParseNode).type === 'string') {
+        if (priorLinkedReturns && publishedReturnTypes.has(node)) rememberLinkedReturn(node);
         publishedReturnTypes.delete(node);
         inferredConstTypes.delete(node);
         inferredCounterTypes.delete(node);
@@ -4332,12 +4365,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   referenceStoreTargets?: ReadonlyMap<ParseNode, readonly TypeRecord[]>, collectedReferenceStores?: Map<ParseNode, TypeRecord[]>,
   referenceSyntax: CheckingSyntaxIdentities = { nodes: new WeakMap(), alternatives: new WeakMap(), symbolKeys: new WeakMap() },
   bindingContracts?: BindingContractPass, inferenceResources = new InferenceResources()): ObjectValue[] {
+  const moduleResults = root.type === 'Module' ? linkedResults : undefined;
+  if (root.type === 'Module') moduleResults?.beginPass(root);
   pendingAliasContexts.delete(root);
   const modulePartials: ModulePartialContribution[] = [];
   if (root.type === 'Module') pendingModulePartials.set(root, modulePartials);
   const trialJournal: (() => void)[] = [];
   let trialDepth = 0;
   const journalSet = <K extends object, V>(map: Map<K, V> | WeakMap<K, V>, key: K, value: V): void => {
+    if (priorLinkedReturns && map === (publishedReturnTypes as object)) rememberLinkedReturn(key);
     if (trialDepth > 0) {
       const had = map.has(key), old = map.get(key);
       trialJournal.push(() => {
@@ -4347,6 +4383,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     map.set(key, value);
   };
   const journalDelete = <K extends object, V>(map: Map<K, V> | WeakMap<K, V>, key: K): void => {
+    if (priorLinkedReturns && map === (publishedReturnTypes as object)) rememberLinkedReturn(key);
     if (trialDepth > 0 && map.has(key)) {
       const old = map.get(key)!;
       trialJournal.push(() => {
@@ -26246,9 +26283,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return argumentStaticType(argument);
   };
+  const contributionSignature = (signature: SignatureRecord): SignatureRecord & { ProvisionalReturn?: Known } => {
+    if (moduleResults && root.type === 'Module' && inferenceDepth > 0 && !trialDepth) {
+      for (let i = activeReturnInferences.length - 1; i >= 0; i -= 1) {
+        const owner = ModuleResultDeclaration(activeReturnInferences[i].signature);
+        if (owner) return moduleResults.read(root, owner, signature)
+          ?? { ...signature, InferredReturn: undefined, ProvisionalReturn: neverType };
+      }
+    }
+    return signature;
+  };
   const flatteningSignatureResult = (signature: SignatureRecord): Known => {
     if (signature.TypeParameters?.length) return null;
-    const only = signature as SignatureRecord & { ProvisionalReturn?: Known };
+    const only = contributionSignature(signature) as SignatureRecord & { ProvisionalReturn?: Known };
     if (!only.Return && only.ProvisionalReturn === undefined && !only.InferredReturn && !inferencesInProgress.has(only)) driveInference(only);
     observeInferenceInputs(only);
     return only.Return ?? only.InferredReturn ?? (inferenceDepth > 0
@@ -27828,13 +27875,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // Complete the declaration-owned dependency before copying its
           // signature. The private approximation is instantiated separately;
           // it is not a published result of the specialized function value.
-          const source = signature as typeof signature & { ProvisionalReturn?: Known };
+          const source = contributionSignature(signature) as typeof signature & { ProvisionalReturn?: Known };
           if (!source.Return && source.ProvisionalReturn === undefined
             && !inferencesInProgress.has(source)) driveInference(source);
           observeInferenceInputs(source);
           const provisional = source.ProvisionalReturn === undefined && inferencesInProgress.has(source)
             ? neverType : source.ProvisionalReturn;
-          const substituted = substituteTypeParameters({ Kind: 'function', Signatures: [signature] }, bindings);
+          const substituted = substituteTypeParameters({ Kind: 'function', Signatures: [source] }, bindings);
           const specialized = { ...(substituted as typeof base).Signatures[0]!,
             TypeParameters: undefined,
             ...(provisional !== undefined ? { ProvisionalReturn: substituteFreeTypeParameters(provisional, bindings,
@@ -28334,7 +28381,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // return otherwise. The two live in separate fields so that identity,
           // overload-set formation, ranking, and viability can read the
           // declared one alone.
-          const only = selected as {
+          const only = contributionSignature(selected) as {
             Return: Known, InferredReturn?: Known, ProvisionalReturn?: Known, TypeParameters?: readonly TypeParameterRecord[],
           };
           // A worklist schedules changed dependencies. A read of an existing
@@ -39823,6 +39870,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const pendingBySignature = new Map<object, ReturnInference>();
   const pendingInferences: ReturnInference[] = [];
+  const invalidatedModuleResults = new Set<ReturnInference>();
   // A dependency is evaluated at most once in one publication wave. A later
   // wave can revisit a recursive result; ordinary checking can request a task
   // again after a captured binding acquires its initializer contract.
@@ -40136,6 +40184,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (const inputs of inferenceInputCollectors) inputs.add(binding);
   };
   const observeInferenceInputs = (signature: object): void => {
+    moduleResults?.observeQuery(signature);
     if (inferenceConsumers && pendingBySignature.has(signature)) {
       let consumers = inferenceConsumers.get(signature);
       if (!consumers) inferenceConsumers.set(signature, consumers = new Set());
@@ -40152,6 +40201,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     binding.type = type;
     const site = binding.pattern?.declaration ?? binding.node;
     binding.inputs = new Set(bindingWalkInputs.get(site));
+    // Copying the declared callable stores a live signature. A result read
+    // during its description cannot make the identity depend on this alias.
+    const expression = patternExpression(binding.expression);
+    if (binding.inputs.has(binding) && binding.constant && !binding.reference && !binding.pattern && frame === sourceFrame && expression?.type === 'IdentifierReference'
+      && type?.Kind === 'function' && frame.bindings.get(expression.name) === type
+      && type.Signatures.every((signature) => pendingBySignature.has(signature) && ModuleResultDeclaration(signature)?.BindingIdentifier?.name === expression.name)
+      && type.Signatures.some((signature) => signature.Parameters.some((parameter) => parameter.Type.Kind !== 'any'))) {
+      binding.inputs.delete(binding);
+    }
     binding.flowIncomplete = flowNeedsReplay && bindingFlowReads.get(site)?.incomplete !== false;
     binding.independentFlow = flowNeedsReplay && !binding.flowIncomplete;
     binding.completed = !binding.inputs.size && !binding.flowIncomplete;
@@ -40194,6 +40252,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // wrappers as well as the function that directly captured this binding.
     for (const item of pendingBySignature.values()) {
       if (!item.inputs?.has(binding)) continue;
+      if (ModuleResultDeclaration(item.signature) === item.fn) invalidatedModuleResults.add(item);
       item.signature.InferredReturn = undefined;
       if (item.property) item.property.type = anyTypeRecord;
       item.signature.ProvisionalReturn = undefined;
@@ -40503,6 +40562,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!item || invalidTypeGraph || inferenceResources.exhausted || inferencesInProgress.has(only)) return null;
     if (inferenceWave?.has(only)) return item.signature.ProvisionalReturn ?? null;
     inferencesInProgress.add(only);
+    const unanswered = moduleResults?.unansweredReads;
     activeReturnInferences.push(item);
     const inputs = new Set<PreparedBinding>();
     inferenceInputCollectors.push(inputs);
@@ -40565,6 +40625,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       activeReturnInferences.pop();
       inferenceInputCollectors.pop();
       item.inputs = inputs;
+      moduleResults?.recordQuery(only, unanswered !== moduleResults.unansweredReads || inputs.size > 0);
       observeInferenceInputs(only);
     }
   };
@@ -40759,8 +40820,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (callee?.Kind === 'function') {
         const signature = selectCallSignature(expr, expandValueSpreads(expr.Arguments ?? []), callee, expr, false);
         if (signature) {
-          const result = signature.Return ?? signature.InferredReturn;
-          return !!result && result.Kind !== 'any' && !baselineGeneratorSignatures.has(signature);
+          const view = contributionSignature(signature);
+          const result = view.Return ?? view.InferredReturn;
+          return !!result && result.Kind !== 'any' && !baselineGeneratorSignatures.has(view);
         }
       }
     }
@@ -40793,25 +40855,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  const constructorGrowth = (items: readonly ReturnInference[]): Set<ReturnInference> => FindConstructorGrowth(items, (item) => {
+  const constructorEquation = <T,>(item: ReturnInference, self: T, targetOf: (signature: SignatureRecord, name: string) => T | undefined):
+  ConstructorDependency<T>[] | undefined => {
     if (item.fn.type !== 'FunctionDeclaration' || !item.fn.BindingIdentifier || item.inputs?.size || hasDirectEval) return undefined;
     const fn = item.fn;
     return inDeclarationScope(item, () => {
-      const resolve = (name: string): ReturnInference | undefined => {
+      const resolve = (name: string): T | undefined => {
         if (assignedNames.has(name)) return undefined;
         const callee = callableForm(lookupDeclared(name));
         if (callee?.Kind !== 'function' || callee.Signatures.length !== 1) return undefined;
-        const target = pendingBySignature.get(callee.Signatures[0]);
-        if (target?.fn.type !== 'FunctionDeclaration' || target.fn.BindingIdentifier?.name !== name
-          || target.parameterTypes.length !== item.parameterTypes.length
-          || !target.parameterTypes.every((type, i) => type === item.parameterTypes[i]
-            || !!type && !!item.parameterTypes[i] && SameType(type, item.parameterTypes[i]!))) return undefined;
-        return target;
+        return targetOf(callee.Signatures[0], name);
       };
-      if (resolve(fn.BindingIdentifier!.name) !== item) return undefined;
-      return LiteralConstructorEquation(fn, item.parameterTypes, resolve);
+      return resolve(fn.BindingIdentifier!.name) === self ? LiteralConstructorEquation(fn, item.parameterTypes, resolve) : undefined;
     });
-  });
+  };
+
+  const constructorGrowth = (items: readonly ReturnInference[]): Set<ReturnInference> => FindConstructorGrowth(items,
+    (item) => constructorEquation(item, item, (signature, name) => {
+      const target = pendingBySignature.get(signature);
+      return target?.fn.type === 'FunctionDeclaration' && target.fn.BindingIdentifier?.name === name
+        && target.parameterTypes.length === item.parameterTypes.length && target.parameterTypes.every((type, i) => type === item.parameterTypes[i]
+          || !!type && !!item.parameterTypes[i] && SameType(type, item.parameterTypes[i]!)) ? target : undefined;
+    }));
 
   /** Complete dependency tasks before consumers read their published results. */
   const publishInferredReturns = (queue = pendingInferences.splice(0, pendingInferences.length)): void => {
@@ -40839,8 +40904,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         if (growing.size) {
           const declaration = [...growing][0];
-          const completion = CreateTypeDiagnostic('rt-return-inference', declaration.fn, diagnosticPhase, 'the return type of $1 has a constructor-preserving recursive dependency and cannot be inferred; write it', Value(nameOfDeclaration(declaration.fn) ?? 'this function')) as ThrowCompletion;
-          errors.push(completion.Value as ObjectValue);
+          errors.push(constructorGrowthError(declaration.fn, diagnosticPhase));
           for (const item of growing) {
             withdrawInferredReturn(item);
             item.signature.ProvisionalReturn = undefined;
@@ -40869,6 +40933,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if ((fn as { TypeAnnotation?: unknown }).TypeAnnotation) {
       return;
     }
+    // A named module declaration already publishes its runtime boundary in its
+    // own query. Re-inferring it as a literal would discard its link inputs.
+    if (root.type === 'Module' && moduleResults?.signature(root, fn)) return;
     // A LITERAL IN A CONTEXTUAL POSITION TAKES ITS TARGET'S RETURN TYPE. The
     // specification: a function or arrow expression "in a position whose contextual
     // type is a function type takes that type's signature for every position it
@@ -40940,6 +41007,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const inferredReturnType = (fn: ParseNode, parameterTypes: readonly Known[], wanted: Known = null, anchorage: { anchored: boolean, from?: string | null, origins?: { type: TypeRecord, from: string }[] } = { anchored: false }, mode: InferenceComponent = 'return'): Known => {
     if (!inferenceResources.enter(fn)) return null;
+    const unanswered = moduleResults?.unansweredReads;
     const inputs = new Set<PreparedBinding>();
     inferenceInputCollectors.push(inputs);
     // A closure reads captured storage when called, not when its declaration
@@ -40964,8 +41032,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     try {
       const result = withCaptureContracts(() => inferredReturnTypeInScope(fn, parameterTypes, wanted, anchorage, mode));
-      // An unanswered binding dependency is not a completed unknown answer.
-      if (!inputs.size) inferenceResources.result(fn, mode, result, (left, right) => left === right || !!left && !!right && SameType(left, right));
+      // Only a completed contribution or an available recursive approximation
+      // is an answer. The attempted computation already spent its evaluation.
+      if (!inputs.size && unanswered === moduleResults?.unansweredReads) {
+        inferenceResources.result(fn, mode, result, (left, right) => left === right || !!left && !!right && SameType(left, right));
+      }
       return inferenceResources.exhausted ? null : result;
     } finally {
       inferenceInputCollectors.pop();
@@ -41971,6 +42042,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         : undefined;
       const signature: { Parameters: ParameterRecord[], Return: Known, Untyped: boolean, ReturnWasWritten: boolean, InferredReturn?: Known, TypeParameters?: readonly TypeParameterRecord[], Narrows?: readonly { Target: string, Type: TypeRecord }[] } = { Parameters, Return: (predicateNarrows ? makePrimitive('boolean') : declared) as Known, Untyped, ReturnWasWritten: returnWasWritten, ...(predicateNarrows ? { Narrows: predicateNarrows } : {}) } as never;
       signatureDeclarations.set(signature, n as ParseNode);
+      if (root.type === 'Module' && !fn.TypeAnnotation && !assignedNames.has(name) && !hasDirectEval && !('Decorators' in n && n.Decorators?.length)) {
+        RecordModuleResultOwner(signature, n);
+        moduleResults?.declare(signature);
+      }
       declaredCallableResults.set(signature, !!predicateNarrows || !!Return && Return.Kind !== 'any');
       // #sec-generics: the type parameters a call binds with its
       // arguments, as RECORDS - name, kind, variance, arity, and the constraint and
@@ -52371,9 +52446,27 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   hoistVarBindings(statementList);
   sweepTypePositions(statementList);
   walk(statementList);
-  if (!invalidTypeGraph && !inferenceResources.exhausted) finishBindingContracts();
+  if (!invalidTypeGraph && !inferenceResources.exhausted) {
+    finishBindingContracts();
+    // A consumer in another source cannot drive this local query. Complete
+    // results invalidated by captures that became available in the source walk.
+    const ready = [...invalidatedModuleResults].filter((item) => item.signature.ProvisionalReturn === undefined
+      && [...item.inputs ?? []].every(bindingReady));
+    if (ready.length) publishInferredReturns(ready);
+  }
   if (!invalidTypeGraph && !inferenceResources.exhausted) finishTestObligations();
   if (!invalidTypeGraph && !inferenceResources.exhausted) finishInitializerObligations();
+  if (moduleResults && root.type === 'Module' && !inferenceResources.exhausted) {
+    for (const item of pendingBySignature.values()) {
+      if (ModuleResultDeclaration(item.signature) === item.fn) {
+        moduleResults.equation(root, item.fn, constructorEquation(item, item.fn, (signature) => {
+          if (signature.Parameters.length !== item.parameterTypes.length
+            || !signature.Parameters.every((p, i) => SameType(p.Type, item.parameterTypes[i] ?? anyTypeRecord))) return undefined;
+          return ModuleResultDeclaration(signature);
+        }));
+      }
+    }
+  }
   if (specializationFailure || inferenceResources.exhausted) {
     for (const item of pendingBySignature.values()) {
       withdrawInferredReturn(item);

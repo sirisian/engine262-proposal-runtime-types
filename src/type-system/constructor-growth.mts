@@ -94,21 +94,42 @@ export function FindConstructorGrowth<T>(roots: readonly T[], equation: (item: T
   }
   for (const item of invalid) for (const caller of callers.get(item) ?? []) invalid.add(caller);
 
+  const graph = new Map<T, T[]>();
+  for (const [item, edges] of equations) {
+    if (edges && !invalid.has(item)) graph.set(item, edges.map(({ target }) => target));
+  }
+  const components = DependencyComponents(graph);
+  const growing = new Set<number>();
+  for (const [item, id] of components) {
+    if (equations.get(item)!.some(({ target, constructed }) => constructed && components.get(target) === id)) growing.add(id);
+  }
+  return new Set([...components].filter(([, id]) => growing.has(id)).map(([item]) => item));
+}
+
+/** Component identity for each vertex of a closed declaration-dependency graph. */
+export function DependencyComponents<T>(graph: ReadonlyMap<T, readonly T[]>): Map<T, number> {
+  const callers = new Map<T, T[]>();
+  for (const [item, edges] of graph) {
+    for (const target of edges) {
+      if (!callers.has(target)) callers.set(target, []);
+      callers.get(target)!.push(item);
+    }
+  }
   // Iterative Kosaraju traversal keeps graph depth off the native call stack.
-  const visited = new Set<T>(invalid);
+  const visited = new Set<T>();
   const order: T[] = [];
-  for (const start of equations.keys()) {
+  for (const start of graph.keys()) {
     if (visited.has(start)) continue;
     visited.add(start);
     const stack = [{ item: start, index: 0 }];
     while (stack.length) {
       const top = stack[stack.length - 1];
-      const edges = equations.get(top.item)!;
+      const edges = graph.get(top.item)!;
       if (top.index === edges.length) {
         order.push(top.item);
         stack.pop();
       } else {
-        const { target } = edges[top.index++];
+        const target = edges[top.index++];
         if (!visited.has(target)) {
           visited.add(target);
           stack.push({ item: target, index: 0 });
@@ -124,15 +145,11 @@ export function FindConstructorGrowth<T>(roots: readonly T[], equation: (item: T
     components.set(start, id);
     while (stack.length) {
       for (const caller of callers.get(stack.pop()!) ?? []) {
-        if (invalid.has(caller) || components.has(caller)) continue;
+        if (components.has(caller)) continue;
         components.set(caller, id);
         stack.push(caller);
       }
     }
   }
-  const growing = new Set<number>();
-  for (const [item, id] of components) {
-    if (equations.get(item)!.some(({ target, constructed }) => constructed && components.get(target) === id)) growing.add(id);
-  }
-  return new Set([...components].filter(([, id]) => growing.has(id)).map(([item]) => item));
+  return components;
 }

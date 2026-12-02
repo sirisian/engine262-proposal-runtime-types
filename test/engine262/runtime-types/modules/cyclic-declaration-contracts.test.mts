@@ -122,3 +122,20 @@ test('a resource failure at linking can be retried with an adequate allowance', 
   limits.returnInferenceBudget = { evaluations: 10000 };
   expect(await evaluate('main')).toBeUndefined();
 });
+
+for (const entry of ['left', 'right']) {
+  test(`recursive copy uses one distinct answer per declaration through ${entry}`, async () => {
+    const { realm, evaluate } = preparedGraph({
+      left: 'import {g} from "right";export function f(b:boolean){return g(b);}',
+      right: 'import {f} from "left";export function g(b:boolean){return f(b);}',
+      main: `import "${entry}";import {g} from "right";function dormant(){const t:never=g(true);}`,
+    });
+    const limits = realm.HostDefined as { returnInferenceBudget?: { results?: number, evaluations?: number } };
+    limits.returnInferenceBudget = { evaluations: 0 };
+    expect(await evaluate('main')).toBe('rt-inference-limit');
+    limits.returnInferenceBudget = { results: 0 };
+    expect(await evaluate('main')).toBe('rt-inference-limit');
+    limits.returnInferenceBudget = { results: 1 };
+    expect(await evaluate('main')).toBeUndefined();
+  });
+}
