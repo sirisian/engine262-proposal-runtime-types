@@ -4,13 +4,15 @@ import { Throw } from './host-defined/error-messages.mts';
 import { PatternEnvironmentFor } from './runtime-semantics/PatternEnvironment.mts';
 import { InTypeComputation, CurrentTypeComputationSubject, ConsumeEvaluationSteps, IsBudgetExhausted } from './type-system/budget.mts';
 import { CurrentContractReturn } from './abstract-ops/runtime-types.mts';
-import { FoldedConstantOf, FoldedDecimalOf, FoldedRationalOf, FoldedFloat128Of, NamedConstantUseCopy } from './type-system/check.mts';
-import { TypedNumberValue } from './value.mts';
+import { FoldedConstantOf, FoldedDecimalOf, FoldedRationalOf, FoldedFloat128Of, NamedConstantUseCopy, ContextualNumericConstantMember } from './type-system/check.mts';
+import { wrapToType } from './type-system/arithmetic.mts';
+import { TransferResultDependency } from './type-system/result-dependencies.mts';
+import { NumberValue, TypedNumberValue } from './value.mts';
 import { CreateDecimalValue } from './intrinsics/Decimal.mts';
 import { CreateRationalValue } from './intrinsics/Rational.mts';
 import { CreateFloat128Value } from './intrinsics/Float128.mts';
-import type {
-  NormalCompletion, PlainCompletion, ThrowCompletion, YieldCompletion,
+import {
+  NormalCompletion, type PlainCompletion, type ThrowCompletion, type YieldCompletion,
 } from './completion.mts';
 import { OutOfRange } from './utils/language.mts';
 import type { ParseNode } from './parser/ParseNode.mts';
@@ -104,7 +106,7 @@ import {
 } from './runtime-semantics/all.mts';
 import { Evaluate_PrimitiveOperatorDeclaration } from './runtime-semantics/PrimitiveOperatorDeclaration.mts';
 import { avoid_using_children } from './parser/utils.mts';
-import { ObjectValue, surroundingAgent } from '#self';
+import { ObjectValue, R, surroundingAgent } from '#self';
 import {
   type AbruptCompletion, Assert, type ReferenceRecord, type ReturnCompletion, Value,
   type ValueCompletion,
@@ -130,15 +132,27 @@ export function Evaluate(node: ParseNode.Expression | ParseNode.RefExpression): 
 export function Evaluate(node: ParseNode): StatementEvaluator
 export function* Evaluate(node: ParseNode): Evaluator<unknown> {
   const context = surroundingAgent.runningExecutionContext;
-  const environment = surroundingAgent.feature('runtime-types') ? PatternEnvironmentFor(node, context) : undefined;
-  if (!environment) return yield* EvaluateNode(node);
-  const outer = context.LexicalEnvironment;
-  context.LexicalEnvironment = environment;
-  try {
-    return yield* EvaluateNode(node);
-  } finally {
-    context.LexicalEnvironment = outer;
+  const checked = surroundingAgent.feature('runtime-types');
+  const environment = checked ? PatternEnvironmentFor(node, context) : undefined;
+  let result: unknown;
+  if (environment) {
+    const outer = context.LexicalEnvironment;
+    context.LexicalEnvironment = environment;
+    try {
+      result = yield* EvaluateNode(node);
+    } finally {
+      context.LexicalEnvironment = outer;
+    }
+  } else {
+    result = yield* EvaluateNode(node);
   }
+  if (!checked) return result;
+  const value = result instanceof NormalCompletion ? result.Value : result;
+  if (!(value instanceof NumberValue)) return result;
+  const member = ContextualNumericConstantMember(node);
+  if (!member) return result;
+  const typed = new TypedNumberValue(wrapToType(R(value), member), member);
+  return result instanceof NormalCompletion ? TransferResultDependency(result, NormalCompletion(typed)) : typed;
 }
 
 function* EvaluateNode(node: ParseNode): Evaluator<unknown> {

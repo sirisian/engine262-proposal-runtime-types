@@ -8,7 +8,8 @@
 // overload-resolution and literal-overload-ranking clauses.
 
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { ReferenceValue, type Value } from '../value.mts';
+import { NumberValue, ReferenceValue, type Value } from '../value.mts';
+import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { GetValue } from '../abstract-ops/reference-operations.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { Q } from '../completion.mts';
@@ -402,9 +403,9 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
   // An untyped number argument reports the general `number` type, which is not a
   // structural subtype of a sized numeric parameter, but a typed parameter coerces
   // it just as a single function would. It is viable, at the literal tier: an
-  // untyped numeric literal taking the parameter's numeric type. The same holds
-  // for an untyped bigint taking an arbitrary-precision integer parameter.
-  if (isNumericValueType(argType) && isNumericValueType(paramType)) {
+  // untyped numeric literal taking the parameter's numeric type. A value
+  // already in a sized domain can use only its ordinary type matches above.
+  if (argType.Kind === 'primitive' && argType.Name === 'number' && isNumericValueType(paramType)) {
     return Tier.Literal;
   }
   // The checker half: a LITERAL argument - `{Kind: 'literal'}` over a numeric
@@ -416,7 +417,8 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
   // VALUE FITS; the range check is what keeps this distribution agreeing with
   // the run time's, whose probe is the conversion itself and refuses 300
   // against a `uint.<8>` element.
-  if (argType.Kind === 'literal' && isNumericValueType(paramType)) {
+  if (argType.Kind === 'literal' && !argType.FixedNumericDomain && argType.Base.Kind === 'primitive'
+      && (argType.Base.Name === 'number' || argType.Base.Name === 'bigint') && isNumericValueType(paramType)) {
     return literalValueFitsNumeric(argType, paramType) ? Tier.Literal : null;
   }
   // proposal-runtime-types #sec-interfaces-semantics: an interface is NOMINAL
@@ -461,6 +463,7 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
 type Receiver = NonNullable<ReturnType<ReturnType<typeof PlanReferenceArguments>['match']>>['receivers'];
 type RankedSignature = { omittedPlain?: boolean, sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
 type ArgumentNames = readonly Pick<ArgumentItem<unknown>, 'name' | 'referenceRun'>[];
+type NumericArgumentAdmission = (index: number, target: TypeRecord) => boolean | undefined;
 
 /** A borrow is invariant at a ref position and decays only at a value position. */
 function receivingTier(source: TypeRecord, valueType: TypeRecord, target: TypeRecord, ref: boolean, optional = false): Tier | null {
@@ -476,10 +479,17 @@ function receivingTier(source: TypeRecord, valueType: TypeRecord, target: TypeRe
   return argumentTier(valueType, target);
 }
 
-function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames): RankedSignature | null {
+function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission): RankedSignature | null {
+  const tierAt = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
+    const tier = receivingTier(argTypes[i], valueTypes[i], target, ref, optional);
+    if (ref || argTypes[i].Kind === 'reference') return tier;
+    if (tier === null && target.Kind === 'union' && numericArgumentAdmits?.(i, target)) return Tier.Assignable;
+    if (tier === Tier.Literal && isNumericValueType(target) && numericArgumentAdmits?.(i, target) === false) return null;
+    return tier;
+  };
   const admits = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
     if ((ref || target.Kind === 'reference') && referenceAdmits && !referenceAdmits(i, target)) return false;
-    return receivingTier(argTypes[i], valueTypes[i], target, ref, optional) !== null;
+    return tierAt(i, target, ref, optional) !== null;
   };
   if (items?.some((item) => item.name !== undefined)) {
     const parameters = sig.Parameters.map((p) => ({ ...p, Optional: p.Optional || p.Initial !== undefined }));
@@ -496,7 +506,7 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
       for (let i = 0; i < indices.length; i += 1) {
         const index = indices[i], receiver = matched.receivers[i];
         positions.push({ index, receiver, tier: sig.Untyped ? Tier.CatchAll
-          : receivingTier(argTypes[index], valueTypes[index], receiver.type, receiver.byReference, !receiver.parameter.Rest && receiver.parameter.Optional)! });
+          : tierAt(index, receiver.type, receiver.byReference, !receiver.parameter.Rest && receiver.parameter.Optional)! });
       }
     }
     // Compare the same source contribution across candidates even when names
@@ -512,7 +522,7 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
     items ? PositionalReferenceRuns(items) : undefined);
   if (matched === null) return null;
   const tiers = matched.receivers.map(({ type, byReference, parameter }, i) => sig.Untyped ? Tier.CatchAll
-    : receivingTier(argTypes[i], valueTypes[i], type, byReference, !parameter.Rest && parameter.Optional)!);
+    : tierAt(i, type, byReference, !parameter.Rest && parameter.Optional)!);
   let offset = 0;
   const groups = items ? matched.counts.map((count) => Array.from({ length: count }, () => offset++)) : undefined;
   return { sig, tiers, receivers: matched.receivers, indices: argTypes.map((_, i) => i), groups, omittedPlain: matched.omittedPlain };
@@ -733,8 +743,9 @@ export function resolveOverloadByTypes(
   valueTypes: readonly TypeRecord[] = argTypes.map((type) => type.Kind === 'reference' ? type.Target : type),
   referenceAdmits?: (index: number, target: TypeRecord) => boolean,
   items?: ArgumentNames,
+  numericArgumentAdmits?: NumericArgumentAdmission,
 ): OverloadResolution {
-  const ranked = signatures.map((sig) => signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items))
+  const ranked = signatures.map((sig) => signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, numericArgumentAdmits))
     .filter((candidate): candidate is RankedSignature => candidate !== null);
   return selectRankedOverloads(ranked, contextualType);
 }
@@ -855,9 +866,13 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     }
   }
   const viable: RankedSignature[] = [];
+  // Exact membership in a Number literal arm can be decided from the supplied
+  // value. A runtime Number alone supplies no source digits for adaptation.
+  const numericArgumentAdmits: NumericArgumentAdmission = (i, target) => target.Kind === 'union' && referents[i] instanceof NumberValue
+    ? target.Members.some((arm) => arm.Kind === 'literal' && arm.Value instanceof NumberValue && SameValue(referents[i], arm.Value)) : undefined;
   for (const signature of signatures) {
     let admits = true;
-    const ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items);
+    const ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericArgumentAdmits);
     if (!ranked) continue;
     for (let at = 0; at < ranked.receivers.length; at += 1) {
       const i = ranked.indices[at];

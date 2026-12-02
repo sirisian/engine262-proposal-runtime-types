@@ -1318,6 +1318,20 @@ export function WideIntegerContextLiteral(node: object): { value: bigint | numbe
   return wideIntegerLiterals.get(node);
 }
 
+// A checked position can select a numeric representation before a virtual call
+// sees its arguments. Its Number-backed members need the same runtime type
+// identity that wide integers, decimals and rationals already carry.
+const contextualNumericConstantMembers = new WeakMap<object, TypeRecord>();
+
+function hasNumberRepresentation(type: TypeRecord): boolean {
+  return type.Kind === 'primitive' && (type.Name === 'uint' || type.Name === 'int'
+    || type.Name === 'float16' || type.Name === 'float32' || type.Name === 'float64');
+}
+
+export function ContextualNumericConstantMember(node: object): TypeRecord | undefined {
+  return contextualNumericConstantMembers.get(node);
+}
+
 /**
  * README, "a `const` of a numeric constant behaves as if inlined ... the
  * initializer may compute": a constant arithmetic expression at an integer
@@ -22896,11 +22910,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // In the canonical order, which the boundary reads, so the member chosen
     // is the type's and not the spelling's (#sec-union-boundary-selection).
     const canonical = CanonicalizeType(union as TypeRecord);
-    const members = (canonical.Kind === 'union' ? canonical.Members as TypeRecord[] : [canonical])
-      .filter((m) => m.Kind === 'primitive' && isNumericOperandName(m.Name));
+    const arms = canonical.Kind === 'union' ? canonical.Members as readonly TypeRecord[] : [canonical];
+    const members = arms.filter((m) => m.Kind === 'primitive' && isNumericOperandName(m.Name));
     if (members.length === 0 || members.some((m) => m.Kind === 'primitive' && m.Name === 'number')) return undefined;
-    const literalDigits = exactOfLiteralText(node);
+    const evaluated = numberOfConstant(node);
     const value = foldExactRational(node, constClosedInitializer, 0, bitwiseConstantValue);
+    // SelectUnionMember first preserves a member the ordinary value already
+    // inhabits. A rounded neighbour of a wide integer is a different value.
+    if (evaluated !== null && arms.some((m) => m.Kind === 'literal' && m.Value instanceof NumberValue
+      && Object.is(R(m.Value), evaluated)) && (value?.den !== 1n || (Number.isInteger(evaluated) && BigInt(evaluated) === value.num))) {
+      return { Kind: 'literal', Base: makePrimitive('number'), Value: Value(evaluated) };
+    }
+    const literalDigits = exactOfLiteralText(node);
     const holds = (m: TypeRecord & { Kind: 'primitive' }): boolean => {
       if (!value) return false;
       if (m.Name === 'uint' || m.Name === 'int') return value.den === 1n && fitsNumericType(value.num, m.Name, m.Arguments);
@@ -22935,7 +22956,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       || (a.Name === 'uint' && b.Name === 'int' ? -1 : a.Name === 'int' && b.Name === 'uint' ? 1 : 0));
     // A binary float holding the Number exactly, as SelectUnionMember finds
     // it at run time: `0.1` at `float32 | float64` is the `float64` one.
-    const evaluated = numberOfConstant(node);
     const asFraction = evaluated === null ? null : numberAsFraction(evaluated);
     const holdsNumber = (m: TypeRecord & { Kind: 'primitive' }): boolean => {
       if (!asFraction || integerMember(m) || decimalWidthOf(m) !== undefined || m.Name === 'rational') return false;
@@ -22966,14 +22986,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         errors.length = before;
         return false;
       });
-      if (admitted) return adapted ?? member;
+      if (admitted) {
+        if (hasNumberRepresentation(member)) {
+          journalSet(contextualNumericConstantMembers, node, member);
+        }
+        return adapted ?? member;
+      }
     }
-    // A literal type among the members that is the value takes it as it is:
-    // `-1` at `uint64 | -1` is the `-1` member, which no numeric member above
-    // holds. It was refused as "not in the range of uint64 | -1".
-    if (value && (canonical.Kind === 'union' ? canonical.Members as readonly TypeRecord[] : [canonical]).some((m) => m.Kind === 'literal'
-      && m.Value instanceof NumberValue && Number.isFinite(R(m.Value)) && Number.isInteger(R(m.Value)) && value.den === 1n
-      && BigInt(R(m.Value)) === value.num)) return undefined;
     // A literal no member takes is refused, as it is at a single type: it
     // was "Infinity is not assignable" for `1e400`, named by its Number.
     const shown = Value(LiteralOperandText(node).replace(/\s+/g, ' '));
@@ -45114,25 +45133,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // argument whose static type is unknown is ~any~, and the clause
       // says such a resolution is performed at run time, so the whole
       // call is left to the run time rather than guessed at.
-      // A LITERAL type never reaches the run time - `7` is a plain
-      // Number there - so the static types are erased to what the
-      // resolver would see before ranking, and the literal's own fit
-      // against the chosen parameter is then the ordinary assignability
-      // check below. Without this every literal argument resolved to
-      // ~none~.
+      // Rank ordinary matches by the value's domain. A numeric constant
+      // can also take a candidate's receiving type when its source fits;
+      // the selected signature supplies the context for evaluation.
       const namedItems = namedNames.length > 0 ? supplied.flatMap<ArgumentItem<ParseNode>>((a) =>
         objectSpreadItems(a) ?? [a.type === 'NamedArgument' ? { name: a.Name, value: a.AssignmentExpression as ParseNode } : { value: a }]) : undefined;
-      const argTypes = (namedItems?.map((item) => item.value) ?? supplied).map((a) => {
+      const sources = namedItems?.map((item) => item.value) ?? supplied;
+      const sourceTypes = sources.map((a) => {
         if (a.type === 'AssignmentRestElement') return null;
         const t = a.type === 'RefExpression' ? staticType(a) : argumentStaticType(a);
+        if (!t) {
+          const operand = commaFinalOperand(a);
+          if (isNumericConstantExpression(operand) && numberOfConstant(operand) !== null) return makePrimitive('number');
+        }
         if (namedItems && (!t || t.Kind === 'any' || mentionsTypeParameter(t))) return null;
-        return t && t.Kind === 'literal' ? t.Base : t;
+        return t;
       });
+      const argTypes = sourceTypes.map((t) => t?.Kind === 'literal' ? t.Base : t);
       if (decoratorCalls.has(c as unknown as object)) {
         argTypes.push(anyTypeRecord as TypeRecord);
       }
       if (argTypes.every((t) => t !== null)) {
-          // Preserve the parameter records used by argument binding.
+        // Preserve the parameter records used by argument binding.
         const candidates = callee.Signatures.map((s) => ({
           Parameters: s.Parameters,
           Function: Value.undefined as unknown as Value,
@@ -45148,6 +45170,35 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // what ranking left tied - so this is passed as a third argument
         // and read only there.
         if (candidates.some((candidate) => candidate.Parameters.some((parameter) => hasDeferredFamilyDefault(parameter.Type)))) return null;
+        // Try the ordinary numeric rule at this source position. A losing
+        // candidate must leave neither diagnostics nor contextual marks.
+        // Binding and ranking can ask about the same source/target twice.
+        let tried: Map<TypeRecord, boolean>[] | undefined;
+        const numericArgumentAdmits = (index: number, target: TypeRecord): boolean | undefined => {
+          const original = sourceTypes[index];
+          if (target.Kind === 'union' && original?.Kind === 'literal' && original.Value instanceof NumberValue && IsAssignable(original, target)) return true;
+          const node = commaFinalOperand(sources[index]);
+          if (!isNumericConstantExpression(node)) return undefined;
+          tried ??= [];
+          const targets = tried[index] ??= new Map();
+          const cached = targets.get(target);
+          if (cached !== undefined) return cached;
+          const before = errors.length;
+          let fits = false;
+          speculate(() => {
+            if (target.Kind === 'union') {
+              fits = adaptNumericToUnion(node, target) !== undefined;
+            } else {
+              const typed = staticTypeIn(node, target);
+              fits = !!typed && (IsAssignable(typed, target) || literalFitsNumericType(typed, target));
+            }
+            fits &&= errors.length === before;
+            return false;
+          });
+          errors.length = before;
+          targets.set(target, fits);
+          return fits;
+        };
         const resolution = resolveOverloadByTypes(
           candidates as never,
           argTypes as TypeRecord[],
@@ -45156,7 +45207,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // in ranking - it filters what ranking left tied - so this is
           // read only by that tie-break.
           contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType,
-          undefined, undefined, namedItems,
+          undefined, undefined, namedItems, numericArgumentAdmits,
         );
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
@@ -46165,6 +46216,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // against the exact location type above.
         if (slot?.Ref) return;
         const argType = argumentStaticType(arg, param);
+        if (param && !slot?.Ref && hasNumberRepresentation(param)) {
+          const operand = commaFinalOperand(arg);
+          if (isNumericConstantExpression(operand)) journalSet(contextualNumericConstantMembers, operand, param);
+        }
         let checkedParam = param;
         // These APIs consume each produced callback value at a runtime boundary.
         // An explicit any result defers that value check, while the callback's
