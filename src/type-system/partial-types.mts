@@ -158,6 +158,26 @@ export function RuntimePartialContributions(declaration: object): PartialStructu
 const publishedContributions = new WeakMap<object, Map<object, { instance: PartialStructureContribution[], static: PartialStructureContribution[] }>>();
 const modulePublications = new WeakMap<object, WeakMap<object, readonly ModulePartialContribution[]>>();
 
+/** Restore both source ownership and the relative order of earlier contributions on a failed link. */
+export function SnapshotModulePartialPublications(modules: Iterable<object>): () => void {
+  const previous = new Map(Array.from(modules, (module) => [module, modulePublications.get(surroundingAgent)?.get(module)] as const));
+  const order = new Map<PartialStructureContribution[], PartialStructureContribution[]>();
+  for (const entries of previous.values()) {
+    for (const entry of entries ?? []) {
+      const parts = PublishedPartialContributions(entry.Primary, entry.Static);
+      if (!order.has(parts)) order.set(parts, [...parts]);
+    }
+  }
+  return () => {
+    for (const [module, entries] of previous) {
+      if (modulePublications.get(surroundingAgent)?.get(module) === entries) continue;
+      PublishModulePartialContributions(module, entries ?? []);
+      if (!entries) modulePublications.get(surroundingAgent)?.delete(module);
+    }
+    for (const [parts, saved] of order) parts.splice(0, parts.length, ...saved);
+  };
+}
+
 /** Publish only the completed module check, replacing this source's prior pass. */
 export function PublishModulePartialContributions(module: object, entries: readonly ModulePartialContribution[]): void {
   let publications = modulePublications.get(surroundingAgent);

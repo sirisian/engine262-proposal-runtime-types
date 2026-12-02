@@ -11,7 +11,7 @@ import {
   type ImportEntry,
   type ExportEntry,
 } from './static-semantics/all.mts';
-import { CheckModuleWithImports, ExportedTypesOf, ExportedReferenceBindingsOf, ExportedAliasesOf, ExportedBuilderNodesOf, ExportedClassNodesOf, ExportedConstructorOriginsOf, type ImportedConstructorOrigin, ExportedInterfaceNodesOf, ExportedTypeAliasNodesOf, CheckedInterfaceTypeOf, type ImportedInterface, type ImportedTypeAlias } from './type-system/check.mts';
+import { type ModuleCheckInputs, CheckCyclicModuleDeclarations, CheckModuleWithImports, ExportedTypesOf, ExportedReferenceBindingsOf, ExportedAliasesOf, ExportedBuilderNodesOf, ExportedClassNodesOf, ExportedConstructorOriginsOf, type ImportedConstructorOrigin, ExportedInterfaceNodesOf, ExportedTypeAliasNodesOf, CheckedInterfaceTypeOf, type ImportedInterface, type ImportedTypeAlias } from './type-system/check.mts';
 import { InstantiateFunctionObject } from './runtime-semantics/all.mts';
 import { collectOverloadGroups, MakeOverloadedFunction } from './abstract-ops/runtime-types.mts';
 import { skipDebugger } from './evaluator.mts';
@@ -397,6 +397,107 @@ export abstract class CyclicModuleRecord extends AbstractModuleRecord {
   }
 }
 
+interface LinkedTypeImport {
+  local: string;
+  producer: AbstractModuleRecord;
+  binding?: JSStringValue;
+}
+
+export interface DeferredModuleCheck {
+  module: SourceTextModuleRecord;
+  inputs: (dependencies?: Set<ParseNode.Module>) => ModuleCheckInputs;
+  initialize: () => PlainCompletion<void>;
+}
+
+export function CompleteCyclicModuleChecks(group: DeferredModuleCheck[]): PlainCompletion<void> {
+  const entries = group.filter(({ module }) => module.ImportEntries.length)
+    .map(({ module, inputs }) => ({ module: module.ECMAScriptCode, specifier: module.HostDefined?.specifier, inputs }));
+  const errors = CheckCyclicModuleDeclarations(entries);
+  if (errors.length) return ThrowCompletion(errors[0]);
+  for (const member of group) {
+    Q(member.initialize());
+  }
+  return NormalCompletion(undefined);
+}
+
+// The linker retains resolved bindings. Read their declaration evidence at the
+// point it is needed, without an environment lookup or module evaluation.
+function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly LinkedTypeImport[], dependencies?: Set<ParseNode.Module>): ModuleCheckInputs {
+  const importedTypes = new Map<string, unknown>();
+  const importedReferences = new Set<string>();
+  const importedNamespaces = new Map<string, AbstractModuleRecord>();
+  const importedBuilders = new Map<string, ParseNode>();
+  const importedBuilderModules = new Map<ParseNode, AbstractModuleRecord>();
+  const importedClasses = new Map<string, ParseNode>();
+  const importedConstructors = new Map<string, ImportedConstructorOrigin>();
+  const importedClassModules = new Map<ParseNode, AbstractModuleRecord>();
+  const importedInterfaces = new Map<string, ImportedInterface>();
+  const importedTypeAliases = new Map<string, ImportedTypeAlias>();
+  for (const { local, producer, binding } of imports) {
+    if (producer instanceof SourceTextModuleRecord) dependencies?.add(producer.ECMAScriptCode);
+    if (!binding) {
+      importedNamespaces.set(local, producer);
+      if (!(producer instanceof SourceTextModuleRecord)) continue;
+      const Properties = [];
+      for (const name of producer.GetExportedNames([])) {
+        const resolution = producer.ResolveExport(name);
+        if (!resolution || resolution === 'ambiguous' || !(resolution.BindingName instanceof JSStringValue)
+            || !(resolution.Module instanceof SourceTextModuleRecord)) continue;
+        dependencies?.add(resolution.Module.ECMAScriptCode);
+        const t = ExportedTypesOf(resolution.Module.ECMAScriptCode)?.get(resolution.BindingName.stringValue());
+        if (t) Properties.push({ key: name.stringValue(), type: t, optional: false, readonly: true });
+      }
+      importedTypes.set(local, { Kind: 'object', Properties, IndexSignatures: [] });
+      continue;
+    }
+    if (!(producer instanceof SourceTextModuleRecord)) continue;
+    const bindingName = binding.stringValue();
+    if (ExportedReferenceBindingsOf(producer.ECMAScriptCode)?.has(bindingName)) importedReferences.add(local);
+    // BOTH maps. `ExportedTypesOf` records what a name's VALUE is typed
+    // as, which is where a class lands; `ExportedAliasesOf` records what a
+    // name IS as a type. Asking only the first meant a module exporting
+    // types contributed nothing, and the check below is gated on this
+    // being non-empty.
+    const exported = ExportedTypesOf(producer.ECMAScriptCode);
+    const exportedAliases = ExportedAliasesOf(producer.ECMAScriptCode);
+    const interfaceNode = ExportedInterfaceNodesOf(producer.ECMAScriptCode)?.get(bindingName);
+    const aliasNode = ExportedTypeAliasNodesOf(producer.ECMAScriptCode)?.get(bindingName);
+    if (aliasNode) {
+      importedTypeAliases.set(local, { declaration: aliasNode, module: producer });
+    }
+    const interfaceType = interfaceNode && CheckedInterfaceTypeOf(interfaceNode);
+    const t = interfaceNode ? interfaceType
+      : exportedAliases?.get(bindingName) ?? exported?.get(bindingName);
+    if (t !== undefined) {
+      importedTypes.set(local, t);
+    }
+    // ...and the DECLARATION, where the name is a builder, so its
+    // `where` clauses reach a generic body here (#sec-checked-contracts).
+    const constructor = ExportedConstructorOriginsOf(producer.ECMAScriptCode)?.get(bindingName);
+    if (constructor) importedConstructors.set(local, {
+      ...constructor, module: constructor.module ?? producer,
+    });
+    const classNode = ExportedClassNodesOf(producer.ECMAScriptCode)?.get(bindingName);
+    if (classNode) {
+      importedClasses.set(local, classNode);
+      importedClassModules.set(classNode, producer);
+    }
+    if (interfaceNode && interfaceType) {
+      importedInterfaces.set(local, {
+        declaration: interfaceNode, module: producer, name: bindingName, type: interfaceType,
+      });
+    }
+    const builder = ExportedBuilderNodesOf(producer.ECMAScriptCode)?.get(bindingName);
+    if (builder !== undefined) {
+      importedBuilders.set(local, builder);
+      importedBuilderModules.set(builder, producer);
+    }
+  }
+  return { imported: importedTypes, referenceImports: importedReferences, namespaces: importedNamespaces,
+    builders: importedBuilders, builderModules: importedBuilderModules, classes: importedClasses, constructors: importedConstructors,
+    classModules: importedClassModules, interfaces: importedInterfaces, aliases: importedTypeAliases, sourceModule: module };
+}
+
 export type SourceTextModuleRecordInit = CyclicModuleRecordInit & Pick<SourceTextModuleRecord, 'ImportMeta' | 'ECMAScriptCode' | 'Context' | 'ImportEntries' | 'LocalExportEntries' | 'IndirectExportEntries' | 'StarExportEntries'> & Partial<Pick<SourceTextModuleRecord, 'OptionalIndirectExportEntries'>>;
 /** https://tc39.es/ecma262/#sec-source-text-module-records */
 export class SourceTextModuleRecord extends CyclicModuleRecord {
@@ -678,7 +779,7 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
   }
 
   /** https://tc39.es/ecma262/#sec-source-text-module-record-initialize-environment */
-  InitializeEnvironment() {
+  InitializeEnvironment(cycle?: DeferredModuleCheck[]) {
     const module = this as Mutable<SourceTextModuleRecord>;
     // 1. For each ExportEntry Record e in module.[[IndirectExportEntries]], do
     for (const e of module.IndirectExportEntries) {
@@ -704,18 +805,8 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
     const env = new ModuleEnvironmentRecord(realm.GlobalEnv);
     // 6. Set module.[[Environment]] to env.
     module.Environment = env;
-    // Accumulates each imported name's type, for the import-aware check that
-    // follows the loop.
-    const importedTypes = new Map<string, unknown>();
-    const importedReferences = new Set<string>();
-    const importedNamespaces = new Map<string, AbstractModuleRecord>();
-    const importedBuilders = new Map<string, ParseNode>();
-    const importedBuilderModules = new Map<ParseNode, AbstractModuleRecord>();
-    const importedClasses = new Map<string, ParseNode>();
-    const importedConstructors = new Map<string, ImportedConstructorOrigin>();
-    const importedClassModules = new Map<ParseNode, AbstractModuleRecord>();
-    const importedInterfaces = new Map<string, ImportedInterface>();
-    const importedTypeAliases = new Map<string, ImportedTypeAlias>();
+    const typeImports: LinkedTypeImport[] = [];
+    const collectTypes = surroundingAgent.feature('runtime-types');
     // 7. For each ImportEntry Record in in module.[[ImportEntries]], do
     for (const ie of module.ImportEntries) {
       // a. Let importedModule be GetImportedModule(module, in.[[ModuleRequest]]).
@@ -729,24 +820,7 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
         X(env.CreateImmutableBinding(ie.LocalName, Value.true));
         // iii. Call env.InitializeBinding(in.[[LocalName]], namespace).
         X(env.InitializeBinding(ie.LocalName, namespace));
-        // proposal-runtime-types: a namespace import is one binding holding
-        // every export, so its type is the object shape of what the module
-        // declares. Without this `import * as A` typed `A.fx()` as ~any~ while
-        // `import { fx }` typed it, which would make the SPELLING of an import
-        // decide whether a program is checked.
-        if (surroundingAgent.feature('runtime-types')
-            && importedModule instanceof SourceTextModuleRecord) {
-          importedNamespaces.set(ie.LocalName.stringValue(), importedModule);
-          const Properties = [];
-          for (const name of importedModule.GetExportedNames([])) {
-            const resolution = importedModule.ResolveExport(name);
-            if (!resolution || resolution === 'ambiguous' || !(resolution.BindingName instanceof JSStringValue)
-                || !(resolution.Module instanceof SourceTextModuleRecord)) continue;
-            const t = ExportedTypesOf(resolution.Module.ECMAScriptCode)?.get(resolution.BindingName.stringValue());
-            if (t) Properties.push({ key: name.stringValue(), type: t, optional: false, readonly: true });
-          }
-          importedTypes.set(ie.LocalName.stringValue(), { Kind: 'object', Properties, IndexSignatures: [] });
-        }
+        if (collectTypes) typeImports.push({ local: ie.LocalName.stringValue(), producer: importedModule });
       } else if (ie.ImportName === 'source') {
         const moduleSourceObject = importedModule.ModuleSource;
         if (moduleSourceObject === undefined) {
@@ -771,8 +845,7 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
           const phase = resolution.BindingName === 'namespace' ? 'evaluation' : 'defer';
           // 1. Let namespace be GetModuleNamespace(resolution.[[Module]]).
           const namespace = GetModuleNamespace(resolution.Module, phase);
-          if (surroundingAgent.feature('runtime-types')) importedNamespaces.set(ie.LocalName.stringValue(), resolution.Module);
-          // 2. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
+          if (collectTypes) typeImports.push({ local: ie.LocalName.stringValue(), producer: resolution.Module });
           X(env.CreateImmutableBinding(ie.LocalName, Value.true));
           // 3. Call env.InitializeBinding(in.[[LocalName]], namespace).
           X(env.InitializeBinding(ie.LocalName, namespace));
@@ -786,73 +859,27 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
         } else { // iv. Else,
           // 1. Call env.CreateImportBinding(in.[[LocalName]], resolution.[[Module]], resolution.[[BindingName]]).
           X(env.CreateImportBinding(ie.LocalName, resolution.Module, resolution.BindingName));
-          // proposal-runtime-types #sec-inference-fixpoint: record what this
-          // name IS, for the import-aware check below. The exporting module has
-          // been parsed and checked by now, so its exported types are known;
-          // at the importer's own parse this name was undeclared and every use
-          // of it was ~any~.
-          if (surroundingAgent.feature('runtime-types')
-              && resolution.Module instanceof SourceTextModuleRecord) {
-            const bindingName = (resolution.BindingName as JSStringValue).stringValue?.() ?? String(resolution.BindingName);
-            if (ExportedReferenceBindingsOf(resolution.Module.ECMAScriptCode)?.has(bindingName)) importedReferences.add(ie.LocalName.stringValue());
-            // BOTH maps. `ExportedTypesOf` records what a name's VALUE is typed
-            // as, which is where a class lands; `ExportedAliasesOf` records what a
-            // name IS as a type. Asking only the first meant a module exporting
-            // types contributed nothing, and the check below is gated on this
-            // being non-empty.
-            const exported = ExportedTypesOf(resolution.Module.ECMAScriptCode);
-            const exportedAliases = ExportedAliasesOf(resolution.Module.ECMAScriptCode);
-            const interfaceNode = ExportedInterfaceNodesOf(resolution.Module.ECMAScriptCode)?.get(bindingName);
-            const aliasNode = ExportedTypeAliasNodesOf(resolution.Module.ECMAScriptCode)?.get(bindingName);
-            if (aliasNode) {
-              importedTypeAliases.set(ie.LocalName.stringValue(), { declaration: aliasNode, module: resolution.Module });
-            }
-            const interfaceType = interfaceNode && CheckedInterfaceTypeOf(interfaceNode);
-            const t = interfaceNode ? interfaceType
-              : exportedAliases?.get(bindingName) ?? exported?.get(bindingName);
-            if (t !== undefined) {
-              importedTypes.set(ie.LocalName.stringValue(), t);
-            }
-            // ...and the DECLARATION, where the name is a builder, so its
-            // `where` clauses reach a generic body here (#sec-checked-contracts).
-            const constructor = ExportedConstructorOriginsOf(resolution.Module.ECMAScriptCode)?.get(bindingName);
-            if (constructor) importedConstructors.set(ie.LocalName.stringValue(), {
-              ...constructor, module: constructor.module ?? resolution.Module,
-            });
-            const classNode = ExportedClassNodesOf(resolution.Module.ECMAScriptCode)?.get(bindingName);
-            if (classNode) {
-              importedClasses.set(ie.LocalName.stringValue(), classNode);
-              importedClassModules.set(classNode, resolution.Module);
-            }
-            if (interfaceNode && interfaceType) {
-              importedInterfaces.set(ie.LocalName.stringValue(), {
-                declaration: interfaceNode, module: resolution.Module, name: bindingName, type: interfaceType,
-              });
-            }
-            const builder = ExportedBuilderNodesOf(resolution.Module.ECMAScriptCode)?.get(bindingName);
-            if (builder !== undefined) {
-              importedBuilders.set(ie.LocalName.stringValue(), builder);
-              importedBuilderModules.set(builder, resolution.Module);
-            }
+          if (collectTypes && resolution.Module instanceof SourceTextModuleRecord && resolution.BindingName instanceof JSStringValue) {
+            typeImports.push({ local: ie.LocalName.stringValue(), producer: resolution.Module, binding: resolution.BindingName });
           }
         }
       }
     }
 
-    // proposal-runtime-types: the import-aware check. A module is checked once
-    // at parse, before the graph exists, and again here, once every dependency
-    // has been resolved and its exported types are readable. The first pass
-    // cannot see across a module boundary at all, so a value crossing one was
-    // unchecked however completely both sides were annotated. Nothing is
-    // reported twice: a module whose parse-time check failed never reaches
-    // linking, so every error found here is one that needed an import to see.
-    if (surroundingAgent.feature('runtime-types') && (importedTypes.size > 0 || importedTypeAliases.size > 0 || importedNamespaces.size > 0 || importedConstructors.size > 0 || module.ImportEntries.length > 0)) {
-      const typeErrors = CheckModuleWithImports(module.ECMAScriptCode, importedTypes, importedBuilders,
-        (module.HostDefined as { specifier?: string } | undefined)?.specifier, importedClasses, importedClassModules, importedInterfaces, importedTypeAliases, module, importedBuilderModules, importedNamespaces, importedConstructors, importedReferences);
-      if (typeErrors.length > 0) {
-        return ThrowCompletion(typeErrors[0]);
-      }
+    const inputs = (dependencies?: Set<ParseNode.Module>) => linkedModuleInputs(this, typeImports, dependencies);
+    if (cycle) {
+      cycle.push({ module: this, inputs, initialize: () => this.InitializeLocalBindings(env) });
+      return NormalCompletion(undefined);
     }
+    if (collectTypes && module.ImportEntries.length) {
+      const errors = CheckModuleWithImports(module.ECMAScriptCode, inputs(), module.HostDefined?.specifier);
+      if (errors.length) return ThrowCompletion(errors[0]);
+    }
+    return this.InitializeLocalBindings(env);
+  }
+
+  private InitializeLocalBindings(env: ModuleEnvironmentRecord) {
+    const module = this as Mutable<SourceTextModuleRecord>;
     // 8. Let moduleContext be a new ECMAScript code execution context.
     const moduleContext = new ExecutionContext();
     // 9. Set the Function of moduleContext to null.

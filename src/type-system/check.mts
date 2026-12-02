@@ -51,7 +51,7 @@ import { OriginalLibraryFunction, ProvenLibraryOperations } from './library-oper
 import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-arguments.mts';
 import { ProvenStaticLibraryOperations } from './static-library-origin.mts';
 import { ProvenArrayCapacityMembers } from './array-capacity-origin.mts';
-import { IsPartialDeclaration, PartialClassSelfOf, MergePartialStructures, PartialBindings, BoundPartialStructure, PublishedPartialContributions, PublishModulePartialContributions, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
+import { IsPartialDeclaration, PartialClassSelfOf, MergePartialStructures, PartialBindings, BoundPartialStructure, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
 import { VectorMaskMethodSignature } from './vector-signatures.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { CompletionPaths, CompletionValues } from './completion-values.mts';
@@ -105,7 +105,7 @@ import {
   typeArgumentNameOf as typeArgumentNameOfShared,
   assignTypeArguments as assignTypeArgumentsShared,
 } from './type-argument-order.mts';
-import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, SignatureNarrowingsSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeWithAssumptions, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, SignatureNarrowingsSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
@@ -1637,6 +1637,9 @@ export function PublishedReturnTypeOf(declaration: object): TypeRecord | undefin
  * reads [[Base]] and [[Structure]] from here rather than computing them again.
  */
 const publishedClassTypes = new WeakMap<object, TypeRecord>();
+// Imported member signatures can point back across a linking component.
+// Keep one shell per top-level class until all of its member edges are filled.
+let linkingClassShells: Map<ParseNode, TypeRecord> | undefined;
 type AccessorReadContract = { key: string | SymbolValue, method: ParseNode, read: TypeRecord, supplied: TypeRecord };
 type AccessorClassParameter = ParseNode.TypeParameter | ParseNode.CaptureBinding;
 const pendingAccessorReads = new WeakMap<ParseNode, { contracts: AccessorReadContract[], formals: readonly AccessorClassParameter[] }>();
@@ -1720,6 +1723,160 @@ function NamedImportBindings(module: ParseNode): string[] {
     return [...(clause?.ImportedDefaultBinding ? [clause.ImportedDefaultBinding.ImportedBinding.name] : []),
       ...(clause?.NamedImports?.ImportsList ?? []).map((entry) => entry.ImportedBinding.name)];
   });
+}
+
+// Namespace chains can reach an export outside the namespace's immediate
+// property shape. Record the precise binding consulted during a cyclic check.
+type NamespaceReads = Map<ParseNode.Module, Map<string, Known>>;
+let cyclicNamespaceReads: NamespaceReads | undefined;
+
+function namespaceBindingType(module: ParseNode.Module, name: string): Known {
+  const type = moduleExportedTypes.get(module)?.get(name) ?? null;
+  if (cyclicNamespaceReads) {
+    let bindings = cyclicNamespaceReads.get(module);
+    if (!bindings) cyclicNamespaceReads.set(module, bindings = new Map());
+    bindings.set(name, type);
+  }
+  return type;
+}
+
+// Preserve one full checking description per nominal application in this
+// snapshot. A recursive member refers back to its declaration, even when
+// its source was checked earlier and supplied a historical member shape.
+function snapshotModuleInput<T>(input: T): T {
+  type Nominal = Extract<TypeRecord, { Kind: 'nominal' }>;
+  const applications = new Map<ParseNode, Nominal[]>();
+  return SnapshotCheckingContext(input, (owner, key, child) => {
+    if (key !== 'Structure' || !child) return child;
+    const type = owner as Nominal;
+    if (type.Kind !== 'nominal' || type.LibraryName !== undefined) return child;
+    let family = applications.get(type.Declaration);
+    if (!family) applications.set(type.Declaration, family = []);
+    const prior = family.find((other) => other.Constructor === type.Constructor
+      && other.CapturedBindings?.length === type.CapturedBindings?.length && SameTypeStrict(other, type, []));
+    if (prior) return prior.Structure;
+    family.push(type);
+    return child;
+  });
+}
+
+interface CyclicCheckEntry {
+  module: ParseNode.Module;
+  specifier?: string;
+  inputs: (dependencies?: Set<ParseNode.Module>) => ModuleCheckInputs;
+}
+
+/** Check an ECMAScript linking component before its modules become linked.
+ * Only a changed declaration input invalidates the consumer's earlier check.
+ * Publishing the last complete component keeps failed linking attempts private.
+ */
+export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry[]): ObjectValue[] {
+  const members = new Map(entries.map((entry) => [entry.module, entry]));
+  const dependants = new Map<ParseNode.Module, Set<ParseNode.Module>>();
+  const dependencies = new Map<ParseNode.Module, Set<ParseNode.Module>>();
+  const previous = entries.map(({ module }) => ({
+    module, inputs: moduleCheckInputs.get(module), types: moduleExportedTypes.get(module), aliases: moduleExportedAliases.get(module),
+    references: moduleReferenceBindings.get(module), constructors: moduleConstructorOrigins.get(module),
+  }));
+  const restorePartials = SnapshotModulePartialPublications(members.keys());
+  const classPublications = entries.flatMap(({ module }) => [...ExportedClassNodesOf(module)?.values() ?? []]
+    .map((node) => ({ node, type: publishedClassTypes.get(node), constructors: publishedConstructSignatures.get(node),
+      statics: publishedClassObjectTypes.get(node), contract: declaredClassContracts.get(node) })));
+  const interfacePublications = entries.flatMap(({ module }) => [...ExportedInterfaceNodesOf(module)?.values() ?? []]
+    .map((node) => ({ node, type: checkedInterfaceTypes.get(node) })));
+  const depend = (producer: ParseNode.Module, consumer: ParseNode.Module): void => {
+    if (!members.has(producer)) return;
+    let users = dependants.get(producer);
+    if (!users) dependants.set(producer, users = new Set());
+    users.add(consumer);
+  };
+  const pending = new Set<ParseNode.Module>();
+  const visited = new Set<ParseNode.Module>();
+  const visit = (module: ParseNode.Module): void => {
+    if (visited.has(module)) return;
+    visited.add(module);
+    for (const producer of dependencies.get(module)!) if (members.has(producer)) visit(producer);
+    pending.add(module);
+  };
+  const observed = new Map<ParseNode.Module, { inputs: ModuleCheckInputs, reads: NamespaceReads, errors: ObjectValue[] }>();
+  const budgets = new Map<ParseNode.Module, InferenceResources>();
+  const outerReads = cyclicNamespaceReads;
+  const outerShells = linkingClassShells;
+  let complete = false;
+  try {
+    linkingClassShells = new Map();
+    for (const { node, type } of classPublications) {
+      const shell = type?.Kind === 'nominal' ? { ...type } : { Kind: 'nominal' as const, Declaration: node, Arguments: [] };
+      linkingClassShells.set(node, shell);
+      publishedClassTypes.set(node, shell);
+    }
+    // Install all lexical contexts first. An annotation in a foreign declaration
+    // may itself name a class or alias imported by that declaration's module.
+    for (const entry of entries) {
+      const reads = new Set<ParseNode.Module>();
+      moduleCheckInputs.set(entry.module, entry.inputs(reads));
+      dependencies.set(entry.module, reads);
+      for (const producer of reads) depend(producer, entry.module);
+    }
+    for (const entry of entries) visit(entry.module);
+    // Set iteration includes dependants appended after the current entry.
+    for (const module of pending) {
+      pending.delete(module);
+      const inputs = members.get(module)!.inputs();
+      const snapshot = snapshotModuleInput(inputs);
+      const prior = observed.get(module);
+      if (prior && SameBindingContext(snapshot, prior.inputs) && [...prior.reads].every(([source, bindings]) =>
+        [...bindings].every(([name, value]) => SameBindingContext(snapshotModuleInput(moduleExportedTypes.get(source)?.get(name) ?? null), value)))) continue;
+      let budget = budgets.get(module);
+      if (!budget) budgets.set(module, budget = newInferenceResources());
+      const reads: NamespaceReads = new Map();
+      cyclicNamespaceReads = reads;
+      const errors = CheckModuleWithImports(module, inputs, undefined, budget);
+      const resourceError = errors.find(isCheckingResourceFailure);
+      if (resourceError) return [resourceError];
+      for (const bindings of reads.values()) {
+        for (const [name, value] of bindings) bindings.set(name, snapshotModuleInput(value));
+      }
+      observed.set(module, { inputs: snapshot, reads, errors });
+      for (const producer of reads.keys()) depend(producer, module);
+      for (const consumer of dependants.get(module) ?? []) pending.add(consumer);
+    }
+    for (const { module } of entries) {
+      const errors = observed.get(module)!.errors;
+      if (errors.length) return errors;
+    }
+    for (const { module, specifier } of entries) {
+      const aliases = moduleExportedAliases.get(module);
+      if (specifier !== undefined && aliases) moduleAliasTable().set(specifier, aliases);
+    }
+    complete = true;
+    return [];
+  } finally {
+    cyclicNamespaceReads = outerReads;
+    linkingClassShells = outerShells;
+    if (!complete) {
+      restorePartials();
+      for (const { node, type, constructors, statics, contract } of classPublications) {
+        restoreSourceEntry(publishedClassTypes, node, type);
+        restoreSourceEntry(publishedConstructSignatures, node, constructors);
+        restoreSourceEntry(publishedClassObjectTypes, node, statics);
+        restoreSourceEntry(declaredClassContracts, node, contract);
+      }
+      for (const { node, type } of interfacePublications) restoreSourceEntry(checkedInterfaceTypes, node, type);
+      for (const prior of previous) {
+        restoreSourceEntry(moduleCheckInputs, prior.module, prior.inputs);
+        restoreSourceEntry(moduleExportedTypes, prior.module, prior.types);
+        restoreSourceEntry(moduleExportedAliases, prior.module, prior.aliases);
+        restoreSourceEntry(moduleReferenceBindings, prior.module, prior.references);
+        restoreSourceEntry(moduleConstructorOrigins, prior.module, prior.constructors);
+      }
+    }
+  }
+}
+
+function restoreSourceEntry<K extends object, T>(table: WeakMap<K, T>, module: K, prior: T | undefined): void {
+  if (prior === undefined) table.delete(module);
+  else table.set(module, prior);
 }
 
 export function ExportedTypesOf(module: ParseNode.Module): Map<string, unknown> | undefined {
@@ -3689,7 +3846,7 @@ const evaluatedEnums = new WeakMap<object, { record: TypeRecord, members: Readon
 export function SetEvaluatedEnum(node: ParseNode.EnumDeclaration, record: TypeRecord, values: readonly Value[]): void {
   evaluatedEnums.set(node, { record, members: new Map(node.EnumMemberList.map((member, index) => [member.IdentifierName.name, values[index]])) });
 }
-const moduleCheckInputs = new WeakMap<object, {
+export interface ModuleCheckInputs {
   imported: ReadonlyMap<string, unknown>, builders?: ReadonlyMap<string, ParseNode>, classes?: ReadonlyMap<string, ParseNode>,
   classModules?: ReadonlyMap<ParseNode, AbstractModuleRecord>,
   interfaces?: ReadonlyMap<string, ImportedInterface>,
@@ -3699,7 +3856,9 @@ const moduleCheckInputs = new WeakMap<object, {
   namespaces?: ReadonlyMap<string, AbstractModuleRecord>,
   constructors?: ReadonlyMap<string, ImportedConstructorOrigin>,
   referenceImports?: ReadonlySet<string>,
-}>();
+}
+
+const moduleCheckInputs = new WeakMap<object, ModuleCheckInputs>();
 
 export function DeferredTypeChecksOf(root: object): readonly DeferredTypeCheck[] {
   return [...(deferredTypeChecks.get(root)?.values() ?? [])];
@@ -3807,10 +3966,12 @@ export function CheckDynamicFunction(expression: ParseNode): ObjectValue[] {
 }
 
 function hasCheckingResourceFailure(errors: readonly ObjectValue[]): boolean {
-  return errors.some((error) => {
-    const rule = TypeDiagnosticOf(error)?.rule;
-    return rule === 'rt-inference-limit' || rule === 'rt-type-evaluation-limit';
-  });
+  return errors.some(isCheckingResourceFailure);
+}
+
+function isCheckingResourceFailure(error: ObjectValue): boolean {
+  const rule = TypeDiagnosticOf(error)?.rule;
+  return rule === 'rt-inference-limit' || rule === 'rt-type-evaluation-limit';
 }
 
 export function CheckScript(script: ParseNode.Script, afterTypeEvaluation = false, environment?: EnvironmentRecord): ObjectValue[] {
@@ -3898,10 +4059,10 @@ interface CheckingSyntaxIdentities {
  */
 const pendingModulePartials = new WeakMap<ParseNode, ModulePartialContribution[]>();
 
-function checkCompletedDeclarations(statementList: readonly ParseNode[] | null, root: ParseNode, session: CheckSession, afterTypeEvaluation = false): ObjectValue[] {
+function checkCompletedDeclarations(statementList: readonly ParseNode[] | null, root: ParseNode, session: CheckSession, afterTypeEvaluation = false, resources?: InferenceResources): ObjectValue[] {
   let publications: readonly ModulePartialContribution[] = [];
   try {
-    const errors = checkCompletedDeclarationPasses(statementList, root, session, afterTypeEvaluation);
+    const errors = checkCompletedDeclarationPasses(statementList, root, session, afterTypeEvaluation, resources);
     if (errors.length === 0) publications = pendingModulePartials.get(root) ?? [];
     if (root.type === 'Module') {
       if (errors.length === 0) moduleConstructorOrigins.set(root, pendingModuleConstructorOrigins.get(root) ?? new Map());
@@ -3915,9 +4076,13 @@ function checkCompletedDeclarations(statementList: readonly ParseNode[] | null, 
   }
 }
 
-function checkCompletedDeclarationPasses(statementList: readonly ParseNode[] | null, root: ParseNode, session: CheckSession, afterTypeEvaluation = false): ObjectValue[] {
+function newInferenceResources(): InferenceResources {
   const host = surroundingAgent.currentRealmRecord?.HostDefined as { returnInferenceBudget?: InferenceLimits } | undefined;
-  const inferenceResources = new InferenceResources(host?.returnInferenceBudget);
+  return new InferenceResources(host?.returnInferenceBudget);
+}
+
+function checkCompletedDeclarationPasses(statementList: readonly ParseNode[] | null, root: ParseNode, session: CheckSession,
+  afterTypeEvaluation = false, inferenceResources = newInferenceResources()): ObjectValue[] {
   const finish = (errors: ObjectValue[]): ObjectValue[] => {
     if (!inferenceResources.exhausted && !hasCheckingResourceFailure(errors)) return errors;
     // Literal and earlier-pass publications belong to this failed check too.
@@ -4111,8 +4276,10 @@ export function CheckModule(module: ParseNode.Module, specifier?: string): Objec
  * bindings are only there on the second pass. `function f() { return c.x; }
  * let s: string = f();` is refused because of that second pass.
  */
-export function CheckModuleWithImports(module: ParseNode.Module, imported: ReadonlyMap<string, unknown>, builders?: ReadonlyMap<string, ParseNode>, specifier?: string, classes?: ReadonlyMap<string, ParseNode>, classModules?: ReadonlyMap<ParseNode, AbstractModuleRecord>, interfaces?: ReadonlyMap<string, ImportedInterface>, aliases?: ReadonlyMap<string, ImportedTypeAlias>, sourceModule?: AbstractModuleRecord, builderModules?: ReadonlyMap<ParseNode, AbstractModuleRecord>, namespaces?: ReadonlyMap<string, AbstractModuleRecord>, constructors?: ReadonlyMap<string, ImportedConstructorOrigin>, referenceImports?: ReadonlySet<string>): ObjectValue[] {
-  moduleCheckInputs.set(module, { imported, builders, classes, classModules, interfaces, aliases, sourceModule, builderModules, namespaces, constructors, referenceImports });
+export function CheckModuleWithImports(module: ParseNode.Module, inputs: ModuleCheckInputs, specifier?: string,
+  cyclicInference?: InferenceResources): ObjectValue[] {
+  const { imported, builders, classes, interfaces, aliases, constructors, namespaces, referenceImports } = inputs;
+  moduleCheckInputs.set(module, inputs);
   if (imported.size === 0 && !aliases?.size && !namespaces?.size && !constructors?.size && referenceImports === undefined) {
     return [];
   }
@@ -4144,8 +4311,10 @@ export function CheckModuleWithImports(module: ParseNode.Module, imported: Reado
   }
   importedBuilderNodes = builders;
   try {
-    const errors = checkCompletedDeclarations(module.ModuleBody?.ModuleItemList ?? null, module, session);
-    if (errors.length === 0) {
+    const errors = checkCompletedDeclarations(module.ModuleBody?.ModuleItemList ?? null, module, session, false, cyclicInference);
+    // During a cyclic link, independent declarations may already supply a sibling's
+    // missing input. The component commits their descriptions together.
+    if (errors.length === 0 || cyclicInference) {
       const locals = new Map(session.frame.bindings);
       for (const name of imported.keys()) locals.delete(name);
       moduleExportedTypes.set(module, locals);
@@ -10154,8 +10323,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const declarationAt = (reference: ParseNode, name: string, external?: ParseNode): ParseNode | undefined => {
     const binding = ResolveBindingDeclaration(reference, name);
-    if (binding) return binding.kind === 'import' ? importedAliasAt(reference, name) ?? external
-      : ['class', 'type', 'function'].includes(binding.kind) ? binding.node : undefined;
+    if (binding?.kind === 'import') {
+      let source = reference;
+      while (source.parent) source = source.parent;
+      const imports = moduleCheckInputs.get(source);
+      return imports?.aliases?.get(name)?.declaration ?? (source === root ? external
+        : imports?.classes?.get(name) ?? imports?.interfaces?.get(name)?.declaration ?? imports?.builders?.get(name));
+    }
+    if (binding) return ['class', 'type', 'function'].includes(binding.kind) ? binding.node : undefined;
     if (!external) return undefined;
     let source = external;
     while (source.parent) source = source.parent;
@@ -11402,7 +11577,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return resolution && resolution !== 'ambiguous' ? resolution : undefined;
   };
   /** A qualified annotation names the export's declaration, not an equal Type Object. */
-  const namespaceClassDenotation = (name: ParseNode.TypeName): ReturnType<typeof PublishedClassDenotation> => {
+  const namespaceTypeDeclaration = (name: ParseNode.TypeName): {
+    declaration: ParseNode, published?: ReturnType<typeof PublishedClassDenotation>,
+  } | undefined => {
     if (!name.MemberNames.length) return undefined;
     let namespace = importedNamespace(name.IdentifierReference);
     for (const [index, part] of name.MemberNames.entries()) {
@@ -11414,31 +11591,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           ? resolution.Module : undefined;
         continue;
       }
-      return resolution.BindingName instanceof JSStringValue
-        ? PublishedClassDenotation(resolution.Module.Environment, resolution.BindingName.stringValue()) : undefined;
-    }
-    return undefined;
-  };
-  const namespaceTypeAlias = (name: ParseNode.TypeName): ParseNode.TypeAliasDeclaration | undefined => {
-    if (!name.MemberNames.length) return undefined;
-    let namespace = importedNamespace(name.IdentifierReference);
-    for (const [index, part] of name.MemberNames.entries()) {
-      if (!namespace) return undefined;
-      const resolution = namespace.ResolveExport(Value(part.name));
-      if (!resolution || resolution === 'ambiguous') return undefined;
-      if (index + 1 < name.MemberNames.length) {
-        namespace = resolution.BindingName === 'namespace' || resolution.BindingName === 'deferred-namespace'
-          ? resolution.Module : undefined;
-        continue;
-      }
-      if (!(resolution.BindingName instanceof JSStringValue) || !('ECMAScriptCode' in resolution.Module)) return undefined;
+      if (!(resolution.BindingName instanceof JSStringValue)) return undefined;
+      const local = resolution.BindingName.stringValue();
+      const published = PublishedClassDenotation(resolution.Module.Environment, local);
+      if (!('ECMAScriptCode' in resolution.Module)) return published && { declaration: published.declaration, published };
       const source = resolution.Module.ECMAScriptCode as ParseNode.Module;
-      const declaration = ExportedTypeAliasNodesOf(source)?.get(resolution.BindingName.stringValue());
+      const declaration = published?.declaration ?? ExportedTypeAliasNodesOf(source)?.get(local)
+        ?? ExportedClassNodesOf(source)?.get(local) ?? ExportedInterfaceNodesOf(source)?.get(local);
       if (declaration) {
         importedDeclarationSourceModules.set(source, resolution.Module);
         retainImportedSources(source);
+        return { declaration, published };
       }
-      return declaration;
     }
     return undefined;
   };
@@ -14446,7 +14610,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // for the same reason as Base - a relation the record does not hold
       // cannot be decided.
       SetterTypes: setterTypes.size > 0 ? new Map(setterTypes) : undefined,
-    } as unknown as Known;
+    } as unknown as TypeRecord;
     if (construct.length > 0) {
       // #sec-constructor-overloading: construction always returns the class, so duplicate
       // constructor signatures cannot be distinguished by their return types.
@@ -14492,7 +14656,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // because a base may be declared later than the class that extends it; a
     // second, eager build at evaluation would have to reproduce that and could
     // silently disagree. One build, read twice, cannot.
-    publishedClassTypes.set(n as unknown as object, instance as unknown as TypeRecord);
+    const shell = linkingClassShells?.get(n);
+    if (shell) {
+      for (const key of Object.keys(shell)) if (!Object.hasOwn(instance, key)) Reflect.deleteProperty(shell, key);
+      Object.assign(shell, instance);
+    } else publishedClassTypes.set(n, instance);
     publishedConstructSignatures.set(n, constructSignatures.get(n) ?? []);
     return instance;
   };
@@ -17413,7 +17581,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     } else if (application?.type === 'TypeReference') {
       const head = application.TypeName.IdentifierReference;
       const binding = ResolveBindingDeclaration(head, head.name);
-      target = application.TypeName.MemberNames.length ? namespaceClassDenotation(application.TypeName)?.declaration
+      target = application.TypeName.MemberNames.length ? namespaceTypeDeclaration(application.TypeName)?.declaration
         : binding?.kind === 'import' ? moduleCheckInputs.get(root)?.classes?.get(head.name) : binding?.node;
     }
     const parameters = (target as { TypeParameters?: ParseNode.TypeParameters } | undefined)?.TypeParameters?.TypeParameterList;
@@ -17719,23 +17887,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     switch (node.type) {
       case 'TypeReference': {
         const intrinsicName = node.TypeName.IdentifierReference.name;
-        const namespaceAlias = namespaceTypeAlias(node.TypeName);
+        const qualified = namespaceTypeDeclaration(node.TypeName);
         const lexicalBinding = ResolveBindingDeclaration(node.TypeName.IdentifierReference, intrinsicName);
         const parameterInScope = typeParameterInScope(intrinsicName)
           && (!lexicalBinding || lexicalBinding.kind === 'type-parameter');
         let source: ParseNode = node;
         while (source.parent) source = source.parent;
-        const publishedClass = namespaceClassDenotation(node.TypeName)
+        const publishedClass = qualified?.published
           ?? (source === root && !parameterInScope && node.TypeName.MemberNames.length === 0
             && (!lexicalBinding || lexicalBinding.kind === 'import')
             ? PublishedClassDenotation(checkingEnvironment, intrinsicName) : undefined);
         if (!lexicalBinding && !parameterInScope && !node.TypeArguments && node.TypeName.MemberNames.length === 0) {
-          let source: ParseNode = node;
-          while (source.parent) source = source.parent;
           const argument = source === root ? LexicalTypeParameterArgument(checkingEnvironment, intrinsicName) : undefined;
           if (argument) return argument;
         }
-        const selected = publishedClass?.declaration ?? namespaceAlias ?? declarationAt(node.TypeName.IdentifierReference, intrinsicName,
+        const selected = publishedClass?.declaration ?? qualified?.declaration ?? declarationAt(node.TypeName.IdentifierReference, intrinsicName,
           classNodes.get(intrinsicName) ?? aliasNodes.get(intrinsicName) ?? interfaceNodes.get(intrinsicName) ?? enumNodes.get(intrinsicName))
           // A generic alias an earlier script published is applied here as one
           // declared in this script would be (Q20, A+); a plain one is already
@@ -17811,9 +17977,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const applyBareGeneric = !node.TypeArguments && genericDeclaration
           && genericParameters.length > 0 && !parameterInScope
           && !higherKindedArgument;
-        if ((node.TypeName.MemberNames.length > 0 && !namespaceAlias) || node.TypeArguments || applyBareGeneric) {
+        if ((node.TypeName.MemberNames.length > 0 && !qualified) || node.TypeArguments || applyBareGeneric) {
           const args: (TypeRecord | number)[] = [];
-          if (node.TypeName.MemberNames.length > 0 && !namespaceAlias) {
+          if (node.TypeName.MemberNames.length > 0 && !qualified) {
             // #sec-computed-constraints: `I.length` in a default or a
             // constraint reads a type parameter's BINDING - a value pack's
             // array - which exists per application. Statically the head is a
@@ -28455,7 +28621,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // not a new independent annotation for an inferred literal contract.
         const exported = importedNamespaceMember(node);
         if (exported?.BindingName instanceof JSStringValue && 'ECMAScriptCode' in exported.Module) {
-          const type = moduleExportedTypes.get(exported.Module.ECMAScriptCode as object)?.get(exported.BindingName.stringValue());
+          const type = namespaceBindingType(exported.Module.ECMAScriptCode as ParseNode.Module, exported.BindingName.stringValue());
           if (type) return type;
         }
         const capacity = capacityContract(node);

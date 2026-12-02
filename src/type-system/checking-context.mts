@@ -45,7 +45,7 @@ export function ReusableCheckingContext(value: unknown, reusableAtom: (value: ob
 }
 
 /** Preserve historical compiler records and every opaque identity they name. */
-export function SnapshotCheckingContext<T>(value: T): T {
+export function SnapshotCheckingContext<T>(value: T, fieldValue?: (owner: object, key: PropertyKey, child: unknown) => unknown): T {
   const seen = new Map<object, unknown>();
   const pending: (() => void)[] = [];
   const copy = (item: unknown): unknown => {
@@ -71,7 +71,7 @@ export function SnapshotCheckingContext<T>(value: T): T {
     pending.push(() => {
       for (const key of Reflect.ownKeys(item)) {
         const child = (item as Record<PropertyKey, unknown>)[key];
-        result[key] = typeof key === 'string' && identityFields.has(key) ? child : copy(child);
+        result[key] = typeof key === 'string' && identityFields.has(key) ? child : copy(fieldValue ? fieldValue(item, key, child) : child);
       }
     });
     return result;

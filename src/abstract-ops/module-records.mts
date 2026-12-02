@@ -1,5 +1,6 @@
 import { IncrementModuleAsyncEvaluationCount } from '../execution-context/Agent.mts';
 import {
+  CompleteCyclicModuleChecks, type DeferredModuleCheck,
   CyclicModuleRecord,
   SyntheticModuleRecord,
   ResolvedBindingRecord,
@@ -351,6 +352,7 @@ export function InnerModuleLinking(
   module: AbstractModuleRecord,
   stack: CyclicModuleRecord[],
   index: number,
+  pending: DeferredModuleCheck[] = [],
 ): PlainCompletion<number> {
   // 1. If module is not a Cyclic Module Record, then
   if (!(module instanceof CyclicModuleRecord)) {
@@ -370,6 +372,7 @@ export function InnerModuleLinking(
   module.Status = 'linking';
   // 5. Let moduleIndex be index.
   const moduleIndex = index;
+  const pendingStart = pending.length;
   // 6. Set module.[[DFSAncestorIndex]] to index.
   module.DFSAncestorIndex = index;
   // 7. Set index to index + 1.
@@ -383,7 +386,7 @@ export function InnerModuleLinking(
   // 11. For each Module Record requiredModule of linkingList, do
   for (const requiredModule of linkingList) {
     // a. Set index to ? InnerModuleLinking(requiredModule, stack, index).
-    index = Q(InnerModuleLinking(requiredModule, stack, index));
+    index = Q(InnerModuleLinking(requiredModule, stack, index, pending));
     // b. If requiredModule is a Cyclic Module Record, then
     if (requiredModule instanceof CyclicModuleRecord) {
       // i. Assert: requiredModule.[[Status]] is one of linking, linked, evaluating-async, or evaluated.
@@ -398,13 +401,18 @@ export function InnerModuleLinking(
     }
   }
   // 12. Perform ? module.InitializeEnvironment().
-  Q((module as SourceTextModuleRecord).InitializeEnvironment());
+  const cyclic = surroundingAgent.feature('runtime-types')
+    && (module.DFSAncestorIndex < moduleIndex || stack.at(-1) !== module || linkingList.includes(module));
+  Q((module as SourceTextModuleRecord).InitializeEnvironment(cyclic ? pending : undefined));
   // 13. Assert: module occurs exactly once in stack.
   Assert(stack.indexOf(module) === stack.lastIndexOf(module));
   // 14. Assert: module.[[DFSAncestorIndex]] ≤ moduleIndex.
   Assert(module.DFSAncestorIndex <= moduleIndex);
   // 15. If module.[[DFSAncestorIndex]] = moduleIndex, then
   if (module.DFSAncestorIndex === moduleIndex) {
+    if (cyclic) {
+      Q(CompleteCyclicModuleChecks(pending.splice(pendingStart)));
+    }
     // a. Let done be false.
     let done = false;
     // b. Repeat, while done is false,
