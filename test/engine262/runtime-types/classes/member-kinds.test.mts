@@ -149,8 +149,8 @@ test('class arguments discharge a method replacement’s inherited getter contract
   const base = 'type API = {f(x: string): string}; type Fn = (x: string) => string; '
     + 'class B<T: type> {get f(): T {throw 0;}} ';
   const derived = 'class D<U: type> extends B.<U> {f(x: string): string {return x;}} ';
-  for (const application of ['D.<uint8>', 'D.<Fn>', 'D.<uint8 | string>']) {
-    expect(observeScript(base + derived + 'function unused() {return ' + application + ';}'))
+  for (const application of ['Family.<uint8>', 'Family.<Fn>', 'Family.<uint8 | string>']) {
+    expect(observeScript(base + derived + 'const Family = D; function unused() {return ' + application + ';}'))
       .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
   }
   expect(observeScript(base + derived + 'function make<V: type>() {return new D.<V>();} make.<uint8>();'))
@@ -161,4 +161,18 @@ test('class arguments discharge a method replacement’s inherited getter contract
     + 'const family: any = D; let errors = 0; for (let i = 0; i < 2; i++) {try {family.<uint8>;} catch (e) {errors++;}} '
     + 'const a = family.<API["f"]>; const b = family.<API["f"]>; String(errors) + "/" + String(inits) + "/" + String(a === b);'))
     .toBe('2/1/true');
+});
+
+test('a deferred generic construction uses the family read by that invocation', () => {
+  const declarations = 'class B<T: type> { get f(): T { throw 0; } } '
+    + 'class D<U: type> extends B.<U> { f(x: string): string { return x; } } ';
+  expect(evaluated(declarations + 'function dormant() { return new D.<uint8>(); } "ready";')).toBe('ready');
+  for (const body of ['return new D.<V>();', 'const result = new D.<V>(); return result;']) {
+    expect(evaluated(declarations + `function make<V: type>() { ${body} }`
+      + 'let count = 0; class Good<T: type> { static { count++; } } D = Good;'
+      + 'const a = make.<uint8>(); const b = make.<uint8>(); String(a instanceof Good) + "/" + String(b instanceof Good) + "/" + count;'))
+      .toBe('true/true/1');
+  }
+  expect(observeScript(declarations + 'const Family = D; function mk<V: type>() { return new Family.<V>(); }'
+    + 'function dormant() { return mk.<uint8>(); }')).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
 });

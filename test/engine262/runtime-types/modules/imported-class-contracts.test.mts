@@ -26,3 +26,13 @@ test('an imported generic interface gives its value clause to the implementing o
   });
   expect(result).toMatchObject({ status: 'fulfilled', bodyEntries: ['base', 'relay', 'main'] });
 });
+
+test('a reference extent preserves result contracts across an imported class hierarchy', async () => {
+  const result = await observeModuleGraph({
+    base: 'export class Animal {} export class Dog extends Animal {}',
+    relay: 'export {Animal, Dog} from "base";',
+    main: 'import {Animal, Dog} from "relay"; function pick(a: Animal, ref ...r: [2].<uint8>): string {return "wide";}'
+      + 'function pick(d: Dog, ref ...r: [2].<uint8>): number {return 7;}',
+  });
+  expect(result).toMatchObject({ status: 'rejected', diagnostic: { rule: 'rt-overload-declaration' } });
+});

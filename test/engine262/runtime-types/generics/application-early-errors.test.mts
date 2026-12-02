@@ -15,7 +15,7 @@ test.each([
   `${G} let b: G.<uint8> | null = null;`,
   `${G} let c: G.<'s'> | null = null;`,
   `${G} new G.<300>();`,
-  `${G} function f() { return new G.<uint8>(); }`,
+  `${G} const Family = G; function f() { return new Family.<uint8>(); }`,
   "enum E { A } enum F { B } class H<V: E> {} let h: H.<F.B> | null = null;",
 ])('a class value argument outside its domain is refused: %s', expectStaticTypeError);
 

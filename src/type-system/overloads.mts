@@ -19,6 +19,7 @@ import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } f
 import type { ParameterRecord, SignatureRecord, TypeRecord, NarrowingRecord } from './records.mts';
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, anyType, mentionsTypeParameter } from './records.mts';
 import { slotReceiving } from './sequence-assignment.mts';
+import type { RankedRun } from './counted-refinement.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
 import { BindNamedArguments, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
 import { ArrayWithMembers, ClassImplements, InterfaceExtends, IsAssignable, IsSubtype, SameType } from './relations.mts';
@@ -665,7 +666,21 @@ function compareByLiteralRank(
   return sign;
 }
 
-function compareTiers(a: readonly Tier[], b: readonly Tier[]): number {
+function compareTiers(a: readonly Tier[], b: readonly Tier[], counts?: readonly number[]): number {
+  if (counts) {
+    // The lists represent the same actual positions. Compare their sorted
+    // ranks worst first, retaining multiplicity without expanding a fixed array.
+    const difference = new Map<Tier, number>();
+    for (let i = 0; i < counts.length; i += 1) {
+      if (a[i] === b[i]) continue;
+      difference.set(a[i], (difference.get(a[i]) ?? 0) + counts[i]);
+      difference.set(b[i], (difference.get(b[i]) ?? 0) - counts[i]);
+    }
+    for (const tier of [...difference.keys()].sort((x, y) => y - x)) {
+      if (difference.get(tier)) return difference.get(tier)!;
+    }
+    return 0;
+  }
   const aSorted = [...a].sort((x, y) => y - x);
   const bSorted = [...b].sort((x, y) => y - x);
   for (let i = 0; i < Math.min(aSorted.length, bSorted.length); i += 1) {
@@ -753,7 +768,32 @@ export function resolveOverloadByTypes(
   return selectRankedOverloads(ranked, contextualType);
 }
 
-function selectRankedOverloads(candidates: readonly RankedSignature[], contextualType?: TypeRecord): OverloadResolution {
+/** A forced placement already identifies each receiver. Use the usual match
+ * tiers and specificity at the original fixed or rest parameter. */
+export function countedRefinementWins(narrow: OverloadSignature, wide: OverloadSignature, positions: readonly RankedRun[]): boolean {
+  const counts = positions.map((p) => p.count);
+  const wins = (source: 'narrow' | 'wide', expected: OverloadSignature): boolean => {
+    const candidates: RankedSignature[] = [];
+    for (const side of ['narrow', 'wide'] as const) {
+      const receivers: Receiver = [], tiers: Tier[] = [];
+      for (const position of positions) {
+        const arg = position[source].argument, target = position[side].argument, p = position[side].parameter;
+        const byReference = target.Kind === 'reference';
+        const type = byReference ? target.Target : target;
+        const tier = receivingTier(arg, arg.Kind === 'reference' ? arg.Target : arg, type, byReference, !p.Rest && p.Optional);
+        if (tier === null) break;
+        tiers.push(tier);
+        receivers.push({ type, byReference, parameter: p });
+      }
+      if (tiers.length === positions.length) candidates.push({ sig: side === 'narrow' ? narrow : wide, tiers, receivers, indices: [] });
+    }
+    const result = selectRankedOverloads(candidates, undefined, counts);
+    return result.Kind === 'resolved' && result.Signature === expected;
+  };
+  return wins('wide', wide) && wins('narrow', narrow);
+}
+
+function selectRankedOverloads(candidates: readonly RankedSignature[], contextualType?: TypeRecord, counts?: readonly number[]): OverloadResolution {
   let discharged: Set<ParseNode.AbstractMethodDefinition> | undefined;
   const viable: RankedSignature[] = [];
   for (const ranked of candidates) {
@@ -798,7 +838,7 @@ function selectRankedOverloads(candidates: readonly RankedSignature[], contextua
     return !origin || !discharged.has(origin);
   }) : viable;
   const compare = (a: typeof viable[number], b: typeof viable[number]) =>
-    compareTiers(a.tiers, b.tiers)
+    compareTiers(a.tiers, b.tiers, counts)
       || compareByLiteralRank(a, b)
       || compareFixedPositions(a, b)
       || compareFamilyConstraints(a, b);

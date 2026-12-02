@@ -111,8 +111,9 @@ import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMask
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
 import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadataValueFromType, MetaTypeNamedByArgument, fitsNumericType, KeyTypesOf, IndexedAccessTypeRecord, SubstituteTypeArguments, toNumericArgument, spreadElementsOf, packElementAdmits, packConstraintRefuses } from './runtime.mts';
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
+import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
-import { resolveOverloadByTypes, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
+import { resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
 import { BindNamedArguments, type ArgumentItem } from './named-arguments.mts';
@@ -12440,14 +12441,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         for (const i of [0, 1]) {
           const narrower = i === 0 ? a : b, broad = i === 0 ? b : a;
           const n = inputs[i], w = inputs[1 - i];
-          if (!n || !w || IsSubtype(narrower.returnType!, broad.returnType!, [])) continue;
+          if (IsSubtype(narrower.returnType!, broad.returnType!, [])) continue;
           const wins = (ns: readonly TypeRecord[], ws: readonly TypeRecord[]): boolean => selects(ws, 1 - i) && selects(ns, i);
+          const counted = (!n || !w) && narrower.parameters.every(Boolean) && broad.parameters.every(Boolean)
+            && hasCountedRefinement(pair[i].Parameters, pair[1 - i].Parameters, relation,
+              (positions) => countedRefinementWins(pair[i], pair[1 - i], positions));
           const displaces = forms[i].some((ns) => forms[1 - i].some((ws) => {
             if (ns.length !== ws.length) return false;
             const matches = ns.map((type, k) => relation(type, ws[k]));
             return !matches.includes(undefined) && matches.includes('refines') && wins(ns, ws);
           }));
-          if (displaces || hasRefiningPositionalCall(n, w, relation, wins)) {
+          if (counted || displaces || (n && w && hasRefiningPositionalCall(n, w, relation, wins))) {
             reportType('rt-overload-declaration', b.node, 'the narrower overload of $1 returns $2, which must be a subtype of $3', Value(name),
               Value(displayType(narrower.returnType!)), Value(displayType(broad.returnType!)));
             return;
@@ -27517,8 +27521,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const origin = stableClassOrigin(specialization.Expression)
           ?? (typeDeclaration?.type === 'ClassDeclaration' || typeDeclaration?.type === 'ClassExpression'
             ? { declaration: typeDeclaration } as ClassOrigin : undefined);
-        const classTarget = origin ? instanceTypeOf(origin.declaration)
-          : bare?.type === 'IdentifierReference' ? lexicalClassType(bare) : null;
+        // Applying a class in expression position reads its constructor value.
+        // A deferred body can read a different family from a later Script.
+        if (!origin && bare?.type === 'IdentifierReference') {
+          const binding = ResolveBindingDeclaration(bare, bare.name);
+          if (binding?.kind === 'class' || (!binding && classNodes.has(bare.name))) return null;
+        }
+        const classTarget = origin ? instanceTypeOf(origin.declaration) : null;
         if (classTarget?.Kind === 'nominal') {
           const declaration = classTarget.Declaration;
           const params = (declaration as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } }).TypeParameters?.TypeParameterList;
@@ -29217,8 +29226,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // arguments has asked for the specialization and needs no adoption.
             // Contribution queries run before the ordinary class walk. Resolve
             // the constructor's source binding rather than a collected name.
-            const base = origin ? instanceTypeOf(origin.declaration)
-              : (reference ? lexicalClassType(reference) : null) ?? (!binding ? libraryTypeRecord(specName) : null);
+            const base = origin ? instanceTypeOf(origin.declaration) : !binding ? libraryTypeRecord(specName) : null;
             if (base && base.Kind === 'nominal') {
               if ((base.Declaration.type === 'ClassDeclaration' || base.Declaration.type === 'ClassExpression')
                   && spec.TypeArguments.TypeArgumentList.some((arg) => arg.type === 'ComputedType')) {
@@ -50830,7 +50838,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           bareTarget = bareTarget.Expression;
         }
         const origin = target ? stableClassOrigin(target) : undefined;
-        const namedInstance = bareTarget?.type === 'IdentifierReference' ? lexicalClassType(bareTarget) : null;
+        const namedInstance = target?.type !== 'TypeArgumentsExpression' && bareTarget?.type === 'IdentifierReference'
+          ? lexicalClassType(bareTarget) : null;
         if (target && !ne.PlacementArguments) checkInvocation(target, true);
         if (target) checkUndeclaredMemberCall(target, n as ParseNode, 'constructed');
         // The argument of an array type's constructor, written on the type or
@@ -50898,12 +50907,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const writtenArgs = (target as unknown as {
             TypeArguments?: { TypeArgumentList?: readonly ParseNode[] },
           }).TypeArguments?.TypeArgumentList ?? [];
-          const named = inner && (inner as { type?: string }).type === 'IdentifierReference'
-            ? lexicalClassType(inner as ParseNode.IdentifierReference)
-            : null;
-          const classDecl = named && named.Kind === 'nominal'
-            ? (named as unknown as { Declaration?: ParseNode }).Declaration
-            : null;
+          const classDecl = inner?.type === 'IdentifierReference' ? origin?.declaration : undefined;
           const declaredParams = (classDecl as unknown as {
             TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null,
           } | null)?.TypeParameters?.TypeParameterList ?? [];

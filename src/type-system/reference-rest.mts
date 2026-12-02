@@ -77,20 +77,20 @@ export function PlanReferenceArguments(parameters: readonly ParameterRecord[], p
       const p = parameters[k];
       return !p.Rest || !p.Ref || admitsReferenceRun(p.Type, start, count, (i, type) => admits(i, type, true), memo) !== null;
     }, forwarding ? { boundaries: forwarding.empty, admits: (k) => parameters[k].Rest && parameters[k].Ref === true } : undefined);
-    let counts = distribute(parameters);
+    // An ordinary positional call binds each fixed prefix slot from the next
+    // actual argument. Optionality permits exhaustion, not skipping a value.
+    // Named or forwarded runs and non-final rests have an explicit distribution.
+    const streaming = placement === 'positional' && !forwarding?.entries.size && !forwarding?.empty.length
+      && !parameters.slice(0, -1).some((p) => p.Rest);
+    const ordinary = streaming && parameters.some((p) => p.Optional) ? parameters.map((p) => !p.Rest && p.Optional
+      ? { ...p, Optional: false, OmitAtEnd: true } : p) : parameters;
+    let counts = distribute(ordinary);
     let omittedPlain = false;
     if (counts === 'unmatched' && placement === 'positional'
         && (length < parameters.length || parameters.some((p) => p.Rest)) && parameters.some(admitsMissingValue)) {
       // Retain any ordinary distribution, including the giveback of a rest.
       // Only the retry admits a zero count for a plain trailing value slot.
-      const streaming = !parameters.slice(0, -1).some((p) => p.Rest);
-      const slots = parameters.map((p) => {
-        if (admitsMissingValue(p)) return { ...p, OmitAtEnd: true };
-        // The ordinary iterator binder consumes the next value even for an
-        // optional formal. A fallback must reproduce that receiving position.
-        if (streaming && p.Optional && !p.Rest) return { ...p, Optional: false, OmitAtEnd: true };
-        return p;
-      });
+      const slots = ordinary.map((p) => admitsMissingValue(p) ? { ...p, OmitAtEnd: true } : p);
       counts = distribute(slots);
       omittedPlain = true;
     }

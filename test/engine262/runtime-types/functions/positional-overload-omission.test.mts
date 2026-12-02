@@ -81,3 +81,20 @@ test('only the selected initializer runs', () => {
   expect(evaluated('let n = 0; function f(x: string = (++n, "default")): string { return x + n; } function f(x: any): string { return "plain"; } f();')).toBe('default1');
   expect(evaluated('let n = 0; function f(x: uint8, tail: any): string { return "plain" + n; } function f(x: string, t: string = (++n, "unused")): string { return t; } f(1);')).toBe('plain0');
 });
+
+test('an optional positional prefix receives each supplied argument before a trailing rest', () => {
+  const family = 'class Animal {} class Dog extends Animal {} ';
+  const arms = `let broad = 0, narrow = 0;
+    function f(label: string, ...xs: [].<Animal>): Animal { broad++; return xs[0]; }
+    function f(first?: string, second?: string, ...xs: [].<Dog>): Dog { narrow++; return xs[0]; }
+    const dog = new Dog(); const a: Animal = dog;`;
+  for (const call of ['f("s", a)', 'Reflect.apply(f, null, ["s", a])', '(f.bind(null))("s", a)', 'f(...["s", a])']) {
+    expect(evaluated(family + arms + `String(${call} === dog) + "/" + broad + "/" + narrow;`)).toBe('true/1/0');
+  }
+  for (const call of ['f("s", undefined, dog)', 'f("s", "t", dog)', 'f(first: "s", xs: dog)']) {
+    expect(evaluated(family + arms + `String(${call} === dog) + "/" + broad + "/" + narrow;`)).toBe('true/0/1');
+  }
+  expect(evaluated(family + 'function f(s: string, ...as: [].<Animal>): string { return "wide"; }'
+    + 'function f(x?: string, y?: string, ...ds: [].<Dog>): number { return 7; }'
+    + 'const a: Animal = new Dog(); f("s", a);')).toBe('wide');
+});

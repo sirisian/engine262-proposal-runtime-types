@@ -130,3 +130,30 @@ test('different optional positions can establish the same positional argument ty
     + 'function p(...d: [].<Dog>, first?: string, last?: string): Dog {return new Dog();} '
     + 'const a: Animal = new Dog(); String(p(a, "s") instanceof Dog);')).toBe('true');
 });
+
+test('fixed-count borrowed runs preserve a broader result at the actual supplied length', () => {
+  const family = 'class Animal {} class Dog extends Animal {} ';
+  for (const [wide, narrow] of [
+    ['ref ...r: [2].<uint8>', 'ref ...r: [2].<uint8>'],
+    ['ref ...r: [2].<uint8>', 'ref x: uint8, ref y: uint8'],
+    ['ref ...r: [2].<uint8>', 'ref ...r: [].<uint8>'],
+    ['ref ...r: [0].<string>', 'ref ...r: [0].<uint8>'],
+    ['ref ...r: [...[2].<uint8>, string]', 'ref ...r: [uint8, uint8, string]'],
+    ['ref ...x: [3].<uint8>, ref ...y: [2].<uint8>', 'ref ...x: [1].<uint8>, ref ...y: [4].<uint8>'],
+    ['ref ...r: [1000000000].<uint8>', 'ref ...r: [1000000000].<uint8>'],
+  ]) {
+    const arms = [`function p(a: Animal, ${wide}): string { return "wide"; }`,
+      `function p(d: Dog, ${narrow}): number { return 7; }`];
+    for (const order of [arms.join(' '), arms.reverse().join(' ')]) {
+      expect(observeScript(family + order)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-overload-declaration' } });
+    }
+  }
+  const broad = 'function p(a: Animal, ref ...r: [2].<uint8>): string { return "wide"; }';
+  for (const narrow of ['[3].<uint8>', '[2].<string>', '[uint8, string]']) {
+    expect(evaluated(family + broad + `function p(d: Dog, ref ...r: ${narrow}): number { return 7; }`
+      + 'let n: uint8 = 1; const a: Animal = new Dog(); p(a, ref n, ref n);')).toBe('wide');
+  }
+  expect(evaluated(family + 'function p(a: Animal, ref ...r: [2].<uint8>): Animal { return a; }'
+    + 'function p(d: Dog, ref ...r: [2].<uint8>): Dog { r[0] = 7; r[1] += 1; return d; }'
+    + 'let n: uint8 = 1; const a: Animal = new Dog(); String(p(a, ref n, ref n) === a) + "/" + n;')).toBe('true/8');
+});
