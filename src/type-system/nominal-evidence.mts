@@ -1,7 +1,12 @@
 import type { TypeRecord } from './records.mts';
-import { IsAssignable } from './relations.mts';
+import { IsAssignable, SameArgumentList } from './relations.mts';
 
 type Evidence = 'compatible' | 'incompatible' | 'unknown' | 'pending';
+
+function pendingConstructionArgument(argument: TypeRecord | number): boolean {
+  return typeof argument !== 'number' && argument.Kind === 'deferred'
+    && (argument.Operator as { type?: string }).type === 'ComputedType';
+}
 
 /**
  * Evidence for a receiving judgment, not an extension of IsAssignable.
@@ -33,7 +38,14 @@ export function NominalAssignmentEvidence(source: TypeRecord, target: TypeRecord
     // An established application of this declaration already supplies its
     // arguments/identity. Missing ancestry cannot erase their incompatibility.
     if (current.Declaration === target.Declaration
-        && current.DeclarationIdentity === target.DeclarationIdentity) return pending && target.Arguments.length ? 'pending' : 'incompatible';
+        && current.DeclarationIdentity === target.DeclarationIdentity) {
+      if (pending && target.Arguments.length) return 'pending';
+      // Each written position remains invariant unless its own computation
+      // is pending. A mismatch in a neighbouring position is already known.
+      if (current.Arguments.length === target.Arguments.length && current.Arguments.some(pendingConstructionArgument)
+        && current.Arguments.every((arg, i) => pendingConstructionArgument(arg) || SameArgumentList([arg], [target.Arguments[i]], []))) return 'pending';
+      return 'incompatible';
+    }
     pending ||= !!current.PendingHeritageArguments;
     if (current.UnresolvedHeritage && !current.Base) return 'unknown';
   }

@@ -3664,6 +3664,13 @@ export function RecheckAfterTypeEvaluation(root: ParseNode.Script | ParseNode.Mo
 }
 
 const inferredConstTypes = new WeakMap<object, TypeRecord>();
+// A computed construction contributes its checked argument expressions to the
+// result. Only these sites need an evaluation-specific specialization receipt.
+const computedConstructions = new WeakMap<ParseNode.NewExpression, Extract<TypeRecord, { Kind: 'nominal' }>>();
+export function ComputedConstructionOf(node: ParseNode.NewExpression) {
+  return computedConstructions.get(node);
+}
+
 /** Counters typed by their tests (#sec-static-type-of-an-expression), kept apart from the initializer publications that clear the map above. */
 const inferredCounterTypes = new WeakMap<object, TypeRecord>();
 const literalConstantTypes = new WeakMap<object, StringConstantEvidence>();
@@ -10635,7 +10642,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // #sec-bindtypearguments: equality uses the value admitted by the parameter.
   // Only closed primitive numeric domains need rounding here. Keep the full
   // record for substitution, and leave other conversions to their own binder.
-  const classArgument = (parameter: ParseNode.TypeParameter | undefined, argument: TypeRecord): TypeRecord => {
+  const admittedValueArgument = (parameter: ParseNode.TypeParameter | undefined, argument: TypeRecord): TypeRecord => {
     if (!parameter?.IsValueParameter || parameter.IsVariadic || !parameter.TypeParameterDomain
       || argument.Kind !== 'literal' || !(argument.Value instanceof NumberValue)) return argument;
     const domain = declaredConstraintOf(parameter.TypeParameterDomain) ?? resolveType(parameter.TypeParameterDomain);
@@ -10674,7 +10681,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const filled = resolved && substituteTypeParameters(resolved, bindings);
         if (!filled) return [];
         bindings.set(parameter.BindingIdentifier.name, filled);
-        out.push(declaration.type === 'InterfaceDeclaration' ? toNumericArgument(filled) : classArgument(parameter, filled));
+        out.push(declaration.type === 'InterfaceDeclaration' ? toNumericArgument(filled) : admittedValueArgument(parameter, filled));
       }
       return out;
     } finally {
@@ -13699,7 +13706,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const bindings = new Map<string, TypeRecord>();
         bindExplicitTypeArguments(parameters, origin.arguments.TypeArgumentList, bindings, { complete: true, application: origin.arguments.parent as ParseNode.TypeArgumentsExpression });
         if (parameters.every((parameter) => bindings.has(parameter.Name))) {
-          base = { ...bareBase, Arguments: parameters.map((parameter) => classArgument(parameter.Declaration, bindings.get(parameter.Name)!)) };
+          base = { ...bareBase, Arguments: parameters.map((parameter) => admittedValueArgument(parameter.Declaration, bindings.get(parameter.Name)!)) };
         }
       }
     } finally {
@@ -14400,7 +14407,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const params = (decl as unknown as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null } | undefined)
       ?.TypeParameters?.TypeParameterList ?? [];
     args = args.map((argument, index) => argument === undefined || typeof argument === 'number'
-      ? argument : classArgument(params[index], argument));
+      ? argument : admittedValueArgument(params[index], argument));
     if (params.length > 0 && args.length > params.length && !params.some((q) => (q as ParseNode.TypeParameter).IsVariadic)) {
       reportType('rt-generic-argument', root, '$1', Value(`this declaration takes ${params.length} type arguments`));
     }
@@ -14451,7 +14458,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         bindings.set(name, anyTypeRecord);
         return;
       }
-      const filled = classArgument(q, substituteTypeParameters(resolved, bindings)!);
+      const filled = admittedValueArgument(q, substituteTypeParameters(resolved, bindings)!);
       bindings.set(name, filled);
       out.push(filled);
     });
@@ -14708,7 +14715,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         errors.push(completion.Value as ObjectValue);
         bound = anyTypeRecord;
       }
-      out.push(classArgument(q as ParseNode.TypeParameter, bound));
+      out.push(admittedValueArgument(q as ParseNode.TypeParameter, bound));
     }
     return out;
   };
@@ -19244,7 +19251,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  const bindExplicitTypeArguments = (typeParams: readonly TypeParameterRecord[], argNodes: readonly ParseNode[], into: Map<string, TypeRecord>, validation?: { complete: boolean, application: GenericDefaultCheck['application'] }): ReadonlySet<string> => {
+  const bindExplicitTypeArguments = (typeParams: readonly TypeParameterRecord[], argNodes: readonly ParseNode[], into: Map<string, TypeRecord>, validation?: { complete: boolean, application: GenericDefaultCheck['application'] }, describeConstruction = false): ReadonlySet<string> => {
     const pendingArguments = new Set<string>();
     const pendingAssignment = (): ReadonlySet<string> => new Set(typeParams.map((parameter) => parameter.Name));
     if (validation && !validation.complete) requireTypeArgumentArity(argNodes, typeParams, 'the call');
@@ -19350,7 +19357,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         reportType('rt-generic-argument', validation.application, '$1 requires a $2 argument', Value(tp.Name), Value(tp.Kind));
         return;
       }
-      const resolvedRun = run.map((e) => e.record ?? kinded.get(tp.Name) ?? captureLexicalTypeParameters(resolveType(e.node as ParseNode.Type), e.node!));
+      const resolvedRun = run.map((e) => e.record ?? kinded.get(tp.Name)
+        ?? (describeConstruction && e.node?.type === 'ComputedType' ? computedConstructionArgument(e.node) : null)
+        ?? captureLexicalTypeParameters(resolveType(e.node as ParseNode.Type), e.node!));
       if (resolvedRun.some((r) => !r)) {
         pendingArguments.add(tp.Name);
         return;
@@ -19361,7 +19370,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           Elements: resolvedRun.map((r) => ({ Type: r as TypeRecord, Rest: false, Initial: 'none' })),
         } as unknown as TypeRecord);
       } else if (resolvedRun.length > 0) {
-        into.set(tp.Name, resolvedRun[0] as TypeRecord);
+        into.set(tp.Name, admittedValueArgument(tp.Declaration, resolvedRun[0] as TypeRecord));
       }
     });
     if (validation) finishTypeArgumentBindings(typeParams, into, { ...validation, complete: validation.complete && pendingArguments.size === 0, pendingArguments });
@@ -20815,13 +20824,75 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     || (type.Kind === 'nominal' && (type as { EnumMembers?: unknown }).EnumMembers !== undefined));
   const scalarOrKnownCopyType = (type: Known): boolean => scalarLaidOut(type) || holdsCopyType(type, new Set(), false);
 
+  // A lost write can still have a catchable arithmetic outcome. Keep
+  // standalone arithmetic errors (for example, a literal zero) independent.
+  const binaryArithmetic = (node: ParseNode): { op: string, left: ParseNode, right: ParseNode } | undefined => {
+    if (node.type === 'AdditiveExpression') return { op: node.operator, left: node.AdditiveExpression, right: node.MultiplicativeExpression };
+    if (node.type === 'BitwiseANDExpression' || node.type === 'BitwiseORExpression' || node.type === 'BitwiseXORExpression') {
+      return { op: node.operator, left: node.A, right: node.B };
+    }
+    if (node.type === 'MultiplicativeExpression') {
+      return { op: node.MultiplicativeOperator, left: node.MultiplicativeExpression, right: node.ExponentiationExpression };
+    }
+    if (node.type === 'ExponentiationExpression') return { op: '**', left: node.UpdateExpression, right: node.ExponentiationExpression };
+    if (node.type === 'ShiftExpression') return { op: node.operator, left: node.ShiftExpression, right: node.AdditiveExpression };
+    if (node.type === 'AssignmentExpression' && ['+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '**=', '<<=', '>>=', '>>>='].includes(node.AssignmentOperator)) {
+      return { op: node.AssignmentOperator.slice(0, -1), left: node.LeftHandSideExpression, right: node.AssignmentExpression };
+    }
+    return undefined;
+  };
+  const arithmeticCompletes = (operation: NonNullable<ReturnType<typeof binaryArithmetic>>, left: Known, right: Known): boolean => {
+    const domain = (t: Known) => t?.Kind === 'literal' ? t.Base : t;
+    const lhs = domain(left), rhs = domain(right);
+    if (lhs?.Kind !== 'primitive' || rhs?.Kind !== 'primitive') return false;
+    const divisor = operation.op === '/' || operation.op === '%';
+    const rightNode = unparenthesized(operation.right);
+    const literal = literalOperand(rightNode);
+    const matching = SameType(lhs, rhs) || (!!literal && rhs.Name === 'number' && lhs.Name !== 'bigint');
+    const bitwise = ['&', '|', '^', '<<', '>>', '>>>'].includes(operation.op);
+    if (lhs.Name === 'string' && rhs.Name === 'string' && operation.op === '+') return true;
+    if (lhs.Name === 'number') {
+      if (rhs.Name === 'number') return true;
+      // A literal on the left can be constructed in the other operand's domain.
+      return !!literalOperand(operation.left) && (isIntegerValueType(rhs) || (isFloatTypeName(rhs.Name) && !bitwise))
+        && !divisor && operation.op !== '**' && !['<<', '>>', '>>>'].includes(operation.op);
+    }
+    if (isFloatTypeName(lhs.Name)) return matching && !bitwise;
+    if (!isIntegerValueType(lhs) && lhs.Name !== 'bigint') return false;
+    if (!divisor && !['**', '<<', '>>', '>>>'].includes(operation.op)) return matching;
+    const binding = rightNode.type === 'IdentifierReference' ? ResolveBindingDeclaration(rightNode, rightNode.name) : undefined;
+    const initializer = binding?.kind === 'const' && binding.node.type === 'LexicalBinding' ? binding.node.Initializer : null;
+    const constant = literal ?? (initializer && literalOperand(initializer));
+    const distance = constant ? exactIntegerOperand(constant) : null;
+    if (divisor) return matching && distance !== null && distance !== 0n;
+    if (lhs.Name === 'bigint') {
+      if (operation.op === '>>>') return false;
+      if (rhs.Name !== 'bigint') return false;
+    } else if (!isIntegerValueType(rhs) && !(literal && rhs.Name === 'number')) return false;
+    return distance !== null ? distance >= 0n : rhs.Name === 'uint';
+  };
+  const unaryArithmeticCompletes = (op: string, operand: Known): boolean => {
+    const type = operand?.Kind === 'literal' ? operand.Base : operand;
+    if (type?.Kind !== 'primitive') return false;
+    if (type.Name === 'number' || isIntegerValueType(type)) return true;
+    if (type.Name === 'bigint') return op !== '+';
+    return isFloatTypeName(type.Name) && op !== '~';
+  };
+  const storeArithmeticCompletes = (node: ParseNode): boolean => {
+    if (CAPTURING.test(node.type)) return true;
+    if (node.type === 'UnaryExpression' && ['+', '-', '~'].includes(node.operator)
+      && !unaryArithmeticCompletes(node.operator, staticType(node.UnaryExpression))) return false;
+    const operation = binaryArithmetic(node);
+    if (operation && !arithmeticCompletes(operation, staticType(operation.left), staticType(operation.right))) return false;
+    return childNodesOf(node).every(storeArithmeticCompletes);
+  };
   /** Recorded where a store to a member is checked: the declared type of the name at the root of its path. */
   const noteStoreForCopyRule = (target: ParseNode.MemberExpression): void => {
     let root: ParseNode = target;
     while (root.type === 'MemberExpression') root = (root as ParseNode.MemberExpression).MemberExpression as ParseNode;
     if (root.type !== 'IdentifierReference') return;
     const held = copyTypeHeld(lookupDeclared((root as ParseNode.IdentifierReference).name));
-    if (held) copyStoreRoots.set(target, held);
+    if (held && (target.parent?.type !== 'AssignmentExpression' || storeArithmeticCompletes(target.parent))) copyStoreRoots.set(target, held);
   };
   /** A scalar expression known to finish without executing program code. */
   const inertScalarRead = (arg: ParseNode): boolean => {
@@ -20883,10 +20954,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * Any other step is an effect the call may have been made for, and the call
    * is left alone: a store elsewhere, a call of another function, a `throw`, a
    * loop, a read of a member that runs code (a getter, or an operator a class
-   * declares). The caller has established the actual receiver. An exception
-   * the body's own operators may raise, such as integer division by zero,
-   * is not counted, as it is not for the same
-   * store written out (#sec-store-to-a-copy).
+   * declares), or division or a counted operation whose normal completion
+   * is unproved. The caller has established the actual receiver.
    */
   // Nested calls on `this` have the same actual receiver as the outer call.
   const pureMethodVerdicts = new Map<TypeRecord, Map<ParseNode, 'stores' | 'reads' | false>>();
@@ -21000,7 +21069,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (!node) return undefined;
       switch (node.type) {
         case 'NumericLiteral': case 'StringLiteral': case 'BooleanLiteral': case 'NullLiteral':
-          return { type: { Kind: 'literal', Base: makePrimitive('number'), Value: Value(0) } as TypeRecord };
+          return { type: staticType(node) };
         case 'IdentifierReference':
           if ((node as ParseNode.IdentifierReference).name === 'undefined' && !ResolveBindingDeclaration(node, 'undefined')) return { type: makePrimitive('undefined') };
           return own(node as ParseNode.IdentifierReference);
@@ -21014,23 +21083,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const operator = nodeField<string>(node, 'operator') ?? '';
           const operand = pureRead(nodeField<ParseNode>(node, 'UnaryExpression'));
           if (!operand || !['-', '+', '!', '~', 'typeof', 'void'].includes(operator)) return undefined;
-          return operator === 'typeof' || operator === 'void' || isPrimitive(operand) ? primitiveRead : undefined;
+          if (operator === 'typeof') return { type: makePrimitive('string') };
+          if (operator === 'void') return { type: undefinedType };
+          if (operator === '!') return { type: makePrimitive('boolean') };
+          return unaryArithmeticCompletes(operator, operand.type) ? operand : undefined;
         }
         case 'ConditionalExpression': {
           const c = node as ParseNode.ConditionalExpression;
           const [a, b] = [pureRead(c.AssignmentExpression_a), pureRead(c.AssignmentExpression_b)];
-          return pureRead(c.ShortCircuitExpression) && a && b ? (isPrimitive(a) && isPrimitive(b) ? primitiveRead : { type: null }) : undefined;
+          return pureRead(c.ShortCircuitExpression) && a && b ? (a.type && b.type && SameType(a.type, b.type) ? a : { type: null }) : undefined;
         }
         case 'AdditiveExpression': case 'MultiplicativeExpression': case 'ExponentiationExpression': case 'ShiftExpression':
         case 'BitwiseANDExpression': case 'BitwiseXORExpression': case 'BitwiseORExpression': case 'EqualityExpression':
         case 'RelationalExpression': case 'LogicalANDExpression': case 'LogicalORExpression': case 'CoalesceExpression': {
           if (node.type === 'RelationalExpression' && ['in', 'instanceof'].includes(nodeField<string>(node, 'operator') ?? '')) return undefined;
-          const operands = childNodesOf(node).map(pureRead);
+          const nodes = childNodesOf(node);
+          const operands = nodes.map(pureRead);
           if (operands.length !== 2 || operands.some((operand) => !operand)) return undefined;
+          const operation = binaryArithmetic(node);
+          if (operation && !arithmeticCompletes(operation, operands[0]?.type ?? null, operands[1]?.type ?? null)) return undefined;
           // An operator on values of a primitive type runs no code of the program's.
           const logical = node.type === 'LogicalANDExpression' || node.type === 'LogicalORExpression' || node.type === 'CoalesceExpression';
-          if (logical) return operands.every(isPrimitive) ? primitiveRead : { type: null };
-          return operands.every(isPrimitive) ? primitiveRead : undefined;
+          if (logical) return operands[0]?.type && operands[1]?.type && SameType(operands[0].type, operands[1].type) ? operands[0] : { type: null };
+          if (node.type === 'EqualityExpression' || node.type === 'RelationalExpression') {
+            return operands.every(isPrimitive) ? { type: makePrimitive('boolean') } : undefined;
+          }
+          if (!operands.every(isPrimitive)) return undefined;
+          // Keep the actual operand domain for an enclosing division. A
+          // mixture whose result domain is unknown cannot prove it total.
+          return operands[0]?.type && operands[1]?.type && SameType(operands[0].type, operands[1].type) ? operands[0]
+            : literalOperand(nodes[1]) ? operands[0] : literalOperand(nodes[0]) ? operands[1] : { type: null };
         }
         default:
           return undefined;
@@ -21051,6 +21133,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const target = pureStore(written);
         const value = pureRead(assignment.AssignmentExpression);
         if (!target || !value) return false;
+        const operation = binaryArithmetic(assignment);
+        if (operation && !arithmeticCompletes(operation, target.type, value.type)) return false;
         if (written?.type === 'MemberExpression') stores = true;
         // A compound operator reads the target and combines as its operator does.
         return assignment.AssignmentOperator === '=' || (isPrimitive(target) && isPrimitive(value));
@@ -25934,6 +26018,30 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return null;
   };
+  const computedConstructionArguments = new WeakMap<ParseNode.ComputedType, TypeRecord>();
+  const computedConstructionArgument = (argument: ParseNode.ComputedType): TypeRecord => {
+    const known = computedConstructionArguments.get(argument);
+    if (known) return known;
+    const captures = new Map<ParseNode.TypeParameter, TypeRecord>();
+    const visited = new Set<ParseNode>();
+    const collect = (source: ParseNode): void => {
+      if (visited.has(source)) return;
+      visited.add(source);
+      for (const reference of LexicalFreeReferences(source)) {
+        const binding = ResolveBindingDeclaration(reference, reference.name);
+        if (binding?.kind === 'type-parameter') {
+          const declarations = (binding.node as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters;
+          const parameter = declarations?.TypeParameterList?.find((p) => p.BindingIdentifier.name === reference.name);
+          if (parameter) captures.set(parameter, { Kind: 'parameter', Name: reference.name, CapturedDeclaration: parameter });
+        } else if (binding?.kind === 'function') collect(binding.node);
+        else if (binding?.kind === 'const' && binding.node.type === 'LexicalBinding' && binding.node.Initializer) collect(binding.node.Initializer);
+      }
+    };
+    collect(argument);
+    const description: TypeRecord = { Kind: 'deferred', Operator: argument, Operands: [...captures.values()] };
+    computedConstructionArguments.set(argument, description);
+    return description;
+  };
   // An argument the checker cannot represent - an open width, `uint.<N>` over
   // an enclosing case's capture - that names an enclosing declaration's type
   // parameter or capture is OPEN: rule 7 checks it once, against a contract,
@@ -27256,7 +27364,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               }
               const captured = new Map([...context].map(([name, capture]) => [name, capture.Type]));
               constructorSelections.set(specialization, { arguments: parameters.map((parameter) =>
-                classArgument(parameter.Declaration, substituteTypeParameters(bindings.get(parameter.Name)!, captured)!)) });
+                admittedValueArgument(parameter.Declaration, substituteTypeParameters(bindings.get(parameter.Name)!, captured)!)) });
             } else if (established) {
               observePendingApplication(specialization);
             }
@@ -28919,6 +29027,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const base = origin ? instanceTypeOf(origin.declaration)
               : (reference ? lexicalClassType(reference) : null) ?? (!binding ? libraryTypeRecord(specName) : null);
             if (base && base.Kind === 'nominal') {
+              if ((base.Declaration.type === 'ClassDeclaration' || base.Declaration.type === 'ClassExpression')
+                  && spec.TypeArguments.TypeArgumentList.some((arg) => arg.type === 'ComputedType')) {
+                const parameters = typeParameterRecordsOf(base.Declaration.TypeParameters?.TypeParameterList ?? []);
+                const bindings = new Map<string, TypeRecord>();
+                const pending = bindExplicitTypeArguments(parameters, spec.TypeArguments.TypeArgumentList, bindings, undefined, true);
+                if (!pending.size) {
+                  // Use the declaration's assignment, including named slots,
+                  // expanded spreads and runs, for both the result and its witness.
+                  const args = fillClassDefaults(base, parameters.map((p) => bindings.get(p.Name)), node);
+                  // Source class references describe the contributed positions.
+                  // Only the constructor's admitted list groups each variadic run.
+                  const written = args.flatMap((arg, i) => parameters[i]?.Variadic && typeof arg !== 'number' && arg.Kind === 'tuple'
+                    ? arg.Elements.map((element) => element.Type) : [arg]);
+                  const result = CanonicalizeType({ ...base, Arguments: written });
+                  if (result.Kind === 'nominal') computedConstructions.set(node, result);
+                  return result;
+                }
+              }
               // An argument naming an enclosing declaration's parameter - a
               // VALUE parameter's name, `new C.<S>()`, is not a type - is that
               // open parameter; dropping it fell back to the defaults.
@@ -50589,7 +50715,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null,
           } | null)?.TypeParameters?.TypeParameterList ?? [];
           if (declaredParams.length > 0) {
-            requireTypeArgumentArity(writtenArgs, typeParameterRecordsOf(declaredParams), (inner as unknown as { name: string }).name);
+            // A spread contributes its elements. The ordinary class application
+            // binder checks the expanded count, including an empty spread.
+            if (!writtenArgs.some((arg) => (arg as ParseNode.Type & { IsSpread?: boolean }).IsSpread)) {
+              requireTypeArgumentArity(writtenArgs, typeParameterRecordsOf(declaredParams), (inner as unknown as { name: string }).name);
+            }
           }
         }
         // A LIBRARY constructor's arguments, checked against its declared

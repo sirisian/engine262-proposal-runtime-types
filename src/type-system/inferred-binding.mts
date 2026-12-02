@@ -3,15 +3,22 @@ import type { PlainEvaluator } from '../evaluator.mts';
 import { Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ClassTypeContextOf, InterfaceTypeContextOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
-import { RequireType } from '../abstract-ops/runtime-types.mts';
+import { LookupClassType, RequireType } from '../abstract-ops/runtime-types.mts';
 import { IsOfType, BindTypeArgumentRecords, currentTypeParameterFrame, InCapturedTypeContext, instantiateTypeInFrame } from './runtime.mts';
 import { InferredConstTypeOf } from './check.mts';
+import { SameArgumentList } from './relations.mts';
 import { makePrimitive, type TypeRecord } from './records.mts';
 import { InstantiateReturnDependency, ForwardResultDependency, RetainCheckedResult, CheckedPropertyKeyOf, InstantiateCheckedBindings, CompleteCreatedFunctionResult, surroundingAgent } from '#self';
 
 /** Reify the checker's compact numeric arguments before runtime admission. */
 export function* NormalizeInferredClassArguments(target: TypeRecord): PlainEvaluator<TypeRecord> {
   if (target.Kind === 'nominal' && !target.LibraryName) {
+    if (target.ConstructionArguments && target.Constructor instanceof Value) {
+      const applied = (LookupClassType(target.Constructor) as { TypeRecord?: TypeRecord } | undefined)?.TypeRecord;
+      // The constructor's arguments already went through the parameter binder.
+      // In particular, its variadic slot is one bound tuple, not a new input.
+      if (applied?.Kind === 'nominal' && SameArgumentList(target.Arguments, applied.Arguments, [])) return target;
+    }
     const typeParameters = (target.Declaration as ParseNode.ClassDeclaration | undefined)?.TypeParameters?.TypeParameterList;
     if (typeParameters?.length && target.Arguments.length) {
       // Reification can need source constraints even when every argument was

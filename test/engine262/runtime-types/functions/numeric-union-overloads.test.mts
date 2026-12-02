@@ -86,3 +86,16 @@ test('dynamic overloads preserve a checked Number singleton per argument occurre
   expect(evaluated(family + 'function run(a: A) { const xs: any = [1]; xs[Symbol.iterator] = function* () { yield (2 := float32); }; '
     + 'return a.f(...xs); } run(new B());')).toBe('derived');
 });
+
+test('an erased or spread Number can enter a numeric union at its evaluated value', () => {
+  const defs = kind + base + 'class B extends A{f(x:object):string{return "object";}} const b:any=new B(); ';
+  expect(evaluated(defs + 'let n:number=1;const xs=[n];b.f(n)+"/"+b.f(...xs);')).toBe('uint.<8>/1/uint.<8>/1');
+  expect(evaluated(defs + 'let reads=0;const src={get x(){reads++;return 256;}};b.f(...src,...{x:4})+"/"+String(reads);')).toBe('uint.<8>/4/1');
+  expect(observeScript(defs + 'b.f(256);')).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  const wide = kind + 'class A{f(x:uint64|undefined):string{return tag(x);}}class B extends A{f(x:object):string{return "object";}}';
+  expect(evaluated(wide + 'function run(a:A){return a.f(9007199254740993);}const b:any=new B();run(new B())+"/"+b.f(...[9007199254740993]);'))
+    .toBe('uint.<64>/9007199254740993/uint.<64>/9007199254740992');
+  expect(evaluated('let hits=0;class C{constructor(x:number){hits++;}}function f(x:C|uint8):string{return "chosen";}'
+    + 'function f(x:boolean):string{return "boolean";}const erased:any=f;let tag=erased(1);try{erased(256);}catch(e){tag+="/"+e.name;}tag+"/"+String(hits);'))
+    .toBe('chosen/TypeError/0');
+});

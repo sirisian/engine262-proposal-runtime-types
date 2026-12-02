@@ -463,3 +463,18 @@ test('a store to a callback\'s parameter typed by a declared function type is re
   // A built-in's callback is given no type unless the built-in is established, and is not judged.
   expect(evaluated(`${P}const ps: [].<P> = [new P()]; function f() { ps.forEach((p) => { p.x = 9; }); } f(); String(ps[0].x);`)).toBe('0');
 });
+
+test('an arithmetic exception in an unread copy remains catchable', () => {
+  const defs = 'value class P{n:int8=8;divide(k:int8):void{this.n/=k;} power(k:int8):void{this.n**=k;}'
+    + 'shift(k:int8):void{this.n<<=k;} nested(k:int8):void{this.divide(k);} half():void{this.n/=2;}} const seed:P=new P(); ';
+  for (const call of ['p.divide(k)', 'p.nested(k)', 'p.power(-1)', 'p.shift(-1)', 'p.n%=k', 'p.n=p.n/k']) {
+    expect(evaluated(defs + 'function run(k:int8){const p=seed;try{' + call + ';}catch(e){return e.name;}}run(0);'), call).toBe('RangeError');
+  }
+  for (const operation of ['+=', '/=']) {
+    const mixed = 'value class V{n:number=8;m():void{this.n' + operation + '2n;}} const seed:V=new V(); ';
+    expect(evaluated(mixed + 'function run(){const p=seed;try{p.m();}catch(e){return e.name;}}run();')).toBe('TypeError');
+  }
+  lost(defs + 'function run(){const p=seed;p.half();}');
+  lost('value class P{n:float32=8;m(k:float32):void{this.n/=k;}}const seed:P=new P();function run(){const p=seed;p.m(0);}');
+  expect(observeScript(defs + 'function run(){const p=seed;p.n/=0;}')).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-zero-divisor' } });
+});

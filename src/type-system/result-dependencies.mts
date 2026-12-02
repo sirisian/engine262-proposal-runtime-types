@@ -226,7 +226,10 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
       }
       // Complete nested declaration dependencies before comparing arguments.
       // Equal source syntax alone never replaces an already completed argument.
-      const arguments_ = copy.Arguments.map((argument, i) => {
+      // Match the producing expression and its instantiated operands before
+      // taking the constructor's admitted arguments, including a variadic run.
+      const constructed = !signature && evidence.ConstructionArguments && SameArgumentList(copy.Arguments, evidence.ConstructionArguments, []);
+      const arguments_ = constructed ? evidence.Arguments : copy.Arguments.map((argument, i) => {
         const supplied = evidence.Arguments[i];
         // An explicit application can retain an unconverted Number literal
         // where construction uses a compact number. Both describe this exact
@@ -282,6 +285,7 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
         copy.CapturedBindings = captures;
       }
       copy.Arguments = arguments_;
+      copy.ConstructionArguments = evidence.ConstructionArguments;
       copy.Constructor = signature ? ClassFamilyOf(evidence.Constructor) : evidence.Constructor;
       copy.DeclarationIdentity = evidence.DeclarationIdentity;
       return copy;

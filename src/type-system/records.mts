@@ -713,6 +713,8 @@ export type TypeRecord =
     readonly UnresolvedHeritage?: true,
     // An established base whose written arguments await pre-evaluation.
     readonly PendingHeritageArguments?: true,
+    /** Per-result expressions and their bound operands that produced this specialization. */
+    readonly ConstructionArguments?: readonly (TypeRecord | number)[],
     // Resolved interface identities and arguments; aliases do not create a
     // second nominal declaration. Own field keys distinguish storage from the
     // prototype when checking index signatures and effective member lookup.
@@ -1894,6 +1896,8 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
         const r = a as TypeRecord;
         return r.Kind === 'parameter' ? (r as { Name: string }).Name : displayType(r);
       };
+      const node = t.Operator as Partial<ParseNode.ComputedType>;
+      if (node.type === 'ComputedType' && node.sourceText) return node.sourceText;
       if (t.Operator === 'iterator-completion') return `IteratorCompletionValue<${show(t.Operands[0]!)}>`;
       if (t.Operator === 'keyof') {
         return `keyof ${show(t.Operands[0]!)}`;

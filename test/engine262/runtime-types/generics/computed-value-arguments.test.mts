@@ -74,3 +74,29 @@ test('a producer contract and a computed superclass agree across a re-export', a
   const steps = await observeModuleSequence(sources, ['base', 'main']);
   expect(steps.map((step) => step.status)).toEqual(['fulfilled', 'fulfilled']);
 });
+
+test('inferred construction results carry the specialization from that evaluation', () => {
+  const src = 'class Box<N:uint8>{n(){return N;}} function Succ(x:uint8):uint8{return x+1;} '
+    + 'function make<N:uint8>(){return new Box.<Succ(N)>();} ';
+  expect(evaluated(src + 'const a=make.<2>(); const b:Box.<9>=make.<8>(); String(a.n())+"/"+String(b.n());')).toBe('3/9');
+  expect(observeScript(src + 'const wrong:Box.<6>=make.<8>();')).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  expect(evaluated('class Other{} class Box<N:uint8>{constructor(){const value:any=new Other();return value;}} '
+    + 'function Succ(x:uint8):uint8{return x+1;} function make<N:uint8>(){return new Box.<Succ(N)>();} '
+    + 'try{make.<8>();}catch(e){String(String(e).includes("Box.<9>"));}')).toBe('true');
+  expect(evaluated('class P<...Ns:[].<uint8>>{size(){return Ns.length;}} function Inc(x:uint8):uint8{return x+1;} '
+    + 'function f<N:uint8>(){return new P.<Inc(N),3>();} const p=f.<8>();const q:P.<9,3>=p;String(q.size());')).toBe('2');
+  expect(evaluated('function outer<N:uint8>(){class Local<M:uint8>{n(){return M;}} function Add(x:uint8):uint8{return N+x;} '
+    + 'return function<M:uint8>(){return new Local.<Add(M)>();};} const a=outer.<1>();const b=outer.<2>(); '
+    + 'const x=a.<5>();const y=b.<5>();String(x.n())+"/"+String(y.n())+"/"+String(x.constructor===y.constructor);')).toBe('6/7/false');
+});
+
+test('an imported inferred factory keeps its own builder and parameter bindings', async () => {
+  const steps = await observeModuleSequence({
+    base: 'class Box<N:uint8>{n(){return N;}} function Succ(x:uint8):uint8{return x+1;} '
+      + 'export function make<N:uint8>(){return new Box.<Succ(N)>();}',
+    relay: 'export {make} from "base";',
+    main: 'import {make} from "relay";function Succ(x:uint8):uint8{return x+2;}const a=make.<2>();const b=make.<8>();'
+      + 'if(a.n()!==3||b.n()!==9)throw new Error("wrong specialization");',
+  }, ['base', 'main']);
+  expect(steps.map((s) => s.status)).toEqual(['fulfilled', 'fulfilled']);
+});

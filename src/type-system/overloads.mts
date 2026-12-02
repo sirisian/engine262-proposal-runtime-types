@@ -14,6 +14,7 @@ import { GetValue } from '../abstract-ops/reference-operations.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { Q } from '../completion.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
+import { isFloatTypeName } from './numeric-signatures.mts';
 import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } from './template-argument.mts';
 import type { ParameterRecord, SignatureRecord, TypeRecord, NarrowingRecord } from './records.mts';
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, anyType, mentionsTypeParameter } from './records.mts';
@@ -880,19 +881,28 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     }
   }
   const viable: RankedSignature[] = [];
-  // Exact membership in a Number literal arm can be decided from the supplied
-  // value. A runtime Number alone supplies no source digits for adaptation.
-  const numericArgumentAdmits: NumericArgumentAdmission = (i, target) => target.Kind === 'union' && referents[i] instanceof NumberValue
-    ? target.Members.some((arm) => arm.Kind === 'literal' && arm.Value instanceof NumberValue && SameValue(referents[i], arm.Value)) : undefined;
+  const memberAt = (i: number, target: TypeRecord): boolean => {
+    const value = referents[i];
+    if (!(value instanceof NumberValue)) return false;
+    const same = (arm: TypeRecord) => arm.Kind === 'literal' && arm.Value instanceof NumberValue && SameValue(value, arm.Value);
+    return target.Kind === 'union' ? target.Members.some(same) : same(target);
+  };
+  const numericArgumentAdmits: NumericArgumentAdmission = (i, target) => {
+    const value = referents[i];
+    if (!(value instanceof NumberValue) || target.Kind !== 'union') return undefined;
+    if (memberAt(i, target)) return true;
+    const type = valueTypes[i];
+    if (type.Kind === 'literal' && type.FixedNumericDomain) return false;
+    // A union boundary can receive an evaluated Number through an intrinsic
+    // numeric conversion. Test its actual magnitude; source digits and calls
+    // to user conversion functions are unavailable during candidate ranking.
+    return target.Members.some((arm) => arm.Kind === 'primitive'
+      && (arm.Name === 'int' || arm.Name === 'uint' || isFloatTypeName(arm.Name))
+      && fitsNumericType(value.value, arm.Name, arm.Arguments));
+  };
   if (checkedView) {
     // Recover the actual receiving positions after name placement and spread
     // iteration, using only values already read during this resolution.
-    const memberAt = (i: number, target: TypeRecord): boolean => {
-      const number = referents[i];
-      if (!(number instanceof NumberValue)) return false;
-      const same = (t: TypeRecord) => t.Kind === 'literal' && t.Value instanceof NumberValue && SameValue(number, t.Value);
-      return target.Kind === 'union' ? target.Members.some(same) : same(target);
-    };
     const view = { Parameters: checkedView.Parameters, Function: Value.undefined };
     const placed = signatureTiers(view, args, valueTypes, (i, target) => admitted[i].get(target) === true, items, undefined, memberAt);
     placed?.receivers.forEach((receiver, position) => {

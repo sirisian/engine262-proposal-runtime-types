@@ -7,16 +7,17 @@ import { SetPendingSoATypeArguments } from '../intrinsics/SoA.mts';
 import { SetPendingThreadLocalTypeArguments } from '../intrinsics/Synchronization.mts';
 import { SetPendingPromiseTypes } from '../type-system/promise-contracts.mts';
 import { Q, EnsureCompletion, NormalCompletion } from '../completion.mts';
+import { RetainCheckedResult } from '../type-system/result-dependencies.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
-import { TargetTypedNewType } from '../type-system/check.mts';
+import { ComputedConstructionOf, TargetTypedNewType } from '../type-system/check.mts';
 import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
 import { libraryConstructParameters } from '../type-system/std-signatures.mts';
 import { displayType } from '../type-system/records.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { isArray } from '../utils/language.mts';
 import type { TypeRecord } from '../type-system/records.mts';
-import { contextualTypeFor, SetPendingCalleeContext, TypeNodeToTypeRecord, spreadElementsOf } from '../type-system/runtime.mts';
-import { StampTypedCollection, soleSignatureParameterTypes, RequireType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
+import { currentTypeParameterFrame, instantiateTypeInFrame, contextualTypeFor, SetPendingCalleeContext, TypeNodeToTypeRecord, spreadElementsOf } from '../type-system/runtime.mts';
+import { LookupClassType, StampTypedCollection, soleSignatureParameterTypes, RequireType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
 import { NumberValue, ObjectValue, Value } from '../value.mts';
 import { bindLibraryTypeArguments, TakeLibraryApplication } from '../type-system/library-type-arguments.mts';
 import { typeArgumentNameOf } from '../type-system/type-argument-order.mts';
@@ -24,7 +25,7 @@ import { NamedCallItemsOf } from '../abstract-ops/named-call.mts';
 import { ResolveBinding } from '../execution-context/ExecutionContext.mts';
 import { ArgumentListEvaluation } from './all.mts';
 import { BindCallArgumentItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
-import { ArrayTypeConstructorOf, ConstructArrayOfType, GenericClassDeclarationOf, MaterializeSpecialization } from './RuntimeTypesDeclarations.mts';
+import { ClassFamilyOf, ClassTypeContextOf, ArrayTypeConstructorOf, ConstructArrayOfType, GenericClassDeclarationOf, MaterializeSpecialization } from './RuntimeTypesDeclarations.mts';
 import { isOrdinaryObject, surroundingAgent } from '#self';
 import {
   Assert,
@@ -342,7 +343,21 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
       Q(yield* StampTypedCollection(constructed, inherited));
     }
   }
-  return TransferTypeResultContext(completion, NormalCompletion(constructed));
+  const result = TransferTypeResultContext(completion, NormalCompletion(constructed));
+  const description = newExpression && ComputedConstructionOf(newExpression);
+  if (description && constructor instanceof ObjectValue) {
+    const applied = (LookupClassType(constructor) as { TypeRecord?: TypeRecord } | undefined)?.TypeRecord;
+    const frame = currentTypeParameterFrame();
+    const site = frame ? instantiateTypeInFrame(description, frame) : description;
+    if (site.Kind === 'nominal' && applied?.Kind === 'nominal' && site.Declaration === applied.Declaration) {
+      // The evaluated constructor supplies the expected specialization even
+      // when its body returns a different object. Admission still checks it.
+      const captured = ClassTypeContextOf(ClassFamilyOf(constructor))?.TypeParameterFrame;
+      const captures = captured ? applied.CapturedBindings?.map((c) => ({ ...c, Type: instantiateTypeInFrame(c.Type, captured) })) : applied.CapturedBindings;
+      RetainCheckedResult(result, { ...applied, CapturedBindings: captures, ConstructionArguments: site.Arguments });
+    }
+  }
+  return result;
 }
 
 /** https://tc39.es/ecma262/#sec-new-operator-runtime-semantics-evaluation */
@@ -352,13 +367,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
 export function* Evaluate_NewExpression(node: ParseNode.NewExpression): ValueEvaluator {
   const { MemberExpression, Arguments } = node;
   const placementArgs = (node as { PlacementArguments?: readonly ParseNode.AssignmentExpressionOrHigher[] | null }).PlacementArguments;
-  if (!Arguments) {
-    // 1. Return ? EvaluateNew(NewExpression, empty).
-    return Q(yield* EvaluateNew(MemberExpression, undefined, placementArgs, node));
-  } else {
-    // 1. Return ? EvaluateNew(MemberExpression, Arguments).
-    return Q(yield* EvaluateNew(MemberExpression, Arguments, placementArgs, node));
-  }
+  return yield* EvaluateNew(MemberExpression, Arguments ?? undefined, placementArgs, node);
 }
 
 /**
