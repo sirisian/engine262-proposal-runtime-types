@@ -1,5 +1,6 @@
 import { test, expect } from 'vitest';
 import { evaluated, observeScript } from '../harness.mts';
+import { observeModuleSequence } from '../module-observer.mts';
 
 // #sec-type-references: a computed value argument is written as a builder
 // call, evaluated once its parameters are bound, and for a value parameter
@@ -20,4 +21,56 @@ test('a builder call still supplies a type parameter its type', () => {
 
 test('a constant name in the argument position is a type reference', () => {
   expect(observeScript('const K: uint32 = 151; function g<N: uint32>(): string { return String(N); } g.<K>();').completion.Type).toBe('throw');
+});
+
+const nine = 'function Nine(): uint8 { return 9; } ';
+const family = 'class Box<N: uint8> { size(): uint8 { return N; } } ';
+
+test('a computed class argument binds in the caller and keys the same specialization', () => {
+  expect(evaluated(nine + family + 'const a = Box.<Nine()>; const b = Box.<9>; String(a === b);')).toBe('true');
+  expect(evaluated(nine + family + '{ function Nine(): uint8 { return 4; } String(new Box.<Nine()>().size()); }')).toBe('4');
+  expect(evaluated(nine + family + 'function size(x: Box.<Nine()>) { return x.size(); } String(size(new Box.<9>()));')).toBe('9');
+});
+
+test('computed superclass arguments complete before invariant admission and overload ranking', () => {
+  const inherited = nine + family + 'class Child extends Box.<Nine()> {} ';
+  const overload = 'function use(x: string): string { return "string"; } ';
+  expect(evaluated(inherited + overload + 'function use(x: Box.<9>): string { return "box"; } use(new Child());')).toBe('box');
+  expect(evaluated(inherited + 'function use(x: Box.<9> | null) { return "union"; } use(new Child());')).toBe('union');
+  const result = observeScript(inherited + overload + 'function use(x: Box.<10>): string { return "box"; } use(new Child());');
+  expect(result).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError' });
+});
+
+test('a written result retains both enclosing and class value-parameter domains', () => {
+  expect(evaluated(family + 'function Inc(x: uint8): uint8 { return x + 1; } '
+    + 'function make<N: uint8>(): Box.<Inc(N)> { return new Box.<Inc(N)>(); } String(make.<8>().size());')).toBe('9');
+});
+
+test('computed type and value results go to their assigned slots after names and packs', () => {
+  const prelude = nine + 'function Ty(): type { return string; } ';
+  expect(evaluated(prelude + 'class Pair<T: type, N: uint8> {} const a = Pair.<N: Nine(), T: Ty()>; const b = Pair.<string, 9>; String(a === b);')).toBe('true');
+  expect(evaluated(prelude + 'class Pack<...I: [].<uint8>, T: type> {} const a = Pack.<Nine(), Nine(), Ty()>; const b = Pack.<9, 9, string>; String(a === b);')).toBe('true');
+  expect(evaluated(prelude + 'type Prefix = [string, boolean]; class Slots<T: type, U: type, N: uint8> {} '
+    + 'const a = Slots.<...Prefix, Nine()>; const b = Slots.<string, boolean, 9>; String(a === b);')).toBe('true');
+  expect(observeScript(prelude + family + 'new Box.<Ty()>();')).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError' });
+  expect(observeScript('function Big(): uint32 { return 300; } ' + family + 'type Bad = Box.<Big()>;'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-assignability' } });
+});
+
+test('a live erased family supplies its argument kind when applied', () => {
+  const src = nine + 'class V<N: uint8> {} class T<U: type> {} let family: any = V; const a = family.<Nine()>; '
+    + 'family = T; let caught = false; try { const b = family.<Nine()>; } catch (e) { caught = true; } '
+    + 'String(a === V.<9>) + "/" + String(caught);';
+  expect(evaluated(src)).toBe('true/true');
+});
+
+test('a producer contract and a computed superclass agree across a re-export', async () => {
+  const sources = {
+    base: 'export class Box<N: uint8> {} export function use(x: Box.<9>) { return "base"; }',
+    relay: 'export { Box as Family, use } from "base";',
+    main: 'import { Family, use } from "relay"; ' + nine
+      + 'class Child extends Family.<Nine()> {} if (use(new Child()) !== "base") throw Error("wrong result");',
+  };
+  const steps = await observeModuleSequence(sources, ['base', 'main']);
+  expect(steps.map((step) => step.status)).toEqual(['fulfilled', 'fulfilled']);
 });

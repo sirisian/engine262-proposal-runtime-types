@@ -62,7 +62,7 @@ import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
 } from './budget.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
-import { libraryTypeParameterNames, typeArgumentNameOf, assignTypeArguments } from './type-argument-order.mts';
+import { libraryTypeParameterNames, needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf, assignTypeArguments } from './type-argument-order.mts';
 import { FirstInlineCycle, IsReferenceClass, IsSharableValueType, IsValueType, LayoutOf, setLayoutSubstituter, SubclassAddsStorageOver } from './layout.mts';
 import { type MetadataRecord, restElementType, UnderlyingOf } from './records.mts';
 import { inferRegExpLiteralType } from './regexp-inference.mts';
@@ -1020,32 +1020,17 @@ export function* BindTypeArgumentsInto(
   if (exhausted) {
     return exhausted;
   }
+  const kinds: (boolean | undefined)[] | undefined = needsComputedArgumentKinds(params, argNodes) ? [] : undefined;
   type Entry = { record: TypeRecord, name: string | undefined };
   const entries: Entry[] = [];
   for (const a of argNodes) {
     pushTypeParameterFrame(frame);
     let t: TypeRecord;
     try {
-      const named = typeArgumentNameOf(a);
-      const p = named === undefined ? params[entries.length] : params.find((q) => q.BindingIdentifier.name === named);
-      const declaration = Q(yield* TypeArgumentAsDeclaration(a, p?.Arity ?? 0));
-      const computed = (a as ParseNode).type === 'ComputedType' ? a as ParseNode.ComputedType
-        : (a as { Type?: ParseNode }).Type?.type === 'ComputedType' ? (a as { Type: ParseNode.ComputedType }).Type : undefined;
-      if (declaration) t = declaration;
-      else if (computed && (p as { IsValueParameter?: boolean } | undefined)?.IsValueParameter) {
-        // #sec-type-references: a computed value argument is spelled as a
-        // builder call, and for a value parameter its result is the argument.
-        const value = Q(yield* evaluateComputedType(computed));
-        if (isTypeObject(value)) t = value.TypeRecord;
-        else {
-          const kind = value instanceof JSStringValue || value instanceof TypedStringValue ? 'string'
-            : value instanceof BooleanValue || value instanceof TypedBooleanValue ? 'boolean'
-            : value instanceof BigIntValue || value instanceof TypedBigIntValue ? 'bigint' : 'number';
-          t = { Kind: 'literal', Value: value, Base: literalBase(kind as ParseNode.LiteralType['kind']) } as unknown as TypeRecord;
-        }
-      } else {
-        t = Q(yield* TypeNodeToTypeRecord(a));
-      }
+      const p = writtenArgumentParameter(params, a, entries.length);
+      t = Q(yield* ResolveWrittenTypeArgument(a, p, kinds && ((value) => {
+        kinds[entries.length] = value;
+      })));
     } finally {
       popTypeParameterFrame();
     }
@@ -1072,7 +1057,7 @@ export function* BindTypeArgumentsInto(
   }
   if (declarationContext?.Environment) context.LexicalEnvironment = declarationContext.Environment;
   try {
-    return yield* BindTypeArgumentRecordsInto(params, entries.map((e) => e.record), entries.map((e) => e.name), frame, applied, undefined, declarationContext && AdoptedTypeParametersOf(declarationContext));
+    return yield* BindTypeArgumentRecordsInto(params, entries.map((e) => e.record), entries.map((e) => e.name), frame, applied, undefined, declarationContext && AdoptedTypeParametersOf(declarationContext), kinds);
   } finally {
     context.LexicalEnvironment = savedEnvironment;
     if (captured) popTypeParameterFrame();
@@ -1088,13 +1073,14 @@ export function* BindTypeArgumentRecordsInto(
   applied: string,
   interfaceIdentity?: object,
   parameterRecords?: readonly TypeParameterRecord[],
+  computedKinds?: readonly (boolean | undefined)[],
 ): PlainEvaluator<TypeRecord[]> {
   const context = surroundingAgent.runningExecutionContext;
   const savedEnvironment = context.LexicalEnvironment;
   const parameterEnvironment = NewTypeParameterEnvironment(savedEnvironment, params, frame);
   context.LexicalEnvironment = parameterEnvironment;
   try {
-    return yield* BindTypeArgumentRecordsInParameterEnvironment(params, records, names, frame, applied, interfaceIdentity, parameterRecords);
+    return yield* BindTypeArgumentRecordsInParameterEnvironment(params, records, names, frame, applied, interfaceIdentity, parameterRecords, computedKinds);
   } finally {
     context.LexicalEnvironment = savedEnvironment;
   }
@@ -1108,8 +1094,9 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
   applied: string,
   interfaceIdentity?: object,
   parameterRecords?: readonly TypeParameterRecord[],
+  computedKinds?: readonly (boolean | undefined)[],
 ): PlainEvaluator<TypeRecord[]> {
-  const entries = records.map((record, i) => ({ record, name: names[i] }));
+  const entries = records.map((record, i) => ({ record, name: names[i], value: computedKinds?.[i] }));
   const elementBounds: (TypeRecord | null)[] = [];
   for (const q of params) {
     let bound: TypeRecord | null = null;
@@ -1131,7 +1118,8 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
     params.map((q) => ({ Name: q.BindingIdentifier?.name ?? '', Variadic: q.IsVariadic === true, HasDefault: !!q.TypeParameterDefault })),
     entries,
     entries.map((e) => e.name),
-    (j, e) => (elementBounds[j] ? packElementAdmits(e.record, elementBounds[j]!) : true),
+    (j, e) => (e.value === undefined || e.value === !!params[j].IsValueParameter)
+      && (!elementBounds[j] || packElementAdmits(e.record, elementBounds[j]!)),
   );
   if (!assigned.ok) {
     return typeArgumentBindingError(assigned.kind, applied, (assigned as { name?: string }).name);
@@ -1140,6 +1128,9 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
   for (let j = 0; j < params.length; j += 1) {
     const q = params[j]!;
     const run = assigned.runs[j]!;
+    if (computedKinds && run.some((e) => e.value !== undefined && e.value !== !!q.IsValueParameter)) {
+      return Throw.TypeError('$1 requires a $2 argument', Value(q.BindingIdentifier.name), Value(q.IsValueParameter ? 'value' : 'type'));
+    }
     const name = q.BindingIdentifier?.name;
     let constraint: TypeRecord | null = null;
     let selfArgument: TypeRecord | undefined;
@@ -6233,12 +6224,25 @@ function declarationNamed(from: ParseNode, name: string): ParseNode | null {
   return null;
 }
 
-/** Resolve a higher-kinded argument as a declaration without applying its defaults. */
-export function* TypeArgumentAsDeclaration(argNode: ParseNode.Type, expectedArity: number = 0): PlainEvaluator<TypeRecord | undefined> {
-  if (expectedArity > 0 && argNode.type === 'TypeReference' && !argNode.TypeArguments) {
-    return yield* TypeNodeToTypeRecord(argNode, true);
+/** Evaluate the written argument in its caller. When distribution is pending,
+ * record the builder result's kind and let the actual receiving slot check it. */
+export function* ResolveWrittenTypeArgument(argument: ParseNode.Type, parameter?: ParseNode.TypeParameter,
+  recordKind?: (value: boolean) => void): PlainEvaluator<TypeRecord> {
+  if ((parameter?.Arity ?? 0) > 0 && argument.type === 'TypeReference' && !argument.TypeArguments) {
+    return yield* TypeNodeToTypeRecord(argument, true);
   }
-  return undefined;
+  if ((recordKind || parameter?.IsValueParameter) && argument.type === 'ComputedType' && !(argument as { IsSpread?: boolean }).IsSpread) {
+    const completion = EnsureCompletion(yield* evaluateComputedType(argument));
+    if (completion.Type !== 'normal') return completion;
+    const value = completion.Value;
+    recordKind?.(!isTypeObject(value));
+    if (isTypeObject(value)) {
+      if (!recordKind) return Throw.TypeError('$1 is not a value of the declared parameter domain', value);
+      return TypeResultContextOf(completion) ?? value.TypeRecord;
+    }
+    return { Kind: 'literal', Value: value, Base: RuntimeTypeOf(value) };
+  }
+  return yield* TypeNodeToTypeRecord(argument);
 }
 
 const typeResolutionPaths = new WeakMap<object, { nodes: ParseNode.Type[], region: object }>();
@@ -6576,6 +6580,11 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           }
         }
       }
+      const sourceDeclaration = classDenotation?.declaration ?? declarationNamed(node, name);
+      const sourceClass = sourceDeclaration?.type === 'ClassDeclaration' || sourceDeclaration?.type === 'ClassExpression';
+      const parameters = (sourceDeclaration as { TypeParameters?: ParseNode.TypeParameters | null } | undefined)?.TypeParameters?.TypeParameterList;
+      const computedKinds: (boolean | undefined)[] | undefined = parameters && node.TypeArguments
+        && needsComputedArgumentKinds(parameters, node.TypeArguments.TypeArgumentList) ? [] : undefined;
       const argRecords: TypeRecord[] = [];
       const argNames2: (string | undefined)[] = [];
       if (node.TypeArguments) {
@@ -6594,24 +6603,15 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
             }
             continue;
           }
-          argNames2.push((argNode as { ArgumentName?: string }).ArgumentName);
-          // proposal-runtime-types #sec-higher-kinded-parameters: an argument
-          // binding a higher-kinded parameter is a DECLARATION, not a type, and
-          // resolving it as a type reports that a bare generic alias "is not a
-          // type" - which is so, and beside the point.
-          //
-          // Which parameter an argument binds is not known here, because the
-          // base is resolved after this loop. So a bare name that denotes a
-          // generic declaration resolves to that declaration unapplied, and the
-          // validation below refuses it where the parameter was not kinded. The
-          // check follows the resolution rather than gating it.
+          const argName = typeArgumentNameOf(argNode);
+          argNames2.push(argName);
           // #sec-primitive-metadata: the one argument of a primitive that
           // declares no parameters is its METADATA, so a computed argument may
           // yield the metadata itself - the design's
           // `float32.<multiplyDimensions(D, D2)>` returns a Dimensions object -
           // which is the type's metadata, not a type. Handled before the
           // declaration probe, so the builder is evaluated once here.
-          if ((argNode as { type?: string }).type === 'ComputedType' && node.TypeArguments.TypeArgumentList.length === 1
+          if (!sourceClass && argNode.type === 'ComputedType' && node.TypeArguments.TypeArgumentList.length === 1
               && builtinTypeRecord(name, []) !== null && !PrimitiveDeclaresParameters(name)) {
             const computed = Q(yield* evaluateComputedType(argNode as never));
             if (isTypeObject(computed)) {
@@ -6624,16 +6624,10 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
             }
             return Throw.TypeError('$1', Value(`the computed argument of ${name} is neither a type nor a metadata object`));
           }
-          const applicationDeclaration = (classDenotation?.declaration ?? declarationNamed(node, name)) as { TypeParameters?: ParseNode.TypeParameters | null } | null;
-          const parameters = applicationDeclaration?.TypeParameters?.TypeParameterList ?? [];
-          const argName = (argNode as { ArgumentName?: string }).ArgumentName;
-          const p = argName === undefined ? parameters[argRecords.length] : parameters.find((q) => q.BindingIdentifier.name === argName);
-          const asDecl = Q(EnsureCompletion(yield* TypeArgumentAsDeclaration(argNode, p?.Arity ?? 0))) as TypeRecord | undefined;
-          if (asDecl !== undefined) {
-            argRecords.push(asDecl);
-            continue;
-          }
-          argRecords.push(Q(EnsureCompletion(yield* TypeNodeToTypeRecord(argNode))) as TypeRecord);
+          const parameter = parameters && writtenArgumentParameter(parameters, argNode, argRecords.length);
+          argRecords.push(Q(yield* ResolveWrittenTypeArgument(argNode, parameter, computedKinds ? ((value) => {
+            computedKinds[argRecords.length] = value;
+          }) : undefined)));
         }
       }
       let intrinsicAvailable = true;
@@ -6863,8 +6857,6 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       // refused rather than silently positional - the same rule a misspelling
       // gets. A user declaration's name falls through untouched; the
       // declaration-backed sites below order it against the real parameters.
-      const sourceDeclaration = classDenotation?.declaration ?? declarationNamed(node, name);
-      const sourceClass = sourceDeclaration?.type === 'ClassDeclaration' || sourceDeclaration?.type === 'ClassExpression';
       if (!sourceClass && intrinsicAvailable && argNames2.some((n) => n !== undefined)) {
         const earlyLibNames = libraryTypeParameterNames(name);
         if (earlyLibNames) {
@@ -7067,7 +7059,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           : undefined;
         // A declaration with a VARIADIC parameter distributes its
         // arguments by the pack rule whether or not any is named.
-        if (argNames2.some((n) => n !== undefined) || (declParamsEarly?.some((q) => (q as { IsVariadic?: boolean }).IsVariadic === true) ?? false)) {
+        if (computedKinds || argNames2.some((n) => n !== undefined) || (declParamsEarly?.some((q) => (q as { IsVariadic?: boolean }).IsVariadic === true) ?? false)) {
           const declParams = declParamsEarly;
           const params2 = declParams
             ?? libraryTypeParameterNames(name)?.map((n2) => ({ BindingIdentifier: { name: n2 } } as unknown as ParseNode.TypeParameter));
@@ -7079,7 +7071,9 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           const declarationEnvironment = ClassTypeEnvironmentOf(value);
           if (declarationEnvironment) context.LexicalEnvironment = declarationEnvironment;
           try {
-            const ordered2 = Q(yield* OrderNamedTypeArguments(params2, argRecords, argNames2, name));
+            const ordered2 = Q(yield* (computedKinds
+              ? BindTypeArgumentRecordsInto(params2, argRecords, argNames2, new Map(), name, undefined, undefined, computedKinds)
+              : OrderNamedTypeArguments(params2, argRecords, argNames2, name)));
             argRecords.length = 0;
             argRecords.push(...ordered2);
           } finally {

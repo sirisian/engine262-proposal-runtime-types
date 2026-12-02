@@ -89,6 +89,8 @@ import { NondeterministicMember } from './evaluable-fragment.mts';
 import { ExcludedGlobalReach } from './fragment-library.mts';
 import { TypeExpressionEvaluabilityViolation } from './builder-evaluability.mts';
 import { LexicalMutationAnalysis } from './lexical-mutations.mts';
+import { hasNumberSingleton } from './literal-fit.mts';
+import { needsComputedArgumentKinds, writtenArgumentParameter } from './type-argument-order.mts';
 import { ClassValueOrigins } from './class-value-origins.mts';
 import {
   iterationInterfaceRecord, protocolInterfaceRecord, registerProtocolReceiver, identityRecord, setParsedIdentityDeclaration, getParsedIdentityDeclaration, generatorPropertyType, GeneratorTypeOfProtocol } from './iteration-types.mts';
@@ -1322,6 +1324,13 @@ export function WideIntegerContextLiteral(node: object): { value: bigint | numbe
 // sees its arguments. Its Number-backed members need the same runtime type
 // identity that wide integers, decimals and rationals already carry.
 const contextualNumericConstantMembers = new WeakMap<object, TypeRecord>();
+
+// A later dynamic overload set may add a sized numeric candidate. Retain the
+// checked view so the dispatcher can identify already admitted Number values.
+const numberSingletonCallViews = new WeakMap<object, SignatureRecord>();
+export function NumberSingletonCallView(argumentsNode: object): SignatureRecord | undefined {
+  return numberSingletonCallViews.get(argumentsNode);
+}
 
 function hasNumberRepresentation(type: TypeRecord): boolean {
   return type.Kind === 'primitive' && (type.Name === 'uint' || type.Name === 'int'
@@ -3550,6 +3559,7 @@ export function AdoptedReceiverTypeOf(node: object): TypeRecord | undefined {
 const deferredGuardChecks = new WeakSet<object>();
 export interface DeferredTypeCheck {
   node: ParseNode.Type;
+  argumentParameter?: ParseNode.TypeParameter | 'unassigned';
   /** A required imported interface head is read before deferring local arguments. */
   requiredInterface?: ImportedInterface;
   /** Closed value inputs retain their producing declaration, not the consumer's spelling. */
@@ -3573,6 +3583,10 @@ export interface DeferredTypeCheck {
   operatorContext?: CapturedTypeContext;
 }
 const deferredTypeChecks = new WeakMap<object, Map<object, DeferredTypeCheck>>();
+const evaluatedArgumentKinds = new WeakMap<ParseNode, boolean>();
+export function SetComputedArgumentKind(argument: ParseNode.Type, value: boolean): void {
+  evaluatedArgumentKinds.set(argument, value);
+}
 const evaluatedTypeNodes = new WeakMap<object, TypeRecord>();
 const operatorResultQueries = new WeakMap<object, { entry: object, bindings: ReadonlyMap<string, number | TypeRecord>, key: object }[]>();
 function OperatorResultQuery(site: object, entry: object, bindings: ReadonlyMap<string, number | TypeRecord>): object {
@@ -3623,7 +3637,10 @@ export function RecheckAfterTypeEvaluation(root: ParseNode.Script | ParseNode.Mo
   checkingEnvironments.set(root, environment);
   const constants = PublishedConstantBindings(environment);
   const inputs = moduleCheckInputs.get(root);
-  for (const [name, type] of inputs?.imported ?? []) {
+  // Complete producer identities in imported callable views at the same boundary
+  // as imported superclass types. Renaming an export cannot create a second family.
+  const imported = inputs?.imported && InstantiateCheckedBindings(inputs.imported as ReadonlyMap<string, TypeRecord>, environment);
+  for (const [name, type] of imported ?? []) {
     if (inputs?.interfaces?.has(name)) session.frame.bindings.set(name, makePrimitive('type'));
     else if (!inputs?.classes?.has(name) && !inputs?.constructors?.has(name)) session.frame.bindings.set(name, type as TypeRecord);
     session.frame.aliases.set(name, type as TypeRecord);
@@ -9135,7 +9152,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // Defer this receiving judgment, including conversion selection, to the
       // ordinary runtime boundary. Keep IsAssignable false: this is neither a
       // subtype proof nor permission to elide admission or prototype obligations.
-      if (NominalAssignmentEvidence(source, target) === 'unknown') return;
+      const ancestry = NominalAssignmentEvidence(source, target);
+      if (ancestry === 'unknown' || ancestry === 'pending') return;
       // sec-user-defined-conversions form 1: a constructor taking one parameter
       // of type S converts S to T. Reached only AFTER assignability fails, which
       // is both the clause's ordering and the ranking it needs - a value that
@@ -12237,6 +12255,38 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           || (!!p.DefaultNode !== !!bp[i].DefaultNode)
           || (p.ConstraintNode && !same(a.constraints[i], b.constraints[i]))
           || (p.DefaultNode && !same(a.defaults[i], b.defaults[i])))) continue;
+      // #sec-overload-resolution: a fixed, nominally refining signature can
+      // replace the wider one even when the caller sees only the wider input.
+      // Equal domains remain available for return-type overloading.
+      if (!ap.length && a.writtenReturn && b.writtenReturn && a.returnType && b.returnType
+          && a.returnType.Kind !== 'any' && b.returnType.Kind !== 'any'
+          && !mentionsTypeParameter(a.returnType) && !mentionsTypeParameter(b.returnType)
+          && !same(a.returnType, b.returnType) && prior.Parameters.length === signature.Parameters.length
+          && ![a.node, b.node].some((node) => (node as { WhereClauses?: readonly ParseNode[] }).WhereClauses?.length)
+          && [prior, signature].every((arm) => !arm.ThisType && !arm.Narrows?.length
+            && arm.Parameters.every((p) => !p.Rest && !p.Ref && !p.Optional && p.Initial === undefined))) {
+        const refines = (narrow: readonly Known[], wide: readonly Known[]): boolean => {
+          let strict = false;
+          for (let i = 0; i < narrow.length; i += 1) {
+            const from = narrow[i], to = wide[i];
+            if (!from || !to || from.Kind === 'any' || to.Kind === 'any' || mentionsTypeParameter(from) || mentionsTypeParameter(to)) return false;
+            if (same(from, to)) continue;
+            if (from.Kind !== 'nominal' || to.Kind !== 'nominal' || !classDeclarationOf(from) || !classDeclarationOf(to)
+                || from.Declaration === to.Declaration || !IsSubtype(from, to, [])) return false;
+            strict = true;
+          }
+          return strict;
+        };
+        const narrower = refines(a.parameters, b.parameters) ? a : refines(b.parameters, a.parameters) ? b : undefined;
+        if (narrower) {
+          const broad = narrower === a ? b : a;
+          if (!IsSubtype(narrower.returnType!, broad.returnType!, [])) {
+            reportType('rt-overload-declaration', b.node, 'the narrower overload of $1 returns $2, which must be a subtype of $3', Value(name),
+              Value(displayType(narrower.returnType!)), Value(displayType(broad.returnType!)));
+            return;
+          }
+        }
+      }
       if (a.writtenReturn !== b.writtenReturn
           || (a.writtenReturn && !same(a.returnType, b.returnType))) continue;
       // Unknown written annotations are not `any`: they cannot prove overlap.
@@ -13655,6 +13705,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     } finally {
       if (pushedForHeritage) typeParameterScopes.pop();
     }
+    // Preserve an incomplete application as a pending edge until its closed
+    // builder input has been evaluated. It cannot establish a subtype proof.
+    const pendingHeritageArguments = bareHeritage?.type === 'TypeArgumentsExpression'
+      && bareHeritage.TypeArguments.TypeArgumentList.some((arg) => !evaluatedTypeNodes.has(arg) && unresolvedTypes.get(arg)?.argumentParameter);
     // Merge the specialized base shape, not its declaration's still-generic
     // members. Inherited reads and disposal lookup need the same substitution.
     const parts = precedingClassParts(n);
@@ -13722,6 +13776,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         : Properties, IndexSignatures: [] },
       Base: base ?? undefined,
       UnresolvedHeritage: heritage && !base && bareHeritage?.type !== 'NullLiteral' ? true : undefined,
+      PendingHeritageArguments: pendingHeritageArguments || undefined,
     } as TypeRecord;
     inferClassMethods(acc, () => receiver);
     const operators = new Map<string, TypeRecord>();
@@ -14207,6 +14262,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // unrelated, which is the point of the classes being nominal at all.
       Base: base ?? undefined,
       UnresolvedHeritage: heritage && !base && bareHeritage?.type !== 'NullLiteral' ? true : undefined,
+      PendingHeritageArguments: pendingHeritageArguments || undefined,
       Implements: resolvedInterfaces,
       LookupOnlyMemberKeys: lookupOnlyKeys,
       InstanceFieldKeys: instanceFieldKeys,
@@ -17194,16 +17250,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // #sec-type-references: a computed argument for a value parameter is a
   // builder call whose result is the argument itself, not a type, so it is
   // no closed type annotation; the application binds it.
-  const computedValueArgument = (node: ParseNode): boolean => {
-    if (node.type !== 'ComputedType') return false;
-    const list = node.parent;
-    const application = list?.parent;
-    if (list?.type !== 'TypeArguments' || application?.type !== 'TypeArgumentsExpression') return false;
-    const callee = unparenthesized(application.Expression);
-    if (callee.type !== 'IdentifierReference') return false;
-    const declaration = ResolveBindingDeclaration(callee, callee.name)?.node as { TypeParameters?: ParseNode.TypeParameters | null } | undefined;
-    const parameter = declaration?.TypeParameters?.TypeParameterList?.[list.TypeArgumentList.indexOf(node as ParseNode.Type)];
-    return !!(parameter as { IsValueParameter?: boolean } | undefined)?.IsValueParameter;
+  const computedArgumentParameter = (node: ParseNode.Type): DeferredTypeCheck['argumentParameter'] | 'receiver' => {
+    if (node.type !== 'ComputedType' || node.parent?.type !== 'TypeArguments') return undefined;
+    const list = node.parent, application = list.parent;
+    let target;
+    if (application?.type === 'TypeArgumentsExpression') {
+      const callee = unparenthesized(application.Expression);
+      target = stableClassOrigin(callee)?.declaration;
+      if (!target) {
+        const binding = callee.type === 'IdentifierReference' ? ResolveBindingDeclaration(callee, callee.name) : undefined;
+        if (binding?.kind !== 'function') return 'receiver';
+        target = binding.node;
+      }
+    } else if (application?.type === 'TypeReference') {
+      const head = application.TypeName.IdentifierReference;
+      const binding = ResolveBindingDeclaration(head, head.name);
+      target = application.TypeName.MemberNames.length ? namespaceClassDenotation(application.TypeName)?.declaration
+        : binding?.kind === 'import' ? moduleCheckInputs.get(root)?.classes?.get(head.name) : binding?.node;
+    }
+    const parameters = (target as { TypeParameters?: ParseNode.TypeParameters } | undefined)?.TypeParameters?.TypeParameterList;
+    if (!parameters) return undefined;
+    const index = list.TypeArgumentList.indexOf(node);
+    if (needsComputedArgumentKinds(parameters, list.TypeArgumentList)
+        || (!typeArgumentNameOfShared(node) && parameters.some((p) => p.IsValueParameter)
+          && list.TypeArgumentList.slice(0, index).some((a) => (a as { IsSpread?: boolean }).IsSpread))) return 'unassigned';
+    return writtenArgumentParameter(parameters, node, index);
   };
   const deferredTypeCheck = (node: ParseNode.Type): DeferredTypeCheck => {
     const aliases = new Map<string, TypeRecord>();
@@ -17427,9 +17498,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // The application's GenericDefaultCheck retains the imported environment.
     if (importedInterfaceAdmission && constraintSource) return result;
     if (open) unresolvedTypes.delete(node);
-    if (!open && !defaultSource && ['TypeReference', 'ComputedType', 'ArrayType', 'KeyOfType', 'IndexedAccessType', 'ParameterizedType'].includes(node.type)
-      && !computedValueArgument(node)) {
+    if (!open && !defaultSource && ['TypeReference', 'ComputedType', 'ArrayType', 'KeyOfType', 'IndexedAccessType', 'ParameterizedType'].includes(node.type)) {
       const obligation = deferredTypeCheck(node);
+      const parameter = computedArgumentParameter(node);
+      // An erased constructor can denote a different family on its next read.
+      // The actual application owns both the kind and the builder evaluation.
+      if (parameter === 'receiver') return result;
+      if (parameter === 'unassigned' || parameter?.IsValueParameter) obligation.argumentParameter = parameter;
       if (importedInterfaceAdmission) obligation.requiredInterface = importedInterface;
       unresolvedTypes.set(node, obligation);
     }
@@ -19222,6 +19297,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       (index, entry) => {
         const tp = typeParams[index];
         if (!tp.Variadic) return true;
+        const value = entry.node && evaluatedArgumentKinds.get(entry.node);
+        if (typeof value === 'boolean' && value !== (tp.Kind === 'value')) return false;
         const constraint = typeParameterConstraint(tp, into, typeParams);
         const record = entry.record ?? (entry.node ? resolveType(entry.node as ParseNode.Type) : null);
         return !constraint || !record || mentionsTypeParameter(constraint) || mentionsTypeParameter(record)
@@ -19267,6 +19344,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return;
         }
         if (!bad) kinded.set(tp.Name, argument);
+      }
+      if (validation && run.some((entry) => entry.node && evaluatedArgumentKinds.has(entry.node)
+          && evaluatedArgumentKinds.get(entry.node) !== (tp.Kind === 'value'))) {
+        reportType('rt-generic-argument', validation.application, '$1 requires a $2 argument', Value(tp.Name), Value(tp.Kind));
+        return;
       }
       const resolvedRun = run.map((e) => e.record ?? kinded.get(tp.Name) ?? captureLexicalTypeParameters(resolveType(e.node as ParseNode.Type), e.node!));
       if (resolvedRun.some((r) => !r)) {
@@ -45230,6 +45312,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           targets.set(target, fits);
           return fits;
         };
+        // The later checking pass owns ranking when a candidate needs a
+        // superclass's outstanding argument. Selecting a fallback now could
+        // give callers a result contract that no completed call selects.
+        if (unresolvedTypes.size && argTypes.some((arg) => (arg?.Kind === 'nominal' || arg?.Kind === 'union')
+          && candidates.some((candidate) => candidate.Parameters.some((p) => NominalAssignmentEvidence(arg, p.Type) === 'pending')))) return null;
         const resolution = resolveOverloadByTypes(
           candidates as never,
           argTypes as TypeRecord[],
@@ -45526,7 +45613,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const checkCallArguments = (c: { CallExpression?: ParseNode, Arguments?: readonly ParseNode[] | null }, callee: Known, n: ParseNode): void => {
-    if (c.Arguments) journalDelete(abstractCallSignatures, c.Arguments);
+    if (c.Arguments) {
+      journalDelete(abstractCallSignatures, c.Arguments);
+      journalDelete(numberSingletonCallViews, c.Arguments);
+    }
     if (!callee && c.CallExpression && c.Arguments && n.type === 'CallExpression') {
       const application = pendingStoredApplication(c.CallExpression);
       if (application?.stored) {
@@ -46331,6 +46421,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         ? (substituteTypeParameters({ Kind: 'function', Signatures: [chosen] }, effectiveBindings) as Extract<TypeRecord, { Kind: 'function' }>).Signatures[0]
         : chosen;
       checkedCallSignatures.set(c, effective);
+      if (effective.Parameters.some((p) => !p.Ref && (p.Rest
+        ? PlanReferenceArguments([p]).contracts.some((leaf) => !leaf.byReference && hasNumberSingleton(leaf.type)) : hasNumberSingleton(p.Type)))) {
+        journalSet(numberSingletonCallViews, c.Arguments, effective);
+      }
       if (fixedAbstractMethod(effective) || effective[ImplementedAbstractMethods]?.length) {
         const deferred = supplied.some((a) => {
           const source = a.type === 'NamedArgument' ? a.AssignmentExpression : a;

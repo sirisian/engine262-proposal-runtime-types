@@ -36,3 +36,21 @@ test.each([false, true])('fixed positions break a rest tie independently of decl
 test('literal ranking precedes fixed-position specificity', () => {
   expect(evaluated('function f(x: uint8): string { return "fixed"; } function f(...xs: [].<float32>): string { return "rest"; } f(1);')).toBe('rest');
 });
+
+const hierarchy = 'class Animal {} class Dog extends Animal {} class Cat extends Animal {} ';
+const broad = 'function pick(x: Animal): string { return "animal"; } ';
+const narrow = 'function pick(x: Dog): number { return 7; } ';
+
+test.each([broad + narrow, narrow + broad,
+  'class C { pick(x: Animal): string { return "a"; } pick(x: Dog): number { return 7; } }',
+  'const c = { pick(x: Animal): string { return "a"; }, pick(x: Dog): number { return 7; } };',
+])('incompatible declared results reject a nominal refinement before the call: %s', (group) => {
+  expectStaticTypeError(hierarchy + group);
+});
+
+test('nominal refinement preserves covariant, return-only and disjoint signatures', () => {
+  expect(evaluated(hierarchy + 'function pick(x: Animal): Animal { return x; } function pick(x: Dog): Dog { return x; } '
+    + 'String(pick(new Dog()) instanceof Dog);')).toBe('true');
+  expect(evaluated(hierarchy + narrow + 'function pick(x: Dog): string { return "dog"; } const s: string = pick(new Dog()); s;')).toBe('dog');
+  expect(evaluated(hierarchy + narrow + 'function pick(x: Cat): string { return "cat"; } String(pick(new Dog()));')).toBe('7');
+});

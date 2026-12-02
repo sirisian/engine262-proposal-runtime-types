@@ -63,7 +63,7 @@ import { CopyValueClassInstance, DeclaredReadonlyFieldsOf, ValueAggregateOf, exa
 import { IsSelectedInvocation, DispatchCaseGroup } from './callable-selection.mts';
 import { ArraySpanBackingOf, ArrayViewBackingOf, MakeArraySpan, StampTypedArray, ReadonlyElementTargetOf } from './array-view.mts';
 import { MaterializeGenericCallable } from './generic-callable-boundary.mts';
-import { AbstractMethodCallOf, NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
+import { AbstractMethodCallOf, NumberSingletonViewOf, NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
 import {
   PlanOrdinaryNominalConversion, OrdinaryRestsOf, ScalarRestsAccept, ScalarRestShape, ScalarRestValues, type ScalarRestStorage, type ScalarRestPattern, type ScalarRestType, ConvertScalarRestItems,
   wellKnownSymbols, InstantiateReturnDependency, RetainCheckedResult, InstantiateCheckedBindings, NormalizeInferredClassArguments,
@@ -6988,7 +6988,7 @@ export function* MakeOverloadedFunction(name: JSStringValue, functions: readonly
       SetPendingCalleeContext(callContext);
       return yield* Call(functions[0]!, context.thisValue, args as Value[]);
     }
-    let resolution = Q(yield* resolveOverloadChecked(signatures, args, callContext, NamedCallItemsOf(args)));
+    let resolution = Q(yield* resolveOverloadChecked(signatures, args, callContext, NamedCallItemsOf(args), undefined, NumberSingletonViewOf(args, overloaded)));
     if (resolution.Kind === 'none') resolution = abstractCallImplementation(overloaded, signatures, args, callContext);
     if (resolution.Kind === 'none') {
       return Throw.TypeError('no overload of $1 matches these arguments', name);

@@ -8,7 +8,7 @@
 // overload-resolution and literal-overload-ranking clauses.
 
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { NumberValue, ReferenceValue, type Value } from '../value.mts';
+import { NumberValue, ReferenceValue, Value } from '../value.mts';
 import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { GetValue } from '../abstract-ops/reference-operations.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
@@ -480,8 +480,9 @@ function receivingTier(source: TypeRecord, valueType: TypeRecord, target: TypeRe
   return argumentTier(valueType, target);
 }
 
-function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission): RankedSignature | null {
+function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission, establishedMember?: (i: number, target: TypeRecord) => boolean): RankedSignature | null {
   const tierAt = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
+    if (!ref && argTypes[i].Kind !== 'reference' && establishedMember?.(i, target)) return Tier.Exact;
     const tier = receivingTier(argTypes[i], valueTypes[i], target, ref, optional);
     if (ref || argTypes[i].Kind === 'reference') return tier;
     if (tier === null && target.Kind === 'union' && numericArgumentAdmits?.(i, target)) return Tier.Assignable;
@@ -848,7 +849,7 @@ export function operatorTableKey(e: ParseNode.OperatorDefinition): string {
 
 
 /** Runtime viability evaluates defaults before ranking, preserving abrupt failures. */
-export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, sourceAdmits?: NumericArgumentAdmission): PlainEvaluator<OverloadResolution> {
+export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, sourceAdmits?: NumericArgumentAdmission, checkedView?: SignatureRecord): PlainEvaluator<OverloadResolution> {
   const args: TypeRecord[] = [];
   const valueTypes: TypeRecord[] = [];
   const referents: Value[] = [];
@@ -883,6 +884,25 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
   // value. A runtime Number alone supplies no source digits for adaptation.
   const numericArgumentAdmits: NumericArgumentAdmission = (i, target) => target.Kind === 'union' && referents[i] instanceof NumberValue
     ? target.Members.some((arm) => arm.Kind === 'literal' && arm.Value instanceof NumberValue && SameValue(referents[i], arm.Value)) : undefined;
+  if (checkedView) {
+    // Recover the actual receiving positions after name placement and spread
+    // iteration, using only values already read during this resolution.
+    const memberAt = (i: number, target: TypeRecord): boolean => {
+      const number = referents[i];
+      if (!(number instanceof NumberValue)) return false;
+      const same = (t: TypeRecord) => t.Kind === 'literal' && t.Value instanceof NumberValue && SameValue(number, t.Value);
+      return target.Kind === 'union' ? target.Members.some(same) : same(target);
+    };
+    const view = { Parameters: checkedView.Parameters, Function: Value.undefined };
+    const placed = signatureTiers(view, args, valueTypes, (i, target) => admitted[i].get(target) === true, items, undefined, memberAt);
+    placed?.receivers.forEach((receiver, position) => {
+      const i = placed.indices[position];
+      if (receiver.byReference || args[i].Kind === 'reference' || !memberAt(i, receiver.type)) return;
+      const fixed: TypeRecord = { Kind: 'literal', Base: valueTypes[i], Value: referents[i], FixedNumericDomain: true };
+      args[i] = fixed;
+      valueTypes[i] = fixed;
+    });
+  }
   for (const signature of signatures) {
     let admits = true;
     // A checked abstract boundary cannot narrow an out-of-range runtime Number

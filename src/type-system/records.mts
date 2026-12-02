@@ -711,6 +711,8 @@ export type TypeRecord =
     // With this marker, a missing Base means an unresolved heritage
     // expression rather than an established end to the ancestry chain.
     readonly UnresolvedHeritage?: true,
+    // An established base whose written arguments await pre-evaluation.
+    readonly PendingHeritageArguments?: true,
     // Resolved interface identities and arguments; aliases do not create a
     // second nominal declaration. Own field keys distinguish storage from the
     // prototype when checking index signatures and effective member lookup.

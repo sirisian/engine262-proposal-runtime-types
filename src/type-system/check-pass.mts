@@ -16,7 +16,7 @@ import { JSStringValue, ObjectValue, Value, type SymbolValue } from '../value.mt
 import { CreateTypeDiagnostic, TypeDiagnosticApplies, TypeDiagnosticOf } from './diagnostics.mts';
 import type { TypeRecord } from './records.mts';
 import {
-  NewTypeParameterEnvironment, typeParameterBindingScopes, DefaultValueOf, TypeNodeToTypeRecord, TypeNodeToTypeRecordInContext, BindTypeParameterTyped, bindTypeParameter, pushTypeParameterFrame, popTypeParameterFrame,
+  NewTypeParameterEnvironment, typeParameterBindingScopes, DefaultValueOf, ResolveWrittenTypeArgument, TypeNodeToTypeRecord, TypeNodeToTypeRecordInContext, BindTypeParameterTyped, bindTypeParameter, pushTypeParameterFrame, popTypeParameterFrame,
   EvaluateRefinementPredicate, ValuePackView, InferGenericBindingsFrom, staticArguments, markValueParameterBinding } from './runtime.mts';
 import { GenericWhereVerified, MarkGenericWhereVerified } from './generic-where.mts';
 import { BeginRequiredModuleInputs, RequireModuleInputs, RequiredModuleInputFailure } from './required-module-inputs.mts';
@@ -26,7 +26,7 @@ import { GetTypeObject } from './intern.mts';
 import { propertyKeyValue, displayType, builtinTypeRecord, BoundTypeRecordForName, neverType } from './records.mts';
 import { isIntegerTypeName, isFloatTypeName } from './numeric-signatures.mts';
 import {
-  RecheckAfterTypeEvaluation, HasDeferredGuardChecks, HasPendingAliasContexts, DeferredTypeChecksOf, SetEvaluatedTypeNode, SetEvaluatedEnum,
+  RecheckAfterTypeEvaluation, HasDeferredGuardChecks, HasPendingAliasContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
   TakeDeferredMetadataChecks, TakeDeferredCrossingChecks, TakeDeferredMeetChecks, TakeUnclaimedKeyChecks, TakeNarrowingRequests, SetNarrowingResolutions,
   SourceMetaClaimKeysOf,
   TakeDefaultRequirements, GenericWhereChecksOf, DefaultConversionChecksOf, GenericDefaultChecksOf, SetEvaluatedGenericDefault,
@@ -1304,7 +1304,11 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
           pushTypeParameterFrame(computedFrame);
         }
         try {
-          result = EnsureCompletion(yield* TypeNodeToTypeRecord((MetadataApplicationOf(obligation.node) ?? obligation.node) as typeof obligation.node));
+          const parameter = obligation.argumentParameter;
+          if (parameter === 'unassigned') result = EnsureCompletion(yield* ResolveWrittenTypeArgument(obligation.node, undefined,
+            (value) => SetComputedArgumentKind(obligation.node, value)));
+          else if (parameter) result = EnsureCompletion(yield* ResolveWrittenTypeArgument(obligation.node, parameter));
+          else result = EnsureCompletion(yield* TypeNodeToTypeRecord((MetadataApplicationOf(obligation.node) ?? obligation.node) as typeof obligation.node));
         } finally {
           if (computedFrame.size > 0) {
             popTypeParameterFrame();

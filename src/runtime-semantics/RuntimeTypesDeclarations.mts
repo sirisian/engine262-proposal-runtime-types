@@ -59,12 +59,12 @@ import { FirstInlineCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
 import { BindTypeParameterTyped, toNumericArgument,
   SubstituteTypeArguments, GenericAliasDeclarationShape, InstantiateGenericAlias, ApplyGenericInterface, IsOfType, TypeNodeToTypeRecord, spreadElementsOf,
-  pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, functionRecordFromCallSignatures, RegisterSpecializedFunctionType, TypeArgumentAsDeclaration } from '../type-system/runtime.mts';
+  pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, functionRecordFromCallSignatures, RegisterSpecializedFunctionType, ResolveWrittenTypeArgument } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvironment, BindPartialClassSelf, BindTypeArgumentsInto, MetadataObjectFromType, publishedReturnTypeOfFunction, WithClassInterfaceChecks } from '../type-system/runtime.mts';
 import { InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { bindLibraryTypeArguments, RememberLibraryApplication } from '../type-system/library-type-arguments.mts';
 import { substituteParameterRecords } from '../type-system/relations.mts';
-import { typeArgumentNameOf } from '../type-system/type-argument-order.mts';
+import { needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf } from '../type-system/type-argument-order.mts';
 import { builtinTypeRecord, displayType, propertyKeyValue } from '../type-system/records.mts';
 import { markBuiltinFunctionAsConstructor } from '../abstract-ops/function-operations.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
@@ -3265,18 +3265,17 @@ function* SpecializeGenericClass(declaration: ParseNode.ClassDeclaration,
     const exhausted = specializationDepthExhausted();
     if (exhausted) return exhausted;
   }
+  const kinds: (boolean | undefined)[] | undefined = needsComputedArgumentKinds(params, node.TypeArguments.TypeArgumentList) ? [] : undefined;
   const args: TypeRecord[] = [];
   const names: (string | undefined)[] = [];
   // Written arguments resolve in the caller. Defaults, constraints, selection
   // and class evaluation belong to the actual evaluated family below.
   for (const nodeArg of node.TypeArguments.TypeArgumentList) {
     const name = typeArgumentNameOf(nodeArg);
-    const param = name === undefined ? params[args.length] : params.find((p) => p.BindingIdentifier.name === name);
-    const asDeclaration = Q(yield* TypeArgumentAsDeclaration(nodeArg, param?.Arity ?? 0));
-    let record = asDeclaration;
-    if (!record) {
-      record = Q(yield* TypeNodeToTypeRecord(nodeArg));
-    }
+    const param = writtenArgumentParameter(params, nodeArg, args.length);
+    const record = Q(yield* ResolveWrittenTypeArgument(nodeArg, param, kinds && ((value) => {
+      kinds[args.length] = value;
+    })));
     if ((nodeArg as { IsSpread?: boolean }).IsSpread) {
       const elements = spreadElementsOf(record);
       if (!elements) return Throw.TypeError('$1', Value('a spread class type argument must be a tuple or an array of stated extent'));
@@ -3292,7 +3291,7 @@ function* SpecializeGenericClass(declaration: ParseNode.ClassDeclaration,
   if (!captured) return undefined as never;
   return yield* InCapturedTypeContext(captured, function* apply(): ValueEvaluator {
     const frame = new Map<string, TypeRecord>();
-    const bound = Q(yield* BindTypeArgumentRecordsInto(params, args, names, frame, declaration.BindingIdentifier?.name ?? 'a class'));
+    const bound = Q(yield* BindTypeArgumentRecordsInto(params, args, names, frame, declaration.BindingIdentifier?.name ?? 'a class', undefined, undefined, kinds));
     // A class's own `where` clauses hold of every specialization (round 5
     // follow-up, Q11): evaluated with each parameter bound to its argument,
     // as a function specialization's are.

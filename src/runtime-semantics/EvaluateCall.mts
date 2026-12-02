@@ -14,7 +14,8 @@ import { TakeStaticCallResolution, SearchLiteralTypeOf, AbstractCallSignaturesOf
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { fitsNumericType } from '../type-system/runtime.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
-import { CallArgumentItems, NamedCallArguments, NamedCallItemsOf, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
+import { NumberSingletonCallView } from '../type-system/check.mts';
+import { CallArgumentItems, NamedCallArguments, NamedCallItemsOf, SetNumberSingletonView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
 import { contextualTypeFor, SetPendingCalleeContext, currentTypeParameterFrame, IsOfType } from '../type-system/runtime.mts';
 import { soleSignatureParameterTypes, LookupClassType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
@@ -274,6 +275,10 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   // call). Set here, after the arguments have run, and cleared after the call.
   let result;
   if (surroundingAgent.feature('runtime-types')) {
+    if ((func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions) {
+      const view = NumberSingletonCallView(args) ?? (checked?.deferred ? methodView : undefined);
+      if (view) SetNumberSingletonView(argList, func, view);
+    }
     if (methodView?.[AbstractMethodDeclaration] && key !== undefined && (func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions) {
       SetAbstractMethodCall(argList, { target: func, key, signature: methodView });
     }

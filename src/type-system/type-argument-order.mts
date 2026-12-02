@@ -1,3 +1,4 @@
+import type { ParseNode } from '../parser/ParseNode.mts';
 import { libraryTypeParameters } from './library-type-arguments.mts';
 import { intrinsicParameters } from './intrinsic-generics.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
@@ -52,6 +53,21 @@ export function libraryTypeParameterNames(name: string): readonly string[] | nul
 /** The `ArgumentName` a named type argument's node carries (rides on the type node). */
 export function typeArgumentNameOf(node: unknown): string | undefined {
   return (node as { ArgumentName?: string }).ArgumentName;
+}
+
+/** With positional packs the result of a builder participates in the split.
+ * Record its kind per written occurrence, including two equal type records. */
+export function needsComputedArgumentKinds(params: readonly ParseNode.TypeParameter[], args: readonly ParseNode.Type[]): boolean {
+  return params.some((p) => p.IsVariadic) && params.some((p) => p.IsValueParameter)
+    && args.some((a) => a.type === 'ComputedType');
+}
+
+/** A scalar argument is addressed by its written name or expanded position.
+ * Computed arguments of an unresolved pack are judged by the assigned run. */
+export function writtenArgumentParameter(parameters: readonly ParseNode.TypeParameter[], argument: ParseNode.Type,
+  position: number): ParseNode.TypeParameter | undefined {
+  const name = typeArgumentNameOf(argument);
+  return name === undefined ? parameters[position] : parameters.find((p) => p.BindingIdentifier.name === name);
 }
 
 /** What `assignTypeArguments` needs to know of a parameter. */

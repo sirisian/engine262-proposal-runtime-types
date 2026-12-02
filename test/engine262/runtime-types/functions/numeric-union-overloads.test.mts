@@ -72,3 +72,17 @@ test('a separately evaluated base-typed caller supplies the numeric member to a 
     { status: 'fulfilled', bodyEntries: ['main'] },
   ]);
 });
+
+test('dynamic overloads preserve a checked Number singleton per argument occurrence', () => {
+  const family = 'class A { f(x: uint8 | 1): string { return "base/" + String(Reflect.typeOf(x)); } } '
+    + 'class B extends A { f(x: float32): string { return "derived"; } } ';
+  expect(evaluated(family + 'function run(a: A, b: any) { return a.f(1) + "/" + b.f(1) + "/" + a.f(2); } run(new B(), new B());'))
+    .toBe('base/number/derived/base/uint.<8>');
+  expect(evaluated(family + 'new B().f(1);')).toBe('derived');
+  expect(evaluated(family + 'let reads = 0; function one(): number { reads++; return 1; } '
+    + 'function run(a: A) { return a.f(x: one()) + "/" + String(reads); } run(new B());')).toBe('base/number/1');
+  expect(evaluated(family + 'function run(a: A) { return a.f(...[1]) + "/" + a.f(...{ x: 1 }); } run(new B());'))
+    .toBe('base/number/base/number');
+  expect(evaluated(family + 'function run(a: A) { const xs: any = [1]; xs[Symbol.iterator] = function* () { yield (2 := float32); }; '
+    + 'return a.f(...xs); } run(new B());')).toBe('derived');
+});

@@ -22,6 +22,15 @@ export function AbstractMethodCallOf(args: Arguments, target: Value): AbstractMe
   return call?.target === target ? call : undefined;
 }
 
+const numberSingletonViews = new WeakMap<Arguments, { target: Value, view: SignatureRecord }>();
+export function SetNumberSingletonView(args: Arguments, target: Value, view: SignatureRecord): void {
+  numberSingletonViews.set(args, { target, view });
+}
+export function NumberSingletonViewOf(args: Arguments, target: Value): SignatureRecord | undefined {
+  const entry = numberSingletonViews.get(args);
+  return entry?.target === target ? entry.view : undefined;
+}
+
 export type BuiltinNamedParameter = { readonly Name: string, readonly Optional?: boolean };
 // Declaration metadata belongs to the actual native function, never to the
 // caller's property spelling, mutable .name/.length, or a receiver's shape.

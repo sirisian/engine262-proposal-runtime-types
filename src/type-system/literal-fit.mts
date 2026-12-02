@@ -119,3 +119,9 @@ export const keyAdmittedBy = (key: string | SymbolValue, keyType: TypeRecord): b
   }
   return false;
 };
+
+/** A receiving type can preserve the original Number through a singleton. */
+export function hasNumberSingleton(type: TypeRecord): boolean {
+  return type.Kind === 'literal' ? type.Value instanceof NumberValue
+    : type.Kind === 'union' && type.Members.some((member) => member.Kind === 'literal' && member.Value instanceof NumberValue);
+}
