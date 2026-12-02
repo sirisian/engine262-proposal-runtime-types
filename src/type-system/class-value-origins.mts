@@ -581,16 +581,26 @@ export function ClassValueOrigins(root: ParseNode,
       return undefined;
     }
     if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
-      visit(node.ClassTail.ClassHeritage, state);
+      const deferredInitialization = !!node.TypeParameters?.TypeParameterList.length
+        && !node.ClassModifiers?.includes('partial');
+      // A generic family's heritage and static initialization are evaluated
+      // per specialization. Their writes do not reach the next statement when
+      // the family is declared. Computed names can run in both evaluations.
+      const initialization = deferredInitialization ? copy(state) : state;
+      visit(node.ClassTail.ClassHeritage, initialization);
       // Compute all names before static initialization. Neither method bodies
       // nor instance initializers run while a class is being defined.
-      for (const member of node.ClassTail.ClassBody ?? []) keyEffects(member as Node, state);
       for (const member of node.ClassTail.ClassBody ?? []) {
-        if (callable(member as Node) || member.type === 'FieldDefinition' && !member.static) queue(member as Node, state);
-        if (member.type === 'FieldDefinition' && member.static) visit(member.Initializer, state);
-        if (member.type === 'ClassStaticBlock') visit(member.ClassStaticBlockBody, state);
+        keyEffects(member as Node, state);
+        if (deferredInitialization) keyEffects(member as Node, initialization);
+      }
+      for (const member of node.ClassTail.ClassBody ?? []) {
+        if (callable(member as Node) || member.type === 'FieldDefinition' && !member.static) queue(member as Node, initialization);
+        if (member.type === 'FieldDefinition' && member.static) visit(member.Initializer, initialization);
+        if (member.type === 'ClassStaticBlock') visit(member.ClassStaticBlockBody, initialization);
         if ((member as Node).Decorators) {
           visit((member as Node).Decorators, state); effect(state, member as Node);
+          if (deferredInitialization) effect(initialization, member as Node);
         }
       }
       if (node.Decorators) {

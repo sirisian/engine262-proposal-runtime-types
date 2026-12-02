@@ -44,7 +44,7 @@ import { ApplyValidateHook, HasMetaHooks, MetaTypeClaiming, CheckedConvertValue,
 import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
 import { isTokenStream } from '../intrinsics/TokenStream.mts';
 import { MetadataObjectFor } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
-import { GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
 import type { OverloadSignature } from './overloads.mts';
 import { PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
@@ -7114,6 +7114,22 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
             && (argRecords.length > 0 || node.TypeArguments != null || !isTypeArgumentPosition);
           if (declParamsC && bindsDefaults) {
             const frameC = new Map<string, TypeRecord>();
+            const sourceContext = ClassTypeContextOf(value) ?? (baseRecord.Constructor && ClassTypeContextOf(baseRecord.Constructor));
+            // Written arguments have already resolved in the caller. Defaults
+            // and value domains see the family that owns this application.
+            const parameterType = function* (source: ParseNode.Type): PlainEvaluator<TypeRecord> {
+              if (sourceContext) return yield* TypeNodeToTypeRecordInContext(source, sourceContext, frameC);
+              const context = surroundingAgent.runningExecutionContext;
+              const saved = context.LexicalEnvironment;
+              context.LexicalEnvironment = ClassTypeEnvironmentOf(value) ?? saved;
+              pushTypeParameterFrame(frameC);
+              try {
+                return yield* TypeNodeToTypeRecord(source);
+              } finally {
+                popTypeParameterFrame();
+                context.LexicalEnvironment = saved;
+              }
+            };
             const reach = declParamsC.length;
             for (let i = 0; i < reach; i += 1) {
               const paramC = declParamsC[i] as unknown as { BindingIdentifier?: { name?: string }, TypeParameterConstraint?: ParseNode.Type | null, TypeParameterDefault?: { Type?: ParseNode.Type } | ParseNode.Type | null };
@@ -7122,27 +7138,11 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
                 if (!defC) {
                   return Throw.TypeError('the type parameter $1 of $2 has no argument and no default', Value(paramC.BindingIdentifier?.name ?? String(i)), Value(name));
                 }
-                pushTypeParameterFrame(frameC);
-                const context = surroundingAgent.runningExecutionContext;
-                const savedEnvironment = context.LexicalEnvironment;
-                const declarationEnvironment = ClassTypeEnvironmentOf(value);
-                if (declarationEnvironment) context.LexicalEnvironment = declarationEnvironment;
-                try {
-                  argRecords[i] = Q(yield* TypeNodeToTypeRecord(((defC as { Type?: ParseNode.Type }).Type ?? defC) as ParseNode.Type));
-                } finally {
-                  context.LexicalEnvironment = savedEnvironment;
-                  popTypeParameterFrame();
-                }
+                argRecords[i] = Q(yield* parameterType(((defC as { Type?: ParseNode.Type }).Type ?? defC) as ParseNode.Type));
               }
               let recordC = argRecords[i]!;
               if (recordC.Kind === 'literal' && paramC.TypeParameterConstraint) {
-                pushTypeParameterFrame(frameC);
-                let declaredC;
-                try {
-                  declaredC = Q(yield* TypeNodeToTypeRecord(paramC.TypeParameterConstraint));
-                } finally {
-                  popTypeParameterFrame();
-                }
+                const declaredC = Q(yield* parameterType(paramC.TypeParameterConstraint));
                 const convertedC = EnsureCompletion(yield* ConvertValue(recordC.Value as Value, declaredC as never));
                 if (convertedC.Type !== 'normal') {
                   return convertedC as never;

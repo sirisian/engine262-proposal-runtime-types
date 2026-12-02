@@ -87,3 +87,23 @@ test.each([
   const result = observe(source!);
   expect(result).toMatchObject({ bodyEntered: true, errorClass: 'TypeError', completion: 'throw' });
 });
+
+test.each([
+  'class Family<N: uint8> { static { Selected = Other; } }',
+  'class Family<N: uint8> { static chosen = (Selected = Other); }',
+  'const Family = class<N: uint8> { static { Selected = Other; } };',
+  'class Family<N: uint8> extends (Selected = Other) {}',
+])('a deferred class write first affects later heritage at specialization: %s', (family) => {
+  const source = 'class Original { m(text: string) { return text; } } '
+    + 'class Other { m(flag: boolean) { return "other"; } } let Selected = Original; '
+    + family + ' class Before extends Selected { m(local: uint8) { return "local"; } } '
+    + 'const applied = Family.<9>; class After extends Selected {} const after: any = new After(); '
+    + 'new Before().m(text: "original") + "/" + after.m(flag: true);';
+  expect(observe(source)).toMatchObject({ completion: 'normal', value: 'original/other' });
+});
+
+test('an ordinary class still transfers its static writes immediately', () => {
+  expect(observe('class A {} class B {} let Selected = A; class C { static { Selected = B; } } '
+    + 'class D extends Selected {} function requireA(x: A) {} requireA(new D());'))
+    .toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError' });
+});

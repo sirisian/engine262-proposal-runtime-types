@@ -1814,43 +1814,12 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
       // now, so this reads a field rather than hoping for one.
       const { Base: base } = s;
       if (base) {
-        // The base at THIS specialization's arguments. A `class Sub<T> extends
-        // Box.<T>` records a base of `Box.<T>`, and `Sub.<uint8>` is a subtype
-        // of `Box.<uint8>` only once `T` has been replaced by what this record
-        // binds it to - otherwise a generic subclass of a generic base relates
-        // to no instantiation of it, while a concrete one (`class IntBox extends
-        // Box.<uint8>`) does, which is one relation answered two ways by how the
-        // base happened to be spelled.
-        //
-        // Through SubstituteType's walk, so a nested parameter -
-        // `extends Box.<[].<T>>` - is reached as a bare one is. That walk lives
-        // in `records.mts` precisely so this module can use it: this file is
-        // imported by `unify.mts`, which `type-parameters.mts` imports, so
-        // reaching for it there would close a cycle.
-        const params = (s.Declaration as { TypeParameters?: {
-          TypeParameterList?: readonly { BindingIdentifier?: { name?: string } }[],
-        } } | null | undefined)?.TypeParameters?.TypeParameterList;
-        let walked = base;
-        // Only where the base MENTIONS one. The one-level version this replaced
-        // was implicitly gated - it required the base to be a nominal carrying
-        // arguments - and substituting unconditionally reached bases that
-        // mention no parameter of this declaration at all, rewriting structural
-        // members whose names merely coincide. `mentionsTypeParameter` is the
-        // same walk's predicate and keeps the substitution to the bases that
-        // need it.
-        if (params && s.Arguments.length > 0 && mentionsTypeParameter(base)) {
-          const bound = new Map<string, TypeRecord>();
-          params.forEach((q, i) => {
-            const nm = q.BindingIdentifier?.name;
-            const a = i < s.Arguments.length ? s.Arguments[i] : undefined;
-            if (nm && a !== undefined && typeof a !== 'number') {
-              bound.set(nm, a);
-            }
-          });
-          if (bound.size > 0) {
-            walked = substituteTypeParameters(base, bound) as TypeRecord;
-          }
-        }
+        // Forward the parameters owned by this declaration, including captured
+        // value parameters, along this edge. Each successive base owns its own
+        // binders even when it uses the same parameter names.
+        const walked = s.Arguments.length && mentionsTypeParameter(base)
+          ? SubstituteTypeArguments(base, s.Declaration, s.Arguments)
+          : base;
         return IsSubtype(walked, t, next);
       }
       return false;

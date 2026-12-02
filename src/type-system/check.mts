@@ -76,7 +76,7 @@ import { displayPropertyKey,
   anyType as anyTypeRecord, namedNumericLiteralRecord, BoundTypeRecordForName,
   parameter, parameterFromDeclaration, generatorDeclaredType, generatorParameters, typeParameterRecordsOf,
   setAliasApplicationImpl,
-  badKindedArgument, restElementType, parameterTypeRecord, validateVectorType, IsFamilyRecord, InjectedClassOf, CanonicalWidthArgument, UnderlyingOf } from './records.mts';
+  badKindedArgument, restElementType, parameterTypeRecord, validateVectorType, IsFamilyRecord, InjectedClassOf, CanonicalWidthArgument, numericArgumentValue, UnderlyingOf } from './records.mts';
 import { indexTypeRecord } from './index-type.mts';
 import { CanonicalizeType, isTypeObject, WhereChainOf } from './intern.mts';
 import { elementTypeOfIterable, widenForBinding } from './unify.mts';
@@ -107,7 +107,7 @@ import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, Interface
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
-import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadataValueFromType, MetaTypeNamedByArgument, fitsNumericType, KeyTypesOf, IndexedAccessTypeRecord, SubstituteTypeArguments, spreadElementsOf, packElementAdmits, packConstraintRefuses } from './runtime.mts';
+import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadataValueFromType, MetaTypeNamedByArgument, fitsNumericType, KeyTypesOf, IndexedAccessTypeRecord, SubstituteTypeArguments, toNumericArgument, spreadElementsOf, packElementAdmits, packConstraintRefuses } from './runtime.mts';
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { resolveOverloadByTypes, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
@@ -137,7 +137,7 @@ import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViol
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
 import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
-import { rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
+import { declaredConstraintOf, rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
 import { ArgumentContexts, FreshArraySpreadSource } from './argument-construction.mts';
 import {
   R, Throw, wellKnownSymbols, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, LexicalClassFamily,
@@ -4639,10 +4639,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!owner || application?.Kind !== 'nominal') return constants;
     const parameters = (owner as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
     parameters.forEach((parameter, index) => {
-      const argument = application.Arguments[index];
-      const value = typeof argument === 'number' ? argument
-        : argument?.Kind === 'literal' ? R(argument.Value as never) as unknown : undefined;
-      if (typeof value === 'number' && Number.isInteger(value)) constants.set(parameter.BindingIdentifier.name, BigInt(value));
+      const value = numericArgumentValue(application.Arguments[index]);
+      if (typeof value === 'bigint' || typeof value === 'number' && Number.isInteger(value)) {
+        constants.set(parameter.BindingIdentifier.name, BigInt(value));
+      }
     });
     return constants;
   };
@@ -10614,6 +10614,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
+  // #sec-bindtypearguments: equality uses the value admitted by the parameter.
+  // Only closed primitive numeric domains need rounding here. Keep the full
+  // record for substitution, and leave other conversions to their own binder.
+  const classArgument = (parameter: ParseNode.TypeParameter | undefined, argument: TypeRecord): TypeRecord => {
+    if (!parameter?.IsValueParameter || parameter.IsVariadic || !parameter.TypeParameterDomain
+      || argument.Kind !== 'literal' || !(argument.Value instanceof NumberValue)) return argument;
+    const domain = declaredConstraintOf(parameter.TypeParameterDomain) ?? resolveType(parameter.TypeParameterDomain);
+    if (domain?.Kind !== 'primitive' || !['int', 'uint', 'float16', 'float32', 'float64'].includes(domain.Name)
+      || (domain.Name === 'int' || domain.Name === 'uint') && typeof domain.Arguments[0] !== 'number') return argument;
+    const value = argument.Value.value;
+    if (!fitsNumericType(value, domain.Name, domain.Arguments)) return argument;
+    const converted = wrapToType(value, domain);
+    if (typeof converted === 'number' && Number.isFinite(value) && !Number.isFinite(converted)) return argument;
+    return { ...argument, Value: new TypedNumberValue(converted, domain), Base: domain };
+  };
+
   /**
    * A generic declaration's parameter DEFAULTS, as an argument list, or an empty
    * list where any parameter has none.
@@ -10622,14 +10638,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * comparison arms already substitute [[Arguments]] into a [[Structure]], so
    * supplying them here is the whole of the rule for an interface and a class.
    */
-  const defaultArgumentsOf = (declaration: ParseNode): readonly TypeRecord[] => {
+  const defaultArgumentsOf = (declaration: ParseNode): readonly (TypeRecord | number)[] => {
     const params = (declaration as unknown as {
       TypeParameters?: { TypeParameterList?: readonly ParseNode[] } | null,
     }).TypeParameters?.TypeParameterList ?? [];
     if (params.length === 0) {
       return [];
     }
-    const out: TypeRecord[] = [];
+    const out: (TypeRecord | number)[] = [];
     const bindings = new Map<string, TypeRecord>();
     const pushed = pushTypeParameterScopeOf(declaration, 'type-only');
     try {
@@ -10640,8 +10656,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const filled = resolved && substituteTypeParameters(resolved, bindings);
         if (!filled) return [];
         bindings.set(parameter.BindingIdentifier.name, filled);
-        out.push(filled.Kind === 'literal' && filled.Value instanceof NumberValue
-          ? R(filled.Value) as unknown as TypeRecord : filled);
+        out.push(declaration.type === 'InterfaceDeclaration' ? toNumericArgument(filled) : classArgument(parameter, filled));
       }
       return out;
     } finally {
@@ -10856,7 +10871,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     interfaceTypeMemo.set(node, inProgress);
     // Defaults enter the parameter scope, whose bounds may name this interface.
     // Publish the nominal shell before either those bounds or members are read.
-    (inProgress as unknown as { Arguments: readonly TypeRecord[] }).Arguments = defaultArgumentsOf(node);
+    (inProgress as unknown as { Arguments: readonly (TypeRecord | number)[] }).Arguments = defaultArgumentsOf(node);
     const decl = node as unknown as {
       InterfaceMemberList?: readonly ParseNode[] | null,
       TypeParameters?: { TypeParameterList?: readonly ParseNode[], Captures?: readonly ParseNode[] } | null,
@@ -13619,7 +13634,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const libraryName = libraryTarget?.type === 'IdentifierReference'
       && !ResolveBindingDeclaration(libraryTarget, libraryTarget.name) ? libraryTarget.name : undefined;
     const bareBase = origin ? instanceTypeOf(origin.declaration) : libraryName ? libraryTypeRecord(libraryName) : null;
-    const pushedForHeritage = pushTypeParameterScopeOf(n, 'type-only');
+    // A superclass application can forward both type and value parameters.
+    const pushedForHeritage = pushTypeParameterScopeOf(n);
     let base = bareBase;
     try {
       if (libraryName && bareBase?.Kind === 'nominal' && bareHeritage?.type === 'TypeArgumentsExpression') {
@@ -13633,7 +13649,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const bindings = new Map<string, TypeRecord>();
         bindExplicitTypeArguments(parameters, origin.arguments.TypeArgumentList, bindings, { complete: true, application: origin.arguments.parent as ParseNode.TypeArgumentsExpression });
         if (parameters.every((parameter) => bindings.has(parameter.Name))) {
-          base = { ...bareBase, Arguments: parameters.map((parameter) => bindings.get(parameter.Name)!) };
+          base = { ...bareBase, Arguments: parameters.map((parameter) => classArgument(parameter.Declaration, bindings.get(parameter.Name)!)) };
         }
       }
     } finally {
@@ -14325,8 +14341,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return args.filter((arg): arg is TypeRecord | number => arg !== undefined);
     }
     const decl = (userClass as unknown as { Declaration?: ParseNode }).Declaration;
-    const params = (decl as unknown as { TypeParameters?: { TypeParameterList?: readonly ParseNode[] } | null } | undefined)
+    const params = (decl as unknown as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null } | undefined)
       ?.TypeParameters?.TypeParameterList ?? [];
+    args = args.map((argument, index) => argument === undefined || typeof argument === 'number'
+      ? argument : classArgument(params[index], argument));
     if (params.length > 0 && args.length > params.length && !params.some((q) => (q as ParseNode.TypeParameter).IsVariadic)) {
       reportType('rt-generic-argument', root, '$1', Value(`this declaration takes ${params.length} type arguments`));
     }
@@ -14377,11 +14395,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         bindings.set(name, anyTypeRecord);
         return;
       }
-      const filled = substituteTypeParameters(resolved, bindings) as TypeRecord;
+      const filled = classArgument(q, substituteTypeParameters(resolved, bindings)!);
       bindings.set(name, filled);
-      out.push(filled.Kind === 'literal' && (filled as { Value?: unknown }).Value instanceof NumberValue
-        ? R((filled as { Value: NumberValue }).Value)
-        : filled);
+      out.push(filled);
     });
     return out;
   };
@@ -14459,9 +14475,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * the row-by-row tests that reach each side alone.
    *
    * Answers null for a non-generic class, and the arguments as a list in
-   * parameter order otherwise. A numeric literal argument becomes the NUMBER
-   * the annotation path already uses for one, so `new G(4)` and `let g: G.<4>`
-   * compare equal.
+   * parameter order otherwise. The same argument records are used for an
+   * annotation, a construction and a superclass edge.
    */
   /**
    * #sec-type-references: a declaration taking _N_ parameters is applied to at
@@ -14637,9 +14652,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         errors.push(completion.Value as ObjectValue);
         bound = anyTypeRecord;
       }
-      out.push(bound.Kind === 'literal' && (bound as { Value?: unknown }).Value instanceof NumberValue
-        ? R((bound as { Value: NumberValue }).Value)
-        : bound);
+      out.push(classArgument(q as ParseNode.TypeParameter, bound));
     }
     return out;
   };
@@ -17769,11 +17782,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               if (metadataRole && orderedArgList.length === 1 && a.type === 'ObjectType') checkClosedMetadataLeaves(a, node);
               return null;
             }
-            let arg: TypeRecord | number = r;
-            if (r.Kind === 'literal' && r.Value instanceof NumberValue) {
-              arg = R(r.Value);
-            }
-            args.push(arg);
+            // Source-class arguments must survive substitution through heritage
+            // and members. Intrinsic numeric widths have a separate representation.
+            args.push(classDeclaration ? r : toNumericArgument(r));
           }
           // Round 5 follow-up, Q11: a class's own clauses are judged at an
           // application in a type position (`let v: V.<1>`) as at one in an
@@ -27163,7 +27174,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               }
               const captured = new Map([...context].map(([name, capture]) => [name, capture.Type]));
               constructorSelections.set(specialization, { arguments: parameters.map((parameter) =>
-                substituteTypeParameters(bindings.get(parameter.Name)!, captured)!) });
+                classArgument(parameter.Declaration, substituteTypeParameters(bindings.get(parameter.Name)!, captured)!)) });
             } else if (established) {
               observePendingApplication(specialization);
             }
@@ -28904,22 +28915,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                     reportType('rt-generic-constraint', node, '$1 is not assignable to $2, the constraint of $3', Value(displayType(argument)), Value(displayType(constraint)), Value(q.BindingIdentifier?.name ?? '?'));
                   }
                 }
-                // A NUMERIC argument is a value, not a literal type. The
-                // annotation path already converts one - `let a: SoA.<P, 0>`
-                // reads `0` as the number - and this path did not, so
-                // `new SoA.<P, 0>()` was typed `SoA.<P, a literal type of
-                // number>` and matched no annotation. Converted the same way,
-                // for the reason #sec-type-references gives: "a type argument is
-                // written as a Type even when it is a value … the clause on
-                // generics decides which a given parameter expects".
                 const boundLibraryArgs = base.LibraryName && libraryName === base.LibraryName && libraryTypeParameters(base.LibraryName)
                   ? resolvedLibraryArguments(base.LibraryName, spec.TypeArguments.TypeArgumentList as readonly ParseNode.Type[]) : null;
-                const valueArgs: readonly (TypeRecord | number)[] = boundLibraryArgs ?? args.map(
-                  (a) => ((a as TypeRecord).Kind === 'literal'
-                    && (a as { Value?: unknown }).Value instanceof NumberValue
-                    ? R((a as { Value: NumberValue }).Value)
-                    : a),
-                );
+                const valueArgs = base.LibraryName ? boundLibraryArgs ?? args.map(toNumericArgument) : args;
                 // A LIBRARY generic fills its declared defaults in
                 // `libraryTypeRecord`, and spreading the base bypassed it:
                 // `new SoA.<P>()` was typed `SoA.<P>` where the annotation

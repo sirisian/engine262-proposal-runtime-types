@@ -328,6 +328,9 @@ const declaredConstraints = new WeakMap<ParseNode.Type, TypeRecord>();
 export function rememberDeclaredConstraint(node: ParseNode.Type, record: TypeRecord): void {
   declaredConstraints.set(node, record);
 }
+export function declaredConstraintOf(node: ParseNode.Type): TypeRecord | undefined {
+  return declaredConstraints.get(node);
+}
 
 const declaredDefaults = new WeakMap<ParseNode.Type, TypeRecord>();
 export function rememberDeclaredDefault(node: ParseNode.Type, record: TypeRecord): void {
@@ -351,7 +354,7 @@ export function typeParameterRecordsOf(list: readonly ParseNode.TypeParameter[] 
     Variance: tp.Variance ?? 'invariant' as const,
     Arity: tp.Arity ?? 0,
     ConstraintNode: tp.TypeParameterConstraint ?? null,
-    Constraint: tp.TypeParameterConstraint ? declaredConstraints.get(tp.TypeParameterConstraint) : undefined,
+    Constraint: tp.TypeParameterConstraint ? declaredConstraintOf(tp.TypeParameterConstraint) : undefined,
     DefaultNode: (tp as unknown as { TypeParameterDefault?: ParseNode.Type | null }).TypeParameterDefault ?? null,
     Default: tp.TypeParameterDefault ? declaredDefaults.get(tp.TypeParameterDefault) : undefined,
     Declaration: tp,
@@ -755,6 +758,15 @@ export type TypeRecord =
 export const anyType: TypeRecord = { Kind: 'any' };
 export const voidType: TypeRecord = { Kind: 'void' };
 export const neverType: TypeRecord = { Kind: 'union', Members: [] };
+
+/** Numeric payload of an argument, preserving signed zero and wide integers. */
+export function numericArgumentValue(argument: TypeRecord | number | undefined): number | bigint | undefined {
+  if (typeof argument === 'number' || argument === undefined) return argument;
+  if (argument.Kind !== 'literal') return undefined;
+  const value = argument.Value;
+  return value instanceof NumberValue || value instanceof TypedNumberValue || value instanceof BigIntValue
+    ? value.value : undefined;
+}
 
 /**
  * A primitive's width or count in canonical form: a plain number. A numeric
@@ -1660,20 +1672,9 @@ export function canonicalTypeText(t: TypeRecord, seen: readonly TypeRecord[] = [
  * is correct. Only the rendering was wrong.
  */
 function displayTypeArgument(a: TypeRecord | number, seen: readonly TypeRecord[]): string {
-  if (typeof a === 'number') {
-    return String(a);
-  }
-  if ((a as { Kind?: string }).Kind === 'literal') {
-    const held = (a as { Value?: { value?: unknown, numberValue?(): number } }).Value;
-    if (held !== undefined) {
-      // eslint-disable-next-line @engine262/mathematical-value
-      const n = held.numberValue?.() ?? held.value;
-      if (typeof n === 'number' || typeof n === 'bigint') {
-        return String(n);
-      }
-    }
-  }
-  return displayType(a, seen);
+  const value = numericArgumentValue(a);
+  if (value !== undefined) return Object.is(value, -0) ? '-0' : String(value);
+  return displayType(a as TypeRecord, seen);
 }
 
 export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): string {
