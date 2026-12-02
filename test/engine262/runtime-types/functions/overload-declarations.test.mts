@@ -54,3 +54,19 @@ test('nominal refinement preserves covariant, return-only and disjoint signature
   expect(evaluated(hierarchy + narrow + 'function pick(x: Dog): string { return "dog"; } const s: string = pick(new Dog()); s;')).toBe('dog');
   expect(evaluated(hierarchy + narrow + 'function pick(x: Cat): string { return "cat"; } String(pick(new Dog()));')).toBe('7');
 });
+
+test('a nominal argument can select a narrower result through optional and rest positions', () => {
+  for (const [wide, narrow] of [
+    ['x: Animal, y?: string', 'x: Dog, y: string'],
+    ['...a: [].<string>, x: Animal, ...b: [].<boolean>', '...a: [].<string>, x: Dog, ...b: [].<boolean>'],
+    ['...a: [].<Animal>', '...a: [].<Dog>'],
+    ['x: Animal, ...a: [].<string>', 'x: Dog, ...a: [].<boolean>'],
+  ]) {
+    const a = 'function pick(' + wide + '): string {return "a";} ';
+    const b = 'function pick(' + narrow + '): number {return 7;} ';
+    expectStaticTypeError(hierarchy + a + b);
+    expectStaticTypeError(hierarchy + b + a);
+  }
+  expect(evaluated(hierarchy + 'function pick(x: Animal, ...t: [].<string>): Animal {return x;} '
+    + 'function pick(x: Dog, ...t: [].<string>): Dog {return x;} const x: Animal = new Dog(); String(pick(x, "s") instanceof Dog);')).toBe('true');
+});

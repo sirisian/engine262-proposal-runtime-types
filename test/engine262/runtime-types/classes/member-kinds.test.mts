@@ -71,10 +71,11 @@ test('a method cannot supply the primitive read contract of an inherited getter'
   }
 });
 
-test('only a known method masking a known primitive getter fails the read contract', () => {
+test('a known method must preserve the inherited read and the effective property still decides', () => {
   const getter = 'class B { get x(): uint8 { return 1; } } ';
   const method = 'class D extends B { x(): string { return "ok"; } } ';
-  expect(evaluated('class B { get x(): () => string { return () => "base"; } } ' + method + 'const b: B = new D(); b.x();')).toBe('ok');
+  expect(observeScript('class B { get x(): () => string { return () => "base"; } } ' + method))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
   expect(evaluated('class B { readonly x: uint8 = 3; } ' + method + 'String(new D().x);')).toBe('3');
   expect(evaluated(getter + 'class D extends B { x() {} get x(): uint8 { return 2; } } String(new D().x);')).toBe('2');
   expect(evaluated(getter + 'const key = () => "x"; class D extends B { x() {} get [key()](): uint8 { return 5; } } String(new D().x);')).toBe('5');
@@ -101,7 +102,8 @@ test('a method cannot replace a setter-only or generated primitive read on a kno
 test('effective prototype reads follow declaration order and instance fields keep precedence', () => {
   const method = 'class D extends B { x(i: uint8): string { return "derived"; } } ';
   const call = 'const d: D = new D(); d.x(1);';
-  expect(evaluated('class B { accessor x: (v: string) => string = v => v; } ' + method + call)).toBe('derived');
+  expect(observeScript('class B { accessor x: (v: string) => string = v => v; } ' + method + call))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
   expect(evaluated('class B { accessor x: uint8 = 7; x(v: string): string { return v; } } ' + method + 'new D().x("base");')).toBe('base');
   for (const declarations of ['x: uint8 = 7; accessor x: uint8 = 7;', 'accessor x: uint8 = 7; x: uint8 = 7;']) {
     expect(evaluated('class B {' + declarations + '} ' + method + 'String(new D().x);')).toBe('7');
@@ -126,4 +128,19 @@ test('JavaScript, a static member, a private name and an unseen base are not thi
   expect(evaluated('class B { get x(): uint8 { return 1; } } class D extends B { #x: uint8 = 2; } String(new D().x);')).toBe('1');
   expect(evaluated('const B: any = class { get x() { return 1; } }; class D extends B { x: uint8 = 2; } String(new D().x);')).toBe('2');
   expect(evaluated('class D extends Error { get message(): string { return "m"; } } new D().message;')).toBe('m');
+});
+
+test('a callable getter preserves its receiver, arguments, result and write capability', () => {
+  const types = 'class Animal {} class Dog extends Animal {} type API = { pick(x: Animal): Animal }; ';
+  const base = 'class B { get pick(): API["pick"] { throw 0; } } ';
+  for (const member of ['pick(x: Dog): Dog { return x; }', 'pick(x: Animal): string { return "bad"; }',
+    'pick(x: Animal, count: uint8): Animal { return x; }']) {
+    expect(observeScript(types + base + 'class D extends B {' + member + '}'))
+      .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
+  }
+  expect(evaluated(types + base + 'class D extends B { pick(x: Animal): Dog { return new Dog(); } } '
+    + 'const d = new D(); const b: B = d; const saved = b.pick; String(saved.call(d, new Animal()) instanceof Dog);')).toBe('true');
+  expect(observeScript(types + 'class B { get pick(): API["pick"] { throw 0; } set pick(v: API["pick"]) {} } '
+    + 'class D extends B { pick(x: Animal): Animal { return x; } }'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
 });

@@ -1587,6 +1587,10 @@ export function PublishedClassTypeOf(declaration: object): TypeRecord | undefine
   return publishedClassTypes.get(declaration);
 }
 
+export function PublishedClassObjectTypeOf(declaration: ParseNode): Known {
+  return publishedClassObjectTypes.get(declaration) ?? null;
+}
+
 /** Declaration evidence, before interface members augment the lookup shape. */
 export interface DeclaredClassContract {
   Structure: Extract<TypeRecord, { Kind: 'object' }>;
@@ -12262,21 +12266,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           || (!!p.DefaultNode !== !!bp[i].DefaultNode)
           || (p.ConstraintNode && !same(a.constraints[i], b.constraints[i]))
           || (p.DefaultNode && !same(a.defaults[i], b.defaults[i])))) continue;
-      // #sec-overload-resolution: a fixed, nominally refining signature can
-      // replace the wider one even when the caller sees only the wider input.
-      // Equal domains remain available for return-type overloading.
+      // #sec-overload-resolution: a dynamic nominal refinement can change
+      // the selected body under the return contract of the wider static call.
       if (!ap.length && a.writtenReturn && b.writtenReturn && a.returnType && b.returnType
           && a.returnType.Kind !== 'any' && b.returnType.Kind !== 'any'
           && !mentionsTypeParameter(a.returnType) && !mentionsTypeParameter(b.returnType)
-          && !same(a.returnType, b.returnType) && prior.Parameters.length === signature.Parameters.length
+          && !same(a.returnType, b.returnType)
           && ![a.node, b.node].some((node) => (node as { WhereClauses?: readonly ParseNode[] }).WhereClauses?.length)
-          && [prior, signature].every((arm) => !arm.ThisType && !arm.Narrows?.length
-            && arm.Parameters.every((p) => !p.Rest && !p.Ref && !p.Optional && p.Initial === undefined))) {
-        const refines = (narrow: readonly Known[], wide: readonly Known[]): boolean => {
+          && [prior, signature].every((arm) => !arm.ThisType && !arm.Narrows?.length && arm.Parameters.every((p) => !p.Ref))) {
+        const pair = [prior, signature].map((arm) => ({ Parameters: arm.Parameters, Function: Value.undefined }));
+        const forms = (params: readonly ParameterRecord[], types: readonly Known[]): TypeRecord[][] => {
+          const full: TypeRecord[] = [], required: TypeRecord[] = [];
+          for (let i = 0; i < params.length; i += 1) {
+            const p = params[i], t = types[i];
+            const type = !p.Rest ? t : t?.Kind === 'array' && t.Extent === 'dynamic' ? t.Element : null;
+            if (!type || type.Kind === 'any' || mentionsTypeParameter(type)) return [];
+            full.push(type);
+            if (!p.Rest && !p.Optional && p.Initial === undefined) required.push(type);
+          }
+          return required.length === full.length ? [full] : [required, full];
+        };
+        const refines = (narrow: readonly TypeRecord[], wide: readonly TypeRecord[]): boolean => {
+          if (narrow.length !== wide.length) return false;
           let strict = false;
           for (let i = 0; i < narrow.length; i += 1) {
             const from = narrow[i], to = wide[i];
-            if (!from || !to || from.Kind === 'any' || to.Kind === 'any' || mentionsTypeParameter(from) || mentionsTypeParameter(to)) return false;
             if (same(from, to)) continue;
             if (from.Kind !== 'nominal' || to.Kind !== 'nominal' || !classDeclarationOf(from) || !classDeclarationOf(to)
                 || from.Declaration === to.Declaration || !IsSubtype(from, to, [])) return false;
@@ -12284,10 +12298,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           return strict;
         };
-        const narrower = refines(a.parameters, b.parameters) ? a : refines(b.parameters, a.parameters) ? b : undefined;
-        if (narrower) {
-          const broad = narrower === a ? b : a;
-          if (!IsSubtype(narrower.returnType!, broad.returnType!, [])) {
+        const inputs = [forms(prior.Parameters, a.parameters), forms(signature.Parameters, b.parameters)];
+        // Omission and multiple rest runs can place an argument in a different
+        // slot. A source spelling is evidence only when ordinary ranking picks
+        // the displayed arm separately on the wider and narrower lists.
+        const selects = (types: readonly TypeRecord[], arm: number): boolean => {
+          const result = resolveOverloadByTypes(pair, types);
+          return result.Kind === 'resolved' && result.Signature === pair[arm];
+        };
+        for (const i of [0, 1]) {
+          const narrower = i === 0 ? a : b, broad = i === 0 ? b : a;
+          if (inputs[i].some((n) => inputs[1 - i].some((w) => refines(n, w) && selects(w, 1 - i) && selects(n, i)))
+            && !IsSubtype(narrower.returnType!, broad.returnType!, [])) {
             reportType('rt-overload-declaration', b.node, 'the narrower overload of $1 returns $2, which must be a subtype of $3', Value(name),
               Value(displayType(narrower.returnType!)), Value(displayType(broad.returnType!)));
             return;
@@ -13752,23 +13774,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // override, where the base is a class of the program.
     const instanceMethodKeys = ownMethodKeys(n, false, acc.methods, acc.fieldProperties);
     const inheritedMembers = baseStructure?.Kind === 'object' ? baseStructure.Properties : null;
-    // Reading a prototype method yields the function itself. An inherited own
-    // field wins over it. A method masking a primitive-valued accessor breaks
-    // the read contract even when the method returns the promised primitive.
+    // A property read exposes the method as a function value, including its
+    // receiver contract on extraction. A method supplies no declared setter.
     if (origin && inheritedMembers) {
       for (const key of acc.methods.keys()) {
         if (inheritedFields.includes(key)) continue;
         const property = inheritedMembers.find((p) => p.key === key);
-        if (!property) continue;
-        const readType = inferredPropertyType(property);
-        if (!knownNonObject(readType)) continue;
+        const supplied = Properties.find((p) => p.key === key)?.type;
+        if (!property || supplied?.Kind !== 'function') continue;
         const accessor = declaredClassMember(origin.declaration, key, false);
         if (!accessor || accessor.kind === 'field' || accessor.kind === 'method') continue;
         const method = declaredClassMember(n, key, false);
-        if (method?.kind === 'method' && method.owner === n && (IsCheckedCode(accessor.node) || IsCheckedCode(method.node))
-            && constructionHasKnownFields(n)) {
+        if (method?.kind !== 'method' || method.owner !== n || !(IsCheckedCode(accessor.node) || IsCheckedCode(method.node))
+            || !constructionHasKnownFields(n)) continue;
+        const name = typeof key === 'string' ? Value(key) : key;
+        const readType = inferredPropertyType(property);
+        if (knownNonObject(readType)) {
           reportType('rt-inherited-contract', method.node, 'method $1 replaces an accessor whose read type $2 cannot admit a function',
-            typeof key === 'string' ? Value(key) : key, Value(displayType(readType)));
+            name, Value(displayType(readType)));
+        } else if (property.writeType) {
+          reportType('rt-inherited-contract', method.node, 'method $1 replaces a writable accessor and does not provide its setter', name);
+        } else if (readType && !mentionsTypeParameter(readType) && !mentionsTypeParameter(supplied)
+          && (readType.Kind === 'function' || (readType.Kind === 'union' && readType.Members.some((arm) => arm.Kind === 'function')))
+          && !IsSubtype(supplied, readType, [])) {
+          reportType('rt-inherited-contract', method.node, 'method $1 does not satisfy the callable read type $2 of the inherited accessor',
+            name, Value(displayType(readType)));
         }
       }
     }
@@ -20466,6 +20496,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // An unknown field name or user initialization can install an own property
   // over a prototype getter or method, including in an ancestor of its owner.
+  // Creating a plain arrow for a directly written function type does not
+  // invoke its body. Its signature must also be formable without user code.
+  const transparentFunctionField = (field: ParseNode.FieldDefinition): boolean => {
+    const value = patternExpression(field.Initializer ?? undefined);
+    const target = field.TypeAnnotation?.Type;
+    if (value?.type !== 'ArrowFunction' || value.TypeAnnotation || nodeField<ParseNode>(value, 'TypeParameters')
+      || !value.ArrowParameters.every((p) => p.type === 'SingleNameBinding' && !p.TypeAnnotation && !p.Initializer)
+      || target?.type !== 'FunctionType' || target.TypeParameters) return false;
+    const simple = (type: ParseNode.Type | null | undefined): boolean => {
+      if (!type) return false;
+      if (globalBindingMutations.intrinsicAdmission(type)) return true;
+      if (type.type !== 'TypeReference' || type.TypeArguments || type.TypeName.MemberNames.length) return false;
+      const origin = stableClassOrigin(type.TypeName.IdentifierReference);
+      return !!origin && !origin.arguments && !origin.declaration.TypeParameters;
+    };
+    return simple(target.ReturnType) && target.FunctionTypeParameterList.every((p) => !p.Initializer && simple(p.TypeAnnotation?.Type ?? p.Type));
+  };
+
   const constructionHasKnownFields = (cls: ParseNode): boolean => {
     const seen = new Set<ParseNode>();
     for (let at: ParseNode | undefined = cls; at && seen.size < 32 && !seen.has(at); at = heritageClassOf(at)) {
@@ -20477,7 +20525,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (nodeField<readonly unknown[]>(element, 'Decorators')?.length) return false;
         if (element.type !== 'FieldDefinition') continue;
         if (element.ClassElementName.type !== 'PrivateIdentifier' && classElementKey(element.ClassElementName) === undefined) return false;
-        if (element.Initializer && !inertScalarRead(element.Initializer) && !transparentFieldConstruction(element)) return false;
+        if (element.Initializer && !inertScalarRead(element.Initializer) && !transparentFieldConstruction(element)
+          && !transparentFunctionField(element)) return false;
       }
       const heritage: ParseNode | null = at.ClassTail.ClassHeritage;
       if (!heritage) return true;

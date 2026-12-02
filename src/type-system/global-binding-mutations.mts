@@ -55,6 +55,7 @@ const propertyKey = (node: Node): string | undefined => node.type === 'Identifie
  */
 export function GlobalBindingMutations(root: ParseNode, environment: EnvironmentRecord, realm: Realm): {
   affects: (expression: ParseNode) => boolean,
+  intrinsicAdmission: (type: ParseNode.Type) => string | undefined,
   bindingIsStableAtKnownInvocations: (read: ParseNode.IdentifierReference) => boolean,
   mayPrecede: (operation: ParseNode, observation?: ParseNode) => boolean,
   admissionsAreTransparent: (observation: ParseNode | undefined, proof: (source: ParseNode | undefined, type: ParseNode.Type, admitted?: ParseNode.Type) => boolean) => boolean,
@@ -648,5 +649,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   // type spellings, for every analysis that relies on it.
   const transparentlyConstructed = (node: ParseNode.ClassDeclaration | ParseNode.ClassExpression): boolean =>
     TransparentlyConstructedClass(node, intrinsicAdmission, (key) => propertyKey(key as Node), parentClass);
-  return { affects, mayPrecede, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { intrinsicAdmission, affects, mayPrecede, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

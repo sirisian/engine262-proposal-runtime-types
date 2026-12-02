@@ -6,7 +6,7 @@ import { CreateGenericAliasRecord } from '../type-system/generic-alias-context.m
 import { LexicalFreeReferences, ResolveBindingDeclaration } from '../type-system/compile-time-evaluability.mts';
 import { InstallTypeLayoutProperties } from '../type-system/layout-properties.mts';
 import { RememberArrayCapacity } from '../type-system/array-capacity-origin.mts';
-import { IsPartialDeclaration, MergePartialStructures, RuntimePartialContributions, PartialBindings } from '../type-system/partial-types.mts';
+import { IsPartialDeclaration, MergePartialStructures, RuntimePartialContributions, PartialBindings, type PartialStructureContribution } from '../type-system/partial-types.mts';
 import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
 import { RecordClassDenotation } from '../type-system/class-denotation.mts';
 import { keyAdmittedBy } from '../type-system/literal-fit.mts';
@@ -22,7 +22,7 @@ import { IsGenericBuiltin } from '../type-system/generic-builtins.mts';
 import { BigIntValue, NumberValue, ObjectValue, SymbolValue, Value, isTypedNumber, wellKnownSymbols, Descriptor } from '../value.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
 import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
-import { SelfThisTypeRecord, PatternLiteralTypeOf, PublishedClassTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
+import { SelfThisTypeRecord, PatternLiteralTypeOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { SelectClassCase, CaseGroupMembers, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
@@ -2209,7 +2209,7 @@ function* RegisterPartialInterface(node: ParseNode.InterfaceDeclaration): PlainE
     });
     updates.push({ record, merged });
   }
-  if (conflict) {
+  if (conflict !== undefined) {
     parts.pop();
     return Throw.TypeError('$1 is already declared on this interface', Value(conflict));
   }
@@ -2256,7 +2256,25 @@ function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode
   }
 }
 
-function* RegisterPartialClassStructure(primary: ParseNode.ClassDeclaration, node: ParseNode.ClassDeclaration, family?: Value): PlainEvaluator<void> {
+function mergePartialClassStructure(record: Extract<TypeRecord, { Kind: 'nominal' }>, declaration: ParseNode,
+  parts: readonly PartialStructureContribution[]): PlainCompletion<TypeRecord> {
+  let conflict: string | undefined;
+  const collision = (key: string): void => {
+    conflict ??= key;
+  };
+  const merged = MergePartialStructures(record, parts, collision);
+  // Rebuild the constructor namespace from its own base. The instance record
+  // can already contain a merged structure from an earlier registration.
+  if (parts.some((part) => PublishedClassObjectTypeOf(part.Declaration))) {
+    const target: TypeRecord = { Kind: 'nominal', Declaration: record.Declaration, Arguments: record.Arguments,
+      Structure: PublishedClassObjectTypeOf(declaration) ?? undefined };
+    const statics = parts.map((part) => ({ ...part, Structure: () => PublishedClassObjectTypeOf(part.Declaration) }));
+    MergePartialStructures(target, statics, collision, true);
+  }
+  return conflict !== undefined ? Throw.TypeError('$1 is already declared on this class', Value(conflict)) : merged;
+}
+
+function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration, node: ParseNode.ClassDeclaration, family: Value): PlainEvaluator<() => PlainCompletion<void>> {
   const frame = new Map<string, TypeRecord>();
   for (const parameter of [...(primary.TypeParameters?.TypeParameterList ?? []), ...(node.TypeParameters?.Captures ?? [])]) {
     frame.set(parameter.BindingIdentifier.name, { Kind: 'parameter', Name: parameter.BindingIdentifier.name });
@@ -2269,24 +2287,38 @@ function* RegisterPartialClassStructure(primary: ParseNode.ClassDeclaration, nod
     popTypeParameterFrame();
   }
   const published = PublishedClassTypeOf(node);
-  if (published?.Kind !== 'nominal') return undefined;
-  const parts = RuntimePartialContributions(family ? ClassFamilyIdentityOf(family) : primary);
-  if (!parts.some((part) => part.Declaration === node)) {
-    const contribution = { Declaration: node, Structure: () => published.Structure ?? null, Resolve: (type: ParseNode) => types.get(type) ?? null };
-    partialTypeContexts.set(contribution, currentPartialTypeContext());
-    parts.push(contribution);
-  }
-  const updates: { record: TypeRecord, merged: TypeRecord }[] = [];
-  let conflict: string | undefined;
-  for (const record of NominalRecordsOf(primary)) {
-    if (family && (record.Kind !== 'nominal' || record.DeclarationIdentity !== ClassFamilyIdentityOf(family))) continue;
-    updates.push({ record, merged: MergePartialStructures(record, parts, (key) => {
-      conflict ??= key;
-    }) });
-  }
-  if (conflict) return Throw.TypeError('$1 is already declared on this class', Value(conflict));
-  for (const { record, merged } of updates) Object.assign(record, merged);
-  return undefined;
+  if (published?.Kind !== 'nominal') return () => undefined;
+  const identity = ClassFamilyIdentityOf(family);
+  const parts = RuntimePartialContributions(identity);
+  const contribution = { Declaration: node, Structure: () => published.Structure ?? null, Resolve: (type: ParseNode) => types.get(type) ?? null };
+  const records = () => NominalRecordsOf(primary).filter((record) => record.Kind === 'nominal' && record.DeclarationIdentity === identity);
+  const plan = (targets: readonly TypeRecord[]): PlainCompletion<TypeRecord[]> => {
+    const updates: TypeRecord[] = [];
+    const proposed = parts.some((part) => part.Declaration === node) ? parts : [...parts, contribution];
+    for (const record of targets) {
+      Assert(record.Kind === 'nominal');
+      const body = record.Constructor && selectedDeclarations.get(record.Constructor as object);
+      updates.push(Q(mergePartialClassStructure(record, body ?? primary, proposed)));
+    }
+    return updates;
+  };
+  const initial = records();
+  const count = parts.length;
+  const updates = Q(plan(initial));
+  const captured = currentPartialTypeContext();
+  return (): PlainCompletion<void> => {
+    // A computed name or decorator can register another part or materialize
+    // a new application. Preserve that work and include the new records.
+    const current = records();
+    const same = parts.length === count && initial.length === current.length && current.every((record, i) => record === initial[i]);
+    const merged = same ? updates : Q(plan(current));
+    if (!parts.some((part) => part.Declaration === node)) {
+      partialTypeContexts.set(contribution, captured);
+      parts.push(contribution);
+    }
+    current.forEach((record, i) => Object.assign(record, merged[i]));
+    return undefined;
+  };
 }
 
 /** #sec-partial-classes: extend existing applications and every later one. */
@@ -2298,8 +2330,10 @@ export function* RegisterPartialClass(ctor: Value, node: ParseNode.ClassDeclarat
   if (!declaration) {
     const type = LookupClassType(ctor as object);
     if (type && isTypeObject(type) && type.TypeRecord.Kind === 'nominal' && type.TypeRecord.Declaration.type === 'ClassDeclaration') {
-      Q(yield* ApplyPartialClass(extension, type.TypeRecord.Declaration as ParseNode.ClassDeclaration, ctor, type.TypeRecord.Arguments));
-      Q(yield* RegisterPartialClassStructure(type.TypeRecord.Declaration as ParseNode.ClassDeclaration, node));
+      const primary = type.TypeRecord.Declaration;
+      const commit = Q(yield* PreparePartialClassStructure(primary, node, ctor));
+      Q(yield* ApplyPartialClass(extension, primary, ctor, type.TypeRecord.Arguments));
+      Q(commit());
     } else {
       const context = surroundingAgent.runningExecutionContext;
       const priorPrivate = context.PrivateEnvironment;
@@ -2314,15 +2348,17 @@ export function* RegisterPartialClass(ctor: Value, node: ParseNode.ClassDeclarat
   }
   const extensions = partialClassExtensions.get(ClassFamilyOf(ctor)) ?? [];
   if (extensions.some((entry) => entry.node === node && entry.environment === extension.environment)) return undefined;
+  const commit = Q(yield* PreparePartialClassStructure(declaration, node, ClassFamilyOf(ctor)));
   for (const specialized of classSpecializations.get(ClassFamilyOf(ctor))?.values() ?? []) {
     const type = LookupClassType(specialized);
     if (type && isTypeObject(type) && type.TypeRecord.Kind === 'nominal') {
       Q(yield* ApplyPartialClass(extension, declaration, specialized, type.TypeRecord.Arguments));
     }
   }
-  Q(yield* RegisterPartialClassStructure(declaration, node, ClassFamilyOf(ctor)));
-  extensions.push(extension);
-  partialClassExtensions.set(ClassFamilyOf(ctor), extensions);
+  Q(commit());
+  const registered = partialClassExtensions.get(ClassFamilyOf(ctor)) ?? extensions;
+  registered.push(extension);
+  partialClassExtensions.set(ClassFamilyOf(ctor), registered);
   return undefined;
 }
 
@@ -3184,16 +3220,12 @@ function* SpecializeFromFrame(
     }
     const ctor = specialized.Value as Value;
     const published = PublishedClassTypeOf(body);
-    let conflict: string | undefined;
-    const record = MergePartialStructures({
+    const record = Q(mergePartialClassStructure({
       ...(published?.Kind === 'nominal' ? published : {}),
       Kind: 'nominal', Declaration: declaration as never, DeclarationIdentity: ClassFamilyIdentityOf(family), Arguments: argRecords, Constructor: ctor,
       Implements: Q(yield* ResolveImplementedInterfaces(body, ctor, argRecords)),
       Base: RuntimeClassBaseOf(ctor) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
-    } as TypeRecord, RuntimePartialContributions(ClassFamilyIdentityOf(family)), (key) => {
-      conflict ??= key;
-    });
-    if (conflict) return Throw.TypeError('$1 is already declared on this class', Value(conflict));
+    }, body, RuntimePartialContributions(ClassFamilyIdentityOf(family))));
     Q(yield* InstallTypeLayoutProperties(ctor as ObjectValue, record));
     AssociateClassType(ctor, GetTypeObject(record));
     byArgs.set(cacheKey, ctor);
