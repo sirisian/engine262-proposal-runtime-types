@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, ok } from '../harness.mts';
+import { evaluated, expectStaticTypeError, observeScript, ok } from '../harness.mts';
 
 test.each([
   'function f(x: uint8) { return x; } function f(x: uint8) { return "s"; }',
@@ -99,4 +99,34 @@ test('a selected ordinary overload contract cannot waive its written result', ()
   expect(evaluated(hierarchy + 'let calls = 0; function pick(x: Animal, k: uint8): Animal {calls++; return x;} '
     + 'function pick(x: Dog, k: uint8): Dog where k > 0 {calls++; return x;} const a: Animal = new Dog(); '
     + 'let error = ""; try {pick(a, 0);} catch (e) {error = e.name;} String(calls) + "/" + error;')).toBe('0/TypeError');
+});
+
+test('an invariant borrow can accompany a by-value nominal refinement', () => {
+  for (const [wide, narrow] of [
+    ['ref n: uint8, a: Animal', 'ref n: uint8, d: Dog'],
+    ['a: Animal, ref ...r: [].<uint8>', 'd: Dog, ref x: uint8, ref y: uint8'],
+    ['a: Animal, ref ...r: [].<uint8>', 'd: Dog, ref ...r: [].<boolean>'],
+    ['a: Animal, ref ...r: [uint8, string]', 'd: Dog, ref ...r: [uint8, string]'],
+  ]) {
+    const broad = 'function p(' + wide + '): string {return "A";} ';
+    const refined = 'function p(' + narrow + '): number {return 7;} ';
+    expect(observeScript(hierarchy + broad + refined)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-overload-declaration' } });
+    expectStaticTypeError(hierarchy + refined + broad);
+  }
+  expect(evaluated(hierarchy + 'function p(ref n: Animal): string {return "wide";} function p(ref n: Dog): number {return 7;} '
+    + 'let n: Animal = new Dog(); p(ref n);')).toBe('wide');
+  expect(evaluated(hierarchy + 'function p(a: Animal, ref ...r: [].<uint8>): Animal {r[0] = 3; return a;} '
+    + 'function p(d: Dog, ref ...r: [].<uint8>): Dog {r[0] = 7; return d;} '
+    + 'let v: uint8 = 1; const a: Animal = new Dog(); String(p(a, ref v) instanceof Dog) + "/" + v;')).toBe('true/7');
+});
+
+test('different optional positions can establish the same positional argument types', () => {
+  const broad = 'function p(...a: [].<Animal>, word: string): string {return "A";} ';
+  const refined = 'function p(...d: [].<Dog>, first?: Word, last?: string): number {return 7;} ';
+  for (const source of [broad + refined, refined + broad]) {
+    expect(observeScript(hierarchy + 'type Word = string; ' + source)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-overload-declaration' } });
+  }
+  expect(evaluated(hierarchy + 'function p(...a: [].<Animal>, word: string): Animal {return new Animal();} '
+    + 'function p(...d: [].<Dog>, first?: string, last?: string): Dog {return new Dog();} '
+    + 'const a: Animal = new Dog(); String(p(a, "s") instanceof Dog);')).toBe('true');
 });

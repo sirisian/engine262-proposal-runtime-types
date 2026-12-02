@@ -198,3 +198,37 @@ test('a forwarding generic class compares its own clause with the signature it i
   // A class that passes a constant is compared as before.
   expect(observeScript(`${Sized}class T<M: uint8> implements Sized.<10> { take(i: uint8): void where i < 10 {} } 'ok';`)).toMatchObject({ completion: { Type: 'normal' } });
 });
+
+test('each overload keeps the where clauses of the signatures it implements', () => {
+  const number = 'm(x: uint8): string {return "number";} ';
+  const string = 'm(x: string): string {return "string";} ';
+  const probe = 'const o: any = new C(); function call(x: any) {try {return o.m(x);} catch(e) {return e.name;}} '
+    + '[call(20 := uint8), call(120 := uint8), call("x"), call("okay")].join("/");';
+  for (const methods of [number + string, string + number]) {
+    expect(evaluated('abstract class P {m(x: uint8): string where x > 100;} class C extends P {' + methods + '}' + probe))
+      .toBe('TypeError/number/string/string');
+    expect(evaluated('interface I {m(x: uint8): string where x > 100;} interface S {m(x: string): string where x.length > 2;} '
+      + 'class C implements I, S {' + methods + '}' + probe)).toBe('TypeError/number/TypeError/string');
+  }
+  expect(evaluated('abstract class P {m(x: uint8): string where return.length > 2;} '
+    + 'class C extends P {m(x: uint8): string {return "no";} m(x: string): string {return "ok";}}' + probe))
+    .toBe('TypeError/TypeError/ok/ok');
+});
+
+test('the required result is part of an interface call view', () => {
+  const c = 'interface I {m(x: uint8): uint8 where return > 100;} class C implements I {'
+    + 'm(x: uint8): string {return "s";} m(x: uint8): uint8 {return 20;}} const o = new C();';
+  expect(evaluated(c + 'const s: string = o.m(1); s;')).toBe('s');
+  expect(observeScript(c + 'const n: uint8 = o.m(1);')).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+});
+
+test('a clause-free override forwards the effective contract of its nearest implementation', () => {
+  const base = 'abstract class A {m(x: uint8): uint8 where x > 100;} ';
+  const use = 'class C extends B {m(x: string): string {return x;} m(x: uint8): uint8 {return x;}} '
+    + 'const o: any = new C(); function f(x: any) {try {return String(o.m(x));} catch(e) {return e.name;}} '
+    + '[f(20 := uint8), f(75 := uint8), f("s")].join("/");';
+  expect(evaluated(base + 'class B extends A {m(x: uint8): uint8 {return x;}} ' + use)).toBe('TypeError/TypeError/s');
+  expect(evaluated(base + 'class B extends A {m(x: uint8): uint8 where x > 50 {return x;}} ' + use)).toBe('TypeError/75/s');
+  expect(evaluated(base + 'class B extends A {m(x: uint8): uint8 {return x;}} '
+    + 'class C extends B {m(x: uint8): uint8 where x > 50 {return x;}} const c: any = new C(); String(c.m(75 := uint8));')).toBe('75');
+});
