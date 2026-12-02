@@ -45,7 +45,7 @@ import { CreateArrayFromList } from '../abstract-ops/all.mts';
 import { anyType } from '../type-system/records.mts';
 import { CreateTokenStream } from '../intrinsics/TokenStream.mts';
 import { TokensOf } from '../parser/TokensOf.mts';
-import { PublishedReturnTypeOf, PublishedClassTypeOf } from '../type-system/check.mts';
+import { PublishedReturnTypeOf, PublishedClassTypeOf, SpecializedAccessorReadViolation } from '../type-system/check.mts';
 import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from '../type-system/member-contracts.mts';
 import { TakePendingCalleeContext } from '../type-system/runtime.mts';
 import {
@@ -742,6 +742,11 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       // iii. Let constructorParent be superclass.
       constructorParent = superclass as ObjectValue;
     }
+  }
+  if (surroundingAgent.feature('runtime-types') && !unspecializedGeneric && ClassTail.parent) {
+    const mismatch = SpecializedAccessorReadViolation(ClassTail.parent);
+    if (mismatch) return Throw.TypeError('method $1 cannot supply the specialized inherited accessor read type $2',
+      typeof mismatch.key === 'string' ? Value(mismatch.key) : mismatch.key, Value(displayType(mismatch.read)));
   }
   // 9. Let proto be OrdinaryObjectCreate(protoParent).
   const proto = OrdinaryObjectCreate(protoParent);

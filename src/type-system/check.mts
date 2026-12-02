@@ -62,7 +62,7 @@ import { isWellKnownNumericConstant, integerContextOperands, bigIntComparisonOpe
 import { ForPatternPositions, PatternBindingNames, PatternHasGovernedPosition, PatternScopeOf } from './pattern-scopes.mts';
 import { resolvedAlias, resolvedAliasContext, resolvedAliasDeclaration, resolvedNamespaceBinding } from './resolving-aliases.mts';
 import { PublishedClassDenotation } from './class-denotation.mts';
-import { LexicalTypeParameterArgument } from './runtime.mts';
+import { LexicalTypeParameterArgument, currentTypeParameterFrame, TypeParameterBindingsFor } from './runtime.mts';
 import { PublishedConstantBindings, type StringConstantEvidence } from './published-constants.mts';
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
 import { InferenceResources, type InferenceLimits, type InferenceComponent } from './inference-limits.mts';
@@ -111,6 +111,7 @@ import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMask
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
 import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadataValueFromType, MetaTypeNamedByArgument, fitsNumericType, KeyTypesOf, IndexedAccessTypeRecord, SubstituteTypeArguments, toNumericArgument, spreadElementsOf, packElementAdmits, packConstraintRefuses } from './runtime.mts';
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
+import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
 import { resolveOverloadByTypes, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
@@ -816,6 +817,7 @@ interface ArgumentAdmissionCheck {
   readonly offset: number;
 }
 interface TypeArgumentApplicationCheck {
+  classOrigin?: ParseNode;
   readonly declaration?: ParseNode.TypeAliasDeclaration;
   readonly parameters: readonly TypeParameterRecord[];
   readonly bindings: ReadonlyMap<string, TypeRecord>;
@@ -1577,6 +1579,33 @@ export function PublishedReturnTypeOf(declaration: object): TypeRecord | undefin
  * reads [[Base]] and [[Structure]] from here rather than computing them again.
  */
 const publishedClassTypes = new WeakMap<object, TypeRecord>();
+type AccessorReadContract = { key: string | SymbolValue, method: ParseNode, read: TypeRecord, supplied: TypeRecord };
+type AccessorClassParameter = ParseNode.TypeParameter | ParseNode.CaptureBinding;
+const pendingAccessorReads = new WeakMap<ParseNode, { contracts: AccessorReadContract[], formals: readonly AccessorClassParameter[] }>();
+
+function incompatibleCallableRead(read: TypeRecord, supplied: TypeRecord): boolean {
+  return !mentionsTypeParameter(read) && !mentionsTypeParameter(supplied)
+    && (read.Kind === 'function' || (read.Kind === 'union' && read.Members.some((arm) => arm.Kind === 'function')))
+    && !IsSubtype(supplied, read, []);
+}
+
+/** A checked replacement whose base read or method signature depended on class arguments. */
+export function SpecializedAccessorReadViolation(declaration: ParseNode, bindings?: ReadonlyMap<string, TypeRecord>):
+{ key: string | SymbolValue, method: ParseNode, read: TypeRecord } | undefined {
+  const pending = pendingAccessorReads.get(declaration);
+  if (!pending) return undefined;
+  const { contracts, formals } = pending;
+  const bound = bindings ?? TypeParameterBindingsFor(formals, currentTypeParameterFrame());
+  if (!bound.size) return undefined;
+  for (const { key, method, read, supplied } of contracts) {
+    const expected = substituteFreeTypeParameters(read, bound, formals);
+    const actual = substituteFreeTypeParameters(supplied, bound, formals);
+    if (expected && actual && (knownNonObject(expected) || incompatibleCallableRead(expected, actual))) {
+      return { key, method, read: expected };
+    }
+  }
+  return undefined;
+}
 // Foreign consumers reuse descriptions produced in the declaration's checker.
 // Instance, constructor and static contracts must cross that boundary together.
 type CheckedConstructSignature = { Parameters: ParameterRecord[] };
@@ -2297,6 +2326,32 @@ function isNumericValueTypeName(name: string | undefined): boolean {
     || name === 'float64' || name === 'float128'
     || name === 'decimal' || name === 'decimal32' || name === 'decimal64' || name === 'decimal128';
 }
+
+const knownNonObject = (type: Known): boolean => {
+  const at = erasedForJudgment(type);
+  if (!at) return false;
+  if (at.Kind === 'union') return at.Members.length > 0 && at.Members.every(knownNonObject);
+  // Do not infer a value category from an unknown intersection or parameter.
+  // Type objects and Composite also use primitive records but are Objects.
+  return at.Kind === 'primitive' && (isNumericValueTypeName(at.Name)
+    || ['number', 'bigint', 'string', 'boolean', 'symbol', 'null', 'undefined', 'vector', 'complex', 'rational'].includes(at.Name));
+};
+
+const erasedForJudgment = (t: Known): Known => {
+  let at = t;
+  for (let i = 0; at && i < 8; i += 1) {
+    if (at.Kind === 'shared') {
+      at = (at as { Target?: TypeRecord }).Target ?? null;
+    } else if (at.Kind === 'parameterized') {
+      at = (at as { Base?: TypeRecord }).Base ?? null;
+    } else if (at.Kind === 'literal') {
+      at = (at as { Base?: TypeRecord }).Base ?? null;
+    } else {
+      return at;
+    }
+  }
+  return at;
+};
 
 function isFunctionLiteral(node: ParseNode): boolean {
   return ['FunctionExpression', 'ArrowFunction', 'AsyncFunctionExpression',
@@ -4904,8 +4959,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const callee = call.CallExpression;
     if (callee.type !== 'MemberExpression') return;
     const fnType = callableForm(staticType(callee));
-    if (fnType?.Kind !== 'function' || fnType.Signatures.length !== 1) return;
-    const declaration = signatureDeclarations.get(fnType.Signatures[0]) as ParseNode.FunctionDeclaration | undefined;
+    if (fnType?.Kind !== 'function') return;
+    const [first] = fnType.Signatures;
+    if (!first) return;
+    const declaration = signatureDeclarations.get(first) as ParseNode.FunctionDeclaration | undefined;
+    if (fnType.Signatures.length > 1) {
+      // A retained abstract signature exposes its call view alongside the
+      // implementation. When both state the same inherited precondition and
+      // place and convert the arguments alike, either view decides this call.
+      const inherited = declaration && inheritedWhereDeclarations.get(declaration);
+      if (!inherited || !fnType.Signatures.slice(1).every((view) => view[AbstractMethodDeclaration] === inherited
+        && sameParameterTypes(first, view) && first.Parameters.every((p, i) => {
+          const q = view.Parameters[i];
+          return p.Name === q.Name && p.Ref === q.Ref && p.Rest === q.Rest && p.Optional === q.Optional
+            && p.DeclaredDefault === q.DeclaredDefault && p.Initial === q.Initial;
+        }))) return;
+    }
     if (!declaration || (declaration as { TypeParameters?: unknown }).TypeParameters) return;
     if (!(declaration as { WhereClauses?: readonly unknown[] | null }).WhereClauses?.length) {
       // A member that states no clause keeps the contract it inherits. One
@@ -7156,7 +7225,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   const variadicObligations = new Map<ParseNode, { kind: 'constraint' | 'default' | 'adjacent', type: TypeRecord }[]>();
   const overrideArgumentObligations = new WeakMap<ParseNode, { key: string | SymbolValue, source: SignatureRecord, target: SignatureRecord }[]>();
-  const checkOverrideArgumentObligations = (declaration: ParseNode, bindings: ReadonlyMap<string, TypeRecord>): void => {
+  const checkSpecializedAccessorRead = (declaration: ParseNode, bindings: ReadonlyMap<string, TypeRecord>): void => {
+    // A replacement class case supplies its own body and heritage. Let the
+    // selected body's evaluation discharge its obligations in that family.
+    if (pendingAccessorReads.has(declaration) && !aliasCasesOf(declaration).length) {
+      const mismatch = SpecializedAccessorReadViolation(declaration, bindings);
+      if (mismatch) reportType('rt-inherited-contract', mismatch.method, 'method $1 cannot supply the specialized inherited accessor read type $2',
+        typeof mismatch.key === 'string' ? Value(mismatch.key) : mismatch.key, Value(displayType(mismatch.read)));
+    }
+  };
+  const checkSpecializedMemberContracts = (declaration: ParseNode, bindings: ReadonlyMap<string, TypeRecord>): void => {
+    checkSpecializedAccessorRead(declaration, bindings);
     for (const { key, source, target } of overrideArgumentObligations.get(declaration) ?? []) {
       const specialize = (signature: SignatureRecord): SignatureRecord => {
         const type = substituteFreeTypeParameters({ Kind: 'function', Signatures: [signature] }, bindings,
@@ -7787,6 +7866,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (consumer.parameter.Optional && source.Kind === 'primitive' && source.Name === 'undefined') continue;
           requireAssignable(source, target, node);
         }
+        if (check.classOrigin) checkSpecializedAccessorRead(check.classOrigin, closed);
         if (!check.declaration) continue;
         recordWhereCheck(node, check.declaration, closed);
         // An alias body can apply another alias whose result also erases its
@@ -7816,7 +7896,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
         checkOwnFieldContracts(node, scoped);
-        checkOverrideArgumentObligations(node, scoped);
+        checkSpecializedMemberContracts(node, scoped);
       }
       if (node.type === 'TupleType' || node.type === 'ObjectType') {
         typeParameterScopes.push(scoped);
@@ -12272,33 +12352,33 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           && a.returnType.Kind !== 'any' && b.returnType.Kind !== 'any'
           && !mentionsTypeParameter(a.returnType) && !mentionsTypeParameter(b.returnType)
           && !same(a.returnType, b.returnType)
-          && ![a.node, b.node].some((node) => (node as { WhereClauses?: readonly ParseNode[] }).WhereClauses?.length)
           && [prior, signature].every((arm) => !arm.ThisType && !arm.Narrows?.length && arm.Parameters.every((p) => !p.Ref))) {
+        // An ordinary entry or result contract is checked on the selected
+        // function. Callable specialization cases were excluded above.
         const pair = [prior, signature].map((arm) => ({ Parameters: arm.Parameters, Function: Value.undefined }));
-        const forms = (params: readonly ParameterRecord[], types: readonly Known[]): TypeRecord[][] => {
-          const full: TypeRecord[] = [], required: TypeRecord[] = [];
+        const slots = (params: readonly ParameterRecord[], types: readonly Known[]): PositionalSlot[] | undefined => {
+          const result: PositionalSlot[] = [];
           for (let i = 0; i < params.length; i += 1) {
             const p = params[i], t = types[i];
             const type = !p.Rest ? t : t?.Kind === 'array' && t.Extent === 'dynamic' ? t.Element : null;
-            if (!type || type.Kind === 'any' || mentionsTypeParameter(type)) return [];
-            full.push(type);
-            if (!p.Rest && !p.Optional && p.Initial === undefined) required.push(type);
+            if (!type || type.Kind === 'any' || mentionsTypeParameter(type)) return undefined;
+            result.push({ type, rest: !!p.Rest, omittable: !!p.Rest || !!p.Optional || p.Initial !== undefined });
           }
+          return result;
+        };
+        const relation = (from: TypeRecord, to: TypeRecord): 'equal' | 'refines' | undefined => {
+          if (same(from, to)) return 'equal';
+          if (from.Kind === 'nominal' && to.Kind === 'nominal' && classDeclarationOf(from) && classDeclarationOf(to)
+            && from.Declaration !== to.Declaration && IsSubtype(from, to, [])) return 'refines';
+          return undefined;
+        };
+        const inputs = [slots(prior.Parameters, a.parameters), slots(signature.Parameters, b.parameters)];
+        const forms = inputs.map((list) => {
+          if (!list) return [];
+          const full = list.map((p) => p.type);
+          const required = list.filter((p) => !p.omittable).map((p) => p.type);
           return required.length === full.length ? [full] : [required, full];
-        };
-        const refines = (narrow: readonly TypeRecord[], wide: readonly TypeRecord[]): boolean => {
-          if (narrow.length !== wide.length) return false;
-          let strict = false;
-          for (let i = 0; i < narrow.length; i += 1) {
-            const from = narrow[i], to = wide[i];
-            if (same(from, to)) continue;
-            if (from.Kind !== 'nominal' || to.Kind !== 'nominal' || !classDeclarationOf(from) || !classDeclarationOf(to)
-                || from.Declaration === to.Declaration || !IsSubtype(from, to, [])) return false;
-            strict = true;
-          }
-          return strict;
-        };
-        const inputs = [forms(prior.Parameters, a.parameters), forms(signature.Parameters, b.parameters)];
+        });
         // Omission and multiple rest runs can place an argument in a different
         // slot. A source spelling is evidence only when ordinary ranking picks
         // the displayed arm separately on the wider and narrower lists.
@@ -12308,8 +12388,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         };
         for (const i of [0, 1]) {
           const narrower = i === 0 ? a : b, broad = i === 0 ? b : a;
-          if (inputs[i].some((n) => inputs[1 - i].some((w) => refines(n, w) && selects(w, 1 - i) && selects(n, i)))
-            && !IsSubtype(narrower.returnType!, broad.returnType!, [])) {
+          const n = inputs[i], w = inputs[1 - i];
+          if (!n || !w || IsSubtype(narrower.returnType!, broad.returnType!, [])) continue;
+          const wins = (ns: readonly TypeRecord[], ws: readonly TypeRecord[]): boolean => selects(ws, 1 - i) && selects(ns, i);
+          const displaces = forms[i].some((ns) => forms[1 - i].some((ws) => {
+            if (ns.length !== ws.length) return false;
+            const matches = ns.map((type, k) => relation(type, ws[k]));
+            return !matches.includes(undefined) && matches.includes('refines') && wins(ns, ws);
+          }));
+          if (displaces || hasRefiningPositionalCall(n, w, relation, wins)) {
             reportType('rt-overload-declaration', b.node, 'the narrower overload of $1 returns $2, which must be a subtype of $3', Value(name),
               Value(displayType(narrower.returnType!)), Value(displayType(broad.returnType!)));
             return;
@@ -13776,6 +13863,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const inheritedMembers = baseStructure?.Kind === 'object' ? baseStructure.Properties : null;
     // A property read exposes the method as a function value, including its
     // receiver contract on extraction. A method supplies no declared setter.
+    const dependentReads: AccessorReadContract[] = [];
     if (origin && inheritedMembers) {
       for (const key of acc.methods.keys()) {
         if (inheritedFields.includes(key)) continue;
@@ -13794,14 +13882,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             name, Value(displayType(readType)));
         } else if (property.writeType) {
           reportType('rt-inherited-contract', method.node, 'method $1 replaces a writable accessor and does not provide its setter', name);
-        } else if (readType && !mentionsTypeParameter(readType) && !mentionsTypeParameter(supplied)
-          && (readType.Kind === 'function' || (readType.Kind === 'union' && readType.Members.some((arm) => arm.Kind === 'function')))
-          && !IsSubtype(supplied, readType, [])) {
+        } else if (readType && (mentionsTypeParameter(readType) || mentionsTypeParameter(supplied))) {
+          dependentReads.push({ key, method: method.node, read: readType, supplied });
+        } else if (readType && incompatibleCallableRead(readType, supplied)) {
           reportType('rt-inherited-contract', method.node, 'method $1 does not satisfy the callable read type $2 of the inherited accessor',
             name, Value(displayType(readType)));
         }
       }
     }
+    if (dependentReads.length) {
+      // An ordinary local class can close over a surrounding class or function
+      // parameter. Pick the nearest declaration of each visible name.
+      const formals = new Map<string, AccessorClassParameter>();
+      for (let owner: ParseNode | undefined | null = n; owner; owner = owner.parent) {
+        const params = (owner as ParseNode.ClassDeclaration).TypeParameters;
+        for (const formal of [...params?.TypeParameterList ?? [], ...params?.Captures ?? []]) {
+          if (!formals.has(formal.BindingIdentifier.name)) formals.set(formal.BindingIdentifier.name, formal);
+        }
+      }
+      pendingAccessorReads.set(n, { contracts: dependentReads, formals: [...formals.values()] });
+    } else pendingAccessorReads.delete(n);
     const withArms = withInheritedArms(Properties, instanceMethodKeys, inheritedMembers, origin?.declaration, false, parts, base);
     const effectiveDeclaredProperties = [...withArms];
     const receiver: TypeRecord = {
@@ -16024,16 +16124,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       || at.Kind === 'nominal';
   };
 
-  const knownNonObject = (type: Known): boolean => {
-    const at = erasedForJudgment(type);
-    if (!at) return false;
-    if (at.Kind === 'union') return at.Members.length > 0 && at.Members.every(knownNonObject);
-    // Do not infer a value category from an unknown intersection or parameter.
-    // Type objects and Composite also use primitive records but are Objects.
-    return at.Kind === 'primitive' && (isNumericValueTypeName(at.Name)
-      || ['number', 'bigint', 'string', 'boolean', 'symbol', 'null', 'undefined', 'vector', 'complex', 'rational'].includes(at.Name));
-  };
-
   // Protocol proofs inspect contracts, never values or methods. An open member
   // or an unknown alternative cannot establish that every selected path fails.
   const everyProtocolAlternative = (type: Known, predicate: (arm: TypeRecord) => boolean): boolean => {
@@ -16382,22 +16472,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (let i = 0; at && i < 8; i += 1) {
       if (at.Kind === 'shared') {
         at = (at as { Target?: TypeRecord }).Target ?? null;
-      } else if (at.Kind === 'literal') {
-        at = (at as { Base?: TypeRecord }).Base ?? null;
-      } else {
-        return at;
-      }
-    }
-    return at;
-  };
-
-  const erasedForJudgment = (t: Known): Known => {
-    let at = t;
-    for (let i = 0; at && i < 8; i += 1) {
-      if (at.Kind === 'shared') {
-        at = (at as { Target?: TypeRecord }).Target ?? null;
-      } else if (at.Kind === 'parameterized') {
-        at = (at as { Base?: TypeRecord }).Base ?? null;
       } else if (at.Kind === 'literal') {
         at = (at as { Base?: TypeRecord }).Base ?? null;
       } else {
@@ -17003,7 +17077,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const declaration = type.Declaration as ParseNode.ClassDeclaration;
         const parameters = declaration?.TypeParameters?.TypeParameterList ?? [];
         if (parameters.length === type.Arguments.length && parameters.length) {
-          checkOverrideArgumentObligations(declaration, new Map(parameters.map((parameter, i) => [parameter.BindingIdentifier.name,
+          checkSpecializedMemberContracts(declaration, new Map(parameters.map((parameter, i) => [parameter.BindingIdentifier.name,
             typeof type.Arguments[i] === 'number'
               ? { Kind: 'literal', Value: Value(type.Arguments[i]), Base: makePrimitive('number') } as TypeRecord
               : type.Arguments[i] as TypeRecord])));
@@ -27390,7 +27464,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               established ? { complete: true, application: specialization } : undefined);
             // A mutable or replaceable constructor's source declaration alone
             // does not establish the value receiving these arguments.
-            if (established) recordTypeArgumentApplication(specialization, parameters, bindings, pending);
+            if (established) {
+              const check = recordTypeArgumentApplication(specialization, parameters, bindings, pending);
+              if (check) check.classOrigin = declaration;
+            }
             // A class's own clauses are judged at each application of the
             // class, as an alias's are (round 5 follow-up, Q11).
             if (established && parameters.every((parameter) => bindings.has(parameter.Name))

@@ -144,3 +144,21 @@ test('a callable getter preserves its receiver, arguments, result and write capa
     + 'class D extends B { pick(x: Animal): Animal { return x; } }'))
     .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
 });
+
+test('class arguments discharge a method replacement’s inherited getter contract', () => {
+  const base = 'type API = {f(x: string): string}; type Fn = (x: string) => string; '
+    + 'class B<T: type> {get f(): T {throw 0;}} ';
+  const derived = 'class D<U: type> extends B.<U> {f(x: string): string {return x;}} ';
+  for (const application of ['D.<uint8>', 'D.<Fn>', 'D.<uint8 | string>']) {
+    expect(observeScript(base + derived + 'function unused() {return ' + application + ';}'))
+      .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
+  }
+  expect(observeScript(base + derived + 'function make<V: type>() {return new D.<V>();} make.<uint8>();'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
+  expect(evaluated(base + derived + 'const d = new D.<API["f"]>(); const b: B.<API["f"]> = d; '
+    + 'const saved = b.f; saved.call(d, "ok");')).toBe('ok');
+  expect(evaluated(base + 'let inits = 0; class D<U: type> extends B.<U> {static {inits++;} f(x: string): string {return x;}} '
+    + 'const family: any = D; let errors = 0; for (let i = 0; i < 2; i++) {try {family.<uint8>;} catch (e) {errors++;}} '
+    + 'const a = family.<API["f"]>; const b = family.<API["f"]>; String(errors) + "/" + String(inits) + "/" + String(a === b);'))
+    .toBe('2/1/true');
+});

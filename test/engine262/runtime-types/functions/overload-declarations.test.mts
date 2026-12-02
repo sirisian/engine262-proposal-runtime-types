@@ -70,3 +70,33 @@ test('a nominal argument can select a narrower result through optional and rest 
   expect(evaluated(hierarchy + 'function pick(x: Animal, ...t: [].<string>): Animal {return x;} '
     + 'function pick(x: Dog, ...t: [].<string>): Dog {return x;} const x: Animal = new Dog(); String(pick(x, "s") instanceof Dog);')).toBe('true');
 });
+
+test('a partly occupied rest list can displace a broader return contract', () => {
+  const args = 'const a: Animal = new Dog(); ';
+  for (const [wide, narrow, call] of [
+    ['...a: [].<Animal>, ...s: [].<string>', '...d: [].<Dog>, ...b: [].<boolean>', 'a'],
+    ['...s: [].<string>, ...a: [].<Animal>', '...b: [].<boolean>, ...d: [].<Dog>', 'a'],
+    ['start: string, ...a: [].<Animal>, ...s: [].<string>, end: boolean',
+      'start: string, ...d: [].<Dog>, ...n: [].<number>, end: boolean', '"s", a, true'],
+    ['...a: [].<Animal>, ...s: [].<string>', 'x: Dog, y: Dog, ...b: [].<boolean>', 'a, a'],
+  ]) {
+    const broad = 'function p(' + wide + '): string {return "A";} ';
+    const refined = 'function p(' + narrow + '): number {return 7;} ';
+    expectStaticTypeError(hierarchy + broad + refined);
+    expectStaticTypeError(hierarchy + refined + broad);
+    expect(evaluated(hierarchy + 'function p(' + wide + '): Animal {return new Animal();} '
+      + 'function p(' + narrow + '): Dog {return new Dog();} ' + args + 'String(p(' + call + ') instanceof Dog);')).toBe('true');
+  }
+});
+
+test('a selected ordinary overload contract cannot waive its written result', () => {
+  const broad = 'function pick(x: Animal, k: uint8): string {return "A";} ';
+  for (const clause of ['k > 0', 'return > 0', 'false']) {
+    const refined = 'function pick(x: Dog, k: uint8): number where ' + clause + ' {return 7;} ';
+    expectStaticTypeError(hierarchy + broad + refined);
+    expectStaticTypeError(hierarchy + refined + broad);
+  }
+  expect(evaluated(hierarchy + 'let calls = 0; function pick(x: Animal, k: uint8): Animal {calls++; return x;} '
+    + 'function pick(x: Dog, k: uint8): Dog where k > 0 {calls++; return x;} const a: Animal = new Dog(); '
+    + 'let error = ""; try {pick(a, 0);} catch (e) {error = e.name;} String(calls) + "/" + error;')).toBe('0/TypeError');
+});
