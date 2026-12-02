@@ -1701,10 +1701,9 @@ export function DeclaredClassContractOf(declaration: object): DeclaredClassContr
  * available under each exported name, recorded when the module is checked so
  * that an IMPORTING module can read them.
  *
- * A module's own text determines these - `export function fx(): uint32` says
- * what `fx` is without reference to anything imported - so they are collected
- * during the ordinary parse-time check and read later, at link time, when the
- * graph is resolved and an importer can be told what it is importing.
+ * Parse-time descriptions can be incomplete when a declaration uses an
+ * imported type. A successful import-aware check publishes the completed
+ * value contracts for the same source before its dependants read them.
  */
 const moduleExportedTypes = new WeakMap<object, Map<string, Known>>();
 const moduleReferenceBindings = new WeakMap<ParseNode.Module, ReadonlySet<string>>();
@@ -1727,29 +1726,12 @@ export function ExportedTypesOf(module: ParseNode.Module): Map<string, unknown> 
   return moduleExportedTypes.get(module as unknown as object) as Map<string, unknown> | undefined;
 }
 
-/**
- * A module's TYPE declarations by local name: aliases, classes, interfaces,
- * enums - keyed by the module's SPECIFIER.
- *
- * Not by the parse tree, which was the defect. A module is checked several times
- * as a graph links, and the tree is not the same object across those passes, so
- * the pass with the most information - the one that has the module's imports and
- * can therefore resolve a type built over one - wrote to a key nothing read. The
- * write sequence for a two-module graph ended
- * `PLAIN:User; WI:User+Page+Plain;` while a reader holding the first tree still
- * saw `Plain`: the right answer computed, stored where no one looks.
- *
- * A specifier is stable across those passes, which is the property the key needs
- * and the parse tree does not have.
- */
+// A linked binding identifies the producer's source even when the host uses
+// the same display specifier for multiple Module Records. The string lookup
+// remains available to hosts inspecting the last checked source by that name.
+const moduleExportedAliases = new WeakMap<ParseNode.Module, Map<string, unknown>>();
 const moduleExportedAliasesByAgent = new WeakMap<object, Map<string, Map<string, unknown>>>();
 
-/**
- * Per AGENT, not process-global. A specifier is stable across the passes that
- * check one module, which is the property the key needs - but it is not unique
- * across agents, and a record that outlived its agent would answer for a module
- * some other realm compiled under the same name.
- */
 function moduleAliasTable(): Map<string, Map<string, unknown>> {
   const agent = surroundingAgent as unknown as object;
   let table = moduleExportedAliasesByAgent.get(agent);
@@ -1796,34 +1778,16 @@ function withTopLevelClasses(module: ParseNode.Module, aliases: Map<string, unkn
   return aliases;
 }
 
-/**
- * Record a module's type declarations, MERGING with anything already recorded.
- *
- * A module checked without its imports necessarily knows less: a type built over
- * an imported name cannot resolve there, and is dropped rather than left
- * standing as an empty object type. Replacing would let whichever pass ran last
- * decide, including one that knew less. Merging makes the record monotone - a
- * later pass adds what it learned and takes nothing away.
- */
 function recordModuleAliases(specifier: string | undefined, module: ParseNode.Module, aliases: Map<string, unknown>): void {
-  if (specifier === undefined) {
-    return;
-  }
   const complete = withTopLevelClasses(module, aliases);
-  const table = moduleAliasTable();
-  const existing = table.get(specifier);
-  if (!existing) {
-    table.set(specifier, complete);
-    return;
-  }
-  for (const [name, t] of complete) {
-    existing.set(name, t);
-  }
+  moduleExportedAliases.set(module, complete);
+  if (specifier !== undefined) moduleAliasTable().set(specifier, complete);
 }
 
-/** A module's TYPE declarations by local name - what an artifact publishes. */
-export function ExportedAliasesOf(specifier: string | undefined): Map<string, unknown> | undefined {
-  return specifier === undefined ? undefined : moduleAliasTable().get(specifier);
+/** Type denotations of this source, or the latest successful check for a host display name. */
+export function ExportedAliasesOf(source: ParseNode.Module | string | undefined): Map<string, unknown> | undefined {
+  if (source === undefined) return undefined;
+  return typeof source === 'string' ? moduleAliasTable().get(source) : moduleExportedAliases.get(source);
 }
 
 /**
@@ -4123,7 +4087,7 @@ export function CheckModule(module: ParseNode.Module, specifier?: string): Objec
   moduleClassNodes.set(module, classes);
   moduleInterfaceNodes.set(module, interfaces);
   moduleTypeAliasNodes.set(module, aliases);
-  recordModuleAliases(specifier, module, new Map(session.frame.aliases));
+  if (errors.length === 0) recordModuleAliases(specifier, module, new Map(session.frame.aliases));
   return errors;
 }
 
@@ -4181,12 +4145,14 @@ export function CheckModuleWithImports(module: ParseNode.Module, imported: Reado
   importedBuilderNodes = builders;
   try {
     const errors = checkCompletedDeclarations(module.ModuleBody?.ModuleItemList ?? null, module, session);
+    if (errors.length === 0) {
+      const locals = new Map(session.frame.bindings);
+      for (const name of imported.keys()) locals.delete(name);
+      moduleExportedTypes.set(module, locals);
+      recordModuleAliases(specifier, module, new Map(session.frame.aliases));
+    }
     moduleReferenceBindings.set(module, new Set([...referenceImports ?? [],
       ...[...session.frame.bindingKinds].filter(([, kind]) => kind.endsWith('-ref')).map(([name]) => name)]));
-    // Recorded HERE and not only on the plain path: this pass has the module's
-    // imports, so it is the one that can resolve a type built over one, and its
-    // answer is the complete one.
-    recordModuleAliases(specifier, module, new Map(session.frame.aliases));
     return errors;
   } finally {
     importedBuilderNodes = outerBuilders;

@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest';
 import {
-  Agent, ManagedRealm, setSurroundingAgent, FinishLoadingImportedModule,
+  Agent, ManagedRealm, setSurroundingAgent, FinishLoadingImportedModule, EnsureCompletion, ExportedAliasesOf,
   ProduceArtifact, ReadArtifact, GraphKey, Sha256, ResolveInitializedBinding, surroundingAgent, ExecutionContext, Value, type EnvironmentRecord,
 } from '#self';
 
@@ -25,7 +25,7 @@ const GRAPH: Record<string, string> = {
 };
 
 /** Evaluate the graph in a FRESH agent and return its entry module. */
-function evaluateGraph() {
+async function evaluateGraph(sources = GRAPH, hostName = (request: string) => request) {
   const held: { realm?: ManagedRealm } = {};
   const cache = new Map<string, unknown>();
   setSurroundingAgent(new Agent({
@@ -35,7 +35,7 @@ function evaluateGraph() {
         const realm = held.realm as ManagedRealm;
         let compiled = cache.get(request.Specifier);
         if (compiled === undefined) {
-          compiled = realm.compileModule(GRAPH[request.Specifier]!, { specifier: request.Specifier } as never);
+          compiled = realm.compileModule(sources[request.Specifier]!, { specifier: hostName(request.Specifier) } as never);
           cache.set(request.Specifier, compiled);
         }
         FinishLoadingImportedModule(referrer as never, request as never, payload as never, compiled as never);
@@ -43,20 +43,25 @@ function evaluateGraph() {
     },
   } as never));
   held.realm = new ManagedRealm();
-  const parsed = held.realm.compileModule(GRAPH['main.mts']!, { specifier: 'main.mts' } as never) as unknown as { Value?: never };
-  return new Promise<{ module: unknown, realm: ManagedRealm, resolve: (name: { name?: string, source?: string }) => object | undefined }>((resolve) => {
-    (held.realm as unknown as {
-      evaluateModule(m: unknown, x: unknown, cb: (c: unknown) => void): void,
-    }).evaluateModule(parsed.Value, undefined, () => resolve({
-      module: parsed.Value,
-      realm: held.realm!,
-      resolve(name) {
-        const selected = name.source === 'main.mts' ? parsed : cache.get(String(name.source));
-        const module = (selected as { Value?: { Environment?: EnvironmentRecord } } | undefined)?.Value;
-        return ResolveInitializedBinding(module?.Environment, String(name.name))?.value as object | undefined;
-      },
-    }));
+  const parsed = held.realm.compileModule(sources['main.mts']!, { specifier: 'main.mts' });
+  if (parsed.Type !== 'normal') throw new Error(String(parsed.Value));
+  const realm = held.realm;
+  await new Promise<void>((resolve, reject) => {
+    realm.evaluateModule(parsed.Value, undefined, (result) => {
+      const settled = EnsureCompletion(result);
+      if (settled.Type !== 'normal' || settled.Value.PromiseState !== 'fulfilled') reject(new Error('Fixture module failed to evaluate'));
+      else resolve();
+    });
   });
+  return {
+    module: parsed.Value,
+    realm,
+    resolve(name: { name?: string, source?: string }) {
+      const selected = name.source === 'main.mts' ? parsed : cache.get(String(name.source));
+      const module = (selected as { Value?: { Environment?: EnvironmentRecord } } | undefined)?.Value;
+      return ResolveInitializedBinding(module?.Environment, String(name.name))?.value as object | undefined;
+    },
+  };
 }
 
 test('an artifact produced in one agent reads in another', async () => {
@@ -188,4 +193,68 @@ test('nested artifact operations select their realm and preserve same-agent inte
   } finally {
     restore?.();
   }
+});
+
+test('closed applications retain their declaring family and exact arguments in another agent', async () => {
+  const sources = {
+    'animals': 'export class Animal {} export class Dog extends Animal {}',
+    'boxes': 'export class Box<T: type> { item: T; constructor(v: T) {this.item = v;} }',
+    'main.mts': 'import {Animal, Dog} from "animals"; import {Box} from "boxes"; '
+      + 'export type Pets = Box.<Animal>; export type Dogs = Box.<Dog>; '
+      + 'function pick(x: Box.<Animal>): Box.<Animal> {return x;} '
+      + 'function pick(x: Box.<Dog>): Box.<Dog> {return x;} export {pick};',
+  };
+  const producer = await evaluateGraph(sources);
+  const wire = JSON.parse(JSON.stringify(ProduceArtifact(producer.module)!)) as NonNullable<ReturnType<typeof ProduceArtifact>>;
+  const consumer = await evaluateGraph(sources);
+  expect(wire.skipped).toEqual({});
+  const named = wire.table.types.flatMap((entry) => entry.nominal ? [entry.nominal] : []);
+  expect(named).toContainEqual({ name: 'Box', source: 'boxes' });
+  const read = ReadArtifact(wire, consumer.resolve, consumer.realm);
+  for (const name of ['Pets', 'Dogs']) {
+    expect(read?.get(name)).toBeTruthy();
+    expect(read?.get(name)).toBe(consumer.resolve({ name, source: 'main.mts' }));
+  }
+  expect(read?.get('Pets')).not.toBe(read?.get('Dogs'));
+  expect(read?.get('pick')).toBeTruthy();
+  const wrong = ReadArtifact(wire, (name) => name.name === 'Box'
+    ? consumer.resolve({ name: 'Pets', source: 'main.mts' }) : consumer.resolve(name), consumer.realm);
+  expect(wrong).toBeUndefined();
+  expect(ReadArtifact({ ...wire, semantics: 'proposal-runtime-types/2' }, consumer.resolve, consumer.realm)).toBeUndefined();
+  expect(ReadArtifact({ ...wire, table: { ...wire.table, version: 2 } }, consumer.resolve, consumer.realm)).toBeUndefined();
+  const cold = await evaluateGraph({ ...sources, 'main.mts': 'import "animals"; import "boxes";' });
+  expect(ReadArtifact(wire, cold.resolve, cold.realm)).toBeUndefined();
+});
+
+test('a portable source name must identify one module record in the graph', async () => {
+  const source = 'export class Pet {}';
+  const graph = await evaluateGraph({
+    "left": source, "right": source,
+    'main.mts': 'import {Pet as A} from "left"; import {Pet as B} from "right"; export type Pair = {a: A, b: B};',
+  }, () => 'package');
+  expect(ProduceArtifact(graph.module)).toBeUndefined();
+
+  const diamond = await evaluateGraph({
+    "base": source, "left": 'export {Pet} from "base";', "right": 'export {Pet} from "base";',
+    'main.mts': 'import {Pet as A} from "left"; import {Pet as B} from "right"; export type Pair = {a: A, b: B};',
+  });
+  const artifact = ProduceArtifact(diamond.module)!;
+  expect(ReadArtifact(artifact, diamond.resolve, diamond.realm)?.get('Pair'))
+    .toBe(diamond.resolve({ source: 'main.mts', name: 'Pair' }));
+  const duplicate = [...artifact.graph, artifact.graph[0]!];
+  expect(ReadArtifact({ ...artifact, graph: duplicate, key: GraphKey(duplicate) }, diamond.resolve, diamond.realm)).toBeUndefined();
+});
+
+test('a later source under the same host name cannot change an existing value artifact', async () => {
+  const first = await evaluateGraph({ 'main.mts': 'export let count: number = 7;' });
+  const count = () => {
+    const table = ProduceArtifact(first.module)!.table;
+    return table.types[table.exports.count!]!.Name;
+  };
+  expect(count()).toBe('number');
+  expect(first.realm.compileModule('export type count = string;', { specifier: 'main.mts' }).Type).toBe('normal');
+  expect(count()).toBe('number');
+  expect(first.realm.compileModule('export type leak = number; const s: string = 7;', { specifier: 'main.mts' }).Type).toBe('throw');
+  expect(count()).toBe('number');
+  expect([...ExportedAliasesOf('main.mts')!.keys()]).toEqual(['count']);
 });

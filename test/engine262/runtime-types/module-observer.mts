@@ -3,6 +3,13 @@ import {
   ObjectValue, TypeDiagnosticOf, type TypeDiagnosticRecord, type Value,
 } from '#self';
 
+interface ModuleObservationOptions {
+  runtimeTypes?: boolean;
+  timeoutMs?: number;
+  typeEvaluationBudget?: { steps?: number; records?: number; depth?: number };
+  hostSpecifier?: (request: string) => string | undefined;
+}
+
 export interface ModuleObservation {
   status: 'fulfilled' | 'rejected';
   loaded: string[];
@@ -15,7 +22,7 @@ export interface ModuleObservation {
 export async function observeModuleGraph(
   sources: Readonly<Record<string, string>>,
   entry = 'main',
-  options: { runtimeTypes?: boolean; timeoutMs?: number; typeEvaluationBudget?: { steps?: number; records?: number; depth?: number } } = {},
+  options: ModuleObservationOptions = {},
 ): Promise<ModuleObservation> {
   return (await observeModuleSequence(sources, [entry], options))[0];
 }
@@ -24,7 +31,7 @@ export async function observeModuleGraph(
 export async function observeModuleSequence(
   sources: Readonly<Record<string, string>>,
   entries: readonly string[],
-  options: { runtimeTypes?: boolean; timeoutMs?: number; typeEvaluationBudget?: { steps?: number; records?: number; depth?: number } } = {},
+  options: ModuleObservationOptions = {},
 ): Promise<ModuleObservation[]> {
   const agent = new Agent({ features: options.runtimeTypes === false ? [] : ['runtime-types'] });
   setSurroundingAgent(agent);
@@ -38,7 +45,7 @@ export async function observeModuleSequence(
     if (cached) return cached;
     if (!Object.hasOwn(sources, specifier)) throw new Error(`Missing module fixture: ${specifier}`);
     loaded.push(specifier);
-    const compiled = realm.compileModule(sources[specifier], { specifier });
+    const compiled = realm.compileModule(sources[specifier], { specifier: options.hostSpecifier ? options.hostSpecifier(specifier) : specifier });
     modules.set(specifier, compiled);
     if (compiled.Type === 'normal' && compiled.Value.ECMAScriptCode.ModuleBody) {
       bodies.set(compiled.Value.ECMAScriptCode.ModuleBody, specifier);

@@ -43,7 +43,7 @@ export { CallEvaluator, ResumeEvaluator } from './evaluator-trampoline.mts';
 export { TypeOrigins, MemberOrigins, type TypeOrigin } from './type-system/provenance.mts';
 export { InspectPattern } from './type-system/pattern-fragment.mts';
 export { DecidesInclusion } from './type-system/pattern-inclusion.mts';
-export { SerializeTypeTable, DeserializeTypeTable, TYPE_TABLE_VERSION, type TypeTable } from './type-system/artifact.mts';
+export { SerializeTypeTable, DeserializeTypeTable, TYPE_TABLE_VERSION, type TypeTable, type ArtifactNominalResolver } from './type-system/artifact.mts';
 export { ModuleGraphInventory, type GraphEntry } from './type-system/module-graph.mts';
 export { ProduceArtifact, ReadArtifact, SEMANTICS_ID, type Artifact } from './type-system/produce.mts';
 export { Sha256, EncodeGraphInventory, GraphKey } from './type-system/graph-key.mts';

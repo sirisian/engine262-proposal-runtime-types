@@ -1,5 +1,7 @@
 import { Value, TypedNumberValue } from '../value.mts';
-import { GetTypeObject, isTypeObject } from './intern.mts';
+import { ClassFamilyOf, SpecializedClassConstructor } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { GetTypeObject, isTypeObject, TypeObjectOfDenotation } from './intern.mts';
+import { SameArgumentList } from './relations.mts';
 import { TypeOrigins } from './provenance.mts';
 import { orderKey, type TypeRecord } from './records.mts';
 
@@ -64,7 +66,7 @@ export interface TypeTable {
   readonly exports: Readonly<Record<string, number>>;
 }
 
-export const TYPE_TABLE_VERSION = 2;
+export const TYPE_TABLE_VERSION = 3;
 
 /** A Type Object value is materialized after every referenced record is filled. */
 class DeferredTypeObject {
@@ -190,7 +192,7 @@ export function SerializeTypeTable(roots: ReadonlyMap<string, object>): TypeTabl
   };
 
   const types: Entry[] = ordered.map((record) => {
-    if ((record as { Kind?: string }).Kind === 'nominal') {
+    if (record.Kind === 'nominal') {
       return nominalEntry(record, encode);
     }
     const entry: Entry = {};
@@ -353,18 +355,22 @@ function isEncodableLeaf(value: unknown): boolean {
  * gives the Type Object for an already-interned record, so a nested nominal is
  * reachable as well as a root one.
  */
-function nominalEntry(record: TypeRecord, encode: (v: unknown) => unknown): Entry {
+function nominalEntry(record: Extract<TypeRecord, { Kind: 'nominal' }>, encode: (v: unknown) => unknown): Entry {
   const typeObject = GetTypeObject(record) as unknown as object;
-  const [origin] = TypeOrigins(typeObject);
+  const family = record.Constructor && ClassFamilyOf(record.Constructor);
+  const origins = TypeOrigins(typeObject);
+  const origin = (family && TypeOrigins(family).find((site) => site.kind === 'ClassDeclaration'))
+    ?? origins.find((site) => site.kind === record.Declaration?.type) ?? origins[0];
   return {
     Kind: 'nominal',
-    // `source` is the host's name for the file. A producer over a module graph
-    // replaces it with the module specifier, which is the stable half of the
-    // name; the declared name is the other half and comes from here.
     nominal: { name: origin?.name, source: origin?.source },
-    Arguments: encode((record as { Arguments?: unknown }).Arguments ?? []),
+    Arguments: encode(record.Arguments),
   };
 }
+
+export type ArtifactNominalResolver = (
+  name: { name?: string, source?: string }, typeArguments: readonly (TypeRecord | number)[],
+) => object | undefined;
 
 /**
  * Read a table back, returning the exported types by name.
@@ -383,11 +389,10 @@ export function DeserializeTypeTable(
    * has its own copy of - so this is the one thing a reader cannot do alone, and
    * it is the shape a real consumer's module resolution takes.
    */
-  resolveNominal?: (name: { name?: string, source?: string }) => object | undefined,
+  resolveNominal?: ArtifactNominalResolver,
 ): Map<string, unknown> | undefined {
   if (table.version !== TYPE_TABLE_VERSION) {
-    // An older table lost numeric representation; a newer one is unknown.
-    // Both take the specified fallback to evaluation.
+    // Earlier readers could accept a nominal family for a different application.
     return undefined;
   }
   const shells: Record<string, unknown>[] = table.types.map(() => ({}));
@@ -419,19 +424,12 @@ export function DeserializeTypeTable(
     return value;
   };
   const complete = new Set<object>();
+  const nominals = new Map<object, { name: { name?: string, source?: string }, args: (TypeRecord | number)[] }>();
   for (const [index, entry] of table.types.entries()) {
-    const named = (entry as { nominal?: { name?: string, source?: string } }).nominal;
-    if (named) {
-      const resolved = resolveNominal?.(named);
-      if (!resolved) {
-        // Unresolvable: the consumer does not have what the artifact names, so
-        // it cannot read this table and must evaluate. Declining is the same
-        // answer a hash mismatch and a newer version get.
-        return undefined;
-      }
-      const record = (resolved as { TypeRecord?: unknown }).TypeRecord ?? resolved;
-      Object.assign(shells[index]!, record as object);
-      complete.add(shells[index]!);
+    if (entry.Kind === 'nominal') {
+      const named = entry.nominal as { name?: string, source?: string } | undefined;
+      if (typeof named?.name !== 'string' || !Array.isArray(entry.Arguments)) return undefined;
+      nominals.set(shells[index]!, { name: named, args: decode(entry.Arguments) as (TypeRecord | number)[] });
       continue;
     }
     for (const [key, value] of Object.entries(entry)) {
@@ -447,10 +445,30 @@ export function DeserializeTypeTable(
       materialize(value.record);
       return GetTypeObject(value.record);
     }
-    if ((!Array.isArray(value) && !isPlainRecord(value)) || complete.has(value) || active.has(value)) return value;
+    if ((!Array.isArray(value) && !isPlainRecord(value)) || complete.has(value)) return value;
+    const nominal = nominals.get(value);
+    if (active.has(value)) {
+      if (nominal) throw new UnsupportedArtifactValue();
+      return value;
+    }
     active.add(value);
-    for (const [key, child] of Object.entries(value)) {
-      (value as Record<string, unknown>)[key] = materialize(child);
+    if (nominal) {
+      // A family name alone cannot distinguish Box.<Dog> from Box.<Animal>.
+      // Resolve argument dependencies before asking for this consumer's application.
+      const args = nominal.args.map((arg) => materialize(arg) as TypeRecord | number);
+      if (args.some((arg) => typeof arg !== 'number' && !isTypeRecord(arg))) throw new UnsupportedArtifactValue();
+      const resolved = resolveNominal?.(nominal.name, args);
+      let record = TypeObjectOfDenotation(resolved)?.TypeRecord ?? (isTypeRecord(resolved) ? resolved : undefined);
+      if (record?.Kind === 'nominal' && record.Constructor && record.Constructor === ClassFamilyOf(record.Constructor)
+        && !SameArgumentList(record.Arguments, args, [])) {
+        record = TypeObjectOfDenotation(SpecializedClassConstructor(record.Declaration, args, record.Constructor))?.TypeRecord;
+      }
+      if (record?.Kind !== 'nominal' || !SameArgumentList(record.Arguments, args, [])) throw new UnsupportedArtifactValue();
+      Object.assign(value, record);
+    } else {
+      for (const [key, child] of Object.entries(value)) {
+        (value as Record<string, unknown>)[key] = materialize(child);
+      }
     }
     active.delete(value);
     complete.add(value);

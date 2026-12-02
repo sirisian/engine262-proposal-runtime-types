@@ -48,8 +48,24 @@ export interface GraphEntry {
  * again - which is also what makes the inventory finite.
  */
 export function ModuleGraphInventory(root: unknown): GraphEntry[] {
+  return inventory(root).entries;
+}
+
+/** Portable names must identify exactly one reachable source record. */
+export function ArtifactGraphInventory(root: unknown): GraphEntry[] | undefined {
+  const graph = inventory(root);
+  return graph.ambiguous ? undefined : graph.entries;
+}
+
+function inventory(root: unknown): { entries: GraphEntry[], ambiguous: boolean } {
   const seen = new Set<unknown>();
-  const entries = new Map<string, GraphEntry>();
+  const entries: GraphEntry[] = [];
+  const names = new Set<string>();
+  let ambiguous = false;
+  const addName = (name: string) => {
+    if (names.has(name)) ambiguous = true;
+    names.add(name);
+  };
 
   const walk = (module: unknown, reachedBy: string | undefined): void => {
     if (!module || typeof module !== 'object' || seen.has(module)) {
@@ -61,10 +77,11 @@ export function ModuleGraphInventory(root: unknown): GraphEntry[] {
     const specifier = reachedBy ?? (typeof own === 'string' ? own : undefined);
     const source = record.ECMAScriptCode?.sourceText;
     if (typeof specifier === 'string' && typeof source === 'string') {
-      // Keyed by specifier: one module reached twice by one name is one entry,
-      // and a module reached by two names is two, which is what a rename has to
-      // change.
-      entries.set(specifier, { specifier, source });
+      entries.push({ specifier, source });
+      addName(specifier);
+      // Nominal provenance can use the host's source label even when the
+      // referring module used a different request string.
+      if (typeof own === 'string' && own !== specifier) addName(own);
     }
     for (const request of record.LoadedModules ?? []) {
       walk(request.Module, request.Specifier);
@@ -72,5 +89,7 @@ export function ModuleGraphInventory(root: unknown): GraphEntry[] {
   };
 
   walk(root, undefined);
-  return [...entries.values()].sort((a, b) => (a.specifier < b.specifier ? -1 : a.specifier > b.specifier ? 1 : 0));
+  const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  entries.sort((a, b) => compare(a.specifier, b.specifier) || compare(a.source, b.source));
+  return { entries, ambiguous };
 }

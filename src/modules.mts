@@ -801,9 +801,7 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
             // types contributed nothing, and the check below is gated on this
             // being non-empty.
             const exported = ExportedTypesOf(resolution.Module.ECMAScriptCode);
-            const exportedAliases = ExportedAliasesOf(
-              (resolution.Module.HostDefined as { specifier?: string } | undefined)?.specifier,
-            );
+            const exportedAliases = ExportedAliasesOf(resolution.Module.ECMAScriptCode);
             const interfaceNode = ExportedInterfaceNodesOf(resolution.Module.ECMAScriptCode)?.get(bindingName);
             const aliasNode = ExportedTypeAliasNodesOf(resolution.Module.ECMAScriptCode)?.get(bindingName);
             if (aliasNode) {

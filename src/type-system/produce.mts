@@ -1,14 +1,17 @@
 import { AgentSignifier, surroundingAgent } from '../execution-context/Agent.mts';
 import { ExecutionContext } from '../execution-context/ExecutionContext.mts';
 import type { Realm } from '../execution-context/Realm.mts';
+import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value } from '../value.mts';
 import { ResolveInitializedBinding, type EnvironmentRecord } from '../execution-context/Environment.mts';
-import { SerializeTypeTable, DeserializeTypeTable, TYPE_TABLE_VERSION, type TypeTable } from './artifact.mts';
-import { ModuleGraphInventory, type GraphEntry } from './module-graph.mts';
+import { SerializeTypeTable, DeserializeTypeTable, TYPE_TABLE_VERSION, type TypeTable, type ArtifactNominalResolver } from './artifact.mts';
+import { ArtifactGraphInventory, type GraphEntry } from './module-graph.mts';
 import { GraphKey } from './graph-key.mts';
 import { GetTypeObject, isTypeObject, TypeObjectOfDenotation } from './intern.mts';
 import { DocumentationFor, type OriginDocumentation } from './documentation.mts';
 import { ExportedTypesOf, ExportedAliasesOf } from './check.mts';
+import { InstantiateCheckedBindings } from './checked-bindings.mts';
+import type { TypeRecord } from './records.mts';
 
 /**
  * proposal-runtime-types #sec-expansion-artifact: "a serialization of the
@@ -92,7 +95,7 @@ export interface Artifact {
  * matters is whether the RULES changed, and a release that changes no rule
  * should not invalidate every artifact in existence.
  */
-export const SEMANTICS_ID = 'proposal-runtime-types/2';
+export const SEMANTICS_ID = 'proposal-runtime-types/3';
 
 /**
  * Whether a record carries an unbound type parameter anywhere.
@@ -123,6 +126,7 @@ function carriesUnboundParameter(record: unknown): boolean {
       return node.some(walk);
     }
     const kind = (node as { Kind?: string }).Kind;
+    if (kind === 'nominal') return walk((node as { Arguments: unknown }).Arguments);
     if (kind === 'parameter') {
       return true;
     }
@@ -195,7 +199,7 @@ function inArtifactRealm<T>(realm: Realm, operation: () => T): T {
 }
 
 function produceArtifact(module: unknown): Artifact | undefined {
-  const record = module as { ECMAScriptCode: unknown, Environment?: EnvironmentRecord };
+  const record = module as { ECMAScriptCode: ParseNode.Module, Environment?: EnvironmentRecord };
   const code = record.ECMAScriptCode;
   // The PUBLIC surface is the module's export entries, not every top-level
   // binding. `ExportedTypesOf` returns the latter - its map is built from the
@@ -210,8 +214,10 @@ function produceArtifact(module: unknown): Artifact | undefined {
   // CLASS is not there: its binding is the constructor, and the constructor IS
   // the type, so it comes from `bindings`. Asking one map would publish half a
   // surface.
-  const aliases = ExportedAliasesOf((record as { HostDefined?: { specifier?: string } }).HostDefined?.specifier);
-  const bindings = ExportedTypesOf(code as never);
+  const graph = ArtifactGraphInventory(module);
+  if (!graph) return undefined;
+  const aliases = ExportedAliasesOf(code);
+  const bindings = ExportedTypesOf(code);
   const entries = (module as { LocalExportEntries?: readonly {
     LocalName?: { stringValue?(): string }, ExportName?: { stringValue?(): string },
   }[] }).LocalExportEntries ?? [];
@@ -253,11 +259,18 @@ function produceArtifact(module: unknown): Artifact | undefined {
     // would verify a hash and read nothing.
     return undefined;
   }
+  // Callable and stored value contracts can contain a symbolic class from
+  // another module. Close shared dependencies once in the producer's lexical
+  // environment so nested nominal entries carry the evaluated family's origin.
+  if (record.Environment) {
+    const checked = new Map<string, TypeRecord>();
+    for (const [name, type] of roots) if (!isTypeObject(type)) checked.set(name, type as TypeRecord);
+    for (const [name, type] of InstantiateCheckedBindings(checked, record.Environment)) roots.set(name, type);
+  }
   // `SerializeTypeTable` throws for a leaf the format cannot carry - a symbol -
   // and that is left to propagate. It names the leaf, and an author who wrote one
   // into a public surface needs to know rather than to receive nothing silently.
   const table = SerializeTypeTable(roots);
-  const graph = ModuleGraphInventory(module);
   const documentation: Record<string, readonly OriginDocumentation[]> = {};
   for (const [name, type] of roots) {
     // Through the interned Type Object: provenance is keyed there, because
@@ -299,7 +312,7 @@ function produceArtifact(module: unknown): Artifact | undefined {
  */
 export function ReadArtifact(
   artifact: Artifact,
-  resolveNominal: (name: { name?: string, source?: string }) => object | undefined,
+  resolveNominal: ArtifactNominalResolver,
   realm?: Realm,
 ): Map<string, unknown> | undefined {
   if (artifact.semantics !== SEMANTICS_ID) {
@@ -308,6 +321,7 @@ export function ReadArtifact(
     // bytes are laid out, not what the types mean.
     return undefined;
   }
+  if (new Set(artifact.graph.map((entry) => entry.specifier)).size !== artifact.graph.length) return undefined;
   if (artifact.key !== GraphKey(artifact.graph)) {
     // The artifact does not describe the graph it carries. Nothing here can be
     // trusted, including the graph, so there is nothing to compare against a

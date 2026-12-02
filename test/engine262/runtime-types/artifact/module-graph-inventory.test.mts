@@ -71,3 +71,17 @@ test('the inventory tracks the graph, and nothing a build machine varies', async
   expect(cyc).toContain('a.mts');
   expect(cyc).toContain('b.mts');
 });
+
+test('each distinct source record survives even when request strings and source texts match', () => {
+  const src = (text: string) => ({ ECMAScriptCode: { sourceText: text } });
+  const branch = (request: string, module: object) => ({ Specifier: request, Module: module });
+  const a = src('same');
+  const b = src('same');
+  const root = { LoadedModules: [
+    branch('left', { LoadedModules: [branch('package', a)] }),
+    branch('right', { LoadedModules: [branch('package', b), branch('again', a)] }),
+  ] };
+  expect(ModuleGraphInventory(root)).toEqual([
+    { specifier: 'package', source: 'same' }, { specifier: 'package', source: 'same' },
+  ]);
+});
