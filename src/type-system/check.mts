@@ -133,8 +133,8 @@ import {
   awaitedElementType, numericFamilyOf, isRangeFamilyName, rangePropertyType, rangeArithmeticResultType, rangeIntersectionResultType, boundOrdinalOf, spanElementOfReceiver, isReadonlySpanReceiver, WINDOW_LIBRARY_NAMES, spanExtentOfReceiver, iteratorMethodSignature, collectionMethodSignature, promiseMethodSignature,
   libraryConstructParameters, iteratorHelperType,
 } from './std-signatures.mts';
-import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
-import { AbstractMethodDeclaration, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
+import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
+import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
 import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
 import { rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
@@ -3530,8 +3530,10 @@ const TypedArrayMethodSignature = (name: string, element: TypeRecord, receiver: 
 
 // ---- entry points ---------------------------------------------------
 
-const abstractCallSignatures = new WeakMap<object, SignatureRecord>();
-export function AbstractCallSignatureOf(argumentsNode: object): SignatureRecord | undefined {
+export type CallNumericInputs = ReadonlyMap<object, { literal: DeferredLiteral, destinations: ReadonlyMap<TypeRecord, TypeRecord | null> }>;
+type AbstractCallViews = { signatures: readonly SignatureRecord[], deferred: boolean, contexts?: ReadonlyMap<object, TypeRecord>, numericInputs?: CallNumericInputs };
+const abstractCallSignatures = new WeakMap<object, AbstractCallViews>();
+export function AbstractCallSignaturesOf(argumentsNode: object): AbstractCallViews | undefined {
   return abstractCallSignatures.get(argumentsNode);
 }
 
@@ -11732,7 +11734,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     staticArms.forEach((property, index) => {
       const own = Properties[index] as unknown as { key: string | SymbolValue, type: TypeRecord };
       if (property === own || own.type?.Kind !== 'function' || property.type?.Kind !== 'function') return;
-      checkInheritedArms(node, own.key, own.type.Signatures, property.type.Signatures.slice(own.type.Signatures.length));
+      checkInheritedArms(node, own.key, property.type.Signatures.slice(0, own.type.Signatures.length), property.type.Signatures.slice(own.type.Signatures.length));
     });
     const merged = baseProperties
       ? [...baseProperties.filter((p) => !Properties.some((own) => own.key === p.key)), ...staticArms]
@@ -12047,25 +12049,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const sameParameterTypes = (x: SignatureRecord, y: SignatureRecord): boolean => x.Parameters.length === y.Parameters.length
     && (x.Parameters as readonly ParameterRecord[]).every((p, i) => sameConstructParameter(p.Type ?? null, (y.Parameters as readonly ParameterRecord[])[i]?.Type ?? null));
 
-  /** A signature as a function type of its own, without the self `this` its class gives it. */
-  const armType = (signature: SignatureRecord): TypeRecord => ({ Kind: 'function', Signatures: [{ ...signature, ThisType: undefined }] } as unknown as TypeRecord);
-
-  /**
-   * The arms of an inherited method that a class keeps beside its own _own_:
-   * each inherited arm that no own arm overrides by parameter types, and, for
-   * an abstract arm, that no own arm discharges by accepting what it accepts
-   * (#sec-abstract-classes: an implementation needs "a compatible full
-   * signature"). None where every own arm is unannotated: an unannotated
-   * method declares no signature to add, and is JavaScript's override of
-   * every arm of its name, as it already "says nothing" to the override
-   * checks. A class written in JavaScript that extends a typed one keeps the
-   * meaning of its override.
-   */
+  // A concrete implementation can have different parameter names or accept
+  // fewer arguments. Keep the abstract declaration as a public call view.
   const keptInheritedArms = (own: readonly SignatureRecord[], inherited: readonly SignatureRecord[]): SignatureRecord[] => {
-    if (own.length > 0 && own.every((signature) => (signature as { Untyped?: boolean }).Untyped)) return [];
-    return inherited.filter((signature) => !own.some((mine) => sameParameterTypes(mine, signature))
-      && !(signatureDeclarations.get(signature)?.type === 'AbstractMethodDefinition'
-        && own.some((mine) => !(mine as { Untyped?: boolean }).Untyped && IsSubtype(armType(mine), armType(signature), []))));
+    if (own.length > 0 && own.every((signature) => (signature as DeclaredOverload).Untyped)) return [];
+    return inherited.filter((signature) => {
+      if (fixedAbstractMethod(signature)) return !own.some((mine) => mine[AbstractMethodDeclaration] && sameParameterTypes(mine, signature));
+      return !own.some((mine) => sameParameterTypes(mine, signature))
+        && !(signatureDeclarations.get(signature)?.type === 'AbstractMethodDefinition'
+          && own.some((mine) => !(mine as DeclaredOverload).Untyped && ImplementsMethodSignature(mine, signature)));
+    });
   };
 
   /**
@@ -12085,7 +12078,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (method?.Kind !== 'function') return property;
       const kept = keptInheritedArms(property.type.Signatures, method.Signatures);
       if (kept.length === 0) return property;
-      return { ...property, type: { ...property.type, Signatures: [...property.type.Signatures, ...kept] } as TypeRecord };
+      const own = property.type.Signatures.map((body) => {
+        if (body[AbstractMethodDeclaration] || (body as DeclaredOverload).Untyped) return body;
+        const discharged = kept.flatMap((view) => {
+          const origin = fixedAbstractMethod(view);
+          return origin && ImplementsMethodSignature(body, view) ? [origin] : [];
+        });
+        if (!discharged.length) return body;
+        const annotated = { ...body, [ImplementedAbstractMethods]: discharged };
+        const declaration = signatureDeclarations.get(body);
+        if (declaration) signatureDeclarations.set(annotated, declaration);
+        const overload = overloadDeclarations.get(body);
+        if (overload) overloadDeclarations.set(annotated, overload);
+        return annotated;
+      });
+      return { ...property, type: { ...property.type, Signatures: [...own, ...kept] } as TypeRecord };
     });
   };
 
@@ -12129,6 +12136,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const name = typeof key === 'string' ? Value(key) : key;
     for (const mine of own) {
       for (const theirs of kept) {
+        if (theirs[AbstractMethodDeclaration] && mine[ImplementedAbstractMethods]?.includes(theirs[AbstractMethodDeclaration])) continue;
         if (!(mine as DeclaredOverload).Untyped && !(theirs as DeclaredOverload).Untyped
             && !mine.TypeParameters?.length && !theirs.TypeParameters?.length
             && ((!mine.Return && !theirs.Return) || (mine.Return && theirs.Return && SameType(mine.Return, theirs.Return)))
@@ -12393,6 +12401,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (el.Accessor === 'set') {
               setterKeys.add(akey);
               setterTypes.set(akey, signature?.Parameters[0]?.Type ?? anyTypeRecord);
+            } else if (signature?.[AbstractMethodDeclaration]) {
+              const arm = { ...signature, Parameters: [...signature.Parameters], Untyped: false };
+              const group = methods.get(akey) ?? [];
+              if (fixedAbstractMethod(arm)) {
+                recordOverloadDeclaration(arm, el, arm.Parameters.map((p) => p.Type));
+                validateOverloadDeclaration(String(akey), group, arm);
+              }
+              group.push(arm);
+              methods.set(akey, group);
+              if ((el as { protected?: boolean }).protected) protectedKeys.add(akey);
             } else {
               if (el.Accessor === 'get') getterKeys.add(akey);
               Properties.push({ key: akey, type: el.Accessor === 'get' ? signature?.Return ?? anyTypeRecord : type ?? anyTypeRecord,
@@ -12817,7 +12835,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         continue;
       }
       // Member lookup and inference must observe the same evolving signature.
-      const selfSignatures = Signatures.map((sig) => Object.assign(sig, { ThisType: SelfThisTypeRecord }));
+      const selfSignatures = Signatures.map((sig) => (sig as SignatureRecord)[AbstractMethodDeclaration]
+        ? sig : Object.assign(sig, { ThisType: SelfThisTypeRecord }));
       Properties.push({ key, type: { Kind: 'function', Signatures: selfSignatures } as unknown as TypeRecord, optional: false });
     }
     for (const property of Properties) {
@@ -14075,7 +14094,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     withArms.forEach((property, index) => {
       const own = Properties[index]!;
       if (property === own || own.type?.Kind !== 'function' || property.type?.Kind !== 'function') return;
-      checkInheritedArms(n, own.key, own.type.Signatures, property.type.Signatures.slice(own.type.Signatures.length));
+      checkInheritedArms(n, own.key, property.type.Signatures.slice(0, own.type.Signatures.length), property.type.Signatures.slice(own.type.Signatures.length));
     });
     const merged = baseStructure && baseStructure.Kind === 'object'
       ? [...baseStructure.Properties.filter((p) => !Properties.some((own) => own.key === p.key)), ...withArms, ...Properties.slice(withArms.length)]
@@ -45118,6 +45137,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return signature?.Kind === 'function' ? { ...signature, Signatures: signature.Signatures.map((sig) => ({ ...sig, Return: copy })) } : anyTypeRecord;
   };
 
+  // A losing numeric destination must leave no contextual marks or diagnostics.
+  const numericCallDestination = (node: ParseNode, target: TypeRecord): Known => {
+    const before = errors.length;
+    let destination: Known = null;
+    speculate(() => {
+      if (target.Kind === 'union') destination = adaptNumericToUnion(node, target) ?? null;
+      else {
+        const typed = staticTypeIn(node, target);
+        if (typed && (IsAssignable(typed, target) || literalFitsNumericType(typed, target))) destination = target;
+      }
+      if (errors.length !== before) destination = null;
+      return false;
+    });
+    errors.length = before;
+    return destination;
+  };
+
   const checkedCallSignatures = new WeakMap<object, SignatureRecord>();
   // #sec-published-return-types: selection uses declared signatures alone;
   // result inference and argument checking ask the same resolver in the current context.
@@ -45145,6 +45181,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // the selected signature supplies the context for evaluation.
       const namedItems = namedNames.length > 0 ? supplied.flatMap<ArgumentItem<ParseNode>>((a) =>
         objectSpreadItems(a) ?? [a.type === 'NamedArgument' ? { name: a.Name, value: a.AssignmentExpression as ParseNode } : { value: a }]) : undefined;
+      const checkedAbstractGroup = callee.Signatures.some(fixedAbstractMethod);
       const sources = namedItems?.map((item) => item.value) ?? supplied;
       const sourceTypes = sources.map((a) => {
         if (a.type === 'AssignmentRestElement') return null;
@@ -45153,7 +45190,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const operand = commaFinalOperand(a);
           if (isNumericConstantExpression(operand) && numberOfConstant(operand) !== null) return makePrimitive('number');
         }
-        if (namedItems && (!t || t.Kind === 'any' || mentionsTypeParameter(t))) return null;
+        if ((namedItems || checkedAbstractGroup) && (!t || t.Kind === 'any' || mentionsTypeParameter(t))) return null;
         return t;
       });
       const argTypes = sourceTypes.map((t) => t?.Kind === 'literal' ? t.Base : t);
@@ -45163,6 +45200,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (argTypes.every((t) => t !== null)) {
         // Preserve the parameter records used by argument binding.
         const candidates = callee.Signatures.map((s) => ({
+          View: s,
           Parameters: s.Parameters,
           Function: Value.undefined as unknown as Value,
           Untyped: (s as unknown as { Untyped?: boolean }).Untyped === true,
@@ -45190,19 +45228,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const targets = tried[index] ??= new Map();
           const cached = targets.get(target);
           if (cached !== undefined) return cached;
-          const before = errors.length;
-          let fits = false;
-          speculate(() => {
-            if (target.Kind === 'union') {
-              fits = adaptNumericToUnion(node, target) !== undefined;
-            } else {
-              const typed = staticTypeIn(node, target);
-              fits = !!typed && (IsAssignable(typed, target) || literalFitsNumericType(typed, target));
-            }
-            fits &&= errors.length === before;
-            return false;
-          });
-          errors.length = before;
+          const fits = numericCallDestination(node, target) !== null;
           targets.set(target, fits);
           return fits;
         };
@@ -45452,6 +45478,55 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return pending?.length === 1 ? pending[0] : undefined;
   };
 
+  // Retain construction contexts shared by every possible placement. For a
+  // fresh numeric expression, keep its exact source and candidate-specific
+  // destination until the evaluated contributions determine a winner.
+  const deferredMethodInputs = (args: readonly ParseNode[], signatures: readonly SignatureRecord[]): Pick<AbstractCallViews, 'contexts' | 'numericInputs'> => {
+    const names = args.flatMap((a) => a.type === 'NamedArgument' ? [a.Name] : objectSpreadItems(a)?.map((item) => item.name!) ?? []);
+    const freshElements = args.flatMap((a) => FreshArraySpreadSource(a)?.ElementList ?? []);
+    const placements = signatures.filter((s) => names.every((name) => s.Parameters.some((p) => p.Name === name)))
+      .map((s) => ArgumentContexts(args, s.Parameters))
+      .filter((mapping) => !freshElements.some((element) => {
+        const type = mapping.get(element);
+        return type?.Kind === 'primitive' && !isNumericOperandName(type.Name) && isNumericConstantExpression(element);
+      }));
+    const contexts = new Map(placements[0]);
+    for (const [node, type] of contexts) {
+      if (placements.some((mapping) => !mapping.get(node) || !SameType(mapping.get(node)!, type))) contexts.delete(node);
+    }
+    // Construct a fresh spread's children at their established source sites.
+    // Its actual getter or iterator still decides what reaches the call.
+    for (const element of freshElements) {
+      const type = contexts.get(element);
+      if (type && element.type !== 'Elision') staticTypeIn(element, type);
+    }
+    for (const arg of args) {
+      if (arg.type !== 'AssignmentRestElement') continue;
+      const context = contexts.get(arg.AssignmentExpression);
+      if (context?.Kind === 'object' && objectSpreadItems(arg)) staticTypeIn(arg.AssignmentExpression, context);
+    }
+    const numericInputs = new Map<object, { literal: DeferredLiteral, destinations: Map<TypeRecord, TypeRecord | null> }>();
+    for (const arg of args) {
+      const source = arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg;
+      const operand = commaFinalOperand(source);
+      if (!isNumericConstantExpression(operand)) continue;
+      recordDeferredLiteral(operand);
+      const literal = DeferredConversionLiteral(operand);
+      if (!literal) continue;
+      const destinations = new Map<TypeRecord, TypeRecord | null>();
+      for (const mapping of placements) {
+        const type = mapping.get(source);
+        if (!type || destinations.has(type)) continue;
+        if (type.Kind === 'union' || (type.Kind === 'primitive' && isNumericOperandName(type.Name))) {
+          const selected = numericCallDestination(operand, type);
+          destinations.set(type, selected?.Kind === 'literal' ? selected.Base : selected);
+        }
+      }
+      if (destinations.size) numericInputs.set(source, { literal, destinations });
+    }
+    return { contexts, numericInputs };
+  };
+
   const checkCallArguments = (c: { CallExpression?: ParseNode, Arguments?: readonly ParseNode[] | null }, callee: Known, n: ParseNode): void => {
     if (c.Arguments) journalDelete(abstractCallSignatures, c.Arguments);
     if (!callee && c.CallExpression && c.Arguments && n.type === 'CallExpression') {
@@ -45547,6 +45622,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     checkedCallSignatures.delete(c);
     const sig = selectCallSignature(c, supplied, callee, n, true);
+    if (!sig && callee.Signatures.some(fixedAbstractMethod)) {
+      journalSet(abstractCallSignatures, c.Arguments, { signatures: callee.Signatures, deferred: true, ...deferredMethodInputs(c.Arguments, callee.Signatures) });
+    }
     // #sec-callable-overload-contracts: a call into a group holding a
     // specialized case - a method's as well as a function's - in a form
     // selection does not cover is refused, whichever signature it would reach.
@@ -46255,8 +46333,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         ? (substituteTypeParameters({ Kind: 'function', Signatures: [chosen] }, effectiveBindings) as Extract<TypeRecord, { Kind: 'function' }>).Signatures[0]
         : chosen;
       checkedCallSignatures.set(c, effective);
-      if (effective[AbstractMethodDeclaration] && !effective.Parameters.some((p) => p.Rest || p.Ref || p.Optional || p.DeclaredDefault || p.Initial !== undefined)) {
-        journalSet(abstractCallSignatures, c.Arguments, effective);
+      if (fixedAbstractMethod(effective) || effective[ImplementedAbstractMethods]?.length) {
+        const deferred = supplied.some((a) => {
+          const source = a.type === 'NamedArgument' ? a.AssignmentExpression : a;
+          const type = argumentStaticType(source);
+          return !type || type.Kind === 'any';
+        });
+        journalSet(abstractCallSignatures, c.Arguments, { signatures: [effective], deferred });
       }
       // A ref rest is one sequence contract, not repeated comparisons against
       // a tuple's element union. Resolve the actual generic bindings first;

@@ -362,7 +362,13 @@ export function typeParameterRecordsOf(list: readonly ParseNode.TypeParameter[] 
 // Source identity for a checked abstract-method call. Type identity and
 // subtyping read the signature's contracts, independently of this origin.
 export const AbstractMethodDeclaration = Symbol('AbstractMethodDeclaration');
+export const ImplementedAbstractMethods = Symbol('ImplementedAbstractMethods');
+export function fixedAbstractMethod(signature: SignatureRecord): ParseNode.AbstractMethodDefinition | undefined {
+  const declaration = signature[AbstractMethodDeclaration];
+  return declaration && !signature.Parameters.some((p) => p.Ref || p.Rest) ? declaration : undefined;
+}
 export interface SignatureRecord {
+  readonly [ImplementedAbstractMethods]?: readonly ParseNode.AbstractMethodDefinition[];
   readonly [AbstractMethodDeclaration]?: ParseNode.AbstractMethodDefinition;
   /** Engine-side normal-result contribution for the built-in intersection
    * view. It does not assert that the replaceable method is the intrinsic.

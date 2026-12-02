@@ -96,3 +96,87 @@ test('an earlier module can call a shorter body introduced through a re-export',
   }, ['base', 'main']);
   expect(results.map(({ status, bodyEntries }) => [status, bodyEntries])).toEqual([['fulfilled', ['base']], ['fulfilled', ['alias', 'main']]]);
 });
+
+const observeArguments = 'return arguments.length+"/"+String(arguments[0])+"/"+String(arguments[1])+"/"+Object.hasOwn(arguments,"1");';
+const optional = root + 'abstract class Api extends Root{m(first:uint8,tail?:uint8):string;} ';
+const shorter = 'class Impl extends Api{m(local:uint8):string{' + observeArguments + '}} ';
+
+test('extracting the method retains its ordinary receiver boundary and rest declarations keep their separate rules', () => {
+  expect(observeScript(classes + 'function f(v:Api){const m=v.m;return m(3,9);}f(new Impl());'))
+    .toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  expect(observeScript(root + 'abstract class Api extends Root{m(first:uint8,...tail:[].<uint8>):string;}' + shorter))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-overload-declaration' } });
+});
+
+test('the shorter body retains both public call shapes across a concrete receiver and its descendants', () => {
+  expect(evaluated(optional + shorter + 'class Child extends Impl{} const v=new Child(); '
+    + 'v.m(local:3)+"|"+v.m(first:3)+"|"+v.m(tail:9,first:3)+"|"+v.m(3,undefined);'))
+    .toBe('1/3/undefined/false|1/3/undefined/false|2/3/9/true|2/3/undefined/true');
+  expect(observeScript('class A{m(first:uint8,tail?:uint8):string{return "a";}}class D extends A{m(x:uint8):string{return "d";}}'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-overload-declaration' } });
+});
+
+test('omission takes the selected abstract default and explicit undefined reaches the concrete initializer', () => {
+  const apiDefault = optional.replace('tail?:uint8', 'tail:uint8=9');
+  const full = 'class Impl extends Api{m(local:uint8,own:uint8=7):string{return arguments.length+"/"+String(arguments[1])+"/"+own;}}';
+  expect(evaluated(apiDefault + full + 'function f(v:Api){return v.m(3)+"|"+v.m(first:3)+"|"+v.m(3,undefined);}'
+    + 'const v=new Impl(); f(v)+"|"+v.m(local:3)+"|"+v.m(first:3);'))
+    .toBe('2/9/9|2/9/9|2/undefined/7|1/undefined/7|2/9/9');
+  expect(evaluated(apiDefault + full + 'class E extends Impl{m(a:uint8,b:uint8=5):string{return arguments.length+"/"+b;}}'
+    + 'function f(v:Impl){return v.m(local:3);}f(new E());')).toBe('1/5');
+});
+
+test('an abstract default belongs to its evaluated class even when the receiver is a proxy', () => {
+  const closures = 'function make(n:uint8){const k=n;abstract class A{m(x:uint8,y:uint8=k):string;}'
+    + 'class D extends A{m(x:uint8,y:uint8=7):string{return String(y);}}'
+    + 'return ()=>{function f(v:A){return v.m(1);}return f(new Proxy(new D(),{}));};}'
+    + 'const a=make(9),b=make(11);a()+"/"+b()+"/"+a();';
+  expect(evaluated(closures)).toBe('9/11/9');
+});
+
+test('deferred contributions run once in source order and invalid surplus values never enter a shorter body', () => {
+  for (const defs of [optional, optional.replace(' extends Root', '')]) {
+    const source = defs + shorter.replace('return arguments.length', '++entries;return arguments.length')
+      + 'let entries=0,log="";function first():any{log+="F";return 3:=uint8;}function tail(x:any):any{log+="T";return x;}'
+      + 'function run(v:Api,x:any){return v.m(tail:tail(x),first:first());}const v=new Impl();let seen="";'
+      + 'for(const x of [9:=uint8,"bad",300,3.5]){try{seen+=run(v,x)+"|";}catch(e){seen+=e.name+"|";}}seen+entries+"/"+log;';
+    expect(evaluated(source)).toBe('2/3/9/true|TypeError|TypeError|TypeError|1/TFTFTFTF');
+  }
+});
+
+test('generic abstract classes bind optional arguments and evaluate value-parameter defaults at specialization', () => {
+  expect(evaluated('abstract class A<T:type>{m(x:T,y?:T):string;}class D extends A.<uint8>{m(x:uint8):string{return arguments.length+"/"+arguments[1];}}'
+    + 'function f(v:A.<uint8>,t:any){return v.m(y:t,x:3);}f(new D(),9:=uint8);')).toBe('2/9');
+  expect(evaluated('abstract class A<N:uint8>{m(x:uint8,y:uint8=N):string;}class D extends A.<9>{m(local:uint8):string{return arguments.length+"/"+arguments[1];}}'
+    + 'new D().m(x:3);')).toBe('2/9');
+});
+
+test('deferred abstract overloads retain every declaration and report genuine ties before body entry', () => {
+  expect(evaluated('abstract class A{m(x:uint8):string;m(x:string):boolean;}class D extends A{'
+    + 'm(x:uint8):string{return "byte";}m(x:string):boolean{return true;}}'
+    + 'function f(v:A,x:any){return v.m(x);}const v=new D();String(f(v,"text"))+"/"+f(v,1:=uint8);')).toBe('true/byte');
+  expect(evaluated('let entries=0;abstract class A{m(x:uint8,y?:string):string;m(x:uint8,y?:boolean):string;}'
+    + 'class D extends A{m(x:uint8):string{++entries;return "body";}}function f(v:A,x:any){return v.m(x);}'
+    + 'let result;try{result=f(new D(),1:=uint8);}catch(e){result=e.name;}result+"/"+entries;')).toBe('TypeError/0');
+});
+
+test('fresh numeric source keeps its exact value through deferred selection and an erased Number keeps its own value', () => {
+  const defs = root + 'abstract class Api extends Root{m(first:uint64,tail:uint8):string;}class D extends Api{m(x:uint64):string{return String(x);}} ';
+  expect(evaluated(defs + 'function run(v:Api,t:any,n:any){return v.m(tail:t,first:9007199254740993)+"/"+v.m(2**64-1,t)+"/"+v.m(n,t);}'
+    + 'run(new D(),2:=uint8,9007199254740993);')).toBe('9007199254740993/18446744073709551615/9007199254740992');
+  expect(evaluated(defs + 'function run(v:Api,t:any){return v.m(...{tail:t,first:9007199254740993})+"/"+v.m(...[9007199254740993,t]);}run(new D(),2:=uint8);'))
+    .toBe('9007199254740993/9007199254740993');
+  expect(evaluated(defs.replaceAll('uint64', 'uint64|null') + 'function run(v:Api,t:any){return v.m(9007199254740993,t);}run(new D(),2:=uint8);'))
+    .toBe('9007199254740993');
+});
+
+test('a separately evaluated client binds deferred abstract names and declaration defaults through a re-export', async () => {
+  const results = await observeModuleSequence({
+    base: root + 'const level:uint8=9;export abstract class Api extends Root{m(first:uint8,tail:uint8=level):string;}'
+      + 'export function run(v:Api,x:any,y:any){return v.m(tail:y,first:x)+"|"+v.m(first:x);}',
+    alias: 'export {Api as Parent,run} from "base";',
+    main: 'import {Parent,run} from "alias";' + shorter.replace('extends Api', 'extends Parent')
+      + 'if(run(new Impl(),3:=uint8,11:=uint8)!=="2/3/11/true|2/3/9/true")throw Error("wrong arguments");',
+  }, ['base', 'main']);
+  expect(results.map(({ status, bodyEntries }) => [status, bodyEntries])).toEqual([['fulfilled', ['base']], ['fulfilled', ['alias', 'main']]]);
+});

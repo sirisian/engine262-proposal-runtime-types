@@ -84,3 +84,15 @@ test('with the feature off, positional calls are unaffected', () => {
   // eslint-disable-next-line @engine262/mathematical-value
   expect(c.Value.numberValue?.()).toBe(2);
 });
+
+test('bare optional trailing arguments stay absent through a callable view and an overloaded body', () => {
+  const inspect = 'return arguments.length+"/"+Object.hasOwn(arguments,"1")+"/"+String(arguments[1]);';
+  const body = 'function f(x:uint8,tail?:uint8):string{' + inspect + '} ';
+  expect(evaluated(body + 'function call(g:(a:uint8,b?:uint8)=>string){return g(a:1)+"|"+g(a:1,b:undefined);} call(f);'))
+    .toBe('1/false/undefined|2/true/undefined');
+  expect(evaluated(body + 'function f(x:boolean,tail:boolean):string{return "flags";} f(x:1);')).toBe('1/false/undefined');
+  expect(evaluated('interface Fn{(x:uint8,tail:uint8=9):string;(flag:boolean):string;}function impl(x,y=7){return arguments.length+"/"+y;}'
+    + 'function call(g:Fn){return g(3)+"|"+g(x:3)+"|"+g(3,undefined);}call(impl);')).toBe('2/9|2/9|2/7');
+  expect(evaluated('function f(a,b,c){return arguments.length+"/"+String(b)+"/"+c;}'
+    + 'function call(g:(a:uint8,b?:uint8,c:uint8=8)=>string){return g(a:1);}call(f);')).toBe('3/undefined/8');
+});

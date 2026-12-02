@@ -5,7 +5,7 @@ import { currentTypeParameterFrame, RegisterDeclaredZero, pushTypeParameterFrame
 import { TypeNodeToTypeRecord, IsOfType } from '../type-system/runtime.mts';
 import { COLLECTION_LIBRARY_NAMES } from '../type-system/relations.mts';
 import { ClassParticipatesInTypes } from '../type-system/class-participation.mts';
-import { displayType, typeParameterRecordsOf, parameterFromDeclaration, mentionsTypeParameter } from '../type-system/records.mts';
+import { AbstractMethodDeclaration, displayType, typeParameterRecordsOf, parameterFromDeclaration, mentionsTypeParameter } from '../type-system/records.mts';
 import { CallDecorator, OpenDecorationContext, CloseDecorationContext, MergeInheritedOverloads } from '../abstract-ops/runtime-types.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
 import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
@@ -40,7 +40,7 @@ import {
 import { __ts_cast__, OutOfRange, type Mutable } from '../utils/language.mts';
 import type { Location, ParseNode } from '../parser/ParseNode.mts';
 import { DefinePropertyOrThrow, OrdinaryHasInstance } from '../abstract-ops/all.mts';
-import { DefaultValueOf } from '../type-system/runtime.mts';
+import { DefaultValueOf, evaluateTypeInitializer } from '../type-system/runtime.mts';
 import { CreateArrayFromList } from '../abstract-ops/all.mts';
 import { anyType } from '../type-system/records.mts';
 import { CreateTokenStream } from '../intrinsics/TokenStream.mts';
@@ -59,7 +59,7 @@ import {
   ClassFieldDefinitionEvaluation_decorator,
 } from './all.mts';
 import { ArgumentListEvaluation } from './ArgumentListEvaluation.mts';
-import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment } from './RuntimeTypesDeclarations.mts';
+import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment, LexicalClassFamily } from './RuntimeTypesDeclarations.mts';
 import { Evaluate_PropertyName } from './PropertyName.mts';
 import { TakeEvaluatedMethodKey, BeginPartialMemberAddition } from './MethodDefinitionEvaluation.mts';
 import {
@@ -1302,7 +1302,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
           const abstractKind = e.Accessor === 'get'
             ? 'ClassGetter'
             : e.Accessor === 'set' ? 'ClassSetter' : 'ClassMethod';
-          Q(yield* RecordMemberDeclarationFor(e as never, abstractKind, Q(yield* Evaluate_PropertyName(e.ClassElementName)), proto as ObjectValue));
+          Q(yield* RecordMemberDeclarationFor(e as never, abstractKind, Q(yield* Evaluate_PropertyName(e.ClassElementName)), proto as ObjectValue, undefined, !unspecializedGeneric));
         }
         // proposal-runtime-types: named operators with bodies register in the
         // class operator table; abstract methods have no runtime behaviour.
@@ -2637,6 +2637,34 @@ function instanceMethodsAt(home: ObjectValue, key: string | SymbolValue): Readon
   return methods;
 }
 
+// Defaults belong to the evaluation of the declaring class. Looking through
+// internal prototype slots neither repeats the method Get nor evaluates a
+// constant in the caller's environment.
+export function AbstractViewWithDefaults(view: SignatureRecord, receiver: Value, key: string | SymbolValue): SignatureRecord {
+  const origin = view[AbstractMethodDeclaration];
+  if (!origin || !view.Parameters.some((p) => p.DeclaredDefault)) return view;
+  let contract: TypeRecord | null | undefined;
+  // A transparent proxy over a specialization has the target's evaluated
+  // class contract. This lookup never obtains a property from the target.
+  let instance = receiver;
+  while (instance instanceof ObjectValue && 'ProxyTarget' in instance && instance.ProxyTarget instanceof ObjectValue) instance = instance.ProxyTarget;
+  for (let at = (instance as { Prototype?: Value }).Prototype; at instanceof ObjectValue; at = classPrototypeParents.get(at)) {
+    contract = instanceMethodsAt(at, key)?.get(origin)?.type;
+    if (contract) break;
+  }
+  if (!contract) {
+    // A proxy may have no ordinary prototype slot. The class family in the
+    // calling environment supplies its declaration without running a trap.
+    let owner = origin.parent;
+    while (owner && owner.type !== 'ClassDeclaration' && owner.type !== 'ClassExpression') owner = owner.parent;
+    const family = owner && LexicalClassFamily(owner, surroundingAgent.runningExecutionContext.LexicalEnvironment);
+    if (family instanceof ObjectValue) contract = instanceMethodsAt(family, key)?.get(origin)?.type;
+  }
+  if (contract?.Kind !== 'function') return view;
+  const evaluated = contract.Signatures[0].Parameters;
+  return { ...view, Parameters: view.Parameters.map((p, i) => evaluated[i]?.Initial === undefined ? p : { ...p, Initial: evaluated[i].Initial }) };
+}
+
 /** A body can serve the checked declaration only on its own side of the
  * prototype chain. Looking up ordinary internal records also preserves Symbol
  * keys and keeps a super lookup from reaching down to the receiver’s class. */
@@ -2922,7 +2950,7 @@ export function* ClassDecoratorContext(className: Value, classCtor: Value): Valu
  * object, and for an instance member that is the prototype.
  */
 function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value | PrivateName, home: ObjectValue,
-  field?: ClassFieldDefinitionRecord): PlainEvaluator<void> {
+  field?: ClassFieldDefinitionRecord, evaluateDefaults = true): PlainEvaluator<void> {
   if (!surroundingAgent.feature('runtime-types') || (!(key instanceof JSStringValue) && !(key instanceof SymbolValue))) {
     return undefined;
   }
@@ -2945,17 +2973,22 @@ function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value |
     FormalParameters?: readonly ParseNode[] | null,
   };
   const formals = n.UniqueFormalParameters ?? n.PropertySetParameterList ?? n.FormalParameters ?? [];
+  let declaredType = Q(yield* MemberFunctionTypeRecord(node));
+  const signature = node.type === 'AbstractMethodDefinition' && !node.Accessor && !(node as { BodylessOwner?: boolean }).BodylessOwner
+    && declaredType?.Kind === 'function' ? declaredType.Signatures[0] : undefined;
+  const evaluated = evaluateDefaults && signature?.Parameters.some((p) => p.DeclaredDefault) && !signature.Parameters.some((p) => p.Rest || p.Ref)
+    ? [...signature.Parameters] : undefined;
   const parameters: MemberParameterDeclaration[] = [];
   for (const [index, parameter] of formals.entries()) {
-    const p = parameter as { BindingIdentifier?: { name?: string }, Initializer?: unknown };
-    parameters.push({
-      name: p.BindingIdentifier?.name ?? '',
-      index,
-      initial: Q(yield* DeclaredInitialOf(parameter as never)),
-      initializer: InitializerTokensOf(parameter),
-    });
+    const p = parameter as { BindingIdentifier?: { name?: string }, Initializer?: ParseNode };
+    let initial: Value;
+    if (evaluated && p.Initializer) {
+      initial = Q(yield* evaluateTypeInitializer(p.Initializer, evaluated[index].Type, 'an abstract method parameter default'));
+      evaluated[index] = { ...evaluated[index], Initial: initial };
+    } else initial = Q(yield* DeclaredInitialOf(parameter as never));
+    parameters.push({ name: p.BindingIdentifier?.name ?? '', index, initial, initializer: InitializerTokensOf(parameter) });
   }
-  let declaredType = Q(yield* MemberFunctionTypeRecord(node));
+  if (evaluated && signature && declaredType?.Kind === 'function') declaredType = { ...declaredType, Signatures: [{ ...signature, Parameters: evaluated }] };
   const contractKind = memberKind(node);
   if (contractKind) {
     const contracts = memberContracts.get(owner) ?? [];

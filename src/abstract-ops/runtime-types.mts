@@ -6919,7 +6919,9 @@ export function SpecializedCaseDeferral(fn: unknown): string | undefined {
 function abstractCallImplementation(overloaded: Value, signatures: readonly OverloadSignature[], args: readonly Value[], context?: TypeRecord): OverloadResolution {
   const call = AbstractMethodCallOf(args, overloaded);
   const declaration = call?.signature[AbstractMethodDeclaration];
-  if (!call || !declaration || args.length !== call.signature.Parameters.length || args.some((v) => v instanceof ReferenceValue)) return { Kind: 'none' };
+  if (!call || !declaration || call.signature.Parameters.some((p) => p.Rest || p.Ref) || args.length > call.signature.Parameters.length
+      || !call.signature.Parameters.slice(args.length).every((p) => p.Optional)
+      || args.some((v) => v instanceof ReferenceValue)) return { Kind: 'none' };
   const types = args.map((value) => RuntimeTypeOf(value));
   const candidates = signatures.filter((sig) => {
     if (sig.Parameters.length >= args.length || sig.Parameters.some((p) => p.Rest || p.Ref)
@@ -6929,7 +6931,7 @@ function abstractCallImplementation(overloaded: Value, signatures: readonly Over
     const required = ImplementedAbstractSignature(sig.Function, call.key, declaration);
     if (!required) return false;
     // A surplus value has no concrete parameter to check it at entry.
-    return args.every((value, i) => IsAssignable(types[i], required.Parameters[i].Type)
+    return args.every((value, i) => (value === Value.undefined && required.Parameters[i].Optional) || IsAssignable(types[i], required.Parameters[i].Type)
       || (!(value instanceof ObjectValue) && IsAssignable({ Kind: 'literal', Base: types[i], Value: value }, required.Parameters[i].Type)));
   });
   if (!candidates.length) return { Kind: 'none' };

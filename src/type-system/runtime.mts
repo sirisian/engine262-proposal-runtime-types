@@ -8365,7 +8365,7 @@ export function* functionRecordFromSignature(params: readonly ParseNode.Function
   }
 }
 
-function* evaluateTypeInitializer(node: ParseNode, type: TypeRecord, subject: string): PlainEvaluator<Value> {
+export function* evaluateTypeInitializer(node: ParseNode, type: TypeRecord, subject: string): PlainEvaluator<Value> {
   BeginFragmentEvaluation();
   try {
     return Q(yield* EvaluateWithTypeBudget(subject, (function* (): PlainEvaluator<Value> {

@@ -9,8 +9,8 @@ import { Q, Completion, AbruptCompletion } from '../completion.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
 import { isTypeObject } from '../type-system/intern.mts';
-import { substituteTypeParameters, type TypeRecord } from '../type-system/records.mts';
-import { TakeStaticCallResolution, SearchLiteralTypeOf, AbstractCallSignatureOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
+import { AbstractMethodDeclaration, substituteTypeParameters, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
+import { TakeStaticCallResolution, SearchLiteralTypeOf, AbstractCallSignaturesOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { fitsNumericType } from '../type-system/runtime.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
@@ -21,7 +21,8 @@ import { soleSignatureParameterTypes, LookupClassType, ClassRecordConstructor } 
 import { CopyArgumentResults } from '../type-system/result-dependencies.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
 import { Evaluate } from '../evaluator.mts';
-import { signaturesInView, BindCallArgumentItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
+import { signaturesInView, SelectCallView, BindCallArgumentItems, ArgumentListEvaluationItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
+import { AbstractViewWithDefaults } from './ClassDefinitionEvaluation.mts';
 import { ArgumentListEvaluation, GenericClassDeclarationOf } from './all.mts';
 import { isNumericLiteralOperand, isSelectingOperand } from './EvaluateStringOrNumericBinaryExpression.mts';
 import {
@@ -136,13 +137,13 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     // Read its declared storage contract without another property Get.
     signature = signaturesInView(DeclaredReferenceLocationType(ref));
   }
-  // An instance method has no callable storage annotation. A checked abstract
-  // declaration can still supply the positions for its parameter names.
-  const abstractView = !signature && surroundingAgent.feature('runtime-types') && ref instanceof ReferenceRecord && IsPropertyReference(ref) === Value.true
-    ? AbstractCallSignatureOf(args) : undefined;
-  if (abstractView) signature = [abstractView];
-  const needsViewDefaults = signature?.length === 1
-    && signature[0].Parameters.some((p) => p.Initial !== undefined);
+  const methodKey = !signature && surroundingAgent.feature('runtime-types') && ref instanceof ReferenceRecord && IsPropertyReference(ref) === Value.true
+    ? ref.ReferencedName : undefined;
+  const key = methodKey instanceof JSStringValue ? methodKey.stringValue() : methodKey instanceof SymbolValue ? methodKey : undefined;
+  const checked = key !== undefined ? AbstractCallSignaturesOf(args) : undefined;
+  let methodView: SignatureRecord | undefined;
+  if (checked) signature = checked.signatures;
+  const needsViewDefaults = !checked && signature?.some((view) => view.Parameters.some((p) => p.Initial !== undefined));
   // proposal-runtime-types #sec-conversions: a call whose callee is a TYPE OBJECT
   // is a conversion, and its argument is evaluated IN that type's context.
   //
@@ -178,7 +179,8 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     // destination; no first-parameter context surrounds the entire argument list.
     let contexts: ReadonlyMap<object, TypeRecord> = new Map();
     if (surroundingAgent.feature('runtime-types') && Array.isArray(args)) {
-      if (signature?.length === 1) {
+      if (checked?.contexts) contexts = checked.contexts;
+      else if (signature?.length === 1) {
         contexts = ArgumentContexts(args, signature[0].Parameters.map((p) => ({ ...p, Optional: p.Optional || p.Initial !== undefined, Type: p.Type as TypeRecord | undefined })));
       } else if (!signature) {
         const types = Q(yield* soleSignatureParameterTypes(func));
@@ -186,7 +188,10 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
         if (types) contexts = ArgumentContexts(args, info.names.map((Name, i) => ({ Name, Rest: info.rests[i], Ref: info.refs[i], Optional: info.omittable[i], Type: types[i] })));
       }
     }
-    argList = Q(yield* ArgumentListEvaluation(args, contexts));
+    if (checked?.deferred && Array.isArray(args)) {
+      const items = Q(yield* ArgumentListEvaluationItems(args as ParseNode.Arguments, contexts, checked.numericInputs));
+      argList = NamedCallArguments(items);
+    } else argList = Q(yield* ArgumentListEvaluation(args, contexts));
     // proposal-runtime-types #sec-overload-resolution: the checking side
     // resolved this call to a numeric value family from its CONTEXT
     // (TakeStaticCallResolution records only calls whose every argument is a
@@ -237,7 +242,14 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   }
   if (signature && argList) {
     const items = NamedCallItemsOf(argList);
-    if (items || needsViewDefaults) {
+    if (checked && key !== undefined) {
+      let selected;
+      if (checked.deferred) selected = Q(yield* SelectCallView(checked.signatures, items ?? CallArgumentItems(argList), func, callContext, checked.numericInputs));
+      methodView = AbstractViewWithDefaults(selected?.signature ?? checked.signatures[0], thisValue, key);
+      if (items || methodView.Parameters.some((p) => p.Initial !== undefined) || selected) {
+        argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, methodView, callContext, selected?.groups, checked.numericInputs));
+      }
+    } else if (items || needsViewDefaults) {
       argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, signature, callContext));
     }
   }
@@ -262,11 +274,8 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   // call). Set here, after the arguments have run, and cleared after the call.
   let result;
   if (surroundingAgent.feature('runtime-types')) {
-    if (abstractView && ref instanceof ReferenceRecord && (func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions) {
-      const key = ref.ReferencedName;
-      if (key instanceof JSStringValue || key instanceof SymbolValue) {
-        SetAbstractMethodCall(argList, { target: func, key: key instanceof JSStringValue ? key.stringValue() : key, signature: abstractView });
-      }
+    if (methodView?.[AbstractMethodDeclaration] && key !== undefined && (func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions) {
+      SetAbstractMethodCall(argList, { target: func, key, signature: methodView });
     }
     SetPendingCalleeContext(callContext);
     try {

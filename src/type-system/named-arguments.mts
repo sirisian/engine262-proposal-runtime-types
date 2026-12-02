@@ -5,6 +5,8 @@ export interface NamedSlot {
 }
 
 export interface ArgumentItem<T> {
+  /** The direct source expression, when this call retained numeric source evidence. */
+  source?: object;
   name?: string;
   value: T;
   /** A forwarded second-class run must reach another reference-rest position. */

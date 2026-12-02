@@ -67,7 +67,8 @@ export function NamedParameterCountsOf(args: Arguments, target: Value): readonly
 export function SelectedNamedArguments(target: Value, parameters: readonly ParameterRecord[], args: Arguments, groups: readonly number[][]): Value[] {
   const positionalForwarding = argumentItems.has(args) && !argumentItems.get(args)!.some((item) => item.name !== undefined);
   // The selected distribution contains only indices of supplied arguments.
-  const values = groups.map((group, i) => group.length === 0 && !parameters[i].Rest && !positionalForwarding
+  const lastSupplied = groups.findLastIndex((group) => group.length > 0);
+  const values = groups.map((group, i) => i < lastSupplied && group.length === 0 && !parameters[i].Rest && !positionalForwarding
     ? [Value.undefined] : group.map((index) => args[index]!));
   const indices = groups.flatMap((group, i) => group.length === 0 && values[i].length ? [-1] : group);
   const result = CopyArgumentResults(args, values.flat(), indices);

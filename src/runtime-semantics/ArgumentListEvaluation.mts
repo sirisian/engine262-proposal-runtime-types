@@ -10,13 +10,15 @@ import { registerTemplateArgument } from '../type-system/template-argument.mts';
 import { TemplateStrings } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { admitsMissingValue } from '../type-system/reference-rest.mts';
+import type { CallNumericInputs } from '../type-system/check.mts';
+import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { PrepareNamedArguments, CompleteNamedArguments, PositionalReferenceRuns, ReferenceRunsAdmitted, SetEmptyReferenceRuns, EmptyReferenceRunsOf, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { NamedCallArguments, NamedCallItemsOf, SetNamedParameterCounts, BuiltinNamedParametersOf } from '../abstract-ops/named-call.mts';
 import { assignArguments, resolveOverloadChecked } from '../type-system/overloads.mts';
 import { AssignRuntimeArguments } from '../abstract-ops/argument-distribution.mts';
 import { RuntimeTypeOf, SpecializedFunctionSignatureOf, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
-import { anyType, type TypeRecord } from '../type-system/records.mts';
+import { anyType, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
 export { ArgumentContexts } from '../type-system/argument-construction.mts';
 import { BeginIteratorConstruction, CompleteIteratorConstruction, EndIteratorConstruction } from '../type-system/iteration-construction.mts';
 import {
@@ -304,7 +306,7 @@ export function parameterInfo(func: Value): { names: string[], omittable: boolea
  * list and its own defaults never engage. Several signatures are judged
  * against the same evaluated argument items before one mapping is selected.
  */
-type SignatureInView = { Return?: TypeRecord | null, Parameters: readonly { Name: string, Type?: unknown, Optional: boolean, Rest: boolean, Ref?: boolean, Initial?: Value }[] };
+type SignatureInView = { Parameters: readonly { Name: string, Type: TypeRecord, Optional: boolean, Rest: boolean, Ref?: boolean, Initial?: Value }[] };
 
 function parameterInfoOfSignature(sig: SignatureInView): { names: string[], omittable: boolean[], rests: boolean[], refs: boolean[], restIndex: number, initials: (Value | undefined)[], types: unknown[] } {
   const names: string[] = [];
@@ -329,8 +331,8 @@ function parameterInfoOfSignature(sig: SignatureInView): { names: string[], omit
 }
 
 /** Callable views supply candidate names/defaults, never a replacement callee. */
-export function signaturesInView(declaredType: unknown): readonly SignatureInView[] | undefined {
-  type ViewType = { Kind?: string, Name?: string, Structure?: ViewType, Members?: readonly ViewType[], Signatures?: readonly SignatureInView[] };
+export function signaturesInView(declaredType: unknown): readonly SignatureRecord[] | undefined {
+  type ViewType = { Kind?: string, Name?: string, Structure?: ViewType, Members?: readonly ViewType[], Signatures?: readonly SignatureRecord[] };
   let t = declaredType as ViewType | undefined;
   const seen = new Set<ViewType>();
   while (t && !seen.has(t)) {
@@ -362,7 +364,7 @@ function* EvaluateArgument(node: ParseNode.AssignmentExpressionOrHigher, context
 }
 
 /** Evaluate source-order argument items once, before an overload binds their names. */
-export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>): PlainEvaluator<ArgumentItem<Value>[]> {
+export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numericInputs?: CallNumericInputs): PlainEvaluator<ArgumentItem<Value>[]> {
   const items: ArgumentItem<Value>[] = [];
   const emptyRuns: number[] = [];
 
@@ -371,7 +373,8 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
       const named = element as ParseNode.NamedArgument;
       const result = EnsureCompletion(yield* EvaluateArgument(named.AssignmentExpression, contexts));
       if (result.Type !== 'normal') return result;
-      items.push(TransferResultDependency(result, { name: named.Name, value: result.Value }));
+      items.push(TransferResultDependency(result, { name: named.Name, value: result.Value,
+        ...(numericInputs?.has(named.AssignmentExpression) ? { source: named.AssignmentExpression } : {}) }));
     } else if ((element as { type?: string }).type === 'AssignmentRestElement') {
       const { AssignmentExpression } = element as ParseNode.AssignmentRestElement;
       const spreadResult = EnsureCompletion(yield* EvaluateArgument(AssignmentExpression, contexts));
@@ -422,7 +425,7 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
     } else {
       const result = EnsureCompletion(yield* EvaluateArgument(element as ParseNode.AssignmentExpressionOrHigher, contexts));
       if (result.Type !== 'normal') return result;
-      items.push(TransferResultDependency(result, { value: result.Value }));
+      items.push(TransferResultDependency(result, { value: result.Value, ...(numericInputs?.has(element) ? { source: element } : {}) }));
     }
   }
 
@@ -430,20 +433,28 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
   return items;
 }
 
+/** Rank visible declarations with the original names and already evaluated values. */
+export function* SelectCallView(views: readonly SignatureRecord[], items: readonly ArgumentItem<Value>[], func: Value, context?: TypeRecord, numericInputs?: CallNumericInputs) {
+  const candidates = views.map((View) => ({ View, Parameters: View.Parameters, ReturnType: View.Return ?? undefined,
+    Untyped: (View as SignatureRecord & { Untyped?: boolean }).Untyped, Function: Value.undefined }));
+  const sourceAdmits = numericInputs?.size ? (i: number, target: TypeRecord) => {
+    const source = items[i].source;
+    const destination = source && numericInputs.get(source)?.destinations.get(target);
+    return destination === undefined ? undefined : destination !== null;
+  } : undefined;
+  const resolution = Q(yield* resolveOverloadChecked(candidates, items.map((item) => item.value), context, items, sourceAdmits));
+  if (resolution.Kind === 'none') return Throw.TypeError('no overload of $1 matches these arguments', func);
+  if (resolution.Kind === 'ambiguous') return Throw.TypeError('the call to $1 is ambiguous between overloads', func);
+  return { signature: resolution.Signature.View!, groups: resolution.Groups };
+}
+
 /** Bind once-evaluated named contributions or reference forwarding occurrences. */
-export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], func: Value, signatureOrViews?: SignatureInView | readonly SignatureInView[], contextualType?: TypeRecord): PlainEvaluator<Arguments> {
+export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], func: Value, signatureOrViews?: SignatureInView | readonly SignatureRecord[], contextualType?: TypeRecord,
+  selectedGroups?: readonly number[][], numericInputs?: CallNumericInputs): PlainEvaluator<Arguments> {
   let signature: SignatureInView | undefined;
-  let selectedGroups: readonly number[][] | undefined;
   if (Array.isArray(signatureOrViews)) {
     if (signatureOrViews.length === 1) signature = signatureOrViews[0];
-    else {
-      const candidates = signatureOrViews.map((s) => ({ Parameters: s.Parameters, ReturnType: s.Return ?? undefined, Function: Value.undefined }));
-      const resolution = Q(yield* resolveOverloadChecked(candidates as never, items.map((item) => item.value), contextualType, items));
-      if (resolution.Kind === 'none') return Throw.TypeError('no overload of $1 matches these arguments', func);
-      if (resolution.Kind === 'ambiguous') return Throw.TypeError('the call to $1 is ambiguous between overloads', func);
-      signature = signatureOrViews[candidates.indexOf(resolution.Signature as never)];
-      selectedGroups = resolution.Groups;
-    }
+    else ({ signature, groups: selectedGroups } = Q(yield* SelectCallView(signatureOrViews, items, func, contextualType)));
   } else signature = signatureOrViews as SignatureInView | undefined;
   if (!signature && (func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions?.length) {
     return NamedCallArguments(items);
@@ -483,31 +494,32 @@ export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], fu
     return Throw.TypeError('$1', Value('a ref rest binds no array: forward it into a ref rest parameter'));
   }
   const result: Value[] = [];
-  const nativeOmissions = !signature && BuiltinNamedParametersOf(func) !== undefined;
-  const lastSupplied = placed.groups.findLastIndex((group) => group.length > 0);
+  const lastEffective = placed.groups.findLastIndex((group, i) => group.length > 0 || initials[i] !== undefined);
   for (let i = 0; i < names.length; i += 1) {
     const values = placed.groups[i];
     if (values.length === 0 && !rests[i]) {
       if (!omittable[i] && (placement === 'named' || !admitsMissingValue(parameters[i]))) {
         return Throw.TypeError('no argument for the required parameter $1', Value(names[i]));
       }
-      // Native algorithms can distinguish absence from explicit undefined
-      // (reduce's initial accumulator). Only interior gaps need placeholders.
-      // A declared callable view still owns its existing default/arity rules.
-      if (nativeOmissions && i > lastSupplied) continue;
-      // Positional forwarding supplies no placeholder for an omitted default.
-      // Its zero count reaches ordinary final binding without changing arity.
+      if (i > lastEffective) continue;
       if (placement === 'named' || (signature && omittable[i])) values.push(initials[i] ?? Value.undefined);
     }
     for (let offset = 0; offset < values.length; offset += 1) {
       let value = values[offset];
       const type = types[i] as TypeRecord | undefined;
+      const sourceIndex = indexGroups[i][offset];
+      const source = sourceIndex === undefined ? undefined : items[sourceIndex].source;
+      const numeric = source && numericInputs?.get(source);
+      const destination = type && numeric?.destinations.get(type);
+      if (numeric && destination) {
+        const exact = DeferredLiteralValue(numeric.literal, destination);
+        if (exact !== undefined) value = Q(exact);
+      }
       if (signature && !rests[i] && type && type.Kind !== 'any'
           && !(value instanceof ObjectValue) && !(value instanceof ReferenceValue) && value !== Value.undefined) {
         value = Q(yield* ConvertValue(value, type));
       }
       result.push(value);
-      const sourceIndex = indexGroups[i][offset];
       if (sourceIndex !== undefined && items[sourceIndex].value === value) {
         RetainArgumentResult(result, result.length - 1, items[sourceIndex]);
       }

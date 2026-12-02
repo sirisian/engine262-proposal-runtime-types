@@ -849,15 +849,15 @@
       ]
     },
     {
-      "name": "declared view optional position retains supplied undefined",
+      "name": "declared callable view preserves omitted and explicit seed",
       "steps": [
         {
-          "source": "let i=0;const holder:{f:(op:any,seed?:any)=>any,next:()=>any}={f:Iterator.prototype.reduce,next(){i++;return {done:i>1,value:i};}};String(holder.f(op:(a,b)=>a===undefined?10+b:a+b));",
+          "source": "let i=0;const holder:{f:(op:any,seed?:any)=>any,next:()=>any}={f:Iterator.prototype.reduce,next(){i++;return {done:i>1,value:i};}};const first=holder.f(op:(a,b)=>a===undefined?10+b:a+b);i=0;String(first)+\"/\"+String(holder.f(op:(a,b)=>a===undefined?10+b:a+b,seed:undefined));",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
             "scriptBodies": 1,
-            "value": "11"
+            "value": "1/11"
           }
         }
       ]

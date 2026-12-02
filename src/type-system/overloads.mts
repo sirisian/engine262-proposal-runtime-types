@@ -15,13 +15,13 @@ import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribu
 import { Q } from '../completion.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
 import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } from './template-argument.mts';
-import type { ParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
-import { anyType, mentionsTypeParameter } from './records.mts';
+import type { ParameterRecord, SignatureRecord, TypeRecord, NarrowingRecord } from './records.mts';
+import { AbstractMethodDeclaration, ImplementedAbstractMethods, anyType, mentionsTypeParameter } from './records.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
 import { BindNamedArguments, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
 import { ArrayWithMembers, ClassImplements, InterfaceExtends, IsAssignable, IsSubtype, SameType } from './relations.mts';
-import { RuntimeTypeOf, ConstraintAdmits, IsOfType } from './runtime.mts';
+import { RuntimeTypeOf, ConstraintAdmits, fitsNumericType, IsOfType } from './runtime.mts';
 
 /**
  * One parameter of a signature, as overload resolution reads it.
@@ -39,6 +39,7 @@ export type OverloadParameter = ParameterRecord;
  * function that implements it. The function is what a winning signature calls.
  */
 export interface OverloadSignature {
+  readonly View?: SignatureRecord;
   readonly Parameters: readonly OverloadParameter[];
   readonly Function: Value;
   /**
@@ -751,6 +752,7 @@ export function resolveOverloadByTypes(
 }
 
 function selectRankedOverloads(candidates: readonly RankedSignature[], contextualType?: TypeRecord): OverloadResolution {
+  let discharged: Set<ParseNode.AbstractMethodDefinition> | undefined;
   const viable: RankedSignature[] = [];
   for (const ranked of candidates) {
     const { sig } = ranked;
@@ -777,11 +779,22 @@ function selectRankedOverloads(candidates: readonly RankedSignature[], contextua
         && !IsAssignable(sig.ReturnType, contextualType)) {
       continue;
     }
+    const implemented = sig.View?.[ImplementedAbstractMethods];
+    if (implemented) {
+      discharged ??= new Set();
+      for (const origin of implemented) discharged.add(origin);
+    }
     viable.push(ranked);
   }
   if (viable.length === 0) {
     return { Kind: 'none' };
   }
+  // Where the concrete view accepts these contributions, it represents its
+  // own discharged promises. Other concrete bodies still compete normally.
+  const distinct = discharged ? viable.filter(({ sig }) => {
+    const origin = sig.View?.[AbstractMethodDeclaration];
+    return !origin || !discharged.has(origin);
+  }) : viable;
   const compare = (a: typeof viable[number], b: typeof viable[number]) =>
     compareTiers(a.tiers, b.tiers)
       || compareByLiteralRank(a, b)
@@ -789,7 +802,7 @@ function selectRankedOverloads(candidates: readonly RankedSignature[], contextua
       || compareFamilyConstraints(a, b);
   // Specificity is a partial order: retain every undominated candidate so an
   // incomparable signature cannot disappear merely because it was declared first.
-  let best = viable.filter((candidate) => !viable.some((other) => compare(other, candidate) < 0));
+  let best = distinct.filter((candidate) => !distinct.some((other) => compare(other, candidate) < 0));
   // Only supplied arguments have ranks. Among the survivors a syntactic
   // catch-all is last, and an already fitting arity keeps its existing call.
   if (best.length > 1 && best.some(({ sig }) => !sig.Untyped)) best = best.filter(({ sig }) => !sig.Untyped);
@@ -835,7 +848,7 @@ export function operatorTableKey(e: ParseNode.OperatorDefinition): string {
 
 
 /** Runtime viability evaluates defaults before ranking, preserving abrupt failures. */
-export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames): PlainEvaluator<OverloadResolution> {
+export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, sourceAdmits?: NumericArgumentAdmission): PlainEvaluator<OverloadResolution> {
   const args: TypeRecord[] = [];
   const valueTypes: TypeRecord[] = [];
   const referents: Value[] = [];
@@ -872,7 +885,18 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     ? target.Members.some((arm) => arm.Kind === 'literal' && arm.Value instanceof NumberValue && SameValue(referents[i], arm.Value)) : undefined;
   for (const signature of signatures) {
     let admits = true;
-    const ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericArgumentAdmits);
+    // A checked abstract boundary cannot narrow an out-of-range runtime Number
+    // to manufacture a viable candidate, including at a surplus position.
+    const numericAdmission: NumericArgumentAdmission = sourceAdmits || signature.View?.[AbstractMethodDeclaration] ? (i, target) => {
+      const source = sourceAdmits?.(i, target);
+      if (source !== undefined) return source;
+      const value = referents[i];
+      if (signature.View?.[AbstractMethodDeclaration] && value instanceof NumberValue && target.Kind === 'primitive' && isNumericValueType(target)) {
+        return fitsNumericType(value.numberValue(), target.Name, target.Arguments ?? []); // eslint-disable-line @engine262/mathematical-value -- a typed number can carry a BigInt
+      }
+      return numericArgumentAdmits(i, target);
+    } : numericArgumentAdmits;
+    const ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission);
     if (!ranked) continue;
     for (let at = 0; at < ranked.receivers.length; at += 1) {
       const i = ranked.indices[at];
