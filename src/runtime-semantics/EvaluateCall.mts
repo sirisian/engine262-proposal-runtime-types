@@ -3,18 +3,18 @@ import { OriginalFragmentFunction, ReplacedFragmentReach } from '../type-system/
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { SameType } from '../type-system/relations.mts';
 import {
-  NumberValue, ObjectValue, ReferenceRecord, ReferenceValue, TypedNumberValue, Value, isTypedNumber,
+  JSStringValue, SymbolValue, NumberValue, ObjectValue, ReferenceRecord, ReferenceValue, TypedNumberValue, Value, isTypedNumber,
 } from '../value.mts';
 import { Q, Completion, AbruptCompletion } from '../completion.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
 import { isTypeObject } from '../type-system/intern.mts';
 import { substituteTypeParameters, type TypeRecord } from '../type-system/records.mts';
-import { TakeStaticCallResolution, SearchLiteralTypeOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
+import { TakeStaticCallResolution, SearchLiteralTypeOf, AbstractCallSignatureOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { fitsNumericType } from '../type-system/runtime.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
-import { CallArgumentItems, NamedCallArguments, NamedCallItemsOf } from '../abstract-ops/named-call.mts';
+import { CallArgumentItems, NamedCallArguments, NamedCallItemsOf, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
 import { contextualTypeFor, SetPendingCalleeContext, currentTypeParameterFrame, IsOfType } from '../type-system/runtime.mts';
 import { soleSignatureParameterTypes, LookupClassType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
@@ -136,6 +136,11 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     // Read its declared storage contract without another property Get.
     signature = signaturesInView(DeclaredReferenceLocationType(ref));
   }
+  // An instance method has no callable storage annotation. A checked abstract
+  // declaration can still supply the positions for its parameter names.
+  const abstractView = !signature && surroundingAgent.feature('runtime-types') && ref instanceof ReferenceRecord && IsPropertyReference(ref) === Value.true
+    ? AbstractCallSignatureOf(args) : undefined;
+  if (abstractView) signature = [abstractView];
   const needsViewDefaults = signature?.length === 1
     && signature[0].Parameters.some((p) => p.Initial !== undefined);
   // proposal-runtime-types #sec-conversions: a call whose callee is a TYPE OBJECT
@@ -257,6 +262,12 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   // call). Set here, after the arguments have run, and cleared after the call.
   let result;
   if (surroundingAgent.feature('runtime-types')) {
+    if (abstractView && ref instanceof ReferenceRecord && (func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions) {
+      const key = ref.ReferencedName;
+      if (key instanceof JSStringValue || key instanceof SymbolValue) {
+        SetAbstractMethodCall(argList, { target: func, key: key instanceof JSStringValue ? key.stringValue() : key, signature: abstractView });
+      }
+    }
     SetPendingCalleeContext(callContext);
     try {
       result = yield* Call(func, thisValue, argList);

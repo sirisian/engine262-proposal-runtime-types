@@ -31,7 +31,7 @@ import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
-import { generatorDeclaredType, generatorParameters, anyType, displayType, makePrimitive, builtinTypeRecord, UnderlyingOf, type TypeRecord, type TypeParameterRecord, type SignatureRecord, type ParameterRecord, substituteFreeTypeParameters, type MetadataRecord, propertyKeyValue, mentionsTypeParameter, typeParameterRecordsOf } from '../type-system/records.mts';
+import { AbstractMethodDeclaration, generatorDeclaredType, generatorParameters, anyType, displayType, makePrimitive, builtinTypeRecord, UnderlyingOf, type TypeRecord, type TypeParameterRecord, type SignatureRecord, type ParameterRecord, substituteFreeTypeParameters, type MetadataRecord, propertyKeyValue, mentionsTypeParameter, typeParameterRecordsOf } from '../type-system/records.mts';
 import { IsAssignable, IsSubtype, SameMetadata, SameType, SameTypeStructural, TuplePositionsAre, COLLECTION_LIBRARY_NAMES, InterfaceApplicationsOf } from '../type-system/relations.mts';
 import { IsReferenceClass, IsValueTypeClass, LayoutOf, SubclassAddsStorageOver, IsValueType, ValueFieldsOf } from '../type-system/layout.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
@@ -42,8 +42,8 @@ import { unifyTypeParameters, mentionsParameterNamed, substituteParametersNamed 
 import { containsComputedType } from '../type-system/runtime.mts';
 import { TakeBodyContext, SetPendingCalleeContext } from '../type-system/runtime.mts';
 import { ClassFamilyOf, GenericClassDeclarationOf, MaterializeSpecialization } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
-import { classConstructorOfNode } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
-import { describeParameters, minimumArity, resolveOverloadChecked, resolveOverloadByTypes, type OverloadParameter, type OverloadSignature, operatorTableKey } from '../type-system/overloads.mts';
+import { classConstructorOfNode, ImplementedAbstractSignature } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
+import { describeParameters, minimumArity, resolveOverloadChecked, resolveOverloadByTypes, type OverloadResolution, type OverloadParameter, type OverloadSignature, operatorTableKey } from '../type-system/overloads.mts';
 import { CreateRangeObject, isRangeObject } from '../intrinsics/Range.mts';
 import { isDecimalObject, DoubleFromDecimal, CreateDecimalValue, CreateDecimalSpecial, ParseDecimalDigits, DecimalFromRational, DecimalFromResult } from '../intrinsics/Decimal.mts';
 import { CreateComplexValue, isComplexObject } from '../intrinsics/Complex.mts';
@@ -63,7 +63,7 @@ import { CopyValueClassInstance, DeclaredReadonlyFieldsOf, ValueAggregateOf, exa
 import { IsSelectedInvocation, DispatchCaseGroup } from './callable-selection.mts';
 import { ArraySpanBackingOf, ArrayViewBackingOf, MakeArraySpan, StampTypedArray, ReadonlyElementTargetOf } from './array-view.mts';
 import { MaterializeGenericCallable } from './generic-callable-boundary.mts';
-import { NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
+import { AbstractMethodCallOf, NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
 import {
   PlanOrdinaryNominalConversion, OrdinaryRestsOf, ScalarRestsAccept, ScalarRestShape, ScalarRestValues, type ScalarRestStorage, type ScalarRestPattern, type ScalarRestType, ConvertScalarRestItems,
   wellKnownSymbols, InstantiateReturnDependency, RetainCheckedResult, InstantiateCheckedBindings, NormalizeInferredClassArguments,
@@ -6913,6 +6913,32 @@ export function SpecializedCaseDeferral(fn: unknown): string | undefined {
   return undefined;
 }
 
+/** A fixed abstract call can enter a shorter implementing body with the
+ * caller's entire argument list. Ordinary successful or ambiguous dispatch
+ * has already been decided before this lookup. */
+function abstractCallImplementation(overloaded: Value, signatures: readonly OverloadSignature[], args: readonly Value[], context?: TypeRecord): OverloadResolution {
+  const call = AbstractMethodCallOf(args, overloaded);
+  const declaration = call?.signature[AbstractMethodDeclaration];
+  if (!call || !declaration || args.length !== call.signature.Parameters.length || args.some((v) => v instanceof ReferenceValue)) return { Kind: 'none' };
+  const types = args.map((value) => RuntimeTypeOf(value));
+  const candidates = signatures.filter((sig) => {
+    if (sig.Parameters.length >= args.length || sig.Parameters.some((p) => p.Rest || p.Ref)
+        || (context && sig.ReturnType && !IsAssignable(sig.ReturnType, context))) return false;
+    // Use the evaluated declaration. Two evaluations of the same class source
+    // can resolve its parameter annotations to different runtime types.
+    const required = ImplementedAbstractSignature(sig.Function, call.key, declaration);
+    if (!required) return false;
+    // A surplus value has no concrete parameter to check it at entry.
+    return args.every((value, i) => IsAssignable(types[i], required.Parameters[i].Type)
+      || (!(value instanceof ObjectValue) && IsAssignable({ Kind: 'literal', Base: types[i], Value: value }, required.Parameters[i].Type)));
+  });
+  if (!candidates.length) return { Kind: 'none' };
+  if (candidates.length === 1) return { Kind: 'resolved', Signature: candidates[0] };
+  const width = candidates[0].Parameters.length;
+  if (candidates.some((sig) => sig.Parameters.length !== width)) return { Kind: 'ambiguous' };
+  return resolveOverloadByTypes(candidates, types.slice(0, width), context);
+}
+
 export function* MakeOverloadedFunction(name: JSStringValue, functions: readonly Value[]): ValueEvaluator {
   // Only the parameter NODES are read here: `length` is the smallest arity among
   // the signatures, and arity, rest, and optional are syntactic. The types wait
@@ -6960,7 +6986,8 @@ export function* MakeOverloadedFunction(name: JSStringValue, functions: readonly
       SetPendingCalleeContext(callContext);
       return yield* Call(functions[0]!, context.thisValue, args as Value[]);
     }
-    const resolution = Q(yield* resolveOverloadChecked(signatures, args, callContext, NamedCallItemsOf(args)));
+    let resolution = Q(yield* resolveOverloadChecked(signatures, args, callContext, NamedCallItemsOf(args)));
+    if (resolution.Kind === 'none') resolution = abstractCallImplementation(overloaded, signatures, args, callContext);
     if (resolution.Kind === 'none') {
       return Throw.TypeError('no overload of $1 matches these arguments', name);
     }

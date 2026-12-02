@@ -12,7 +12,7 @@ import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
 import { TakePendingPlacement } from '../abstract-ops/placement.mts';
 import { TakePendingLiteralFill } from '../abstract-ops/literal-fill.mts';
 import { ComputeClassLayout, IsValueType, type ClassControls, type ClassLayout, type FieldControls } from '../type-system/layout.mts';
-import type { TypeRecord } from '../type-system/records.mts';
+import type { SignatureRecord, TypeRecord } from '../type-system/records.mts';
 import { Descriptor } from '../value.mts';
 import {
   Value, NullValue, ObjectValue, PrivateName,
@@ -46,7 +46,7 @@ import { anyType } from '../type-system/records.mts';
 import { CreateTokenStream } from '../intrinsics/TokenStream.mts';
 import { TokensOf } from '../parser/TokensOf.mts';
 import { PublishedReturnTypeOf, PublishedClassTypeOf } from '../type-system/check.mts';
-import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from '../type-system/member-contracts.mts';
+import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from '../type-system/member-contracts.mts';
 import { TakePendingCalleeContext } from '../type-system/runtime.mts';
 import {
   DefineMethod,
@@ -745,6 +745,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   }
   // 9. Let proto be OrdinaryObjectCreate(protoParent).
   const proto = OrdinaryObjectCreate(protoParent);
+  if (surroundingAgent.feature('runtime-types')) classPrototypeParents.set(proto, protoParent);
   let constructor;
   // 10. If ClassBody is not present, let constructor be empty.
   if (!ClassBody) {
@@ -2611,7 +2612,51 @@ export interface MemberDeclaration {
 }
 const memberDeclarations = new WeakMap<Value, Map<string, MemberDeclaration>>();
 const memberContracts = new WeakMap<Value, MemberContract[]>();
+const classPrototypeParents = new WeakMap<ObjectValue, Value>();
 const instanceDeclarations = new WeakMap<Value, Map<string | SymbolValue, MemberContract[]>>();
+
+// Index a reached group on its first abstract dispatch. A null entry is a
+// field or accessor barrier. A partial declaration invalidates its group.
+const methodGroups = new WeakMap<MemberContract[], ReadonlyMap<ParseNode, MemberContract> | null>();
+function instanceMethodsAt(home: ObjectValue, key: string | SymbolValue): ReadonlyMap<ParseNode, MemberContract> | null | undefined {
+  const group = instanceDeclarations.get(home)?.get(key);
+  if (!group) return undefined;
+  let methods = methodGroups.get(group);
+  if (methods === undefined) {
+    const bySource = new Map<ParseNode, MemberContract>();
+    for (const member of group) {
+      if (member.kind !== 'method') {
+        methodGroups.set(group, null);
+        return null;
+      }
+      if (member.Declaration) bySource.set(member.Declaration, member);
+    }
+    methods = bySource;
+    methodGroups.set(group, methods);
+  }
+  return methods;
+}
+
+/** A body can serve the checked declaration only on its own side of the
+ * prototype chain. Looking up ordinary internal records also preserves Symbol
+ * keys and keeps a super lookup from reaching down to the receiver’s class. */
+export function ImplementedAbstractSignature(fn: Value, key: string | SymbolValue, declaration: ParseNode.AbstractMethodDefinition): SignatureRecord | undefined {
+  const body = fn as { HomeObject?: ObjectValue, ECMAScriptCode?: { parent?: ParseNode } };
+  const home = body.HomeObject;
+  const node = body.ECMAScriptCode?.parent;
+  if (!home || !node) return undefined;
+  const own = instanceMethodsAt(home, key)?.get(node);
+  if (!own || own.abstract || own.type?.Kind !== 'function') return undefined;
+  const implementations = own.type.Signatures;
+  for (let at = classPrototypeParents.get(home); at instanceof ObjectValue; at = classPrototypeParents.get(at)) {
+    const members = instanceMethodsAt(at, key);
+    if (members === null) return undefined;
+    const required = members?.get(declaration)?.type;
+    if (required?.Kind === 'function') return required.Signatures.find((obligation) =>
+      implementations.some((arm) => ImplementsMethodSignature(arm, obligation)));
+  }
+  return undefined;
+}
 
 /** Evaluated declaration keys and contracts, without reading instance values. */
 export function OwnClassMemberContractsOf(owner: Value): readonly MemberContract[] {
@@ -2924,8 +2969,10 @@ function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value |
       const declarations = instanceDeclarations.get(owner) ?? new Map<string | SymbolValue, MemberContract[]>();
       const group = declarations.get(contract.key) ?? [];
       group.push(contract);
+      methodGroups.delete(group);
       declarations.set(contract.key, group);
       instanceDeclarations.set(owner, declarations);
+      instanceDeclarations.set(home, declarations);
     }
     memberContracts.set(owner, contracts);
   }

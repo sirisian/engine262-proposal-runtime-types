@@ -134,7 +134,7 @@ import {
   libraryConstructParameters, iteratorHelperType,
 } from './std-signatures.mts';
 import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
-import { intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
+import { AbstractMethodDeclaration, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
 import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
 import { rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
@@ -3529,6 +3529,11 @@ const TypedArrayMethodSignature = (name: string, element: TypeRecord, receiver: 
 };
 
 // ---- entry points ---------------------------------------------------
+
+const abstractCallSignatures = new WeakMap<object, SignatureRecord>();
+export function AbstractCallSignatureOf(argumentsNode: object): SignatureRecord | undefined {
+  return abstractCallSignatures.get(argumentsNode);
+}
 
 const callReceiverTypes = new WeakMap<object, TypeRecord>();
 export function CallReceiverTypeOf(argumentsNode: object | undefined): TypeRecord | undefined {
@@ -17054,6 +17059,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       parameters as readonly ParseNode.FunctionTypeParameter[], node.TypeAnnotation?.Type ?? null, declaration);
     if (type?.Kind !== 'function') return type;
     return normalizedMemberType(declaration, { ...type, Signatures: type.Signatures.map((signature) => ({ ...signature,
+      ...(declaration.type === 'AbstractMethodDefinition' && !declaration.Accessor && !(declaration as { BodylessOwner?: boolean }).BodylessOwner
+        ? { [AbstractMethodDeclaration]: declaration } : {}),
       Return: node.TypeAnnotation ? signature.Return : published ?? null,
       Parameters: signature.Parameters.map((p, i) => parameterFromDeclaration(parameters[i], p.Type)),
     })) });
@@ -45446,6 +45453,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const checkCallArguments = (c: { CallExpression?: ParseNode, Arguments?: readonly ParseNode[] | null }, callee: Known, n: ParseNode): void => {
+    if (c.Arguments) journalDelete(abstractCallSignatures, c.Arguments);
     if (!callee && c.CallExpression && c.Arguments && n.type === 'CallExpression') {
       const application = pendingStoredApplication(c.CallExpression);
       if (application?.stored) {
@@ -46247,6 +46255,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         ? (substituteTypeParameters({ Kind: 'function', Signatures: [chosen] }, effectiveBindings) as Extract<TypeRecord, { Kind: 'function' }>).Signatures[0]
         : chosen;
       checkedCallSignatures.set(c, effective);
+      if (effective[AbstractMethodDeclaration] && !effective.Parameters.some((p) => p.Rest || p.Ref || p.Optional || p.DeclaredDefault || p.Initial !== undefined)) {
+        journalSet(abstractCallSignatures, c.Arguments, effective);
+      }
       // A ref rest is one sequence contract, not repeated comparisons against
       // a tuple's element union. Resolve the actual generic bindings first;
       // unknown spread counts retain their runtime admission boundary.

@@ -1,12 +1,26 @@
 import { ArgumentResultOf, CopyArgumentResults, RetainArgumentResult, TransferResultDependency } from '../type-system/result-dependencies.mts';
-import { Value, type Arguments } from '../value.mts';
-import type { ParameterRecord } from '../type-system/records.mts';
+import { Value, type Arguments, type SymbolValue } from '../value.mts';
+import type { ParameterRecord, SignatureRecord } from '../type-system/records.mts';
 import type { ArgumentItem } from '../type-system/named-arguments.mts';
 
 // Invocation-owned metadata: neither user-visible function properties nor a
 // global pending selection that argument effects or recursive calls can steal.
 const argumentItems = new WeakMap<Arguments, readonly ArgumentItem<Value>[]>();
 const parameterCounts = new WeakMap<Arguments, { target: Value, counts: readonly number[] }>();
+
+interface AbstractMethodCall {
+  readonly target: Value;
+  readonly key: string | SymbolValue;
+  readonly signature: SignatureRecord;
+}
+const abstractMethodCalls = new WeakMap<Arguments, AbstractMethodCall>();
+export function SetAbstractMethodCall(args: Arguments, call: AbstractMethodCall): void {
+  abstractMethodCalls.set(args, call);
+}
+export function AbstractMethodCallOf(args: Arguments, target: Value): AbstractMethodCall | undefined {
+  const call = abstractMethodCalls.get(args);
+  return call?.target === target ? call : undefined;
+}
 
 export type BuiltinNamedParameter = { readonly Name: string, readonly Optional?: boolean };
 // Declaration metadata belongs to the actual native function, never to the

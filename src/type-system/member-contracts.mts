@@ -44,6 +44,11 @@ function armType(signature: SignatureRecord): TypeRecord {
   return { Kind: 'function', Signatures: [{ ...signature, ThisType: undefined }] } as unknown as TypeRecord;
 }
 
+/** Compare one implementing body with one abstract call contract. */
+export function ImplementsMethodSignature(body: SignatureRecord, obligation: SignatureRecord): boolean {
+  return IsSubtype(armType(body), armType(obligation), []);
+}
+
 /** #sec-typed-classes: one arm overrides another by its parameter types alone. */
 function sameParameterTypes(a: { Parameters: readonly { Type?: Known }[] }, b: { Parameters: readonly { Type?: Known }[] }): boolean {
   return a.Parameters.length === b.Parameters.length
@@ -106,7 +111,7 @@ export function abstractMemberViolation(chain: readonly (readonly MemberContract
       }
       for (const required of obligation.type.Signatures) {
         const discharged = implementations.some((member) => !member.type || member.type.Kind !== 'function'
-          || member.type.Signatures.some((arm) => sameParameterTypes(arm, required) || IsSubtype(armType(arm), armType(required), [])));
+          || member.type.Signatures.some((arm) => sameParameterTypes(arm, required) || ImplementsMethodSignature(arm, required)));
         if (!discharged) return { kind: 'missing', key: obligation.key };
       }
     }
