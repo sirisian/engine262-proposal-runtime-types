@@ -498,13 +498,13 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
 /** https://tc39.es/ecma262/#sec-function-environment-records */
 export class FunctionEnvironmentRecord extends DeclarativeEnvironmentRecord {
   /** https://tc39.es/ecma262/#sec-newfunctionenvironment */
-  constructor(F: ECMAScriptFunctionObject, newTarget: UndefinedValue | ObjectValue) {
+  constructor(F: ECMAScriptFunctionObject, newTarget: UndefinedValue | ObjectValue, outer = F.Environment) {
     // 1. Assert: F is an ECMAScript function.
     Assert(isECMAScriptFunctionObject(F));
     // 2. Assert: Type(newTarget) is Undefined or Object.
     Assert(newTarget instanceof UndefinedValue || newTarget instanceof ObjectValue);
     // 3. Let env be a new function Environment Record containing no bindings.
-    super(F.Environment);
+    super(outer);
     // 4. Set env.[[FunctionObject]] to F.
     this.FunctionObject = F;
     // 5. If F.[[ThisMode]] is lexical, set env.[[ThisBindingStatus]] to lexical.
@@ -607,6 +607,26 @@ export class FunctionEnvironmentRecord extends DeclarativeEnvironmentRecord {
     m(this.ThisValue);
     m(this.FunctionObject);
     m(this.NewTarget);
+  }
+}
+
+/** A retained method contract uses its declaring lexical scope and the current
+ * receiver. A concrete source's super lookup starts at its own home object. */
+export class InheritedContractEnvironment extends FunctionEnvironmentRecord {
+  override TypeParameterList = [];
+  constructor(call: FunctionEnvironmentRecord, outer: EnvironmentRecord, private readonly home?: ObjectValue) {
+    super(call.FunctionObject, call.NewTarget, outer);
+    this.BindThisValue(X(call.GetThisBinding()));
+  }
+
+  override GetSuperBase() {
+    if (this.home) return X(this.home.GetPrototypeOf());
+    return super.GetSuperBase();
+  }
+
+  override mark(m: GCMarker) {
+    super.mark(m);
+    if (this.home) m(this.home);
   }
 }
 

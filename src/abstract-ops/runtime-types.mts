@@ -1,3 +1,5 @@
+import { ContractFormalName, ContractFormals, ContractReadsCall } from '../type-system/contract-parameters.mts';
+import { ClassFamilyIdentityOf, ClassTypeContextOf, InterfaceTypeContextOf, LexicalClassFamily } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { GeneratorTypeOfProtocol } from '../type-system/iteration-types.mts';
 import { AdmitWherePredicate, EvaluateWherePredicate } from '../type-system/where-predicates.mts';
 import { IsWhereMetaType } from '../intrinsics/Where.mts';
@@ -15,14 +17,15 @@ import { RawOperatorResultType } from '../type-system/operator-result.mts';
 import { ObserveStructuralValue, AdvanceStructuralValue, type StructuralValueObservations, OrdinaryDataReadSupported, OrdinaryDataObservationValid, type OrdinaryDataObservation, publishedReturnTypeOfFunction, instantiateGenericCapture, SubstituteTypeArguments, MayRequireCallableMaterialization, MayRequireTupleDefaults, ObserveSequenceLength, ObserveSequenceElement, type SequenceObservation, type StructuralStorageAdmission, type TupleDefaultConstruction, type UnionMemberAdmission } from '../type-system/runtime.mts';
 import { primitiveMembership } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, NewTypeParameterEnvironment, instantiateTypeInFrame, SpecializedFunctionSignatureOf, retainAdoptedParameterScope, RetainFunctionTypeParameterEnvironment } from '../type-system/runtime.mts';
-import { GenericWhereVerified } from '../type-system/generic-where.mts';
+import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
+import { GenericWhereVerified, MarkGenericWhereVerified } from '../type-system/generic-where.mts';
 import { sourceTextOf } from '../parser/TokensOf.mts';
-import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, RefBindingHolder, type EnvironmentRecord } from '../execution-context/Environment.mts';
+import { DeclarativeEnvironmentRecord, FunctionEnvironmentRecord, InheritedContractEnvironment, GlobalEnvironmentRecord, CreateRefBinding, RefBindingHolder, type EnvironmentRecord } from '../execution-context/Environment.mts';
 import { ResolveBindingDeclaration } from '../type-system/compile-time-evaluability.mts';
 import { Q, X, EnsureCompletion, isEvaluator, Await, Completion, NormalCompletion, ReturnCompletion, type ThrowCompletion } from '../completion.mts';
 import { SoAStorageOf, RequireSoAReferenceLive } from '../intrinsics/SoA.mts';
 import { ConsumeEvaluationSteps, IsBudgetExhausted, EnterTypeComputation, ExitTypeComputation, BeginTypeEvaluation, EndTypeEvaluation } from '../type-system/budget.mts';
-import { CanonicalizeType, GetTypeObject, ConvertToDecimal } from '../type-system/intern.mts';
+import { CanonicalizeType, GetTypeObject, isTypeObject, ConvertToDecimal } from '../type-system/intern.mts';
 import { TypedBooleanValue, TypedBoolean, TypedSymbolValue, TypedSymbol, TypedBigIntValue, TypedBigInt, NumberValue, SymbolValue, TypedNumberValue, isTypedNumber, JSStringValue, TypedStringValue, TypedString, Value, ObjectValue, BigIntValue, BooleanValue, UndefinedValue, type NativeSteps, type Arguments, type FunctionCallContext, Descriptor } from '../value.mts';
 import { VectorValue } from '../value.mts';
 import { ReferenceValue } from '../value.mts';
@@ -6229,22 +6232,16 @@ function predicateNamesReturn(predicate: object): boolean {
  * whether a `return` produced it or the body ended without one.
  */
 export function* VerifyContracts(fn: object, result: Value, args: readonly Value[] = [], phase: 'entry' | 'result' | 'all' = 'all'): ValueEvaluator {
-  const code = (fn as { ECMAScriptCode?: { parent?: { WhereClauses?: readonly ParseNode[] | null } } | null }).ECMAScriptCode;
-  const own = code?.parent?.WhereClauses;
-  // A base that states no clause is an alternative that admits every call.
-  const inheritedFrom = own && own.length > 0 ? [] : (code?.parent ? InheritedWhereDeclarationsOf(code.parent) : []);
-  const single = own && own.length > 0 ? undefined : (inheritedFrom.length === 0 && code?.parent ? InheritedWhereDeclarationOf(code.parent) : undefined);
-  // #sec-generic-where: each alternative is one inherited contract under one
-  // reading of its declaration's parameters. A member that keeps several is
-  // admitted where the parameter clauses of any one hold, and its result
-  // satisfies the result clauses of every one.
-  const alternatives: { clauses: readonly ParseNode[], reading: InheritedBindings | undefined }[] = [];
-  for (const declaration of single ? [single] : inheritedFrom) {
-    const clauses = (declaration as { WhereClauses?: readonly ParseNode[] | null }).WhereClauses ?? [];
-    for (const reading of inheritedClauseBindings(declaration)) alternatives.push({ clauses, reading });
-  }
-  if (alternatives.length < 2) {
-    return yield* VerifyContractClauses(fn, functionWhereClauses(fn as never), result, args, phase, alternatives[0]?.reading);
+  const implementation = (fn as { ECMAScriptCode?: { parent?: ParseNode } }).ECMAScriptCode?.parent;
+  const inherited = implementation && InheritedWhereDeclarationsOf(implementation);
+  if (!inherited?.length) return yield* VerifyContractClauses(fn, functionWhereClauses(fn), result, args, phase);
+  const alternatives = inherited.flatMap((declaration) => {
+    const clauses = (declaration as { WhereClauses?: readonly ParseNode[] }).WhereClauses ?? [];
+    return contractApplications(fn, declaration, true).map((reading) => ({ clauses, reading }));
+  });
+  if (alternatives.length === 1) {
+    const [{ clauses, reading }] = alternatives;
+    return yield* VerifyContractClauses(fn, clauses, result, args, phase, reading);
   }
   if (phase !== 'result') {
     let refusal: ThrowCompletion | undefined;
@@ -6267,45 +6264,243 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
   return Value.undefined;
 }
 
-type InheritedBindings = { readonly parameters: readonly ParseNode[], readonly frame: Map<string, TypeRecord> };
+type ContractReading = {
+  declaration: ParseNode,
+  application?: Extract<TypeRecord, { Kind: 'nominal' }>,
+  captured?: CapturedTypeContext,
+  home?: ObjectValue,
+};
+type MethodSource = { Environment: EnvironmentRecord, HomeObject?: Value, ECMAScriptCode?: { parent?: ParseNode } };
 
-/**
- * #sec-generic-where: a clause a member inherits reads the type parameters of
- * the declaration that states it as the receiver's class reaches that
- * declaration: `interface Sized<N: uint8> { take(i: uint8): void where i < N; }`
- * implemented as `Sized.<10>`, directly or through an interface that extends
- * it, is checked as `i < 10`.
- */
-function inheritedClauseBindings(signature: object): (InheritedBindings | undefined)[] {
-  const owner = InterfaceOfSignature(signature) as { TypeParameters?: { TypeParameterList?: readonly ParseNode[] } | null } | undefined;
-  const parameters = owner?.TypeParameters?.TypeParameterList;
-  if (!owner || !parameters || parameters.length === 0) return [undefined];
-  const thisEnvironment = GetThisEnvironment();
-  if (thisEnvironment.HasThisBinding() !== Value.true) return [undefined];
-  const receiver = EnsureCompletion((thisEnvironment as unknown as { GetThisBinding(): unknown }).GetThisBinding() as never);
-  if (receiver.Type !== 'normal') return [undefined];
-  // One reading per application the receiver's class reaches: a class may
-  // reach `Sized` at two arguments, and each is a contract a caller holds.
-  const applications = InterfaceApplicationsOf(RuntimeTypeOf(receiver.Value as Value), owner as unknown as ParseNode);
-  const readings = applications.filter((application) => application.Kind === 'nominal').map((application) => {
-    const frame = new Map(currentTypeParameterFrame() ?? []);
-    parameters.forEach((parameter, index) => {
-      const argument = (application as Extract<TypeRecord, { Kind: 'nominal' }>).Arguments[index];
-      const name = (parameter as { BindingIdentifier?: { name?: string } }).BindingIdentifier?.name;
-      if (name && argument !== undefined && typeof argument !== 'number') bindTypeParameter(frame, name, argument, parameter);
-    });
-    return { parameters, frame };
+function enclosingContractOwner(declaration: ParseNode): ParseNode | undefined {
+  const known = InterfaceOfSignature(declaration);
+  if (known) return known;
+  for (let node = declaration.parent; node; node = node.parent) {
+    if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression' || node.type === 'InterfaceDeclaration') return node as ParseNode;
+  }
+  return undefined;
+}
+
+/** Each reading retains its own declaring activation, including when several
+ * concrete receiver applications reach a single interface declaration. */
+function contractApplications(fn: object, declaration: ParseNode, atCall: boolean): ContractReading[] {
+  const method = fn as MethodSource;
+  const owner = enclosingContractOwner(declaration);
+  if (!owner) return [{ declaration }];
+  const receiverEnvironment = atCall ? GetThisEnvironment() : undefined;
+  const receiver = receiverEnvironment && EnsureCompletion(receiverEnvironment.GetThisBinding());
+  const nominalOf = (value: Value) => {
+    const type = LookupClassType(value);
+    return isTypeObject(type) ? type.TypeRecord : RuntimeTypeOf(value);
+  };
+  const methodOwner = method.ECMAScriptCode?.parent && enclosingContractOwner(method.ECMAScriptCode.parent);
+  const family = methodOwner && LexicalClassFamily(methodOwner, method.Environment);
+  const homeObject = method.HomeObject;
+  const homeCtor = homeObject instanceof ObjectValue
+    ? (LookupClassType(homeObject) ? homeObject : homeObject.properties.get(Value('constructor'))?.Value) : undefined;
+  const identity = family && ClassFamilyIdentityOf(family);
+  const declaringCtor = homeCtor && (!identity || ClassFamilyIdentityOf(homeCtor) === identity) ? homeCtor : family;
+  let type = receiver?.Type === 'normal' ? nominalOf(receiver.Value) : undefined;
+  // Borrowing the method of another factory activation changes this, while
+  // the method's retained interface and its lexical captures stay fixed.
+  if (!type || (identity && methodOwner && !InterfaceApplicationsOf(type, methodOwner).some((item) =>
+    item.Kind === 'nominal' && item.DeclarationIdentity === identity))) {
+    type = declaringCtor && nominalOf(declaringCtor);
+  }
+  const reached = type ? InterfaceApplicationsOf(type, owner)
+    .filter((item): item is Extract<TypeRecord, { Kind: 'nominal' }> => item.Kind === 'nominal') : [];
+  const sourceClass = owner.type !== 'InterfaceDeclaration' && LexicalClassFamily(owner, method.Environment);
+  const reading = (application?: Extract<TypeRecord, { Kind: 'nominal' }>): ContractReading => {
+    const ctor = application?.Constructor ?? (sourceClass || undefined);
+    const captured = application && owner.type === 'InterfaceDeclaration' ? InterfaceTypeContextOf(application)
+      : ctor && ClassTypeContextOf(ctor);
+    const home = ctor instanceof ObjectValue
+      ? (method.HomeObject && LookupClassType(method.HomeObject) ? ctor : ctor.properties.get(Value('prototype'))?.Value) : undefined;
+    return { declaration, application, captured, home: home instanceof ObjectValue ? home : undefined };
+  };
+  return reached.length ? reached.map(reading) : [reading()];
+}
+
+type ContractActivation = {
+  environment: DeclarativeEnvironmentRecord,
+  args: readonly (Value | undefined)[],
+  patterns: Map<ParseNode, Value>,
+  // A fixed inherited signature can be implemented by a variadic body.
+  // Retain the admitted occurrences for this case before that body can edit its array.
+  runs?: Map<ParseNode, readonly Value[]>,
+  fixed?: readonly (ParseNode | Value)[],
+};
+const contractActivations = new WeakMap<EnvironmentRecord, ContractActivation>();
+
+/** Keep only activations that must supply an inherited contract. In
+ * particular, async completion and iterator completion carry no argument list. */
+export function RetainContractActivation(declaration: ParseNode, environment: EnvironmentRecord, args: readonly (Value | undefined)[]): void {
+  if (InheritedWhereDeclarationOf(declaration) && environment instanceof DeclarativeEnvironmentRecord) {
+    const formals = ContractFormals(declaration);
+    const rests = formals.filter((p) => p.type === 'BindingRestElement');
+    const fixedView = rests.length > 0 && InheritedWhereDeclarationsOf(declaration).some((source) =>
+      ContractFormals(source).every((p) => p.type !== 'BindingRestElement' && !(p.type === 'FunctionTypeParameter' && p.Rest)));
+    const patterns = new Map(formals.filter((p) => 'BindingPattern' in p && p.BindingPattern).map((p) => [p, Value.undefined as Value]));
+    const runs = fixedView ? new Map<ParseNode, readonly Value[]>(rests.map((p) => [p, []])) : undefined;
+    contractActivations.set(environment, { environment, args, patterns, runs });
+  }
+}
+
+export function RetainContractPattern(environment: EnvironmentRecord | UndefinedValue, pattern: ParseNode, value: Value): void {
+  const patterns = environment instanceof DeclarativeEnvironmentRecord && contractActivations.get(environment)?.patterns;
+  if (patterns && patterns.has(pattern)) patterns.set(pattern, value);
+}
+
+export function RetainContractRest(environment: EnvironmentRecord | UndefinedValue, formal: ParseNode, values: readonly Value[] | ObjectValue, count: number): void {
+  const runs = environment instanceof DeclarativeEnvironmentRecord && contractActivations.get(environment)?.runs;
+  if (!runs || !runs.has(formal)) return;
+  // Fresh rest storage has ordinary indexed data properties. Reading those
+  // slots here invokes no user getters, and reference occurrences stay borrowed.
+  const items = values instanceof ObjectValue
+    ? Array.from({ length: count }, (_, i) => values.properties.get(Value(String(i)))?.Value ?? Value.undefined) : values;
+  runs.set(formal, items);
+}
+
+function contractActivation(environment: EnvironmentRecord): ContractActivation | undefined {
+  for (let scope: EnvironmentRecord | null = environment; scope; scope = scope.OuterEnv) {
+    const activation = contractActivations.get(scope);
+    if (activation) return activation;
+    if (scope instanceof FunctionEnvironmentRecord) break;
+  }
+  return undefined;
+}
+
+function contractTypeScope(fn: object, reading: ContractReading, outer: EnvironmentRecord, actualFrame: ReadonlyMap<string, TypeRecord> | undefined) {
+  const owner = enclosingContractOwner(reading.declaration);
+  const parametersOf = (node: ParseNode | undefined) =>
+    (node as { TypeParameters?: ParseNode.TypeParameters } | undefined)?.TypeParameters?.TypeParameterList ?? [];
+  const ownerParameters = parametersOf(owner);
+  const sourceParameters = parametersOf(reading.declaration);
+  const frame = new Map(reading.captured?.TypeParameterFrame ?? []);
+  ownerParameters.forEach((parameter, i) => {
+    const argument = reading.application?.Arguments[i];
+    if (argument !== undefined && typeof argument !== 'number') bindTypeParameter(frame, parameter.BindingIdentifier.name, argument, parameter);
   });
-  return readings.length > 0 ? readings : [undefined];
+  const actual = functionTypeParameters(fn);
+  sourceParameters.forEach((parameter, i) => {
+    const counterpart = actual?.[i];
+    const argument = counterpart && actualFrame?.get(counterpart.BindingIdentifier.name);
+    if (argument) bindTypeParameter(frame, parameter.BindingIdentifier.name, argument, parameter);
+  });
+  const parameters = [...ownerParameters, ...sourceParameters];
+  return { environment: parameters.length ? NewTypeParameterEnvironment(outer, parameters, frame) : outer, frame };
+}
+
+// A factory can evaluate the same declaring syntax in several lexical activations.
+const inheritedVerification = new WeakMap<object, WeakMap<ParseNode, object>>();
+function inheritedVerificationKey(fn: object, clause: ParseNode, reading: ContractReading): object {
+  const owner = reading.captured?.Environment ?? fn;
+  let clauses = inheritedVerification.get(owner);
+  if (!clauses) inheritedVerification.set(owner, clauses = new WeakMap());
+  let key = clauses.get(clause);
+  if (!key) clauses.set(clause, key = {});
+  return key;
+}
+
+/** Check only the part of each call alternative that can be decided without
+ * entering a call. A runtime subject is decided after argument initialization.
+ * All clauses of one alternative share its stating scope and applied types. */
+export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRecord>): PlainEvaluator<boolean> {
+  const impl = (fn as MethodSource).ECMAScriptCode?.parent;
+  const origins = impl && InheritedWhereDeclarationsOf(impl);
+  const alternatives = origins?.length ? origins.flatMap((source) => contractApplications(fn, source, false)) : [undefined];
+  const context = surroundingAgent.runningExecutionContext;
+  const outer = context.LexicalEnvironment;
+  const savedPrivate = context.PrivateEnvironment;
+  for (const reading of alternatives) {
+    const clauses = reading ? (reading.declaration as { WhereClauses?: readonly ParseNode[] }).WhereClauses : functionWhereClauses(fn);
+    if (!clauses?.length) return true;
+    const scope = reading && contractTypeScope(fn, reading, reading.captured?.Environment ?? (fn as MethodSource).Environment, frame);
+    if (scope) {
+      context.LexicalEnvironment = scope.environment;
+      if (reading?.captured) context.PrivateEnvironment = reading.captured.PrivateEnvironment;
+      pushTypeParameterFrame(scope.frame);
+    }
+    try {
+      let admitted = true;
+      for (const clause of clauses) {
+        if (clause.type !== 'WhereClause' || ContractReadsCall(clause)) continue;
+        const inputs = scope?.frame ?? frame;
+        const key = reading ? inheritedVerificationKey(fn, clause, reading) : clause;
+        if (GenericWhereVerified(key, inputs)) continue;
+        BeginFragmentEvaluation();
+        let verdict;
+        try {
+          verdict = Q(yield* EvaluateContractPredicate(clause.RefinementPredicate));
+        } finally {
+          EndFragmentEvaluation();
+        }
+        if (verdict === Value.false || verdict === Value.null || verdict === Value.undefined) {
+          admitted = false;
+          break;
+        }
+        MarkGenericWhereVerified(key, inputs);
+      }
+      if (admitted) return true;
+    } finally {
+      if (scope) popTypeParameterFrame();
+      context.LexicalEnvironment = outer;
+      context.PrivateEnvironment = savedPrivate;
+    }
+  }
+  return false;
+}
+
+function inheritContractScope(fn: object, reading: ContractReading, prior: EnvironmentRecord) {
+  const call = GetThisEnvironment();
+  const source = reading.captured?.Environment ?? (fn as MethodSource).Environment;
+  const typeScope = contractTypeScope(fn, reading, source, currentTypeParameterFrame());
+  if (!(call instanceof FunctionEnvironmentRecord)) return typeScope;
+  const scope = new InheritedContractEnvironment(call, typeScope.environment, reading.home);
+  const activation = contractActivation(prior);
+  const impl = (fn as MethodSource).ECMAScriptCode?.parent;
+  if (activation && impl) {
+    const actual = ContractFormals(impl);
+    const sourceFormals = ContractFormals(reading.declaration);
+    let slots: readonly (ParseNode | Value)[] = actual;
+    if (activation.runs && sourceFormals.every((p) => p.type !== 'BindingRestElement' && !(p.type === 'FunctionTypeParameter' && p.Rest))) {
+      activation.fixed ??= actual.flatMap<ParseNode | Value>((p) => activation.runs!.get(p) ?? [p]);
+      slots = activation.fixed;
+    }
+    sourceFormals.forEach((formal, i) => {
+      const name = ContractFormalName(formal);
+      if (!name) return;
+      const counterpart = slots[i];
+      if (counterpart instanceof ReferenceValue) {
+        CreateRefBinding(scope, Value(name), counterpart.Location, true);
+        return;
+      }
+      if (counterpart instanceof Value) {
+        scope.CreateImmutableBinding(Value(name), Value.true);
+        X(scope.InitializeBinding(Value(name), counterpart));
+        return;
+      }
+      const actualName = ContractFormalName(counterpart);
+      const binding = actualName && activation.environment.bindings.get(Value(actualName));
+      if (binding) scope.bindings.set(Value(name), binding);
+      else {
+        scope.CreateImmutableBinding(Value(name), Value.true);
+        X(scope.InitializeBinding(Value(name), activation.patterns.get(counterpart) ?? activation.args[i] ?? Value.undefined));
+      }
+    });
+    const argsBinding = activation.environment.bindings.get(Value('arguments'));
+    if (argsBinding && !scope.bindings.has(Value('arguments'))) scope.bindings.set(Value('arguments'), argsBinding);
+  }
+  return { environment: scope, frame: typeScope.frame };
 }
 
 function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null, result: Value, args: readonly Value[], phase: 'entry' | 'result' | 'all',
-  inheritedBindings?: InheritedBindings): ValueEvaluator {
+  reading?: ContractReading): ValueEvaluator {
   if (!clauses || clauses.length === 0) {
     return Value.undefined;
   }
   for (const clause of clauses) {
-    if (GenericWhereVerified(clause, currentTypeParameterFrame() ?? new Map())) continue;
+    if (!reading && GenericWhereVerified(clause, currentTypeParameterFrame() ?? new Map())) continue;
     const predicate = (clause as unknown as { RefinementPredicate?: object }).RefinementPredicate;
     if (!predicate) {
       continue;
@@ -6334,18 +6529,25 @@ function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null
     const priorEnvironment = contractContext.LexicalEnvironment;
     const contractParameters = functionTypeParameters(fn as never);
     const contractFrame = currentTypeParameterFrame();
-    if (contractParameters && contractParameters.length > 0 && contractFrame) {
-      contractContext.LexicalEnvironment = NewTypeParameterEnvironment(priorEnvironment as never, contractParameters as never, contractFrame) as never;
-    }
-    if (inheritedBindings) {
-      contractContext.LexicalEnvironment = NewTypeParameterEnvironment(contractContext.LexicalEnvironment as never, inheritedBindings.parameters as never, inheritedBindings.frame) as never;
-      pushTypeParameterFrame(inheritedBindings.frame);
+    const savedPrivate = contractContext.PrivateEnvironment;
+    if (reading) {
+      const inherited = inheritContractScope(fn, reading, priorEnvironment);
+      if (!ContractReadsCall(clause) && GenericWhereVerified(inheritedVerificationKey(fn, clause, reading), inherited.frame)) {
+        PopContractReturn();
+        continue;
+      }
+      contractContext.LexicalEnvironment = inherited.environment;
+      if (reading.captured) contractContext.PrivateEnvironment = reading.captured.PrivateEnvironment;
+      pushTypeParameterFrame(inherited.frame);
+    } else if (contractParameters?.length && contractFrame) {
+      contractContext.LexicalEnvironment = NewTypeParameterEnvironment(priorEnvironment, contractParameters, contractFrame);
     }
     try {
       verdict = Q(yield* EvaluateContractPredicate(predicate as ParseNode));
     } finally {
-      if (inheritedBindings) popTypeParameterFrame();
+      if (reading) popTypeParameterFrame();
       contractContext.LexicalEnvironment = priorEnvironment;
+      contractContext.PrivateEnvironment = savedPrivate;
       PopContractReturn();
     }
     if (verdict === Value.false || verdict === Value.undefined || verdict === Value.null) {

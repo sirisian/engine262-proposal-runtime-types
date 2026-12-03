@@ -17,7 +17,7 @@ import type { PlainEvaluator } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ReferenceValue } from '../value.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
-import { collectOverloadGroups, MakeOverloadedFunction } from '../abstract-ops/runtime-types.mts';
+import { collectOverloadGroups, MakeOverloadedFunction, RetainContractActivation } from '../abstract-ops/runtime-types.mts';
 import {
   InstantiateFunctionObject,
   IteratorBindingInitialization_FormalParameters,
@@ -183,6 +183,7 @@ export function* FunctionDeclarationInstantiation(func: ECMAScriptFunctionObject
   }
   // 24. Let iteratorRecord be CreateListIteratorRecord(argumentsList as Value[]).
   const iteratorRecord = CreateListIteratorRecord(argumentsList as Value[]);
+  if (surroundingAgent.feature('runtime-types') && code.parent) RetainContractActivation(code.parent as ParseNode, env, argumentsList);
   let usedEnv;
   // 25. If hasDuplicates is true, then
   if (hasDuplicates) {

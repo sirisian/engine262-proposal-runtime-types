@@ -16,7 +16,6 @@ import { NominalRecordsOf } from '../type-system/intern.mts';
 import { bindIntrinsicArguments } from '../type-system/intrinsic-generics.mts';
 import { setCaseSpecializationLookup } from '../type-system/layout.mts';
 import { PatternBindingNames } from '../type-system/pattern-scopes.mts';
-import { GenericWhereVerified } from '../type-system/generic-where.mts';
 import { RequiredModuleInputFailure } from '../type-system/required-module-inputs.mts';
 import { IsGenericBuiltin } from '../type-system/generic-builtins.mts';
 import { BigIntValue, NumberValue, ObjectValue, SymbolValue, Value, isTypedNumber, wellKnownSymbols, Descriptor } from '../value.mts';
@@ -27,7 +26,7 @@ import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { SelectClassCase, CaseGroupMembers, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
 import { StampTypedArray } from '../abstract-ops/array-view.mts';
-import { CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, functionWhereClauses, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
+import { CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
 import { CreateDecimalValue, decimalAdd, isDecimalObject, type DecimalObject, DecimalFromResult, CreateDecimalSpecial } from '../intrinsics/Decimal.mts';
 import { isFloat128Object, Float128ToBinary128, Binary128ToFloat128 } from '../intrinsics/Float128.mts';
 import { add as float128Add, finite as float128Finite } from '../intrinsics/Float128Arithmetic.mts';
@@ -3459,23 +3458,8 @@ export function* SpecializeGenericFunction(fn: ObjectValue, ref: unknown, node: 
       }
       pushTypeParameterFrame(frame);
       try {
-        for (const clause of whereClauses) {
-              if (GenericWhereVerified(clause, frame)) continue;
-          const predicate = (clause as unknown as { RefinementPredicate?: ParseNode }).RefinementPredicate;
-          if (!predicate) {
-            continue;
-          }
-          // #sec-generic-where: evaluated within the fragment (#sec-fragment-library).
-          BeginFragmentEvaluation();
-          let verdict;
-          try {
-            verdict = Q(yield* GetValue(Q(yield* Evaluate(predicate as never))));
-          } finally {
-            EndFragmentEvaluation();
-          }
-          if (verdict === Value.false || verdict === Value.undefined || verdict === Value.null) {
-            return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
-          }
+        if (!Q(yield* SpecializationWhereHolds(fn, frame))) {
+          return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
         }
       } finally {
         popTypeParameterFrame();

@@ -28,10 +28,9 @@ import { CallableGroupHostFor, FixedTypeSubtrees, MatchStandaloneCase } from '..
 import { BindNamedArguments, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { ReferenceValue } from '../value.mts';
 import { assignTypeArguments } from '../type-system/type-argument-order.mts';
-import { GenericWhereVerified, MarkGenericWhereVerified } from '../type-system/generic-where.mts';
 import { Evaluate } from '../evaluator.mts';
 import { IsFamilyConstraintEvaluationFailure } from '../type-system/runtime.mts';
-import { SignaturesOf, InferGenericCallBindings, functionTypeParameters, functionWhereClauses, classFrameOfObject, CheckedConvertValue } from './runtime-types.mts';
+import { SignaturesOf, InferGenericCallBindings, functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject, CheckedConvertValue } from './runtime-types.mts';
 import { NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
 import {
   Throw, Value, Q, Call, CreateBuiltinFunction, EnsureCompletion, GetValue, ExecutionContext, surroundingAgent, type PlainEvaluator, type ValueEvaluator,
@@ -384,22 +383,7 @@ export function* CaseFilterHolds(fn: Value, frame: Map<string, TypeRecord>, clas
   if (classFrame) pushTypeParameterFrame(classFrame);
   pushTypeParameterFrame(frame);
   try {
-    for (const clause of clauses) {
-      if (GenericWhereVerified(clause, key)) continue;
-      const predicate = (clause as unknown as { RefinementPredicate?: ParseNode }).RefinementPredicate;
-      if (!predicate) continue;
-      // #sec-generic-where: evaluated within the fragment (#sec-fragment-library).
-      BeginFragmentEvaluation();
-      let verdict;
-      try {
-        verdict = Q(yield* GetValue(Q(yield* Evaluate(predicate as never))));
-      } finally {
-        EndFragmentEvaluation();
-      }
-      if (verdict === Value.false || verdict === Value.undefined || verdict === Value.null) return false;
-      MarkGenericWhereVerified(clause, key);
-    }
-    return true;
+    return yield* SpecializationWhereHolds(fn, key);
   } finally {
     popTypeParameterFrame();
     if (classFrame) popTypeParameterFrame();

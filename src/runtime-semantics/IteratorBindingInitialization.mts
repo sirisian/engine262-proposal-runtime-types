@@ -1,3 +1,4 @@
+import { ObjectValue } from '../value.mts';
 import { RetainArgumentResult, CopyArgumentResults, RetainParameterConstruction,
   BeginConstructionSelections, EndConstructionSelections, CompleteConstructionSelections,
   ConstructionSelectionsOf, RetainPropertyResult } from '../type-system/result-dependencies.mts';
@@ -19,7 +20,7 @@ import {
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { __ts_cast__ } from '../utils/language.mts';
 import { CreateRefBinding, DeclarativeEnvironmentRecord } from '../execution-context/Environment.mts';
-import { EnforceAnnotation, IsOfTypeNode, CheckedConvertValue } from '../abstract-ops/runtime-types.mts';
+import { EnforceAnnotation, IsOfTypeNode, CheckedConvertValue, RetainContractPattern, RetainContractRest } from '../abstract-ops/runtime-types.mts';
 import { CreateListIteratorRecord } from '../abstract-ops/iterator-operations.mts';
 import { TypeNodeToTypeRecord, RuntimeTypeOf, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { SameType } from '../type-system/relations.mts';
@@ -384,6 +385,7 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
     const type = TypeAnnotation ? Q(yield* TypeNodeToTypeRecord(TypeAnnotation.Type)) : { Kind: 'any' } as const;
     const counts = Q(yield* AssignRuntimeArguments([{ Name: '', Type: type, Ref: true, Rest: true, Optional: false }], borrowed));
     if (counts === null) return Throw.TypeError('the arguments bound by ref to $1 do not satisfy its collected type annotation', StringValue(BindingIdentifier));
+    RetainContractRest(environment, restNode, borrowed, borrowed.length);
     const run = new ReferenceRunValue(locations);
     // The rest's OWN binding is the one place the run is stored.
     const initialized = yield* withReferenceRunInitializationEvaluator(function* () {
@@ -472,7 +474,11 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
           const result = CompleteConstructionSelections(array, NormalCompletion(array));
           collected = Q(yield* CheckedConvertValue(array, restDeclared, undefined, ConstructionSelectionsOf(result)));
         }
-        if (BindingPattern) return yield* BindingInitialization(BindingPattern, collected, environment);
+        RetainContractRest(environment, restNode, collected instanceof ObjectValue ? collected : array, n);
+        if (BindingPattern) {
+          RetainContractPattern(environment, restNode, collected);
+          return yield* BindingInitialization(BindingPattern, collected, environment);
+        }
         Assert(lhs !== undefined);
         const inferred = Q(yield* EnforceInferredBinding(restNode, collected));
         collected = inferred.value;
@@ -501,7 +507,8 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
   }
 }
 
-function* IteratorBindingInitialization_BindingPattern({ BindingPattern, Initializer, TypeAnnotation }: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue) {
+function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue) {
+  const { BindingPattern, Initializer, TypeAnnotation } = node;
   let v: Value = Value.undefined;
   // 1. If iteratorRecord.[[Done]] is false, then
   if (iteratorRecord.Done === Value.false) {
@@ -533,6 +540,7 @@ function* IteratorBindingInitialization_BindingPattern({ BindingPattern, Initial
   if (TypeAnnotation) {
     v = Q(yield* EnforceAnnotation(TypeAnnotation, X(v)));
   }
+  RetainContractPattern(environment, node, X(v));
   return yield* BindingInitialization(BindingPattern, X(v), environment);
 }
 

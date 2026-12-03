@@ -1,10 +1,8 @@
-import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
 import { specializedVectorMethod } from '../type-system/vector-specialization.mts';
-import { GenericWhereVerified, MarkGenericWhereVerified } from '../type-system/generic-where.mts';
 import { Value, ReferenceRecord, JSStringValue } from '../value.mts';
 import { IsInTailPosition } from '../static-semantics/all.mts';
 import { Q } from '../completion.mts';
-import { functionTypeParameters, functionWhereClauses, classFrameOfObject } from '../abstract-ops/runtime-types.mts';
+import { functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject } from '../abstract-ops/runtime-types.mts';
 import { vectorConstantLane } from '../type-system/vector-ops.mts';
 import { VectorValue } from '../value.mts';
 import { Throw } from '../host-defined/error-messages.mts';
@@ -1270,48 +1268,8 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
           // does; evaluated in the caller's environment, a method's own
           // parameter was "not defined" (round 5, Gap 10).
           const verdict = Q(yield* InCallableDeclarationContext(func, frame, classFrame, function* evaluateClauses(): ValueEvaluator {
-            const formals = new Set<string>();
-            const collectNames = (value: unknown): void => {
-              if (!value || typeof value !== 'object') return;
-              if (Array.isArray(value)) {
-                value.forEach(collectNames);
-                return;
-              }
-              const node = value as { type?: string, name?: string };
-              if (node.type === 'BindingIdentifier' && node.name) formals.add(node.name);
-              for (const [key, child] of Object.entries(node)) if (!['parent', 'location', 'sourceText', 'Initializer'].includes(key)) collectNames(child);
-            };
-            collectNames((func as { FormalParameters?: unknown }).FormalParameters);
-            // A contract over the call's own values, its arguments, receiver or
-            // result, is checked at the call (#sec-checked-contracts), where they
-            // are bound; at the application none of them is yet.
-            const readsCallValues = (value: unknown): boolean => {
-              if (!value || typeof value !== 'object') return false;
-              if (Array.isArray(value)) return value.some(readsCallValues);
-              const node = value as { type?: string, name?: string };
-              if (node.type === 'ThisExpression' || node.type === 'ContractReturn' || node.type === 'SuperProperty') return true;
-              if (node.type === 'IdentifierReference' && node.name !== undefined && formals.has(node.name)) return true;
-              return Object.entries(node).some(([key, child]) => !['parent', 'location', 'sourceText'].includes(key) && readsCallValues(child));
-            };
-            for (const clause of whereClauses) {
-              if (GenericWhereVerified(clause, frame)) continue;
-              const predicate = (clause as unknown as { RefinementPredicate?: ParseNode }).RefinementPredicate;
-              if (!predicate || readsCallValues(predicate)) {
-                continue;
-              }
-              // #sec-generic-where: a specialization predicate is a compile-time
-              // bound, evaluated within the fragment (#sec-fragment-library).
-              BeginFragmentEvaluation();
-              let result;
-              try {
-                result = Q(yield* GetValue(Q(yield* Evaluate(predicate as never))));
-              } finally {
-                EndFragmentEvaluation();
-              }
-              if (result === Value.false || result === Value.undefined || result === Value.null) {
-                return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
-              }
-              MarkGenericWhereVerified(clause, frame);
+            if (!Q(yield* SpecializationWhereHolds(func, frame))) {
+              return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
             }
             return Value.undefined;
           }));

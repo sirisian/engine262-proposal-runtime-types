@@ -393,8 +393,8 @@ export function FunctionTypeParameterDeclarations(fn: object): readonly (ParseNo
 }
 
 export function TypeParametersOfEnvironment(environment: EnvironmentRecord): readonly (ParseNode.TypeParameter | ParseNode.CaptureBinding)[] {
-  return environment instanceof FunctionEnvironmentRecord
-    ? FunctionTypeParameterDeclarations(environment.FunctionObject) : environment.TypeParameterList ?? [];
+  return environment.TypeParameterList ?? (environment instanceof FunctionEnvironmentRecord
+    ? FunctionTypeParameterDeclarations(environment.FunctionObject) : []);
 }
 
 export function TypeParameterArgumentAt(environment: EnvironmentRecord, name: string): TypeRecord | undefined {
