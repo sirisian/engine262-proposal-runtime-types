@@ -8,7 +8,7 @@ import { ObjectValue, ReferenceValue, Value, type Descriptor } from '../value.mt
 import { Q, EnsureCompletion, type ThrowCompletion } from '../completion.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { RequireType, ConvertValue, ScalarRestConversionApplicable, LookupClassOperator } from './runtime-types.mts';
-import { SameValue, Throw, isDecimalObject, isRationalObject, isFloat128Object, OrdinaryNominalPrototype, IsValueTypeClass, ConstructSelectedOrdinaryConstructor, Call, IsCallable, IsConstructor, AcquireNominalPrototype, OrdinarySourceConversions, OrdinaryInboundConversions, OrdinaryConstructors } from '#self';
+import { SameValue, Throw, isDecimalObject, isRationalObject, isFloat128Object, OrdinaryNominalPrototype, OrdinaryNominalPath, IsValueTypeClass, ConstructSelectedOrdinaryConstructor, Call, IsCallable, IsConstructor, AcquireNominalPrototype, OrdinarySourceConversions, OrdinaryInboundConversions, OrdinaryConstructors } from '#self';
 
 type Convert = (value: Value, type: TypeRecord) => ValueEvaluator;
 export type ScalarRestItem = { value?: Value, convert?: boolean };
@@ -40,6 +40,16 @@ function* ordinaryParameterAdmission(value: Value, fn: Value, declared?: TypeRec
     // selected parameter binding retain their ordinary rules.
     if (allowOptional && value === Value.undefined && (parameter?.Optional || formals[0]!.Initializer || formals[0]!.Optional)) {
       return { parameter: target };
+    }
+    if (target.Kind === 'nominal' && value instanceof ObjectValue) {
+      const prototype = OrdinaryNominalPrototype(target);
+      if (prototype) {
+        const path = OrdinaryNominalPath(value, prototype);
+        // An ordinary nonmember rules out this direct parameter. Trying to
+        // manufacture its type would require a second user conversion.
+        if (path === undefined) return { unsupported: true };
+        return path === null ? undefined : { parameter: target };
+      }
     }
     if (!ScalarRestMember(value, target)) {
       if (!pureScalarConversion(value, target, RequireType)) {

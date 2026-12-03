@@ -115,7 +115,8 @@ import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadat
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
-import { genericOverloadResultConflict } from './generic-overload-refinement.mts';
+import { nominalClass } from './direct-overload-inference.mts';
+import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
@@ -9040,27 +9041,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const convertingConstructorAccepts = (target: TypeRecord, source: TypeRecord): boolean => convertingConstructors(target, source).length > 0;
 
   /**
-   * Whether _source_ is a class declaring `operator T()` for _target_ - the
+   * Number of nearest declarations of `operator T()` for _target_ - the
    * second declaring form of sec-user-defined-conversions, converting the
    * receiver. The mirror of the converting constructor: that one is declared on
    * the TARGET, this one on the SOURCE.
    */
-  const declaresConversionTo = (source: TypeRecord, target: TypeRecord): boolean => {
-    for (const member of conversionClassBody(source) ?? []) {
-      const m = member as unknown as {
-        type?: string,
-        OperatorName?: string | null,
-        Type?: ParseNode.Type | null,
-      };
-      if (m.type !== 'OperatorDefinition' || m.OperatorName || !m.Type) {
-        continue;
+  const sourceConversionCount = (source: TypeRecord, target: TypeRecord): number => {
+    const seen = new Set<ParseNode>();
+    for (let owner: TypeRecord | undefined = source; owner && nominalClass(owner) && !seen.has(owner.Declaration); owner = owner.Base) {
+      seen.add(owner.Declaration);
+      let count = 0;
+      for (const member of conversionClassBody(owner) ?? []) {
+        if (member.type !== 'OperatorDefinition' || member.static || member.OperatorName || !member.Type
+            || !member.FunctionBody || member.FormalParameters?.length) continue;
+        const to = resolveType(member.Type);
+        if (to && SameType(to, target)) count += 1;
       }
-      const to = resolveType(m.Type);
-      if (to && SameType(to, target)) {
-        return true;
-      }
+      if (count) return count;
     }
-    return false;
+    return 0;
   };
 
   /**
@@ -9073,20 +9072,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const inboundConversions = (target: TypeRecord, source: TypeRecord): ApplicableConversion[] => {
     const found: ApplicableConversion[] = [];
     for (const member of conversionClassBody(target) ?? []) {
-      const m = member as unknown as {
-        type?: string,
-        OperatorName?: string | null,
-        Type?: ParseNode.Type | null,
-        FormalParameters?: readonly ParseNode[] | null,
-      };
-      if (m.type !== 'OperatorDefinition' || m.OperatorName || !m.Type) {
-        continue;
-      }
-      const params = m.FormalParameters ?? [];
+      if (member.type !== 'OperatorDefinition' || member.static || member.OperatorName || !member.Type || !member.FunctionBody) continue;
+      const params = member.FormalParameters ?? [];
       if (params.length !== 1) {
         continue;
       }
-      const to = resolveType(m.Type);
+      const to = resolveType(member.Type);
       if (!to || !SameType(to, target)) {
         continue;
       }
@@ -9119,6 +9110,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return candidates.filter((c) => !candidates.some((other) => other !== c && moreSpecific(other, c)));
   };
 
+  // Only ordinary declaration-context admission is evidence during overload
+  // comparison. The selected boundary still owns its full parameter check.
+  const directClassParameter = (candidate: ApplicableConversion): boolean => {
+    const d = candidate.declaration;
+    const p = d.type === 'MethodDefinition' ? d.UniqueFormalParameters?.[0]
+      : d.type === 'OperatorDefinition' ? d.FormalParameters?.[0] : undefined;
+    if (p?.type !== 'SingleNameBinding' || p.Ref
+        || (d.type === 'OperatorDefinition' && (p.Initializer || p.Optional))) return false;
+    const t = candidate.parameter;
+    return !t || t.Kind === 'any' || (nominalClass(t) && !t.Arguments.length && !IsValueTypeClass(t));
+  };
+
   /**
    * The user-defined conversion a (source, target) pair selects, or why it
    * does not: `none` where no declared conversion applies, `ambiguous` where two
@@ -9126,9 +9129,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * otherwise. "When both a converting constructor and a declared conversion
    * could apply to the same pair, the constructor is preferred."
    */
-  const resolveConversion = (target: TypeRecord, source: TypeRecord): { kind: 'none' } | { kind: 'ambiguous', form: 'constructor' | 'inbound' } | { kind: 'found', form: ApplicableConversion['form'] } => {
+  const resolveConversion = (target: TypeRecord, source: TypeRecord, classEvidence = false): { kind: 'none' } | { kind: 'ambiguous', form: ApplicableConversion['form'] } | { kind: 'found', form: ApplicableConversion['form'] } => {
     const constructors = convertingConstructors(target, source);
     if (constructors.length > 0) {
+      if (classEvidence && !constructors.every(directClassParameter)) return { kind: 'none' };
       const best = mostSpecificConversions(constructors);
       // Two parameter types neither of which is the other's subtype are not yet
       // an ambiguity. The conversion is the construction `new T(v)`, "the
@@ -9152,16 +9156,27 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       return best.length > 1 ? { kind: 'ambiguous', form: 'constructor' } : { kind: 'found', form: 'constructor' };
     }
-    if (declaresConversionTo(source, target)) {
-      return { kind: 'found', form: 'operator' };
-    }
+    const sourceCount = sourceConversionCount(source, target);
+    if (sourceCount > 1) return { kind: 'ambiguous', form: 'operator' };
+    if (sourceCount === 1) return { kind: 'found', form: 'operator' };
     const inbound = inboundConversions(target, source);
     if (inbound.length > 0) {
+      if (classEvidence && !inbound.every(directClassParameter)) return { kind: 'none' };
       const best = mostSpecificConversions(inbound);
       return best.length > 1 ? { kind: 'ambiguous', form: 'inbound' } : { kind: 'found', form: 'inbound' };
     }
     return { kind: 'none' };
   };
+
+  const classConversion = (from: TypeRecord, to: TypeRecord) =>
+    nominalClass(from) && !from.Arguments.length && nominalClass(to) && !to.Arguments.length
+      ? resolveConversion(to, from, true).kind : 'none';
+
+  const selectClassOverload = (choices: readonly OperatorSignature[], types: readonly TypeRecord[], usableOnly = false) =>
+    resolveOverloadByTypes(choices, types, undefined, types, undefined, undefined, undefined, (i, target) => {
+      const conversion = classConversion(types[i], target);
+      return usableOnly ? conversion === 'found' : conversion !== 'none';
+    });
 
   /**
    * Set while an inferred type argument is judged against its parameter's
@@ -12518,8 +12533,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const left = { Parameters: a, Function: Value.undefined };
         const right = { Parameters: b, Function: Value.undefined };
         for (const witness of witnesses) {
-          if (resolveOverloadByTypes([left] as never, witness).Kind !== 'resolved' || resolveOverloadByTypes([right] as never, witness).Kind !== 'resolved') continue;
-          const chosen = resolveOverloadByTypes([left, right] as never, witness);
+          if (selectClassOverload([left], witness, true).Kind !== 'resolved' || selectClassOverload([right], witness, true).Kind !== 'resolved') continue;
+          const chosen = selectClassOverload([left, right], witness);
           if (chosen.Kind === 'ambiguous') {
             reportType('rt-overload-declaration', cls, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
             return;
@@ -12554,7 +12569,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const specialized = (d: unknown) => kindOf(d) === 'specialization' || kindOf(d) === 'mixed';
         if (specialized(a.node) || specialized(b.node)) continue;
       }
-      const conflict = genericOverloadResultConflict(prior, a, signature, b);
+      const conflict = fixedOverloadResultConflict(prior, a, signature, b, classConversion);
       if (conflict) {
         reportType('rt-overload-declaration', b.node, 'the narrower overload of $1 returns $2, which must be a subtype of $3',
           Value(name), Value(displayType(conflict.narrower)), Value(displayType(conflict.wider)));
@@ -16471,7 +16486,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // the diagnostics of an alternative that another signature can accept.
     if (source.Kind === 'parameterized' || target.Kind === 'parameterized') return false;
     return !IsAssignable(source, target) && !literalFitsNumericType(source, target)
-      && !convertingConstructorAccepts(target, source) && !declaresConversionTo(source, target)
+      && !convertingConstructorAccepts(target, source) && !sourceConversionCount(source, target)
       && !declaresInboundConversion(target, source);
   };
 
@@ -46150,6 +46165,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // read only by that tie-break.
           contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType,
           undefined, undefined, namedItems, { admits: numericArgumentAdmits, literalAt },
+          (i, target) => {
+            const original = sourceTypes[i];
+            const from = original?.Kind === 'reference' ? original.Target : original;
+            return !!from && classConversion(from, target) !== 'none';
+          },
         );
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
@@ -47617,7 +47637,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const source = staticType(expression);
       if (!source || source.Kind === 'any' || wanted.Kind === 'any' || mentionsTypeParameter(wanted)
           || wanted.Kind === 'parameterized' || source.Kind === 'parameterized'
-          || convertingConstructorAccepts(wanted, source) || declaresConversionTo(source, wanted)
+          || convertingConstructorAccepts(wanted, source) || sourceConversionCount(source, wanted) > 0
           || declaresInboundConversion(wanted, source)) return false;
       const value = patternExpression(expression);
       if (value?.type === 'ObjectLiteral' && wanted.Kind === 'object') {

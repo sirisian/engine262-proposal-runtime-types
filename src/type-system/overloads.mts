@@ -11,6 +11,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { NumberValue, ReferenceValue, Value } from '../value.mts';
 import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { GetValue } from '../abstract-ops/reference-operations.mts';
+import { PlanOrdinaryNominalConversion } from '../abstract-ops/scalar-rest-storage.mts';
 import { DecimalFromDouble, DecimalPartsInRange } from '../intrinsics/Decimal.mts';
 import { rationalAdmitsNumber } from '../intrinsics/Rational.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
@@ -21,7 +22,7 @@ import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } f
 import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, substituteFreeTypeParameters } from './records.mts';
 import { decimalWidthOf, hasNumberMember } from './literal-fit.mts';
-import { directOverloadBindings } from './direct-overload-inference.mts';
+import { directOverloadBindings, nominalClass } from './direct-overload-inference.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
@@ -248,6 +249,8 @@ const enum Tier {
   // A provisional rank for placement and for inference that needs evidence
   // outside the directly bound, fixed by-value fragment.
   Generic = 4,
+  // A declared conversion at a by-value parameter (argument match rank 4).
+  DeclaredConversion = 4.5,
   // The parameter is the `any` type: an untyped catch-all that accepts anything.
   CatchAll = 5,
 }
@@ -493,6 +496,7 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
 type Receiver = NonNullable<ReturnType<ReturnType<typeof PlanReferenceArguments>['match']>>['receivers'];
 type RankedSignature = { inferred?: boolean, result?: TypeRecord, omittedPlain?: boolean, sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
 type ArgumentNames = readonly Pick<ArgumentItem<unknown>, 'name' | 'referenceRun'>[];
+type DeclaredConversionAdmission = (index: number, target: TypeRecord) => boolean;
 type NumericArgumentAdmission = (index: number, target: TypeRecord) => boolean | undefined;
 /** Construction evidence belongs to this source occurrence, never to the
  * evaluated Number or the identity of its type. */
@@ -515,11 +519,13 @@ function receivingTier(source: TypeRecord, valueType: TypeRecord, target: TypeRe
   return argumentTier(valueType, target);
 }
 
-function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission, establishedMember?: (i: number, target: TypeRecord) => boolean): RankedSignature | null {
+function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission, establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission): RankedSignature | null {
   const tierAt = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
     if (!ref && argTypes[i].Kind !== 'reference' && establishedMember?.(i, target)) return Tier.Exact;
     const tier = receivingTier(argTypes[i], valueTypes[i], target, ref, optional);
-    if (ref || argTypes[i].Kind === 'reference') return tier;
+    if (ref || target.Kind === 'reference') return tier;
+    if (tier === null && conversionAdmits?.(i, target)) return Tier.DeclaredConversion;
+    if (argTypes[i].Kind === 'reference') return tier;
     if (tier === null && target.Kind === 'union' && numericArgumentAdmits?.(i, target)) return Tier.Assignable;
     if (tier === Tier.Literal && isNumericValueType(target) && numericArgumentAdmits?.(i, target) === false) return null;
     return tier;
@@ -803,8 +809,9 @@ export function resolveOverloadByTypes(
   referenceAdmits?: (index: number, target: TypeRecord) => boolean,
   items?: ArgumentNames,
   source?: NumericSource,
+  conversionAdmits?: DeclaredConversionAdmission,
 ): OverloadResolution {
-  const ranked = signatures.map((sig) => signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits))
+  const ranked = signatures.map((sig) => signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined, conversionAdmits))
     .filter((candidate): candidate is RankedSignature => candidate !== null);
   return selectRankedOverloads(rankDirectBindings(ranked, valueTypes, contextualType, source), contextualType);
 }
@@ -1097,11 +1104,39 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
       });
     }
   }
+  // Cache only the pairs actually queried by placement. A provisional yes
+  // lets a whole fixed list be planned at once. A failed proof may expose a
+  // different rest placement; each new pair is settled at most once.
+  const conversions = new Map<TypeRecord, Map<number, boolean>>();
+  const pending: { index: number, target: TypeRecord }[] = [];
+  const conversionAdmits: DeclaredConversionAdmission = (index, target) => {
+    const from = valueTypes[index];
+    if (!nominalClass(from) || from.Arguments.length || !nominalClass(target) || target.Arguments.length) return false;
+    let row = conversions.get(target);
+    if (!row) {
+      row = new Map();
+      conversions.set(target, row);
+    }
+    const prior = row.get(index);
+    if (prior !== undefined) return prior;
+    row.set(index, true);
+    pending.push({ index, target });
+    return true;
+  };
   for (const signature of signatures) {
     let admits = true;
     const numericAdmission: NumericArgumentAdmission = source
       ? (i, target) => source.admits(i, target) ?? numericArgumentAdmits(i, target) : numericArgumentAdmits;
-    const ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission);
+    let ranked: RankedSignature | null;
+    for (;;) {
+      ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission, undefined, conversionAdmits);
+      if (!pending.length) break;
+      for (const { index, target } of pending) {
+        const plan = Q(yield* PlanOrdinaryNominalConversion(referents[index], target));
+        conversions.get(target)!.set(index, !!plan && 'candidate' in plan);
+      }
+      pending.length = 0;
+    }
     if (!ranked) continue;
     for (let at = 0; at < ranked.receivers.length; at += 1) {
       const i = ranked.indices[at];

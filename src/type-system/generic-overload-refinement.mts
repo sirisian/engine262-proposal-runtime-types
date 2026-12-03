@@ -3,7 +3,7 @@ import { Value } from '../value.mts';
 import { directInferenceEvidence, directOverloadBindings, knownEmptyInput, nominalClass } from './direct-overload-inference.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
 import { makePrimitive, mentionsTypeParameter, substituteTypeParameters, type Known, type SignatureRecord, type TypeParameterRecord, type TypeRecord } from './records.mts';
-import { IsSubtype, SameType } from './relations.mts';
+import { IsAssignable, IsSubtype, SameType } from './relations.mts';
 
 interface Declaration {
   parameters: readonly Known[];
@@ -193,6 +193,14 @@ function sharedInputConflict(a: Arm, b: Arm): Conflict | undefined {
   return undefined;
 }
 
+function directResult(arm: Arm, args: readonly TypeRecord[]): TypeRecord | undefined {
+  const bindings = directOverloadBindings(arm.binders, arm.inputs, args);
+  if (!bindings) return undefined;
+  if (!mentionsTypeParameter(arm.result)) return arm.result;
+  if (arm.result.Kind === 'parameter' && arm.binders.some((p) => isBinder(arm.result, p))) return bindings.get(arm.result.Name);
+  return undefined;
+}
+
 /** Keep the supplied companion at each position. A repeated binder can
  * receive different types, and each arm computes its own join from that list. */
 function anchoredInputConflict(wide: Arm, narrow: Arm): Conflict | undefined {
@@ -219,17 +227,10 @@ function anchoredInputConflict(wide: Arm, narrow: Arm): Conflict | undefined {
   }
   if (!anchored || !refined) return undefined;
   const rows = [candidate(wide), candidate(narrow)];
-  const result = (arm: Arm, args: readonly TypeRecord[]) => {
-    const bindings = directOverloadBindings(arm.binders, arm.inputs, args);
-    if (!bindings) return undefined;
-    if (!mentionsTypeParameter(arm.result)) return arm.result;
-    if (arm.result.Kind === 'parameter' && arm.binders.some((p) => isBinder(arm.result, p))) return bindings.get(arm.result.Name);
-    return undefined;
-  };
   for (const name of free.length ? ['boolean', 'string'] : ['boolean']) {
     const representative = makePrimitive(name);
     for (const i of free) wider[i] = narrower[i] = representative;
-    const w = result(wide, wider), n = result(narrow, narrower);
+    const w = directResult(wide, wider), n = directResult(narrow, narrower);
     if (!w || !n || w.Kind === 'any' || n.Kind === 'any' || IsSubtype(n, w, [])) continue;
     const first = resolveOverloadByTypes(rows, wider), second = resolveOverloadByTypes(rows, narrower);
     if (first.Kind === 'resolved' && first.Signature === rows[0] && second.Kind === 'resolved' && second.Signature === rows[1]) {
@@ -239,17 +240,70 @@ function anchoredInputConflict(wide: Arm, narrow: Arm): Conflict | undefined {
   return undefined;
 }
 
-/** Ordinary inferred calls only. Specialized replacements have their owner's
- * distinct contract. An absent witness supplies no result obligation here. */
-export function genericOverloadResultConflict(first: SignatureRecord, firstDeclaration: Declaration,
-  second: SignatureRecord, secondDeclaration: Declaration): Conflict | undefined {
-  if ((!first.TypeParameters?.length && !second.TypeParameters?.length)
-      || first.Parameters.length !== second.Parameters.length) return undefined;
+type ClassConversion = (source: TypeRecord, target: TypeRecord) => 'none' | 'found' | 'ambiguous';
+
+/** Widen one actual class argument, retaining every companion. A usable
+ * conversion can establish the wider promise. Only actual winners incur it. */
+function conversionInputConflict(wide: Arm, narrow: Arm, conversion: ClassConversion): Conflict | undefined {
+  if (!mentionsTypeParameter(wide.result) && !mentionsTypeParameter(narrow.result) && IsSubtype(narrow.result, wide.result, [])) return undefined;
+  if (!wide.inputs.some((t) => nominalClass(t) && !t.Arguments.length)) return undefined;
+  const args = [...narrow.inputs], free: number[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const w = wide.inputs[i], n = args[i];
+    if ([w, n].some((t) => t.Kind !== 'parameter' && (t.Kind === 'union' || !directInferenceEvidence(t)))) return undefined;
+    if (n.Kind !== 'parameter') continue;
+    if (w.Kind === 'parameter') free.push(i);
+    else args[i] = w;
+  }
+  if (!args.some((t) => nominalClass(t) && t.Base)) return undefined;
+  const rows = [candidate(wide), candidate(narrow)];
+  const wins = (types: readonly TypeRecord[], row: typeof rows[number]) => {
+    const selected = resolveOverloadByTypes(rows, types, undefined, types, undefined, undefined, undefined,
+      (i, target) => conversion(types[i], target) !== 'none');
+    return selected.Kind === 'resolved' && selected.Signature === row;
+  };
+  for (const name of free.length ? ['boolean', 'string'] : ['boolean']) {
+    for (const i of free) args[i] = makePrimitive(name);
+    const n = directResult(narrow, args);
+    if (!n || n.Kind === 'any' || !wins(args, rows[1])) continue;
+    for (let i = 0; i < args.length; i += 1) {
+      const pivot = args[i];
+      if (!nominalClass(pivot)) continue;
+      const wider = [...args], seen = new Set([pivot.Declaration]);
+      for (let base = pivot.Base; base && nominalClass(base) && !seen.has(base.Declaration); base = base.Base) {
+        seen.add(base.Declaration);
+        if (!directInferenceEvidence(base)) break;
+        wider[i] = base;
+        let converted = false;
+        const usable = wide.inputs.every((target, k) => {
+          if (target.Kind === 'parameter' || IsAssignable(wider[k], target)) return true;
+          if (conversion(wider[k], target) !== 'found') return false;
+          converted = true;
+          return true;
+        });
+        if (!usable || !converted) continue;
+        const w = directResult(wide, wider);
+        if (w && w.Kind !== 'any' && !IsSubtype(n, w, []) && wins(wider, rows[0])) return { wider: w, narrower: n };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Ordinary calls only. Specialized replacements have their owner's distinct
+ * contract. An absent witness supplies no result obligation here. */
+export function fixedOverloadResultConflict(first: SignatureRecord, firstDeclaration: Declaration,
+  second: SignatureRecord, secondDeclaration: Declaration, conversion: ClassConversion): Conflict | undefined {
+  if (first.Parameters.length !== second.Parameters.length) return undefined;
   const a = fixedArm(first, firstDeclaration), b = fixedArm(second, secondDeclaration);
   if (!a || !b || (!mentionsTypeParameter(a.result) && !mentionsTypeParameter(b.result) && SameType(a.result, b.result))) return undefined;
-  if (!a.binders.length || !b.binders.length) {
-    const conflict = a.binders.length ? fallbackConflict(a, b) : fallbackConflict(b, a);
+  if (a.binders.length || b.binders.length) {
+    if (!a.binders.length || !b.binders.length) {
+      const conflict = a.binders.length ? fallbackConflict(a, b) : fallbackConflict(b, a);
+      if (conflict) return conflict;
+    }
+    const conflict = sharedInputConflict(a, b) ?? anchoredInputConflict(a, b) ?? anchoredInputConflict(b, a);
     if (conflict) return conflict;
   }
-  return sharedInputConflict(a, b) ?? anchoredInputConflict(a, b) ?? anchoredInputConflict(b, a);
+  return conversionInputConflict(a, b, conversion) ?? conversionInputConflict(b, a, conversion);
 }
