@@ -8,6 +8,8 @@ const family = 'export class Dog{} export class Cat{}';
 const types = 'import {Dog,Cat} from "family";';
 const first = 'export function f(b:boolean){if(b)return new Dog();return g(true);}';
 const second = 'export function g(b:boolean){return f(b);}';
+const arrow = 'export const f=(b:boolean)=>b?new Dog():g(true);';
+const forward = 'export const g=(b:boolean)=>f(b);';
 const wrong = 'function dormant(){const s:string=g(true);}';
 
 function programs(left: string, right: string, use: string) {
@@ -22,6 +24,12 @@ function programs(left: string, right: string, use: string) {
 
 for (const [label, left, right, use, rule] of [
   ['anchored result', first, second, wrong, 'rt-return-contract'],
+  ['stored arrows', arrow, forward, wrong, 'rt-return-contract'],
+  ['mixed function forms', first, forward, wrong, 'rt-return-contract'],
+  ['stored function expressions', 'export const f=function(b:boolean){return b?new Dog():g(true);};',
+    'export const g=function(b:boolean){return f(b);};', wrong, 'rt-return-contract'],
+  ['immutable copy', arrow.replace('g(true)', 'tail(true)') + 'const tail=g;', forward, wrong, 'rt-return-contract'],
+  ['stored array growth', 'export const f=(b:boolean)=>[g(b)];', forward, '', 'rt-return-inference'],
   ['captured declaration alias', 'const next=g;' + first.replace('g(true)', 'next(true)'), second, wrong, 'rt-return-contract'],
   ['union', first, 'export function g(b:boolean){return b?new Cat():f(true);}', wrong, 'rt-return-contract'],
   ['independent generic binders', 'export function f<T:type>(b:boolean,x:T){return b?x:g.<T>(true,x);}',
@@ -43,6 +51,10 @@ for (const [label, left, right, use, rule] of [
 }
 
 for (const [label, left, right, use] of [
+  ['stored union', arrow, 'export const g=(b:boolean)=>b?new Cat():f(true);',
+    'const c:Cat|Dog=g(true);if(!(c instanceof Cat))throw Error();'],
+  ['stored written peer', arrow.replace('(b:boolean)=>', '(b:boolean):Dog=>'), forward,
+    'const d:Dog=g(true);if(!(d instanceof Dog))throw Error();'],
   ['erased result', first.replace('b:boolean)', 'b:boolean):any'), second, wrong],
   ['private Number', 'export function f(b){return b?7:g(true);}', 'export function g(b){return f(b);}', wrong],
   ['unknown join', first.replace('new Dog()', 'globalThis.input'), second, 'globalThis.input="ok";const s:string=g(true);if(s!=="ok")throw Error();'],
@@ -105,4 +117,33 @@ test('a changed selected edge withdraws the old component and can later reopen i
   results.read(b.module, b.fn, a.signature);
   prepare();
   expect(results.read(a.module, a.fn, b.signature)).toBeUndefined();
+});
+
+test('a returned stored closure completes its free result before independent factory applications', async () => {
+  const make = 'function make<T:type>(v:T){const f=(b:boolean)=>b?v:g(true);const g=(b:boolean)=>f(b);return g;}';
+  const pair = 'const a=make.<Dog>(new Dog());const b=make.<Cat>(new Cat());';
+  expect(await observeModuleGraph({ family, main: types + make + pair
+    + 'const d:Dog=a(true);const c:Cat=b(true);if(!(d instanceof Dog)||!(c instanceof Cat))throw Error();' }))
+    .toMatchObject({ status: 'fulfilled' });
+  expect(await observeModuleGraph({ family, main: types + make + pair + 'function dormant(){const d:Dog=b(true);}' }))
+    .toMatchObject({ status: 'rejected', bodyEntries: [], diagnostic: { rule: 'rt-return-contract' } });
+});
+
+test('a plain invocation before the initializer still reads the uninitialized binding', async () => {
+  expect(await observeModuleGraph({ family, main: types + 'g(true);' + arrow + forward }))
+    .toMatchObject({ status: 'rejected', errorClass: 'ReferenceError', bodyEntries: ['family', 'main'] });
+});
+
+test('a named expression keeps its self-binding in a proved constructor cycle', async () => {
+  expect(await observeModuleGraph({ main: 'const f=function inner(b:boolean){return [inner(b)];};' }))
+    .toMatchObject({ status: 'rejected', bodyEntries: [], diagnostic: { rule: 'rt-return-inference' } });
+});
+
+test('a forwarded written result belongs to the local class in the peer creation environment', async () => {
+  const make = 'function make(){class C{}const g=(b:boolean)=>f(b);const f=(b:boolean):C=>b?new C():g(true);'
+    + 'const accept=(x:C)=>x;return {C,g,accept};}const a=make();const b=make();';
+  expect(await observeModuleGraph({ main: make + 'const x=a.g(true);if(!(x instanceof a.C)||x instanceof b.C)throw Error();' }))
+    .toMatchObject({ status: 'fulfilled' });
+  expect(await observeModuleGraph({ main: make + 'const other:any=b.g(true);a.accept(other);' }))
+    .toMatchObject({ status: 'rejected', bodyEntries: ['main'], errorClass: 'TypeError' });
 });

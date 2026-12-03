@@ -68,7 +68,7 @@ import { InstantiateCheckedBindings } from './checked-bindings.mts';
 import { InferenceResources, type InferenceLimits, type InferenceComponent } from './inference-limits.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, ConsumeEvaluationSteps, IsBudgetExhausted, BudgetExhaustionKind } from './budget.mts';
 import { FindConstructorGrowth, LiteralConstructorEquation, type ConstructorDependency } from './constructor-growth.mts';
-import { ModuleResultInference, ModuleResultDeclaration, RecordModuleResultOwner } from './module-result-inference.mts';
+import { ModuleResultInference, ModuleResultBindingName, ModuleResultDeclaration, RecordModuleResultOwner } from './module-result-inference.mts';
 import { ReusableCheckingContext, SnapshotCheckingContext, SameCheckingContext } from './checking-context.mts';
 import { displayPropertyKey,
   type SignatureRecord, type MetadataRecord, type TypeRecord, type Known,
@@ -1487,9 +1487,11 @@ export function SearchLiteralTypeOf(node: object): (TypeRecord & { Kind: 'primit
  */
 const publishedReturnTypes = new WeakMap<object, TypeRecord>();
 let linkedResults: ModuleResultInference | undefined;
-let priorLinkedReturns: Map<object, TypeRecord | undefined> | undefined;
-function rememberLinkedReturn(node: object): void {
-  if (priorLinkedReturns && !priorLinkedReturns.has(node)) priorLinkedReturns.set(node, publishedReturnTypes.get(node));
+type PublicationTable = WeakMap<object, TypeRecord>;
+let priorLinkPublications: Map<PublicationTable, Map<object, TypeRecord | undefined>> | undefined;
+function rememberLinkedPublication(table: object, node: object): void {
+  const saved = priorLinkPublications?.get(table as PublicationTable);
+  if (saved && !saved.has(node)) saved.set(node, (table as PublicationTable).get(node));
 }
 
 /**
@@ -1768,7 +1770,10 @@ function snapshotModuleInput<T>(input: T): T {
 }
 
 function constructorGrowthError(declaration: ParseNode, phase: 'static' | 'pre-evaluation'): ObjectValue {
-  const name = (declaration as ParseNode.FunctionDeclaration).BindingIdentifier?.name ?? 'this function';
+  let initializer = declaration;
+  while (initializer.parent?.type === 'ParenthesizedExpression' || initializer.parent?.type === 'TypedInitializer') initializer = initializer.parent;
+  const name = (initializer.parent?.type === 'LexicalBinding' ? initializer.parent.BindingIdentifier?.name : undefined)
+    ?? (declaration as ParseNode.FunctionDeclaration).BindingIdentifier?.name ?? 'this function';
   const completion = CreateTypeDiagnostic('rt-return-inference', declaration, phase,
     'the return type of $1 has a constructor-preserving recursive dependency and cannot be inferred; write it', Value(name)) as ThrowCompletion;
   return completion.Value as ObjectValue;
@@ -1816,9 +1821,10 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   const budgets = new Map<ParseNode.Module, InferenceResources>();
   const outerReads = cyclicNamespaceReads;
   const outerShells = linkingClassShells;
-  const outerResults = linkedResults, outerReturns = priorLinkedReturns;
+  const outerResults = linkedResults, outerPublications = priorLinkPublications;
   const results = new ModuleResultInference(members.keys());
-  const savedReturns = new Map<object, TypeRecord | undefined>();
+  const saved = new Map([publishedReturnTypes, inferredConstTypes, inferredCounterTypes]
+    .map((table) => [table, new Map<object, TypeRecord | undefined>()] as const));
   const invalidate = (module: ParseNode.Module): void => {
     observed.delete(module);
     pending.add(module);
@@ -1826,7 +1832,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   let complete = false;
   try {
     linkedResults = results;
-    priorLinkedReturns = savedReturns;
+    priorLinkPublications = saved;
     linkingClassShells = new Map();
     for (const { node, type } of classPublications) {
       const shell = type?.Kind === 'nominal' ? { ...type } : { Kind: 'nominal' as const, Declaration: node, Arguments: [] };
@@ -1884,10 +1890,12 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
     cyclicNamespaceReads = outerReads;
     linkingClassShells = outerShells;
     linkedResults = outerResults;
-    priorLinkedReturns = outerReturns;
+    priorLinkPublications = outerPublications;
     if (!complete) {
       restorePartials();
-      for (const [node, type] of savedReturns) restoreSourceEntry(publishedReturnTypes, node, type);
+      for (const [table, entries] of saved) {
+        for (const [node, type] of entries) restoreSourceEntry(table, node, type);
+      }
       for (const { node, type, constructors, statics, contract } of classPublications) {
         restoreSourceEntry(publishedClassTypes, node, type);
         restoreSourceEntry(publishedConstructSignatures, node, constructors);
@@ -2564,7 +2572,8 @@ const erasedForJudgment = (t: Known): Known => {
   return at;
 };
 
-function isFunctionLiteral(node: ParseNode): boolean {
+type FunctionLiteral = ParseNode.FunctionExpressionLike | ParseNode.ArrowFunction | ParseNode.AsyncArrowFunction;
+function isFunctionLiteral(node: ParseNode): node is FunctionLiteral {
   return ['FunctionExpression', 'ArrowFunction', 'AsyncFunctionExpression',
     'AsyncArrowFunction', 'GeneratorExpression', 'AsyncGeneratorExpression'].includes(node.type);
 }
@@ -4127,10 +4136,10 @@ function checkCompletedDeclarationPasses(statementList: readonly ParseNode[] | n
       seen.add(node);
       if (Array.isArray(node)) pending.push(...node);
       else if (typeof (node as ParseNode).type === 'string') {
-        if (priorLinkedReturns && publishedReturnTypes.has(node)) rememberLinkedReturn(node);
-        publishedReturnTypes.delete(node);
-        inferredConstTypes.delete(node);
-        inferredCounterTypes.delete(node);
+        for (const table of [publishedReturnTypes, inferredConstTypes, inferredCounterTypes]) {
+          if (priorLinkPublications && table.has(node)) rememberLinkedPublication(table, node);
+          table.delete(node);
+        }
         literalConstantTypes.delete(node);
         for (const [key, child] of Object.entries(node)) {
           if (key !== 'parent' && key !== 'location') pending.push(child);
@@ -4373,7 +4382,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const trialJournal: (() => void)[] = [];
   let trialDepth = 0;
   const journalSet = <K extends object, V>(map: Map<K, V> | WeakMap<K, V>, key: K, value: V): void => {
-    if (priorLinkedReturns && map === (publishedReturnTypes as object)) rememberLinkedReturn(key);
+    if (priorLinkPublications) rememberLinkedPublication(map, key);
     if (trialDepth > 0) {
       const had = map.has(key), old = map.get(key);
       trialJournal.push(() => {
@@ -4383,7 +4392,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     map.set(key, value);
   };
   const journalDelete = <K extends object, V>(map: Map<K, V> | WeakMap<K, V>, key: K): void => {
-    if (priorLinkedReturns && map === (publishedReturnTypes as object)) rememberLinkedReturn(key);
+    if (priorLinkPublications) rememberLinkedPublication(map, key);
     if (trialDepth > 0 && map.has(key)) {
       const old = map.get(key)!;
       trialJournal.push(() => {
@@ -27085,6 +27094,150 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return result;
   };
   const memberInference = new Map<ParseNode, Known>();
+  const writtenLiteralSignature = (node: FunctionLiteral): boolean => !!node.TypeAnnotation
+    || ('ArrowParameters' in node ? node.ArrowParameters : node.FormalParameters).some((p) => !!p.TypeAnnotation);
+  // The same initializer can be described under distinct factory, receiver or
+  // generic environments. A source location alone does not identify its view.
+  const storedLiterals = new WeakMap<ParseNode, WeakMap<Frame, TypeRecord>>();
+  const storedLiteralType = (literal: ParseNode): TypeRecord | undefined => {
+    const scopes = storedLiterals.get(literal);
+    if (scopes) for (let i = frames.length - 1; i >= 0; i -= 1) {
+      const type = scopes.get(frames[i]);
+      if (type) return type;
+    }
+    return undefined;
+  };
+
+  const describeFunctionLiteral = (node: FunctionLiteral, binding?: PreparedBinding): Known => {
+    const literal = node as unknown as {
+      ArrowParameters?: readonly ParseNode[], FormalParameters?: readonly ParseNode[],
+      TypeAnnotation?: ParseNode.TypeAnnotation | null,
+      TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] },
+    };
+    const contextual = contextualParameterTypes.get(node) ?? [];
+    const wantedReturn = contextualReturnTypes.get(node) ?? null;
+    const generator = node.type === 'GeneratorExpression' || node.type === 'AsyncGeneratorExpression';
+    const asyncGenerator = node.type === 'AsyncGeneratorExpression';
+    const asyncFunction = node.type === 'AsyncFunctionExpression' || node.type === 'AsyncArrowFunction';
+    const genericScope = pushTypeParameterScopeOf(node);
+    try {
+      const params = literal.ArrowParameters ?? literal.FormalParameters ?? [];
+      rememberFormalPatterns(node);
+      const types = params.map((prm, i) => {
+        const annotation = (prm as { TypeAnnotation?: ParseNode.TypeAnnotation }).TypeAnnotation;
+        return annotation ? resolveType(annotation.Type) : contextual[i] ?? null;
+      });
+      const records = contextualParameterRecords.get(contextual);
+      const Parameters = params.map((prm, i) => {
+        const record = parameterFromDeclaration(prm, types[i] ?? anyTypeRecord);
+        const adopted = !(prm as { TypeAnnotation?: unknown }).TypeAnnotation ? records?.[i] : undefined;
+        return adopted ? { ...record, Optional: record.Optional || adopted.Optional,
+          ...(adopted.Initial !== undefined ? { Initial: adopted.Initial } : {}), DeclaredDefault: adopted.DeclaredDefault } : record;
+      });
+      let Return = literal.TypeAnnotation ? resolveType(literal.TypeAnnotation.Type) : null;
+      // Preserve the provenance of this query's callable contract, not
+      // merely the fact that its source is a function literal. A carrier
+      // such as Promise<any> does not itself supply declaration evidence.
+      const declared = (type: Known): boolean => !!type && type.Kind !== 'any';
+      let anchored = types.some(declared) || declared(Return) || declared(wantedReturn)
+        || declared(contextualThisTypes.get(node) ?? null);
+      if (Return && generator) Return = generatorDeclaredType(Return, asyncGenerator);
+      // A literal at a function-typed position TAKES that position's return type
+      // (#sec-contextual-types: "the signature so taken is the Static Type of the
+      // expression"), as `publishLiteralReturn` publishes it for the run time. It
+      // was inferred from the body with the context only as a hint, which for an
+      // `async` literal built `Promise.<T, any>` - not assignable to the target's
+      // `Promise.<T>`, so `const a: () => Promise.<uint8> = async () => 3` was
+      // refused while the annotated form was accepted.
+      const takenReturn = !literal.TypeAnnotation && wantedReturn && !isEnumeratorInitializer(node)
+        && wantedReturn.Kind !== 'void' && wantedReturn.Kind !== 'parameter' && wantedReturn.Kind !== 'any'
+        ? wantedReturn : null;
+      if (takenReturn) {
+        Return = takenReturn as TypeRecord;
+      } else if (!literal.TypeAnnotation && !binding) {
+        // A resumable literal's result is its carrier, while inference reads
+        // the yielded or resolved values within its body.
+        const mode = generator ? 'yield' : asyncFunction ? 'resolve' : 'return';
+        const wanted = generator ? generatorParameters(wantedReturn)?.Yield ?? null
+          : asyncFunction ? awaitedElementType(wantedReturn) : wantedReturn;
+        const provenance = { anchored: false };
+        const inferred = inferredReturnType(node, types, wanted, provenance, mode);
+        const signatureTyped = types.some((type) => type !== null);
+        if (declared(inferred) && (signatureTyped || provenance.anchored)) anchored = true;
+        if (generator) {
+          // Yield and completion are independent contributions. An unknown
+          // yield must not hide a declaration-derived completion contract.
+          const returned = inferredReturnType(node, types, generatorParameters(wantedReturn)?.Return ?? null,
+            provenance, 'generator-return');
+          if (declared(returned) && (signatureTyped || provenance.anchored)) anchored = true;
+          if (inferred || returned) {
+            Return = libraryTypeRecord(asyncGenerator ? 'AsyncGenerator' : 'Generator',
+              [inferred ?? anyTypeRecord, returned ?? anyTypeRecord, generatorParameters(wantedReturn)?.Next ?? voidType]);
+          }
+        } else if (inferred) {
+          Return = asyncFunction ? libraryTypeRecord('Promise', [inferred, anyTypeRecord]) : inferred;
+        }
+        Return ??= wantedReturn;
+      }
+      // An unknown result must not erase explicit parameter contracts.
+      // Completely untyped literals can still leave their result unknown.
+      if (!binding && !Return && !literal.TypeAnnotation && types.every((type) => !type)
+          && !typedInvocationSignature(node)) return null;
+      const adoptedThis = contextualThisTypes.get(node);
+      const result = {
+        Kind: 'function',
+        Signatures: [{
+          Parameters, Return: Return ?? (binding ? null : anyTypeRecord), Untyped: false,
+          ...methodPredicate(literal.TypeAnnotation, Parameters, Return),
+          ...(!literal.TypeAnnotation ? contextualNarrowings.get(node) : {}),
+          ...(literal.TypeParameters?.TypeParameterList?.length
+            ? { TypeParameters: typeParameterRecordsOf(literal.TypeParameters.TypeParameterList) }
+            : contextualGenericParameters.get(node)?.length ? { TypeParameters: contextualGenericParameters.get(node) } : {}),
+          ...(adoptedThis ? { ThisType: adoptedThis } : {}),
+        }],
+      } as unknown as TypeRecord;
+      if (literal.TypeAnnotation && Return && Return.Kind !== 'any' && result.Kind === 'function') {
+        literalElisionImplementations.set(result.Signatures[0], node);
+      }
+      if (anchored) literalContractAnchors.add(result);
+      if (binding && result.Kind === 'function') {
+        const signature = result.Signatures[0];
+        let scopes = storedLiterals.get(node);
+        if (!scopes) storedLiterals.set(node, scopes = new WeakMap());
+        scopes.set(binding.owner, result);
+        if (!literal.TypeAnnotation && !takenReturn) {
+          const task: ReturnInference = {
+            signature, fn: node, frames: binding.frames, varFrames: binding.varFrames, typeScopes: binding.typeScopes,
+            parameterTypes: types, signatureTyped: types.some((type) => type !== null),
+            typeParameterScope: genericScope ? typeParameterScopes.at(-1) : undefined,
+            local: !!binding.contribution, storedName: binding.name,
+            literalContext: { thisTypes: thisTypeFrames.slice(), classes: classContext.slice() },
+            ...(generator ? { generator: { asyncGenerator } } : asyncFunction ? { asyncFunction: true } : {}),
+          };
+          if ('BindingIdentifier' in node && node.BindingIdentifier) {
+            const inner = emptyFrame();
+            declare(node.BindingIdentifier.name, result, inner);
+            task.frames = [...binding.frames, inner];
+          }
+          if (generator) {
+            task.signature.InferredReturn = generatorDeclaredType(null, asyncGenerator);
+            baselineGeneratorSignatures.add(signature);
+          }
+          declaredCallableResults.set(signature, false);
+          if (!hasDirectEval && binding.node.type === 'LexicalBinding') {
+            RecordModuleResultOwner(signature, node, binding.node);
+            moduleResults?.declare(signature);
+          }
+          pendingBySignature.set(signature, task);
+          if (!task.local) pendingInferences.push(task);
+        }
+      }
+      return result;
+    } finally {
+      if (genericScope) typeParameterScopes.pop();
+    }
+  };
+
   const staticType = (node: ParseNode): Known => {
     if (memberInference.has(node)) return memberInference.get(node)!;
     // Infer long ordinary dot chains from the receiver outward. The temporary
@@ -27237,103 +27390,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'AsyncArrowFunction':
       case 'AsyncFunctionExpression':
       case 'GeneratorExpression':
-      case 'AsyncGeneratorExpression': {
-        const literal = node as unknown as {
-          ArrowParameters?: readonly ParseNode[], FormalParameters?: readonly ParseNode[],
-          TypeAnnotation?: ParseNode.TypeAnnotation | null,
-          TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] },
-        };
-        const contextual = contextualParameterTypes.get(node) ?? [];
-        const wantedReturn = contextualReturnTypes.get(node) ?? null;
-        const generator = node.type === 'GeneratorExpression' || node.type === 'AsyncGeneratorExpression';
-        const asyncGenerator = node.type === 'AsyncGeneratorExpression';
-        const asyncFunction = node.type === 'AsyncFunctionExpression' || node.type === 'AsyncArrowFunction';
-        const genericScope = pushTypeParameterScopeOf(node);
-        try {
-          const params = literal.ArrowParameters ?? literal.FormalParameters ?? [];
-          rememberFormalPatterns(node);
-          const types = params.map((prm, i) => {
-            const annotation = (prm as { TypeAnnotation?: ParseNode.TypeAnnotation }).TypeAnnotation;
-            return annotation ? resolveType(annotation.Type) : contextual[i] ?? null;
-          });
-          const records = contextualParameterRecords.get(contextual);
-          const Parameters = params.map((prm, i) => {
-            const record = parameterFromDeclaration(prm, types[i] ?? anyTypeRecord);
-            const adopted = !(prm as { TypeAnnotation?: unknown }).TypeAnnotation ? records?.[i] : undefined;
-            return adopted ? { ...record, Optional: record.Optional || adopted.Optional,
-              ...(adopted.Initial !== undefined ? { Initial: adopted.Initial } : {}), DeclaredDefault: adopted.DeclaredDefault } : record;
-          });
-          let Return = literal.TypeAnnotation ? resolveType(literal.TypeAnnotation.Type) : null;
-          // Preserve the provenance of this query's callable contract, not
-          // merely the fact that its source is a function literal. A carrier
-          // such as Promise<any> does not itself supply declaration evidence.
-          const declared = (type: Known): boolean => !!type && type.Kind !== 'any';
-          let anchored = types.some(declared) || declared(Return) || declared(wantedReturn)
-            || declared(contextualThisTypes.get(node) ?? null);
-          if (Return && generator) Return = generatorDeclaredType(Return, asyncGenerator);
-          // A literal at a function-typed position TAKES that position's return type
-          // (#sec-contextual-types: "the signature so taken is the Static Type of the
-          // expression"), as `publishLiteralReturn` publishes it for the run time. It
-          // was inferred from the body with the context only as a hint, which for an
-          // `async` literal built `Promise.<T, any>` - not assignable to the target's
-          // `Promise.<T>`, so `const a: () => Promise.<uint8> = async () => 3` was
-          // refused while the annotated form was accepted.
-          const takenReturn = !literal.TypeAnnotation && wantedReturn && !isEnumeratorInitializer(node)
-            && wantedReturn.Kind !== 'void' && wantedReturn.Kind !== 'parameter' && wantedReturn.Kind !== 'any'
-            ? wantedReturn : null;
-          if (takenReturn) {
-            Return = takenReturn as TypeRecord;
-          } else if (!literal.TypeAnnotation) {
-            // A resumable literal's result is its carrier, while inference reads
-            // the yielded or resolved values within its body.
-            const mode = generator ? 'yield' : asyncFunction ? 'resolve' : 'return';
-            const wanted = generator ? generatorParameters(wantedReturn)?.Yield ?? null
-              : asyncFunction ? awaitedElementType(wantedReturn) : wantedReturn;
-            const provenance = { anchored: false };
-            const inferred = inferredReturnType(node, types, wanted, provenance, mode);
-            const signatureTyped = types.some((type) => type !== null);
-            if (declared(inferred) && (signatureTyped || provenance.anchored)) anchored = true;
-            if (generator) {
-              // Yield and completion are independent contributions. An unknown
-              // yield must not hide a declaration-derived completion contract.
-              const returned = inferredReturnType(node, types, generatorParameters(wantedReturn)?.Return ?? null,
-                provenance, 'generator-return');
-              if (declared(returned) && (signatureTyped || provenance.anchored)) anchored = true;
-              if (inferred || returned) {
-                Return = libraryTypeRecord(asyncGenerator ? 'AsyncGenerator' : 'Generator',
-                  [inferred ?? anyTypeRecord, returned ?? anyTypeRecord, generatorParameters(wantedReturn)?.Next ?? voidType]);
-              }
-            } else if (inferred) {
-              Return = asyncFunction ? libraryTypeRecord('Promise', [inferred, anyTypeRecord]) : inferred;
-            }
-            Return ??= wantedReturn;
-          }
-          // An unknown result must not erase explicit parameter contracts.
-          // Completely untyped literals can still leave their result unknown.
-          if (!Return && !literal.TypeAnnotation && types.every((type) => !type)
-              && !typedInvocationSignature(node)) return null;
-          const adoptedThis = contextualThisTypes.get(node);
-          const result = {
-            Kind: 'function',
-            Signatures: [{
-              Parameters, Return: Return ?? anyTypeRecord, Untyped: false,
-              ...methodPredicate(literal.TypeAnnotation, Parameters, Return),
-              ...(!literal.TypeAnnotation ? contextualNarrowings.get(node) : {}),
-              ...(literal.TypeParameters?.TypeParameterList?.length
-                ? { TypeParameters: typeParameterRecordsOf(literal.TypeParameters.TypeParameterList) }
-                : contextualGenericParameters.get(node)?.length ? { TypeParameters: contextualGenericParameters.get(node) } : {}),
-              ...(adoptedThis ? { ThisType: adoptedThis } : {}),
-            }],
-          } as unknown as TypeRecord;
-          if (literal.TypeAnnotation && Return && Return.Kind !== 'any' && result.Kind === 'function') {
-            literalElisionImplementations.set(result.Signatures[0], node);
-          }
-          if (anchored) literalContractAnchors.add(result);
-          return result;
-        } finally {
-          if (genericScope) typeParameterScopes.pop();
-        }
-      }
+      case 'AsyncGeneratorExpression':
+        return storedLiteralType(node) ?? describeFunctionLiteral(node);
       case 'PipelineExpression': {
         // #sec-pipeline-operator: the topic has the left operand's type, and
         // the pipeline has the body's. The topic is declared in a frame of its
@@ -27581,8 +27639,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               // A stable alias does not prove that its initializer still
               // denoted the original declaration after a captured write.
               const origin = nameOfDeclaration(task.fn);
-              if (!origin || hasDirectEval
-                || !(lexicalUnassigned(task.fn.parent ?? task.fn, origin) ?? !assignedNames.has(origin))) continue;
+              if (hasDirectEval || !task.storedName && (!origin
+                || !(lexicalUnassigned(task.fn.parent ?? task.fn, origin) ?? !assignedNames.has(origin)))) continue;
               driveInference(signature);
               observeInferenceInputs(signature);
             }
@@ -39835,6 +39893,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     varFrames: readonly Frame[],
     typeScopes: readonly Map<string, Known | null>[],
     typeParameterScope?: Map<string, Known | null>,
+    literalContext?: { thisTypes: Known[], classes: ParseNode[] },
   };
 
   type ReturnInference = InferenceScope & {
@@ -39842,6 +39901,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     fn: ParseNode,
     parameterTypes: readonly Known[],
     signatureTyped: boolean,
+    storedName?: string,
     /** Recreated within a contribution scope; changes are observed by its consumer. */
     local?: boolean,
     /** A generator, whose inference computes _Y_ and rebuilds its Generator type. */
@@ -39883,6 +39943,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const outerFrames = frames.slice();
     const outerVars = varFrames.slice();
     const outerTypes = typeParameterScopes.slice();
+    const outerThis = item.literalContext && thisTypeFrames.splice(0, thisTypeFrames.length, ...item.literalContext.thisTypes);
+    const outerClasses = item.literalContext && classContext.splice(0, classContext.length, ...item.literalContext.classes);
     // A local test proof belongs to the suspended source position. A nested
     // producer query may use the same lexical owner at a different position.
     const outerTestInputs = independentTestInputs.splice(0);
@@ -39897,6 +39959,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       varFrames.splice(0, varFrames.length, ...outerVars);
       typeParameterScopes.splice(0, typeParameterScopes.length, ...outerTypes);
       independentTestInputs.push(...outerTestInputs);
+      if (outerThis) thisTypeFrames.splice(0, thisTypeFrames.length, ...outerThis);
+      if (outerClasses) classContext.splice(0, classContext.length, ...outerClasses);
     }
   };
 
@@ -39918,7 +39982,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     item.signature.InferredReturn = fallback;
     if (item.property) item.property.type = anyTypeRecord;
     if (item.generator) baselineGeneratorSignatures.add(item.signature);
-    journalDelete(publishedReturnTypes, item.fn);
+    if (!(item.storedName && item.local)) journalDelete(publishedReturnTypes, item.fn);
     publishedAnchors.delete(item.signature);
     publishedOrigins.delete(item.signature);
     return !!previous !== !!fallback || !!(previous && fallback && !SameType(previous, fallback));
@@ -39957,7 +40021,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // Preserve the symbolic declaration contract. The runtime boundary
     // substitutes this invocation's bindings before conversion; omitting a
     // dependent result would let an untyped caller bypass its enforcement.
-    journalSet(publishedReturnTypes, item.fn as unknown as object, published);
+    if (!(item.storedName && item.local)) journalSet(publishedReturnTypes, item.fn, published);
     if (item.property) item.property.type = published.Kind === 'void' ? undefinedType : published;
     return changed;
   };
@@ -40206,7 +40270,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const expression = patternExpression(binding.expression);
     if (binding.inputs.has(binding) && binding.constant && !binding.reference && !binding.pattern && frame === sourceFrame && expression?.type === 'IdentifierReference'
       && type?.Kind === 'function' && frame.bindings.get(expression.name) === type
-      && type.Signatures.every((signature) => pendingBySignature.has(signature) && ModuleResultDeclaration(signature)?.BindingIdentifier?.name === expression.name)
+      && type.Signatures.every((signature) => pendingBySignature.has(signature) && ModuleResultBindingName(signature) === expression.name)
       && type.Signatures.some((signature) => signature.Parameters.some((parameter) => parameter.Type.Kind !== 'any'))) {
       binding.inputs.delete(binding);
     }
@@ -40256,7 +40320,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       item.signature.InferredReturn = undefined;
       if (item.property) item.property.type = anyTypeRecord;
       item.signature.ProvisionalReturn = undefined;
-      journalDelete(publishedReturnTypes, item.fn);
+      if (!(item.storedName && item.local)) journalDelete(publishedReturnTypes, item.fn);
       publishedAnchors.delete(item.signature);
       publishedOrigins.delete(item.signature);
       inferenceWave?.delete(item.signature);
@@ -40606,7 +40670,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               baselineGeneratorSignatures.delete(only);
               // A symbolic protocol result supersedes an earlier concrete
               // approximation too. The invocation instantiates its bindings.
-              if (item.asyncFunction || item.receiver) journalSet(publishedReturnTypes, item.fn, result);
+              if ((item.asyncFunction || item.receiver) && !(item.storedName && item.local)) journalSet(publishedReturnTypes, item.fn, result);
             } else changed = withdrawInferredReturn(item) || changed;
           }
           if (changed && !item.local) changedInferences?.add(item);
@@ -40857,8 +40921,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const constructorEquation = <T,>(item: ReturnInference, self: T, targetOf: (signature: SignatureRecord, name: string) => T | undefined):
   ConstructorDependency<T>[] | undefined => {
-    if (item.fn.type !== 'FunctionDeclaration' || !item.fn.BindingIdentifier || item.inputs?.size || hasDirectEval) return undefined;
     const fn = item.fn;
+    if (fn.type !== 'FunctionDeclaration' && fn.type !== 'FunctionExpression' && fn.type !== 'ArrowFunction') return undefined;
+    const name = item.storedName ?? ('BindingIdentifier' in fn ? fn.BindingIdentifier?.name : undefined);
+    if (!name || item.inputs?.size || hasDirectEval) return undefined;
     return inDeclarationScope(item, () => {
       const resolve = (name: string): T | undefined => {
         if (assignedNames.has(name)) return undefined;
@@ -40866,14 +40932,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (callee?.Kind !== 'function' || callee.Signatures.length !== 1) return undefined;
         return targetOf(callee.Signatures[0], name);
       };
-      return resolve(fn.BindingIdentifier!.name) === self ? LiteralConstructorEquation(fn, item.parameterTypes, resolve) : undefined;
+      return resolve(name) === self ? LiteralConstructorEquation(fn, item.parameterTypes, resolve) : undefined;
     });
   };
 
   const constructorGrowth = (items: readonly ReturnInference[]): Set<ReturnInference> => FindConstructorGrowth(items,
     (item) => constructorEquation(item, item, (signature, name) => {
       const target = pendingBySignature.get(signature);
-      return target?.fn.type === 'FunctionDeclaration' && target.fn.BindingIdentifier?.name === name
+      return target && (target.storedName === name || (target.fn.type === 'FunctionDeclaration' || target.fn.type === 'FunctionExpression')
+        && target.fn.BindingIdentifier?.name === name)
         && target.parameterTypes.length === item.parameterTypes.length && target.parameterTypes.every((type, i) => type === item.parameterTypes[i]
           || !!type && !!item.parameterTypes[i] && SameType(type, item.parameterTypes[i]!)) ? target : undefined;
     }));
@@ -40935,7 +41002,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     // A named module declaration already publishes its runtime boundary in its
     // own query. Re-inferring it as a literal would discard its link inputs.
-    if (root.type === 'Module' && moduleResults?.signature(root, fn)) return;
+    if (storedLiteralType(fn) || root.type === 'Module' && moduleResults?.signature(root, fn)) return;
     // A LITERAL IN A CONTEXTUAL POSITION TAKES ITS TARGET'S RETURN TYPE. The
     // specification: a function or arrow expression "in a position whose contextual
     // type is a function type takes that type's signature for every position it
@@ -41816,6 +41883,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const prepareLexicalBindingContracts = (list: readonly ParseNode[], flowIndependent?: boolean): void => {
     prepareSymbolKeyIdentities(list);
+    const aliases = new Map<string, PreparedBinding[]>();
+    const callables: { binding: PreparedBinding, type: TypeRecord }[] = [];
     // Prepare contracts without evaluating initializers or initializing values.
     // Existing entries from the first source pass retain inferred const types.
     for (const declaration of list) {
@@ -41873,10 +41942,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           };
           preparedBindings.get(frame)!.set(binding.BindingIdentifier.name, prepared);
           const selected = patternExpression(expression);
+          if (declaration.LetOrConst === 'const' && !reference && selected) {
+            if (isFunctionLiteral(selected) && writtenLiteralSignature(selected)) {
+              const type = describeFunctionLiteral(selected, prepared);
+              if (type) callables.push({ binding: prepared, type });
+            } else if (selected.type === 'IdentifierReference') {
+              let copies = aliases.get(selected.name);
+              if (!copies) aliases.set(selected.name, copies = []);
+              copies.push(prepared);
+            }
+          }
           if (selected?.type === 'TypeArgumentsExpression') constructorSelectionScopes.set(selected, prepared);
           if (publication && flowIndependent === undefined && trialDepth === 0) sourceBindings.add(prepared);
         }
       }
+    }
+    // Within this lexical list an immutable copy carries the same callable.
+    // Reuse this pass's signature and its live result dependency throughout
+    // the chain. Preparing the contract does not evaluate any of the copies.
+    for (let i = 0; i < callables.length; i += 1) {
+      const { binding, type } = callables[i];
+      declare(binding.name, type, binding.owner);
+      binding.type = type;
+      binding.completed = true;
+      for (const copy of aliases.get(binding.name) ?? []) callables.push({ binding: copy, type });
+      aliases.delete(binding.name);
     }
   };
 
@@ -42858,10 +42948,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'FunctionExpression': case 'ArrowFunction':
       case 'AsyncFunctionExpression': case 'AsyncArrowFunction':
       case 'GeneratorExpression': case 'AsyncGeneratorExpression':
-        return !!(expr as { TypeAnnotation?: unknown }).TypeAnnotation
-          || ((expr as { FormalParameters?: readonly ParseNode[], ArrowParameters?: readonly ParseNode[] }).FormalParameters
-            ?? (expr as { ArrowParameters?: readonly ParseNode[] }).ArrowParameters ?? [])
-            .some((p) => !!(p as { TypeAnnotation?: unknown }).TypeAnnotation);
+        return writtenLiteralSignature(expr);
       case 'MemberExpression':
         if (selectedMemberAnchors.has(t)) return selectedMemberAnchors.get(t)!;
         if (importedNamespaceMember(expr)) {

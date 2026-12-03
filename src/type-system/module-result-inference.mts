@@ -3,21 +3,29 @@ import { DependencyComponents, FindConstructorGrowth, type ConstructorDependency
 import type { Known, SignatureRecord } from './records.mts';
 
 type ResultSignature = SignatureRecord & { ProvisionalReturn?: Known };
-type FunctionDeclaration = ParseNode.FunctionDeclaration | ParseNode.AsyncFunctionDeclaration | ParseNode.GeneratorDeclaration | ParseNode.AsyncGeneratorDeclaration;
-type Owner = { declaration: FunctionDeclaration, module: ParseNode.Module };
+type ResultOwner = ParseNode.FunctionDeclarationLike | ParseNode.FunctionExpressionLike | ParseNode.ArrowFunction | ParseNode.AsyncArrowFunction;
+type Owner = { declaration: ResultOwner, module: ParseNode.Module, name?: string };
 
-// Source signatures retain their declaration through named and namespace imports,
-// re-exports and value aliases. An annotated storage view has its own signature.
+// Only a direct module declaration or its immutable literal initializer has a
+// single creation environment in this module. Nested tasks keep their own frames.
 const owners = new WeakMap<object, Owner>();
 
-export function RecordModuleResultOwner(signature: SignatureRecord, declaration: FunctionDeclaration): void {
-  const item = declaration.parent?.type === 'ExportDeclaration' ? declaration.parent : declaration;
+export function RecordModuleResultOwner(signature: SignatureRecord, declaration: ResultOwner, binding?: ParseNode.LexicalBinding): void {
+  const source = binding?.parent ?? declaration;
+  const item = source.parent?.type === 'ExportDeclaration' ? source.parent : source;
   const module = item.parent?.parent;
-  if (item.parent?.type === 'ModuleBody' && module?.type === 'Module') owners.set(signature, { declaration, module });
+  if (item.parent?.type === 'ModuleBody' && module?.type === 'Module') {
+    const name = binding?.BindingIdentifier?.name ?? ('BindingIdentifier' in declaration ? declaration.BindingIdentifier?.name : undefined);
+    owners.set(signature, { declaration, module, name });
+  }
 }
 
-export function ModuleResultDeclaration(signature: object): FunctionDeclaration | undefined {
+export function ModuleResultDeclaration(signature: object): ResultOwner | undefined {
   return owners.get(signature)?.declaration;
+}
+
+export function ModuleResultBindingName(signature: object): string | undefined {
+  return owners.get(signature)?.name;
 }
 
 interface SourceResults {

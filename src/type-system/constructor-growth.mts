@@ -7,15 +7,18 @@ export interface ConstructorDependency<T> {
 }
 
 /** The caller resolves stable declaration identities and compatible parameters. */
-export function LiteralConstructorEquation<T>(fn: ParseNode.FunctionDeclaration, parameters: readonly Known[], resolve: (name: string) => T | undefined): ConstructorDependency<T>[] | undefined {
-  if (fn.TypeAnnotation || fn.TypeParameters || fn.Decorators?.length || !fn.BindingIdentifier) return undefined;
+export function LiteralConstructorEquation<T>(fn: ParseNode.FunctionDeclaration | ParseNode.FunctionExpression | ParseNode.ArrowFunction, parameters: readonly Known[], resolve: (name: string) => T | undefined): ConstructorDependency<T>[] | undefined {
+  if (fn.TypeAnnotation || 'TypeParameters' in fn && fn.TypeParameters || 'Decorators' in fn && fn.Decorators?.length) return undefined;
   const names: string[] = [];
-  for (const formal of fn.FormalParameters) {
+  for (const formal of ('ArrowParameters' in fn ? fn.ArrowParameters : fn.FormalParameters)) {
     if (formal.type !== 'SingleNameBinding' || formal.Initializer || formal.BindingIdentifier?.type !== 'BindingIdentifier') return undefined;
     names.push(formal.BindingIdentifier.name);
   }
-  const list = fn.FunctionBody.FunctionStatementList;
-  if (list?.length !== 1 || list[0].type !== 'ReturnStatement' || !list[0].Expression) return undefined;
+  const body = fn.type === 'ArrowFunction' ? fn.ConciseBody : fn.FunctionBody;
+  const list = body.type === 'FunctionBody' ? body.FunctionStatementList : null;
+  const result = body.type === 'ConciseBody' ? body.ExpressionBody.AssignmentExpression
+    : list?.length === 1 && list[0].type === 'ReturnStatement' ? list[0].Expression : undefined;
+  if (!result) return undefined;
 
   const unwrap = (node: ParseNode): ParseNode => node.type === 'ParenthesizedExpression' ? unwrap(node.Expression) : node;
   const independentTest = (node: ParseNode): boolean => {
@@ -67,7 +70,7 @@ export function LiteralConstructorEquation<T>(fn: ParseNode.FunctionDeclaration,
       default: return false;
     }
   };
-  return contribution(list[0].Expression) ? dependencies : undefined;
+  return contribution(result) ? dependencies : undefined;
 }
 
 /**

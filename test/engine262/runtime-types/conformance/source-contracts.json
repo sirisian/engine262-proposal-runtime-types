@@ -707,8 +707,8 @@
         "bodyEntered": false,
         "errorClass": "StaticTypeError",
         "diagnostic": {
-          "code": "RT_ASSIGNABILITY",
-          "rule": "rt-assignability",
+          "code": "RT_RETURN_CONTRACT",
+          "rule": "rt-return-contract",
           "phase": "static",
           "errorClass": "StaticTypeError"
         }
@@ -730,8 +730,8 @@
         "bodyEntered": false,
         "errorClass": "StaticTypeError",
         "diagnostic": {
-          "code": "RT_ASSIGNABILITY",
-          "rule": "rt-assignability",
+          "code": "RT_RETURN_CONTRACT",
+          "rule": "rt-return-contract",
           "phase": "static",
           "errorClass": "StaticTypeError"
         }

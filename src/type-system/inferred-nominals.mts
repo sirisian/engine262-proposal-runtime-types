@@ -4,19 +4,19 @@ import { ObjectValue, Value } from '../value.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import type { TypeRecord } from './records.mts';
 import { SameArgumentList } from './relations.mts';
+import { InferredConstTypeOf } from './check.mts';
 import { InstantiateCheckedBindings, InstantiateLexicalSymbolKeys } from './checked-bindings.mts';
 
-// Read only ordinary, initialized value bindings. In particular, this operation
-// never dereferences a reference, follows an import, or asks an object environment
-// to run HasProperty/Get. Absence of evidence leaves the contract symbolic.
-function bindingValue(environment: EnvironmentRecord | undefined, name: string, immutable = false): Value | undefined {
-  for (let env = environment; env; env = env.OuterEnv ?? undefined) {
+// Find the lexical owner without evaluating a binding read. A direct literal's
+// written signature can be available before its immutable binding is initialized.
+function immutableBinding(environment: EnvironmentRecord, name: string) {
+  for (let env: EnvironmentRecord | null = environment; env; env = env.OuterEnv) {
     const holder = env instanceof GlobalEnvironmentRecord ? env.DeclarativeRecord : env;
     if (!(holder instanceof DeclarativeEnvironmentRecord)) return undefined;
     const binding = holder.bindings.get(Value(name));
     if (!binding) continue;
-    if (!binding.initialized || binding.indirect || binding.refLocation || (immutable && binding.mutable !== false)) return undefined;
-    return binding.value;
+    if (binding.indirect || binding.refLocation || binding.mutable !== false) return undefined;
+    return { environment: holder, value: binding.initialized ? binding.value : undefined };
   }
   return undefined;
 }
@@ -91,13 +91,45 @@ function sourcesOf(body: ParseNode): readonly ForwardingSource[] | undefined {
   return sources.length ? sources : undefined;
 }
 
+type Nominal = Extract<TypeRecord, { Kind: 'nominal' }>;
+
+// Select one independently identified member. Two activations of the same
+// source class can have identical written arguments and different identities.
+function nominalMember(result: TypeRecord | undefined, expected: Nominal): Nominal | undefined {
+  const members = result?.Kind === 'union' || result?.Kind === 'intersection' ? result.Members : [result];
+  const matches = members.filter((member): member is Nominal => member?.Kind === 'nominal'
+    && member.Declaration === expected.Declaration && SameArgumentList(member.Arguments, expected.Arguments, []));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function storedLiteral(binding: ParseNode) {
+  if (binding.type !== 'LexicalBinding' || binding.Ref || binding.TypeAnnotation) return undefined;
+  const fn = unparenthesized(binding.TypedInitializer?.AssignmentExpression ?? binding.Initializer);
+  if (fn?.type !== 'ArrowFunction' && fn?.type !== 'FunctionExpression') return undefined;
+  const type = InferredConstTypeOf(binding);
+  return type?.Kind === 'function' && type.Signatures.length === 1 ? { fn, signature: type.Signatures[0] } : undefined;
+}
+
 /** Close a source class from its declaring context, never a returned value. */
 export function CloseInferredNominal(type: TypeRecord, value: unknown,
-  publication: (fn: unknown) => TypeRecord | undefined): TypeRecord {
+  publication: (fn: unknown) => TypeRecord | undefined, visiting?: Set<TypeRecord>): TypeRecord {
   // A protocol result can retain source classes below its root.
   // Close those from the declaring callable's environment too; inspecting a
   // function or generator must not execute it to discover their identities.
-  if (type.Kind === 'nominal' && type.LibraryName) {
+  if (type.Kind === 'union' || type.Kind === 'intersection') {
+    visiting ??= new Set();
+    if (visiting.has(type)) return type;
+    visiting.add(type);
+    const Members = type.Members.map((member) => CloseInferredNominal(member, value, publication, visiting));
+    visiting.delete(type);
+    return Members.every((member, i) => member === type.Members[i]) ? type : { ...type, Members };
+  }
+  // A top-level class is fixed by the resolved source environment. A class
+  // inside a factory must instead retain its particular creation environment.
+  let owner = type.Kind === 'nominal' ? type.Declaration.parent : undefined;
+  if (owner?.type === 'ExportDeclaration') owner = owner.parent;
+  if (type.Kind === 'nominal' && (type.LibraryName
+    || !type.Arguments.length && (owner?.type === 'ModuleBody' || owner?.type === 'ScriptBody'))) {
     const environment = (value as { Environment?: EnvironmentRecord }).Environment;
     return environment ? InstantiateCheckedBindings(new Map([['result', type]]), environment).get('result')! : type;
   }
@@ -107,8 +139,9 @@ export function CloseInferredNominal(type: TypeRecord, value: unknown,
   }
   if (type.Constructor || type.DeclarationIdentity
     || (type.Declaration.type !== 'ClassDeclaration' && type.Declaration.type !== 'ClassExpression')) return type;
-  const seen = new Set<unknown>();
-  const pending: unknown[] = [value];
+  type Source = { Environment?: EnvironmentRecord, ECMAScriptCode?: ParseNode | null };
+  const seen = new Map<EnvironmentRecord, Set<ParseNode | null>>();
+  const pending: Source[] = [value as Source];
   let constructor: ObjectValue | undefined;
   let declarationIdentity: object | undefined;
   let arguments_: readonly (TypeRecord | number)[] | undefined;
@@ -118,27 +151,41 @@ export function CloseInferredNominal(type: TypeRecord, value: unknown,
     return true;
   };
   while (pending.length) {
-    const current = pending.pop();
-    if (seen.has(current)) continue;
-    seen.add(current);
-    const fn = current as { Environment?: EnvironmentRecord, ECMAScriptCode?: ParseNode | null };
+    const fn = pending.pop()!;
     if (!fn.Environment) return type;
-    const sources = fn.ECMAScriptCode && sourcesOf(fn.ECMAScriptCode);
+    const body = fn.ECMAScriptCode ?? null;
+    let visited = seen.get(fn.Environment);
+    if (!visited) seen.set(fn.Environment, visited = new Set());
+    if (visited.has(body)) continue;
+    visited.add(body);
+    const sources = body && sourcesOf(body);
     if (sources) {
-      // The result's dependency wins over an ambient same-spelled class.
-      // Distinct aliases/paths must agree on the actual evaluated constructor.
       for (const source of sources) {
-        const dependency = bindingValue(fn.Environment, source.reference.name, true);
-        const result = dependency instanceof ObjectValue ? publication(dependency) : undefined;
-        if (result?.Kind !== 'nominal' || result.Declaration !== type.Declaration
-          || !SameArgumentList(result.Arguments, type.Arguments, [])) return type;
+        const binding = immutableBinding(fn.Environment, source.reference.name);
+        if (!binding) return type;
+        const dependency = binding.value;
+        let result = nominalMember(dependency instanceof ObjectValue ? publication(dependency) : undefined, type);
+        let producer: Source | undefined = dependency as Source | undefined;
+        if (!result) {
+          const literal = storedLiteral(source.binding);
+          if (!literal || dependency && (dependency as Source).ECMAScriptCode?.parent !== literal.fn) return type;
+          const written = literal.signature.Return;
+          result = nominalMember(written ?? literal.signature.InferredReturn ?? undefined, type);
+          if (!result) return type;
+          // A written result belongs to this declaration, even when the named
+          // peer has not run its initializer. An inferred peer can forward
+          // another capture, so continue following its own body and scope.
+          producer = { Environment: binding.environment, ECMAScriptCode: written ? null
+            : literal.fn.type === 'ArrowFunction' ? literal.fn.ConciseBody : literal.fn.FunctionBody };
+        }
         if (result.Constructor instanceof ObjectValue) {
           if (!admitConstructor(result.Constructor)) return type;
           if (declarationIdentity && declarationIdentity !== result.DeclarationIdentity) return type;
           declarationIdentity = result.DeclarationIdentity;
           if (arguments_ && !SameArgumentList(arguments_, result.Arguments, [])) return type;
           arguments_ = result.Arguments;
-        } else pending.push(dependency);
+        } else if (producer) pending.push(producer);
+        else return type;
       }
       continue;
     }
