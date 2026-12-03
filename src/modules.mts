@@ -1,3 +1,4 @@
+import type { TypeRecord } from './type-system/records.mts';
 import {
   Value, JSStringValue, ObjectValue, UndefinedValue, BooleanValue,
   NullValue,
@@ -11,7 +12,7 @@ import {
   type ImportEntry,
   type ExportEntry,
 } from './static-semantics/all.mts';
-import { type ModuleCheckInputs, CheckCyclicModuleDeclarations, CheckModuleWithImports, ExportedTypesOf, ExportedReferenceBindingsOf, ExportedAliasesOf, ExportedBuilderNodesOf, ExportedClassNodesOf, ExportedConstructorOriginsOf, type ImportedConstructorOrigin, ExportedInterfaceNodesOf, ExportedTypeAliasNodesOf, CheckedInterfaceTypeOf, type ImportedInterface, type ImportedTypeAlias } from './type-system/check.mts';
+import { type ModuleCheckInputs, CheckCyclicModuleDeclarations, CheckModuleWithImports, ExportedTypesOf, ExportedCallableEvidenceOf, ExportedReferenceBindingsOf, ExportedAliasesOf, ExportedBuilderNodesOf, ExportedClassNodesOf, ExportedConstructorOriginsOf, type ImportedConstructorOrigin, ExportedInterfaceNodesOf, ExportedTypeAliasNodesOf, CheckedInterfaceTypeOf, type ImportedInterface, type ImportedTypeAlias } from './type-system/check.mts';
 import { InstantiateFunctionObject } from './runtime-semantics/all.mts';
 import { collectOverloadGroups, MakeOverloadedFunction } from './abstract-ops/runtime-types.mts';
 import { skipDebugger } from './evaluator.mts';
@@ -424,6 +425,7 @@ export function CompleteCyclicModuleChecks(group: DeferredModuleCheck[]): PlainC
 // point it is needed, without an environment lookup or module evaluation.
 function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly LinkedTypeImport[], dependencies?: Set<ParseNode.Module>): ModuleCheckInputs {
   const importedTypes = new Map<string, unknown>();
+  const callables = new Map<string, TypeRecord>();
   const importedReferences = new Set<string>();
   const importedNamespaces = new Map<string, AbstractModuleRecord>();
   const importedBuilders = new Map<string, ParseNode>();
@@ -452,6 +454,8 @@ function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly Li
     }
     if (!(producer instanceof SourceTextModuleRecord)) continue;
     const bindingName = binding.stringValue();
+    const callable = ExportedCallableEvidenceOf(producer.ECMAScriptCode, bindingName);
+    if (callable) callables.set(local, callable);
     if (ExportedReferenceBindingsOf(producer.ECMAScriptCode)?.has(bindingName)) importedReferences.add(local);
     // BOTH maps. `ExportedTypesOf` records what a name's VALUE is typed
     // as, which is where a class lands; `ExportedAliasesOf` records what a
@@ -493,7 +497,7 @@ function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly Li
       importedBuilderModules.set(builder, producer);
     }
   }
-  return { imported: importedTypes, referenceImports: importedReferences, namespaces: importedNamespaces,
+  return { imported: importedTypes, callables, referenceImports: importedReferences, namespaces: importedNamespaces,
     builders: importedBuilders, builderModules: importedBuilderModules, classes: importedClasses, constructors: importedConstructors,
     classModules: importedClassModules, interfaces: importedInterfaces, aliases: importedTypeAliases, sourceModule: module };
 }

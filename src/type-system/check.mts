@@ -63,7 +63,7 @@ import { ForPatternPositions, PatternBindingNames, PatternHasGovernedPosition, P
 import { resolvedAlias, resolvedAliasContext, resolvedAliasDeclaration, resolvedNamespaceBinding } from './resolving-aliases.mts';
 import { PublishedClassDenotation } from './class-denotation.mts';
 import { LexicalTypeParameterArgument, currentTypeParameterFrame, TypeParameterBindingsFor } from './runtime.mts';
-import { PublishedConstantBindings, type StringConstantEvidence } from './published-constants.mts';
+import { IsCallableStorage, PublishedConstantBindings, type StringConstantEvidence } from './published-constants.mts';
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
 import { InferenceResources, type InferenceLimits, type InferenceComponent } from './inference-limits.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, ConsumeEvaluationSteps, IsBudgetExhausted, BudgetExhaustionKind } from './budget.mts';
@@ -225,6 +225,8 @@ interface Frame {
   readonly constOperandLiterals: Map<string, TypeRecord>;
   /** Established unannotated String values; aliasing does not grant literal-name syntax. */
   readonly constStringValues: Map<string, TypeRecord>;
+  /** An immutable callable's storage view, consulted only by an explicit typed initializer. */
+  readonly constCallables: Map<string, TypeRecord>;
   readonly constPropertyKeys: Map<string, string | SymbolValue>;
   /** The EXACT integer value of a `const` whose initializer is a constant expression, for folding a use of it. */
   readonly constLiteralValues: Map<string, bigint>;
@@ -276,7 +278,7 @@ function emptyFrame(): Frame {
     bindingKinds: new Map(),
     constLiterals: new Set<string>(),
     constLiteralTypes: new Map<string, TypeRecord>(), constOperandLiterals: new Map<string, TypeRecord>(),
-    constStringValues: new Map<string, TypeRecord>(),
+    constStringValues: new Map<string, TypeRecord>(), constCallables: new Map(),
     constPropertyKeys: new Map<string, string | SymbolValue>(),
     constLiteralValues: new Map<string, bigint>(), constDecimalValues: new Map<string, Dec>(), constClosedInitializers: new Map<string, ParseNode>(),
     constTypedValues: new Map<string, bigint>(),
@@ -309,7 +311,7 @@ function cloneFrame(frame: Frame): Frame {
     constLiterals: new Set(frame.constLiterals),
     constLiteralTypes: new Map(frame.constLiteralTypes),
     constOperandLiterals: new Map(frame.constOperandLiterals),
-    constStringValues: new Map(frame.constStringValues),
+    constStringValues: new Map(frame.constStringValues), constCallables: new Map(frame.constCallables),
     constPropertyKeys: new Map(frame.constPropertyKeys),
     constLiteralValues: new Map(frame.constLiteralValues),
     constDecimalValues: new Map(frame.constDecimalValues),
@@ -1718,6 +1720,12 @@ export function DeclaredClassContractOf(declaration: object): DeclaredClassContr
  * value contracts for the same source before its dependants read them.
  */
 const moduleExportedTypes = new WeakMap<object, Map<string, Known>>();
+const moduleCallableEvidence = new WeakMap<ParseNode.Module, Map<string, TypeRecord>>();
+
+export function ExportedCallableEvidenceOf(module: ParseNode.Module, name: string): TypeRecord | undefined {
+  return moduleCallableEvidence.get(module)?.get(name);
+}
+
 const moduleReferenceBindings = new WeakMap<ParseNode.Module, ReadonlySet<string>>();
 
 export function ExportedReferenceBindingsOf(module: ParseNode.Module): ReadonlySet<string> | undefined {
@@ -1737,17 +1745,24 @@ function ImportBindings(module: ParseNode, includeNamespaces = false): ParseNode
 
 // Namespace chains can reach an export outside the namespace's immediate
 // property shape. Record the precise binding consulted during a cyclic check.
-type NamespaceReads = Map<ParseNode.Module, Map<string, Known>>;
+type NamespaceRead = { type?: Known, callable?: Known };
+type NamespaceReads = Map<ParseNode.Module, Map<string, NamespaceRead>>;
+
+function namespaceRead(module: ParseNode.Module, name: string, kind: keyof NamespaceRead): Known {
+  return kind === 'type' ? moduleExportedTypes.get(module)?.get(name) ?? null : ExportedCallableEvidenceOf(module, name) ?? null;
+}
 let cyclicNamespaceReads: NamespaceReads | undefined;
 
-function namespaceBindingType(module: ParseNode.Module, name: string): Known {
-  const type = moduleExportedTypes.get(module)?.get(name) ?? null;
+function namespaceBinding(module: ParseNode.Module, name: string, kind: keyof NamespaceRead): Known {
+  const reading = namespaceRead(module, name, kind);
   if (cyclicNamespaceReads) {
     let bindings = cyclicNamespaceReads.get(module);
     if (!bindings) cyclicNamespaceReads.set(module, bindings = new Map());
-    bindings.set(name, type);
+    let read = bindings.get(name);
+    if (!read) bindings.set(name, read = {});
+    read[kind] = reading;
   }
-  return type;
+  return reading;
 }
 
 // Preserve one full checking description per nominal application in this
@@ -1796,7 +1811,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   const dependencies = new Map<ParseNode.Module, Set<ParseNode.Module>>();
   const previous = entries.map(({ module }) => ({
     module, inputs: moduleCheckInputs.get(module), types: moduleExportedTypes.get(module), aliases: moduleExportedAliases.get(module),
-    references: moduleReferenceBindings.get(module), constructors: moduleConstructorOrigins.get(module),
+    callables: moduleCallableEvidence.get(module), references: moduleReferenceBindings.get(module), constructors: moduleConstructorOrigins.get(module),
   }));
   const restorePartials = SnapshotModulePartialPublications(members.keys());
   const classPublications = entries.flatMap(({ module }) => [...ExportedClassNodesOf(module)?.values() ?? []]
@@ -1824,7 +1839,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   const outerShells = linkingClassShells;
   const outerResults = linkedResults, outerPublications = priorLinkPublications;
   const results = new ModuleResultInference(members.keys());
-  const saved = new Map([publishedReturnTypes, inferredConstTypes, inferredCounterTypes]
+  const saved = new Map([publishedReturnTypes, inferredConstTypes, inferredCounterTypes, immutableCallableTypes]
     .map((table) => [table, new Map<object, TypeRecord | undefined>()] as const));
   const invalidate = (module: ParseNode.Module): void => {
     observed.delete(module);
@@ -1857,7 +1872,8 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
         const snapshot = snapshotModuleInput(inputs);
         const prior = observed.get(module);
         if (prior && SameBindingContext(snapshot, prior.inputs) && [...prior.reads].every(([source, bindings]) =>
-          [...bindings].every(([name, value]) => SameBindingContext(snapshotModuleInput(moduleExportedTypes.get(source)?.get(name) ?? null), value)))) continue;
+          [...bindings].every(([name, read]) => (['type', 'callable'] as const).every((kind) =>
+            !(kind in read) || SameBindingContext(snapshotModuleInput(namespaceRead(source, name, kind)), read[kind]))))) continue;
         let budget = budgets.get(module);
         if (!budget) budgets.set(module, budget = newInferenceResources());
         const reads: NamespaceReads = new Map();
@@ -1907,6 +1923,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
       for (const prior of previous) {
         restoreSourceEntry(moduleCheckInputs, prior.module, prior.inputs);
         restoreSourceEntry(moduleExportedTypes, prior.module, prior.types);
+        restoreSourceEntry(moduleCallableEvidence, prior.module, prior.callables);
         restoreSourceEntry(moduleExportedAliases, prior.module, prior.aliases);
         restoreSourceEntry(moduleReferenceBindings, prior.module, prior.references);
         restoreSourceEntry(moduleConstructorOrigins, prior.module, prior.constructors);
@@ -3898,6 +3915,7 @@ export interface ModuleCheckInputs {
   namespaces?: ReadonlyMap<string, AbstractModuleRecord>,
   constructors?: ReadonlyMap<string, ImportedConstructorOrigin>,
   referenceImports?: ReadonlySet<string>,
+  callables?: ReadonlyMap<string, TypeRecord>,
 }
 
 const moduleCheckInputs = new WeakMap<object, ModuleCheckInputs>();
@@ -3919,6 +3937,7 @@ export function RecheckAfterTypeEvaluation(root: ParseNode.Script | ParseNode.Mo
   checkingEnvironments.set(root, environment);
   const constants = PublishedConstantBindings(environment);
   const inputs = moduleCheckInputs.get(root);
+  for (const [name, callable] of inputs?.callables ?? []) session.frame.constCallables.set(name, callable);
   // Complete producer identities in imported callable views at the same boundary
   // as imported superclass types. Renaming an export cannot create a second family.
   const imported = inputs?.imported && InstantiateCheckedBindings(inputs.imported as ReadonlyMap<string, TypeRecord>, environment);
@@ -3955,6 +3974,10 @@ export function ComputedConstructionOf(node: ParseNode.NewExpression) {
 
 /** Counters typed by their tests (#sec-static-type-of-an-expression), kept apart from the initializer publications that clear the map above. */
 const inferredCounterTypes = new WeakMap<object, TypeRecord>();
+const immutableCallableTypes = new WeakMap<object, TypeRecord>();
+export function ImmutableCallableTypeOf(binding: object): TypeRecord | undefined {
+  return immutableCallableTypes.get(binding);
+}
 const literalConstantTypes = new WeakMap<object, StringConstantEvidence>();
 const checkingEnvironments = new WeakMap<object, EnvironmentRecord>();
 const pendingAliasContexts = new WeakSet<object>();
@@ -4044,12 +4067,14 @@ export function CheckScriptInSession(script: ParseNode.Script, session: CheckSes
   // Refresh String facts from actual bindings, including after an abrupt body.
   for (const name of next.frame.constStringValues.keys()) next.frame.constOperandLiterals.delete(name);
   next.frame.constStringValues.clear();
+  next.frame.constCallables.clear();
   for (const [name, key] of next.frame.constPropertyKeys) {
     if (key instanceof SymbolValue) next.frame.constPropertyKeys.delete(name);
   }
   const newNames = new Set([...LexicallyDeclaredNames(script), ...VarDeclaredNames(script)].map((name) => name.stringValue()));
   for (const [name, evidence] of PublishedConstantBindings(environment)) {
     if (!next.frame.declaredNames.has(name) || newNames.has(name)) continue;
+    if (evidence.callable) next.frame.constCallables.set(name, evidence.callable);
     if (evidence.stringValue) next.frame.constStringValues.set(name, evidence.stringValue);
     if (evidence.literal) next.frame.constOperandLiterals.set(name, evidence.literal);
     if (evidence.symbolKey) next.frame.constPropertyKeys.set(name, evidence.symbolKey);
@@ -4137,7 +4162,7 @@ function checkCompletedDeclarationPasses(statementList: readonly ParseNode[] | n
       seen.add(node);
       if (Array.isArray(node)) pending.push(...node);
       else if (typeof (node as ParseNode).type === 'string') {
-        for (const table of [publishedReturnTypes, inferredConstTypes, inferredCounterTypes]) {
+        for (const table of [publishedReturnTypes, inferredConstTypes, inferredCounterTypes, immutableCallableTypes]) {
           if (priorLinkPublications && table.has(node)) rememberLinkedPublication(table, node);
           table.delete(node);
         }
@@ -4251,6 +4276,7 @@ export function CheckModule(module: ParseNode.Module, specifier?: string): Objec
   // a re-export or a renamed export resolves through the same lookup.
   const exported = new Map<string, Known>(session.frame.bindings);
   moduleExportedTypes.set(module as unknown as object, exported);
+  moduleCallableEvidence.set(module, new Map(session.frame.constCallables));
   // A local import may forward an exported reference before linking supplies
   // its producer's binding kind. No referent is read to obtain this evidence.
   moduleReferenceBindings.set(module, new Set([...ImportBindings(module).map((binding) => binding.name),
@@ -4323,10 +4349,11 @@ export function CheckModuleWithImports(module: ParseNode.Module, inputs: ModuleC
   cyclicInference?: InferenceResources): ObjectValue[] {
   const { imported, builders, classes, interfaces, aliases, constructors, namespaces, referenceImports } = inputs;
   moduleCheckInputs.set(module, inputs);
-  if (imported.size === 0 && !aliases?.size && !namespaces?.size && !constructors?.size && referenceImports === undefined) {
+  if (imported.size === 0 && !aliases?.size && !namespaces?.size && !constructors?.size && !inputs.callables?.size && referenceImports === undefined) {
     return [];
   }
   const session = CreateCheckSession();
+  for (const [name, callable] of inputs.callables ?? []) session.frame.constCallables.set(name, callable);
   for (const [name, t] of imported) {
     // A Type Object's value type is distinct from the contract it denotes.
     // Class imports denote constructor values here, not nominal instances. Let
@@ -4361,6 +4388,9 @@ export function CheckModuleWithImports(module: ParseNode.Module, inputs: ModuleC
       const locals = new Map(session.frame.bindings);
       for (const name of imported.keys()) locals.delete(name);
       moduleExportedTypes.set(module, locals);
+      const callables = new Map(session.frame.constCallables);
+      for (const name of inputs.callables?.keys() ?? []) callables.delete(name);
+      moduleCallableEvidence.set(module, callables);
       recordModuleAliases(specifier, module, new Map(session.frame.aliases));
     }
     moduleReferenceBindings.set(module, new Set([...referenceImports ?? [],
@@ -6343,11 +6373,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const outerConstants = emptyFrame();
   for (const [name, evidence] of PublishedConstantBindings(checkingEnvironment)) {
     outerConstants.declaredNames.add(name);
+    if (evidence.callable) outerConstants.constCallables.set(name, evidence.callable);
     if (evidence.contract) outerConstants.bindings.set(name, evidence.contract);
     if (evidence.literal) outerConstants.constOperandLiterals.set(name, evidence.literal);
     if (evidence.stringValue) outerConstants.constStringValues.set(name, evidence.stringValue);
     if (evidence.symbolKey) outerConstants.constPropertyKeys.set(name, evidence.symbolKey);
-    if (evidence.contract || evidence.stringValue || evidence.symbolKey) outerConstants.immutableNames.add(name);
+    if (evidence.contract || evidence.callable || evidence.stringValue || evidence.symbolKey) outerConstants.immutableNames.add(name);
   }
   const sourceFrame = session ? session.frame : emptyFrame();
   let unlinkedImports: Map<string, PreparedBinding> | undefined;
@@ -27110,8 +27141,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // The same initializer can be described under distinct factory, receiver or
   // generic environments. A source location alone does not identify its view.
   const storedLiterals = new WeakMap<ParseNode, WeakMap<Frame, TypeRecord>>();
-  const storedLiteralType = (literal: ParseNode): TypeRecord | undefined => {
-    const scopes = storedLiterals.get(literal);
+  const callableLiteralEvidence = new WeakMap<ParseNode, WeakMap<Frame, TypeRecord>>();
+  const storedLiteralType = (literal: ParseNode, table = storedLiterals): TypeRecord | undefined => {
+    const scopes = table.get(literal);
     if (scopes) for (let i = frames.length - 1; i >= 0; i -= 1) {
       const type = scopes.get(frames[i]);
       if (type) return type;
@@ -27121,15 +27153,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // Only an operand whose value reaches the storage position inherits its
   // request for a type. Tests, earlier comma operands and call arguments do not.
-  const producesTypedInitializer = (node: ParseNode): boolean => {
+  const producesTypedInitializer = (node: ParseNode, valueOnly = false): boolean => {
     let child = node;
     for (let parent = child.parent; parent; parent = parent.parent) {
       switch (parent.type) {
         case 'TypedInitializer': return true;
-        case 'ParenthesizedExpression':
-        case 'LogicalANDExpression':
-        case 'LogicalORExpression':
-        case 'CoalesceExpression': break;
+        case 'ParenthesizedExpression': break;
+        case 'LogicalANDExpression': if (valueOnly && child === parent.LogicalANDExpression) return false; break;
+        case 'LogicalORExpression': if (valueOnly && child === parent.LogicalORExpression) return false; break;
+        case 'CoalesceExpression': if (valueOnly && child === parent.CoalesceExpressionHead) return false; break;
         case 'CommaOperator': if (child !== parent.ExpressionList.at(-1)) return false; break;
         case 'ConditionalExpression': if (child === parent.ShortCircuitExpression) return false; break;
         default: return false;
@@ -27138,13 +27170,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return false;
   };
-  const describeFunctionLiteral = (node: FunctionLiteral, binding?: PreparedBinding): Known => {
+  const describeFunctionLiteral = (node: FunctionLiteral, binding?: PreparedBinding, explicitStorage = producesTypedInitializer(node)): Known => {
     const literal = node as unknown as {
       ArrowParameters?: readonly ParseNode[], FormalParameters?: readonly ParseNode[],
       TypeAnnotation?: ParseNode.TypeAnnotation | null,
       TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] },
     };
-    const explicitStorage = producesTypedInitializer(node);
     const contextual = contextualParameterTypes.get(node) ?? [];
     const wantedReturn = contextualReturnTypes.get(node) ?? null;
     const generator = node.type === 'GeneratorExpression' || node.type === 'AsyncGeneratorExpression';
@@ -27241,8 +27272,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (anchored) literalContractAnchors.add(result);
       if (binding && result.Kind === 'function') {
         const signature = result.Signatures[0];
-        let scopes = storedLiterals.get(node);
-        if (!scopes) storedLiterals.set(node, scopes = new WeakMap());
+        const table = binding.constant && !writtenLiteralSignature(node) ? callableLiteralEvidence : storedLiterals;
+        let scopes = table.get(node);
+        if (!scopes) table.set(node, scopes = new WeakMap());
         scopes.set(binding.owner, result);
         if (!literal.TypeAnnotation && !takenReturn) {
           const task: ReturnInference = {
@@ -27277,6 +27309,105 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
+  // Callable identity for overloads excludes inferred results. A choice of
+  // ordinary JavaScript functions still has a result only if every possible
+  // implementation supplies one. Join those publications before interning.
+  const joinStoredValues = (left: TypeRecord, right: TypeRecord): TypeRecord => {
+    if (left === right) return left;
+    const arms = [...new Set([...(left.Kind === 'union' ? left.Members : [left]), ...(right.Kind === 'union' ? right.Members : [right])])];
+    const signatures = arms.flatMap((arm) => arm.Kind === 'function' && arm.Signatures.length === 1
+      && arm.Signatures[0].Untyped && !arm.Signatures[0].Return && !arm.Signatures[0].TypeParameters?.length ? [arm.Signatures[0]] : []);
+    if (!signatures.length || signatures.length !== arms.length) return joinTypes(left, right);
+    const parameters = signatures[0].Parameters;
+    // Different labels or defaults can route the same call differently.
+    // Preserve the real signatures for per-alternative argument checking.
+    if (signatures.some((s) => s.Parameters.length !== parameters.length || s.Parameters.some((p, i) => {
+      const q = parameters[i];
+      return p.Name !== q.Name || p.Rest !== q.Rest || p.Optional !== q.Optional || p.DeclaredDefault !== q.DeclaredDefault;
+    }))) return { Kind: 'union', Members: arms };
+    for (const signature of signatures) {
+      driveInference(signature);
+      observeInferenceInputs(signature);
+    }
+    const results = signatures.map((signature) => signature.InferredReturn);
+    const inferred = results.every((result): result is TypeRecord => !!result && result.Kind !== 'any')
+      ? results.reduce(joinTypes) : null;
+    const signature = { Parameters: parameters, Return: null, Untyped: true, ...(inferred ? { InferredReturn: inferred } : {}) };
+    declaredCallableResults.set(signature, false);
+    return { Kind: 'function', Signatures: [signature] };
+  };
+
+  // At an explicitly inferred destination, an immutable copy can establish
+  // callability. Read the producer's scope and its own participation judgment.
+  // Ordinary uses of the source continue to consult its regular binding type.
+  const readingCallable = new Set<PreparedBinding>();
+  const immutableCallable = (expression: ParseNode): Known => {
+    let node = unparenthesized(expression);
+    let producer: PreparedBinding | undefined;
+    const path: PreparedBinding[] = [];
+    try {
+      // A forward chain can outlive this stack. Follow its lexical owners
+      // iteratively and enter the producing environment only for the final expression.
+      for (;;) {
+        if (node.type === 'CommaOperator') {
+          node = unparenthesized(node.ExpressionList.at(-1)!);
+          continue;
+        }
+        if (node.type !== 'IdentifierReference') break;
+        const scope: readonly Frame[] = producer?.frames ?? frames;
+        let target: PreparedBinding | undefined;
+        for (let i = scope.length - 1; i >= 0; i -= 1) {
+          const frame: Frame = scope[i];
+          const known = frame.constCallables.get(node.name);
+          if (known) return known;
+          const binding = preparedBindings.get(frame)?.get(node.name);
+          if (binding && !binding.constant && !binding.reference && binding.node.type === 'LexicalBinding'
+            && binding.node.parent?.type === 'LexicalDeclaration' && binding.node.parent.LetOrConst === 'const'
+            && binding.node.TypedInitializer && IsCallableStorage(binding.type)) return binding.type;
+          if (binding || frame.declaredNames.has(node.name) || frame.bindingKinds.has(node.name) || frame.dynamicBindings) {
+            if (binding?.constant && !binding.pattern) target = binding;
+            break;
+          }
+        }
+        if (!target || readingCallable.has(target)) return null;
+        readingCallable.add(target);
+        path.push(target);
+        producer = target;
+        node = unparenthesized(target.expression);
+      }
+      const value = (): Known => {
+        if (isFunctionLiteral(node)) return storedLiteralType(node, callableLiteralEvidence) ?? describeFunctionLiteral(node, undefined, true);
+        if (node.type === 'ConditionalExpression') {
+          const conditional = node;
+          const [left, right] = conditionalArmTypes(conditional.ShortCircuitExpression,
+            () => immutableCallable(conditional.AssignmentExpression_a), () => immutableCallable(conditional.AssignmentExpression_b));
+          return left && right ? joinStoredValues(left, right) : null;
+        }
+        if (node.type === 'LogicalORExpression' || node.type === 'LogicalANDExpression' || node.type === 'CoalesceExpression') {
+          const left = node.type === 'LogicalORExpression' ? node.LogicalORExpression
+            : node.type === 'LogicalANDExpression' ? node.LogicalANDExpression : node.CoalesceExpressionHead;
+          const right = node.type === 'LogicalORExpression' ? node.LogicalANDExpression : node.BitwiseORExpression;
+          // A callable is truthy and non-nullish. Other established values
+          // select the right side when their short-circuit part is empty.
+          const callable = immutableCallable(left);
+          if (callable) return node.type === 'LogicalANDExpression' ? immutableCallable(right) : callable;
+          const ordinary = staticType(left);
+          return ordinary && shortCircuitPartOf(node, ordinary) === empty ? immutableCallable(right) : null;
+        }
+        if (node.type === 'MemberExpression') {
+          const resolved = importedNamespaceMember(node);
+          if (resolved?.BindingName instanceof JSStringValue && 'ECMAScriptCode' in resolved.Module) {
+            return namespaceBinding(resolved.Module.ECMAScriptCode as ParseNode.Module, resolved.BindingName.stringValue(), 'callable');
+          }
+        }
+        return null;
+      };
+      return producer ? inDeclarationScope(producer, value) : value();
+    } finally {
+      for (const binding of path) readingCallable.delete(binding);
+    }
+  };
+
   const staticType = (node: ParseNode): Known => {
     if (memberInference.has(node)) return memberInference.get(node)!;
     // Infer long ordinary dot chains from the receiver outward. The temporary
@@ -27299,7 +27430,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     return withPatternScope(node, () => {
-      const type = aggregateValue(withPartialStructure(inferStaticType(node)));
+      let type = aggregateValue(withPartialStructure(inferStaticType(node)));
+      if ((!type || type.Kind === 'any') && (node.type === 'IdentifierReference' || node.type === 'MemberExpression'
+        || node.type === 'LogicalANDExpression' || node.type === 'LogicalORExpression' || node.type === 'CoalesceExpression')
+        && producesTypedInitializer(node, true)) type = immutableCallable(node) ?? type;
       const value = node.type === 'CallExpression' ? callValueType(type) : type;
       if (value?.Kind !== 'literal' && value?.Kind !== 'union') return value;
       return isNumericConstantExpression(node) ? value : fixedNumericDomain(value);
@@ -27430,7 +27564,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'AsyncFunctionExpression':
       case 'GeneratorExpression':
       case 'AsyncGeneratorExpression':
-        return storedLiteralType(node) ?? describeFunctionLiteral(node);
+        return storedLiteralType(node) ?? storedLiteralType(node, callableLiteralEvidence) ?? describeFunctionLiteral(node);
       case 'PipelineExpression': {
         // #sec-pipeline-operator: the topic has the left operand's type, and
         // the pipeline has the body's. The topic is declared in a frame of its
@@ -28765,7 +28899,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // not a new independent annotation for an inferred literal contract.
         const exported = importedNamespaceMember(node);
         if (exported?.BindingName instanceof JSStringValue && 'ECMAScriptCode' in exported.Module) {
-          const type = namespaceBindingType(exported.Module.ECMAScriptCode as ParseNode.Module, exported.BindingName.stringValue());
+          const type = namespaceBinding(exported.Module.ECMAScriptCode as ParseNode.Module, exported.BindingName.stringValue(), 'type');
           if (type) return type;
         }
         const capacity = capacityContract(node);
@@ -30579,7 +30713,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (!a || !b) {
           return null;
         }
-        return retainContributionAlternatives(joinTypes(a, b), [a, b]);
+        return retainContributionAlternatives(producesTypedInitializer(node) ? joinStoredValues(a, b) : joinTypes(a, b), [a, b]);
       }
       default:
         return null; // ~any~
@@ -38275,6 +38409,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       || (mentionsTypeParameter(source) && !portableCompletionType(source)) || mentionsTypeParameter(target)) return null;
     const targets = target.Kind === 'union' ? target.Members : [target];
     if (targets.some(conversionHasEffect)) return null;
+    // Storing precisely the established view needs no structural union
+    // canonicalization. Its callable alternatives retain their invocation
+    // metadata and independent publications.
+    if (source === target && IsCallableStorage(source)) return target;
     const sources = source.Kind === 'union' ? source.Members : [source];
     const results: TypeRecord[] = [];
     for (const member of sources) {
@@ -41060,7 +41198,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     // A named module declaration already publishes its runtime boundary in its
     // own query. Re-inferring it as a literal would discard its link inputs.
-    if (storedLiteralType(fn) || root.type === 'Module' && moduleResults?.signature(root, fn)) return;
+    const privateType = storedLiteralType(fn, callableLiteralEvidence);
+    if (storedLiteralType(fn) || root.type === 'Module' && moduleResults?.signature(root, fn)
+      || privateType?.Kind === 'function' && pendingBySignature.get(privateType.Signatures[0])?.local === false) return;
     // A LITERAL IN A CONTEXTUAL POSITION TAKES ITS TARGET'S RETURN TYPE. The
     // specification: a function or arrow expression "in a position whose contextual
     // type is a function type takes that type's signature for every position it
@@ -41942,7 +42082,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const prepareLexicalBindingContracts = (list: readonly ParseNode[], flowIndependent?: boolean): void => {
     prepareSymbolKeyIdentities(list);
     const aliases = new Map<string, PreparedBinding[]>();
-    const callables: { binding: PreparedBinding, type: TypeRecord }[] = [];
+    const callables: { binding: PreparedBinding, type: TypeRecord, privateSource: boolean }[] = [];
     // Prepare contracts without evaluating initializers or initializing values.
     // Existing entries from the first source pass retain inferred const types.
     for (const declaration of list) {
@@ -41989,6 +42129,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const prepared: PreparedBinding = {
             node: binding, expression, constant: !binding.TypedInitializer && !reference, reference: !!reference,
             owner: frame, name: binding.BindingIdentifier.name,
+            ...(!binding.TypedInitializer && !reference ? { literalContext: { thisTypes: thisTypeFrames.slice(), classes: classContext.slice() } } : {}),
             frames: frames.slice(), varFrames: varFrames.slice(), typeScopes: typeParameterScopes.slice(),
             ...(flowIndependent === undefined ? {} : { contribution: { flowIndependent, thisTypes: thisTypeFrames.slice() } }),
             publication,
@@ -41999,11 +42140,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               && bindingContracts.available.get(publication) === null,
           };
           preparedBindings.get(frame)!.set(binding.BindingIdentifier.name, prepared);
-          const selected = patternExpression(expression);
+          const selected = commaFinalOperand(expression);
           if (declaration.LetOrConst === 'const' && !reference && selected) {
-            if (isFunctionLiteral(selected) && (binding.TypedInitializer || writtenLiteralSignature(selected))) {
-              const type = describeFunctionLiteral(selected, prepared);
-              if (type) callables.push({ binding: prepared, type });
+            if (isFunctionLiteral(selected)) {
+              const privateSource = !binding.TypedInitializer && !writtenLiteralSignature(selected);
+              const type = describeFunctionLiteral(selected, prepared, privateSource || !!binding.TypedInitializer);
+              if (type) callables.push({ binding: prepared, type, privateSource });
             } else if (selected.type === 'IdentifierReference') {
               let copies = aliases.get(selected.name);
               if (!copies) aliases.set(selected.name, copies = []);
@@ -42019,11 +42161,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // Reuse this pass's signature and its live result dependency throughout
     // the chain. Preparing the contract does not evaluate any of the copies.
     for (let i = 0; i < callables.length; i += 1) {
-      const { binding, type } = callables[i];
-      declare(binding.name, type, binding.owner);
-      binding.type = type;
-      binding.completed = true;
-      for (const copy of aliases.get(binding.name) ?? []) callables.push({ binding: copy, type });
+      const { binding, type, privateSource } = callables[i];
+      binding.owner.constCallables.set(binding.name, type);
+      if (!privateSource) {
+        declare(binding.name, type, binding.owner);
+        binding.type = type;
+        binding.completed = true;
+      }
+      for (const copy of aliases.get(binding.name) ?? []) {
+        callables.push({ binding: copy, type, privateSource: privateSource && copy.constant });
+      }
       aliases.delete(binding.name);
     }
   };
@@ -50493,6 +50640,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (storage) journalSet(inferredConstTypes, n, storage);
             else journalDelete(inferredConstTypes, n);
             declare(n.BindingIdentifier.name, storage, bindingFrame);
+            if (isConstDeclaration && IsCallableStorage(storage)) bindingFrame.constCallables.set(n.BindingIdentifier.name, storage);
             completePreparedBinding(bindingFrame, n.BindingIdentifier.name, storage);
             if (isConstDeclaration && booleanType(inferred)) {
               const result = walkTest(n.TypedInitializer.AssignmentExpression, false, false);
@@ -50610,6 +50758,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // `let` is excluded: a mutable binding may be reassigned, so its type
           // must be fixed or the reassignment has nothing to check against.
           if (isConstDeclaration && n.Initializer) {
+            if (!n.TypeAnnotation && !n.Ref) {
+              const callable = immutableCallable(n.Initializer);
+              if (callable) {
+                bindingFrame.constCallables.set(n.BindingIdentifier.name, callable);
+                journalSet(immutableCallableTypes, n, callable);
+              } else {
+                bindingFrame.constCallables.delete(n.BindingIdentifier.name);
+                journalDelete(immutableCallableTypes, n);
+              }
+            }
             const key = memberKey({ Expression: n.Initializer });
             if (key !== undefined) bindingFrame.constPropertyKeys.set(n.BindingIdentifier.name, key);
             const literal = n.TypeAnnotation || n.Ref ? null : literalExpressionType(n.Initializer);

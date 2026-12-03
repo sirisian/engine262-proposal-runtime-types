@@ -371,6 +371,8 @@ export function fixedAbstractMethod(signature: SignatureRecord): ParseNode.Abstr
   return declaration && !signature.Parameters.some((p) => p.Ref || p.Rest) ? declaration : undefined;
 }
 export interface SignatureRecord {
+  /** An ordinary JavaScript invocation admits extra or omitted positional arguments. */
+  readonly Untyped?: boolean;
   readonly [ImplementedAbstractMethods]?: readonly ParseNode.AbstractMethodDefinition[];
   readonly [AbstractMethodDeclaration]?: ParseNode.AbstractMethodDefinition;
   /** Engine-side normal-result contribution for the built-in intersection

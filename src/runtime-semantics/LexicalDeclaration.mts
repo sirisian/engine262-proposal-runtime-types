@@ -15,8 +15,8 @@ import { TypeNodeToTypeRecord, DefaultValueOf } from '../type-system/runtime.mts
 import { CreateRefBinding, RefBindingHolder, EnvironmentRecord } from '../execution-context/Environment.mts';
 import { IsOfTypeNode } from '../abstract-ops/runtime-types.mts';
 import { EnforceInferredBinding } from '../type-system/inferred-binding.mts';
-import { InferredConstTypeOf, StringConstantEvidenceOf } from '../type-system/check.mts';
-import { PublishStringConstant } from '../type-system/published-constants.mts';
+import { InferredConstTypeOf, ImmutableCallableTypeOf, StringConstantEvidenceOf } from '../type-system/check.mts';
+import { IsCallableStorage, PublishConstantEvidence } from '../type-system/published-constants.mts';
 import { AddDisposableResource } from '../abstract-ops/disposal.mts';
 import { pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import type { TypeRecord } from '../type-system/records.mts';
@@ -53,6 +53,10 @@ export function* EvaluateTypedInitializer(node: ParseNode.LexicalBinding | Parse
   if (type) {
     recordDeclaredType(lhs, type);
     RetainBindingResult(lhs, rhs);
+    if (IsCallableStorage(type) && node.parent?.type === 'LexicalDeclaration' && node.parent.LetOrConst === 'const'
+      && lhs.Base instanceof EnvironmentRecord) {
+      PublishConstantEvidence(lhs.Base, StringValue(identifier), undefined, type);
+    }
   }
   return NormalCompletion(undefined);
 }
@@ -222,7 +226,9 @@ function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBindi
       recordDeclaredType(lhs, inferred);
     }
     if (valueResult && (TypeAnnotation || inferred)) RetainBindingResult(lhs, valueResult);
-    if (lhs.Base instanceof EnvironmentRecord) PublishStringConstant(lhs.Base, bindingId, StringConstantEvidenceOf(node));
+    if (lhs.Base instanceof EnvironmentRecord) {
+      PublishConstantEvidence(lhs.Base, bindingId, StringConstantEvidenceOf(node), ImmutableCallableTypeOf(node));
+    }
     return initialized;
   } else {
     // 1. Let lhs be ResolveBinding(StringValue of BindingIdentifier).

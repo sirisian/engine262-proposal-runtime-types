@@ -2,20 +2,39 @@ import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, RefBindingHolder
 import type { AbstractModuleRecord } from '../modules.mts';
 import { Value, SymbolValue, type JSStringValue } from '../value.mts';
 import type { TypeRecord } from './records.mts';
+import { currentTypeParameterFrame, instantiateTypeInFrame } from './runtime.mts';
+import { InstantiateCheckedBindings } from './checked-bindings.mts';
 
 // Literal-name evidence and a binding's enforced contract are distinct. Neither
 // is obtained by inspecting the runtime value or invoking environment methods.
 export interface StringConstantEvidence { type: TypeRecord; namesLiteral: boolean; }
 const literals = new WeakMap<object, StringConstantEvidence>();
 
-export function PublishStringConstant(environment: EnvironmentRecord, name: JSStringValue, literal: StringConstantEvidence | undefined): void {
+const callableTypes = new WeakMap<object, TypeRecord>();
+
+export function IsCallableStorage(type: TypeRecord | null | undefined): type is Extract<TypeRecord, { Kind: 'function' | 'union' }> {
+  return type?.Kind === 'function' || (type?.Kind === 'union' && type.Members.length > 0 && type.Members.every((member) => member.Kind === 'function'));
+}
+
+export function PublishConstantEvidence(environment: EnvironmentRecord, name: JSStringValue, literal?: StringConstantEvidence, callable?: TypeRecord): void {
   const binding = RefBindingHolder(environment, name)?.bindings.get(name);
-  if (literal && binding?.initialized && binding.mutable === false && !binding.indirect && !binding.refLocation) {
-    literals.set(binding, literal);
+  if (binding?.initialized && binding.mutable === false && !binding.indirect && !binding.refLocation) {
+    if (literal) literals.set(binding, literal);
+    if (IsCallableStorage(callable)) {
+      // A later Script or eval can run outside this generic/class activation.
+      // Close published results against the producer when a result exists.
+      if (callable.Kind === 'union' || callable.Signatures.some((signature) => signature.Return || signature.InferredReturn)) {
+        const parameters = currentTypeParameterFrame();
+        const closed = parameters ? instantiateTypeInFrame(callable, parameters) : callable;
+        callable = InstantiateCheckedBindings(new Map([['callable', closed]]), environment).get('callable')!;
+      }
+      callableTypes.set(binding, callable);
+    }
   }
 }
 
 interface ConstantEvidence {
+  callable?: TypeRecord;
   contract?: TypeRecord;
   literal?: TypeRecord;
   stringValue?: TypeRecord;
@@ -40,7 +59,7 @@ function evidence(environment: EnvironmentRecord, name: JSStringValue): Constant
     const value = literals.get(binding);
     // Key identity is available from an initialized immutable binding slot.
     // Do not infer an object shape, invoke a getter, or read through a ref.
-    return { contract: binding.declaredType as TypeRecord | undefined,
+    return { callable: callableTypes.get(binding), contract: binding.declaredType as TypeRecord | undefined,
       literal: value?.namesLiteral ? value.type : undefined, stringValue: value?.type,
       symbolKey: binding.value instanceof SymbolValue ? binding.value : undefined };
   }
