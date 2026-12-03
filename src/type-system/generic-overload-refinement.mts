@@ -1,0 +1,211 @@
+import type { ParseNode } from '../parser/ParseNode.mts';
+import { Value } from '../value.mts';
+import { resolveOverloadByTypes } from './overloads.mts';
+import { makePrimitive, mentionsTypeParameter, substituteTypeParameters, type Known, type SignatureRecord, type TypeParameterRecord, type TypeRecord } from './records.mts';
+import { IsSubtype, SameType } from './relations.mts';
+
+interface Declaration {
+  parameters: readonly Known[];
+  writtenReturn: boolean;
+  returnType: Known;
+  constraints: readonly Known[];
+  defaults: readonly Known[];
+  node: ParseNode;
+}
+
+interface Arm {
+  inputs: readonly TypeRecord[];
+  result: TypeRecord;
+  binders: readonly TypeParameterRecord[];
+  declaration: Declaration;
+  signature: SignatureRecord;
+}
+
+interface Conflict {
+  wider: TypeRecord;
+  narrower: TypeRecord;
+}
+
+function fixedArm(signature: SignatureRecord, declaration: Declaration): Arm | undefined {
+  const { parameters, returnType, writtenReturn, node } = declaration;
+  if (!writtenReturn || !returnType || returnType.Kind === 'any' || signature.ThisType || signature.Narrows?.length
+      || (node as { WhereClauses?: readonly unknown[] }).WhereClauses?.length
+      || !parameters.length || !parameters.every((t): t is TypeRecord => !!t && t.Kind !== 'any')
+      || signature.Parameters.some((p) => p.Optional || p.Rest || p.Ref || p.Initial !== undefined)) return undefined;
+  const binders = signature.TypeParameters ?? [];
+  if (binders.some((p) => p.Kind !== 'type' || p.Variadic || p.Arity !== 0)) return undefined;
+  return { inputs: parameters, result: returnType, binders, declaration, signature };
+}
+
+function isBinder(type: TypeRecord, binder: TypeParameterRecord): boolean {
+  return type.Kind === 'parameter' && type.Name === binder.Name
+    && (!type.CapturedDeclaration || type.CapturedDeclaration === binder.Declaration);
+}
+
+function nominalClass(type: TypeRecord): type is Extract<TypeRecord, { Kind: 'nominal' }> {
+  return type.Kind === 'nominal' && (type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression');
+}
+
+function candidate(arm: Arm, inputs: readonly TypeRecord[] = arm.inputs) {
+  return { Parameters: arm.signature.Parameters.map((p, i) => ({ ...p, Type: inputs[i] })), Function: Value.undefined };
+}
+
+/** On the wider call T is inferred from the ancestor. The concrete arm wins
+ * on the subclass. Its result owes the promise of that wider instantiation. */
+function fallbackConflict(generic: Arm, concrete: Arm): Conflict | undefined {
+  if (generic.binders.length !== 1 || concrete.binders.length || mentionsTypeParameter(concrete.result)
+      || concrete.inputs.some((t) => mentionsTypeParameter(t))) return undefined;
+  const openResult = mentionsTypeParameter(generic.result);
+  if (!openResult && IsSubtype(concrete.result, generic.result, [])) return undefined;
+  const [binder] = generic.binders;
+  const pivot = generic.inputs.findIndex((t) => isBinder(t, binder));
+  if (pivot < 0 || !generic.inputs.every((t, i) => i === pivot || (!mentionsTypeParameter(t) && SameType(t, concrete.inputs[i])))) return undefined;
+  const specific = concrete.inputs[pivot];
+  if (!nominalClass(specific) || !specific.Base) return undefined;
+  const bound = generic.declaration.constraints[0];
+  if (binder.ConstraintNode && (!bound || !nominalClass(bound) || mentionsTypeParameter(bound))) return undefined;
+  const wide = candidate(generic), narrow = candidate(concrete);
+  const signatures = [wide, narrow];
+  const selects = (args: readonly TypeRecord[], expected: typeof wide) => {
+    const choice = resolveOverloadByTypes(signatures, args);
+    return choice.Kind === 'resolved' && choice.Signature === expected;
+  };
+  if (!selects(concrete.inputs, narrow)) return undefined;
+  const args = [...concrete.inputs];
+  const seen = new Set([specific.Declaration]);
+  let child = specific;
+  while (child.Base && nominalClass(child.Base) && !child.UnresolvedHeritage && !child.PendingHeritageArguments) {
+    const base = child.Base;
+    if (seen.has(base.Declaration)) break;
+    seen.add(base.Declaration);
+    child = base;
+    if (mentionsTypeParameter(base) || (bound && !IsSubtype(base, bound, []))) continue;
+    args[pivot] = base;
+    if (!selects(args, wide)) continue;
+    const promise = openResult ? substituteTypeParameters(generic.result, new Map([[binder.Name, base]])) : generic.result;
+    if (promise && promise.Kind !== 'any' && !mentionsTypeParameter(promise) && !IsSubtype(concrete.result, promise, [])) {
+      return { wider: promise, narrower: concrete.result };
+    }
+  }
+  return undefined;
+}
+
+// A direct inferred result can range over two disjoint inhabited types.
+// Keep the actual types for the diagnostic. Equal binders always receive
+// the same type on the two sides, even if their local names differ.
+function sharedResultConflict(wide: Arm, narrow: Arm, bindings: ReadonlyMap<TypeParameterRecord, TypeRecord | Set<TypeParameterRecord>>): Conflict | undefined {
+  const result = (arm: Arm): TypeRecord | Set<TypeParameterRecord> | undefined => {
+    if (!mentionsTypeParameter(arm.result)) return arm.result;
+    const i = arm.binders.findIndex((p) => isBinder(arm.result, p));
+    if (i < 0) return undefined;
+    return bindings.get(arm.binders[i]) ?? arm.declaration.defaults[i] ?? undefined;
+  };
+  const w = result(wide), n = result(narrow);
+  if (w === undefined || n === undefined || w === n
+      || (!(w instanceof Set) && w.Kind === 'any') || (!(n instanceof Set) && n.Kind === 'any')) return undefined;
+  if (!(w instanceof Set) && !(n instanceof Set)) {
+    return IsSubtype(n, w, []) ? undefined : { wider: w, narrower: n };
+  }
+  const fixed = w instanceof Set ? n : w;
+  if (!(fixed instanceof Set) && fixed.Kind !== 'primitive' && !nominalClass(fixed)) return undefined;
+  const boolean = makePrimitive('boolean'), string = makePrimitive('string');
+  for (const [wideBinding, narrowBinding] of [[boolean, string], [string, boolean]]) {
+    const wider = w instanceof Set ? wideBinding : w;
+    const narrower = n instanceof Set ? narrowBinding : n;
+    if (!IsSubtype(narrower, wider, [])) return { wider, narrower };
+  }
+  return undefined;
+}
+
+/** Shared generic inputs can take the same type at both calls. They contribute
+ * identical fixed positions. A binder without an input needs an actual default
+ * for these implicit calls. */
+function sharedInputs(a: Arm, b: Arm) {
+  if ([a, b].some((arm) => arm.binders.some((p) => p.ConstraintNode))) return undefined;
+  const left = [...a.inputs], right = [...b.inputs];
+  const groups = new Map<TypeParameterRecord, Set<TypeParameterRecord>>();
+  const names = [a, b].map((arm) => new Map(arm.binders.map((p) => [p.Name, p])));
+  const positions = new Map<number, TypeParameterRecord>();
+  const anchors: { binder: TypeParameterRecord, type: TypeRecord, arm: Arm }[] = [];
+  for (let i = 0; i < left.length; i += 1) {
+    const l = left[i], r = right[i];
+    const x = l.Kind === 'parameter' ? names[0].get(l.Name) : undefined;
+    const y = r.Kind === 'parameter' ? names[1].get(r.Name) : undefined;
+    if ((x ? !isBinder(l, x) : mentionsTypeParameter(l)) || (y ? !isBinder(r, y) : mentionsTypeParameter(r))) return undefined;
+    const binder = x ?? y;
+    if (!binder) continue;
+    positions.set(i, binder);
+    if (!x || !y) {
+      if (!groups.has(binder)) groups.set(binder, new Set([binder]));
+      anchors.push({ binder, type: x ? r : l, arm: x ? a : b });
+      continue;
+    }
+    // A repeated occurrence connects the bindings at both receiving
+    // positions. Merge the smaller group so each binder moves logarithmically.
+    let xs = groups.get(x) ?? new Set([x]), ys = groups.get(y) ?? new Set([y]);
+    if (xs !== ys) {
+      if (xs.size < ys.size) [xs, ys] = [ys, xs];
+      for (const p of ys) {
+        xs.add(p);
+        groups.set(p, xs);
+      }
+      groups.set(x, xs);
+      groups.set(y, xs);
+    }
+  }
+  if ([a, b].some((arm) => arm.binders.some((p, i) => !groups.has(p)
+    && (!arm.declaration.defaults[i] || mentionsTypeParameter(arm.declaration.defaults[i]))))) return undefined;
+  const known = new Map<Set<TypeParameterRecord>, TypeRecord>();
+  for (const { binder, type } of anchors) {
+    const group = groups.get(binder)!;
+    const previous = known.get(group);
+    if (previous && !SameType(previous, type)) return undefined;
+    known.set(group, type);
+  }
+  const bindings = new Map<TypeParameterRecord, TypeRecord | Set<TypeParameterRecord>>();
+  for (const [p, group] of groups) bindings.set(p, known.get(group) ?? group);
+  const representative = makePrimitive('boolean');
+  for (const [i, p] of positions) left[i] = right[i] = known.get(groups.get(p)!) ?? representative;
+  return { left, right, bindings, anchoredArms: new Set(anchors.map((entry) => entry.arm)) };
+}
+
+function sharedInputConflict(a: Arm, b: Arm): Conflict | undefined {
+  const evidence = sharedInputs(a, b);
+  if (!evidence) return undefined;
+  const { left, right, bindings, anchoredArms } = evidence;
+  const rows = [candidate(a, left), candidate(b, right)];
+  const winner = (args: readonly TypeRecord[]) => {
+    const choice = resolveOverloadByTypes(rows, args);
+    return choice.Kind === 'resolved' ? choice.Signature : undefined;
+  };
+  for (const [wide, narrow, ws, ns, w, n] of [[a, b, left, right, 0, 1], [b, a, right, left, 1, 0]] as const) {
+    // The concrete arm has at least the generic arm's written specificity at
+    // every companion position. The reverse arrangement can keep one winner.
+    if (anchoredArms.has(narrow)) continue;
+    let strict = false;
+    const aligned = ns.every((type, i) => {
+      const other = ws[i];
+      if (SameType(type, other)) return true;
+      if (!nominalClass(type) || !nominalClass(other) || type.Declaration === other.Declaration || !IsSubtype(type, other, [])) return false;
+      strict = true;
+      return true;
+    });
+    if (aligned && strict && winner(ws) === rows[w] && winner(ns) === rows[n]) return sharedResultConflict(wide, narrow, bindings);
+  }
+  return undefined;
+}
+
+/** Ordinary inferred calls only. Specialized replacements have their owner's
+ * distinct contract. An absent witness supplies no result obligation here. */
+export function genericOverloadResultConflict(first: SignatureRecord, firstDeclaration: Declaration,
+  second: SignatureRecord, secondDeclaration: Declaration): Conflict | undefined {
+  if ((!first.TypeParameters?.length && !second.TypeParameters?.length)
+      || first.Parameters.length !== second.Parameters.length) return undefined;
+  const a = fixedArm(first, firstDeclaration), b = fixedArm(second, secondDeclaration);
+  if (!a || !b || (!mentionsTypeParameter(a.result) && !mentionsTypeParameter(b.result) && SameType(a.result, b.result))) return undefined;
+  if (!a.binders.length || !b.binders.length) {
+    const conflict = a.binders.length ? fallbackConflict(a, b) : fallbackConflict(b, a);
+    if (conflict) return conflict;
+  }
+  return sharedInputConflict(a, b);
+}

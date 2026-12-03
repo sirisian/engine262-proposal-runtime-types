@@ -116,6 +116,7 @@ import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadat
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
+import { genericOverloadResultConflict } from './generic-overload-refinement.mts';
 import { resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
@@ -12577,6 +12578,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const kindOf = (d: unknown) => (d as { TypeParameters?: { ListKind?: string } | null } | undefined)?.TypeParameters?.ListKind;
         const specialized = (d: unknown) => kindOf(d) === 'specialization' || kindOf(d) === 'mixed';
         if (specialized(a.node) || specialized(b.node)) continue;
+      }
+      const conflict = genericOverloadResultConflict(prior, a, signature, b);
+      if (conflict) {
+        reportType('rt-overload-declaration', b.node, 'the narrower overload of $1 returns $2, which must be a subtype of $3',
+          Value(name), Value(displayType(conflict.narrower)), Value(displayType(conflict.wider)));
+        return;
       }
       const ap = prior.TypeParameters ?? [];
       const bp = signature.TypeParameters ?? [];
