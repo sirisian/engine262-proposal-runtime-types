@@ -12664,7 +12664,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const matches = ns.map((type, k) => relation(type, ws[k]));
             return !matches.includes(undefined) && matches.includes('refines') && wins(ns, ws);
           }));
-          if (counted || displaces || (n && w && hasRefiningPositionalCall(n, w, relation, wins))) {
+          let aligned = false;
+          if (!counted && !displaces && n && w) {
+            BeginTypeEvaluation();
+            try {
+              const result = hasRefiningPositionalCall(n, w, relation, wins, (work) => {
+                ConsumeEvaluationSteps(work);
+                return !IsBudgetExhausted();
+              });
+              if (result === 'limit' || IsBudgetExhausted()) {
+                reportType('rt-type-evaluation-limit', b.node, 'the type evaluation budget was exhausted while comparing the positional overloads of $1', Value(name));
+                return;
+              }
+              aligned = result;
+            } finally {
+              EndTypeEvaluation();
+            }
+          }
+          if (counted || displaces || aligned) {
             reportType('rt-overload-declaration', b.node, 'the narrower overload of $1 returns $2, which must be a subtype of $3', Value(name),
               Value(displayType(narrower.returnType!)), Value(displayType(broad.returnType!)));
             return;

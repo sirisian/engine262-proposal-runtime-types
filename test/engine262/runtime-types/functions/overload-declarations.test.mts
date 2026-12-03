@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError, observeScript, ok } from '../harness.mts';
+import { observeModuleGraph } from '../module-observer.mts';
 
 test.each([
   'function f(x: uint8) { return x; } function f(x: uint8) { return "s"; }',
@@ -129,6 +130,54 @@ test('different optional positions can establish the same positional argument ty
   expect(evaluated(hierarchy + 'function p(...a: [].<Animal>, word: string): Animal {return new Animal();} '
     + 'function p(...d: [].<Dog>, first?: string, last?: string): Dog {return new Dog();} '
     + 'const a: Animal = new Dog(); String(p(a, "s") instanceof Dog);')).toBe('true');
+});
+
+const crossedWide = 'value: Animal, ...first: [].<string>, middle: boolean, ...last: [].<string>';
+const crossedNarrow = 'value: Dog, first?: boolean, middle: string, ...last: [].<boolean>';
+const optionalWide = crossedWide.replace('...first: [].<string>', 'first?: string');
+
+test.each([false, true])('one winning shortest argument order rejects incompatible results before entry: %s', (reverse) => {
+  const arms = [
+    `function pick(${crossedWide}): string { return "wide"; }`,
+    `function pick(${crossedNarrow}): number { return 7; }`,
+  ];
+  if (reverse) arms.reverse();
+  const group = arms.join(' ');
+  for (const source of [group, `function unused() { ${group} }`]) {
+    expect(observeScript(hierarchy + source)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-overload-declaration' } });
+  }
+});
+
+test('two shortest argument orders alone do not establish a change of winner', () => {
+  const source = `function pick(${optionalWide}): string { return "wide"; }
+    function pick(${crossedNarrow}): number { return 7; }
+    const p: any = pick;
+    function call(x: any, y: any, z: any) {
+      try { return typeof p(x, y, z); } catch (e) { return e.name; }
+    }
+    [call(new Animal(), false, "s"), call(new Dog(), false, "s"),
+     call(new Animal(), "s", false), call(new Dog(), "s", false)].join("/");`;
+  expect(evaluated(hierarchy + source)).toBe('TypeError/number/string/string');
+});
+
+test('covariant results preserve dispatch and single evaluation of supplied arguments', () => {
+  const source = `let log = "";
+    function mark(label: string, value: any) { log += label; return value; }
+    function pick(${crossedWide}): Animal { log += "W"; return value; }
+    function pick(${crossedNarrow}): Dog { log += "N"; return value; }
+    const x: Animal = new Dog(); const p: any = pick;
+    const result = p(mark("1", x), mark("2", false), mark("3", "s"));
+    String(result === x) + "/" + log;`;
+  expect(evaluated(hierarchy + source)).toBe('true/123N');
+});
+
+test('an unfinished positional overload check reports the host limit before module entry', async () => {
+  const main = hierarchy + `function pick(${optionalWide}): string { return "wide"; }
+    function pick(${crossedNarrow}): number { return 7; }`;
+  expect(await observeModuleGraph({ main }, 'main', { typeEvaluationBudget: { steps: 45 } }))
+    .toMatchObject({ status: 'rejected', bodyEntries: [], diagnostic: { rule: 'rt-type-evaluation-limit', arguments: ['"pick"'] } });
+  expect(await observeModuleGraph({ main }, 'main', { typeEvaluationBudget: { steps: 10000 } }))
+    .toMatchObject({ status: 'fulfilled', bodyEntries: ['main'] });
 });
 
 test('fixed-count borrowed runs preserve a broader result at the actual supplied length', () => {
