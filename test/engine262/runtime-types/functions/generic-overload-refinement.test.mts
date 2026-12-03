@@ -67,3 +67,77 @@ test('an incompatible imported generic overload stops the module graph before en
   };
   expect(await observeModuleGraph(graph)).toMatchObject({ status: 'rejected', bodyEntries: [], diagnostic: { rule: 'rt-overload-declaration' } });
 });
+
+test.each([false, true])('opposing concrete companions and joined companions preserve the wider promise: %s', (reverse) => {
+  for (const [a, b] of [
+    ['<T:type>(x:Animal, a:T, b:boolean):Good { return new Good(); }',
+      '<U:type>(x:Dog, a:boolean, b:U):Other { return new Other(); }'],
+    ['<T:type>(x:Animal, a:T, b:T):T { return a; }',
+      '(x:Dog, a:boolean, b:string):Other { return new Other(); }'],
+    ['<T:type>(x:Animal, a:T, b:T):T { return a; }',
+      '(x:Dog, a:Good, b:Other):Animal { return new Animal(); }'],
+    ['(x:Animal, a:boolean):Good { return new Good(); }',
+      '<U:type>(x:Dog, a:U):Other { return new Other(); }'],
+  ]) {
+    const pair = (reverse ? [b, a] : [a, b]).map((arm) => 'function p' + arm).join('');
+    expect(observeScript(types + pair)).toMatchObject(refused);
+    expect(observeScript(types + 'function unused(){' + pair + '}')).toMatchObject(refused);
+  }
+});
+
+test('a result inside the inferred union is valid, and unequal evidence can keep the wider body', () => {
+  expect(evaluated(types + 'function p<T:type>(x:Animal, a:T, b:T):T { return a; }'
+    + 'function p(x:Dog, a:boolean, b:string):string { return b; }'
+    + 'const f:any=p; String(f(new Dog(),true,"s"));')).toBe('s');
+  expect(evaluated(types + 'let log=""; function p(x:Animal, a:boolean, b:string):boolean { log+="W";return a; }'
+    + 'function p<U:type>(x:Dog, a:U, b:U):U { log+="N";return b; }'
+    + 'const f:any=p; f(new Animal(),true,"s"); f(new Dog(),true,"s"); log;')).toBe('WW');
+});
+
+test('instantiated matches precede written specificity across direct, erased and named calls', () => {
+  const arms = 'let log=""; function p(x:Animal,a:boolean):Good { log+="W";return new Good(); }'
+    + 'function p<U:type>(x:Dog,a:U):Good { log+="N";return new Good(); }';
+  expect(evaluated(types + arms + 'p(new Animal(),true);p(new Dog(),true);log;')).toBe('WN');
+  expect(evaluated(types + arms + 'function arg(k:string,v:any){log+=k;return v;} const f:any=p;'
+    + 'f(a:arg("1",true),x:arg("2",new Dog()));log;')).toBe('12N');
+  expect(evaluated('function p(a:boolean,b:boolean):string{return "C";} function p<U:type>(a:U,b:boolean):string{return "G";}'
+    + 'const f:any=p;f(true,true);')).toBe('C');
+});
+
+test('a contextual result uses each candidate’s own binding and crossing written positions retain a tie', () => {
+  const pair = 'function p<T:type>(a:T,b:boolean):T {return a;} function p<U:type>(a:boolean,b:U):string {return "R";}';
+  expect(evaluated(pair + 'const x:boolean=p(true,true);const y:string=p(true,true);String(x)+y;')).toBe('trueR');
+  const tie = observeScript(pair + 'const f:any=p;f(true,true);');
+  expect(tie.bodyEntered).toBe(true);
+  expect(tie.errorClass).toBe('TypeError');
+});
+
+test('imported opposing companions fail during graph checking', async () => {
+  const graph = {
+    types: 'export class Animal {} export class Dog extends Animal {} export class Good {} export class Other {}',
+    api: 'import {Animal,Dog,Good,Other} from "types"; function p<T:type>(x:Animal,a:T,b:boolean):Good{return new Good();}'
+      + 'function p<U:type>(x:Dog,a:boolean,b:U):Other{return new Other();} export {p};',
+    main: 'import {p} from "api"; export const f=p;',
+  };
+  expect(await observeModuleGraph(graph)).toMatchObject({ status: 'rejected', bodyEntries: [], diagnostic: { rule: 'rt-overload-declaration' } });
+});
+
+test.each([false, true])('the remaining ranks resolve a tie in the worst match before written specificity: %s', (reverse) => {
+  const arms = ['function p<T:type>(x:Animal,a:T,b:T,c:T,d:boolean,e:string):string{return "W";}',
+    'function p<U:type>(x:Dog,a:boolean,b:string,c:boolean,d:U,e:U):string{return "N";}'];
+  expect(evaluated(types + (reverse ? arms.reverse() : arms).join('')
+    + 'const f:any=p; f(new Dog(),true,"b",false,true,"e");')).toBe('N');
+});
+
+test('a constrained contender with a worse fixed match cannot change the winners of the other arms', () => {
+  const wide = 'function p(x:Animal,t:boolean):Good{log+="W";return new Good();}';
+  const narrow = 'function p<U:type>(x:Dog,t:U):Good{log+="N";return new Good();}';
+  const third = 'function p<V:type extends boolean>(x:any,t:V):Good{log+="X";return new Good();}';
+  for (const arms of [[wide,narrow,third], [third,wide,narrow], [narrow,third,wide]]) {
+    expect(evaluated(types + 'let log="";' + arms.join('')
+      + 'const f:any=p;f(new Animal(),true);f(new Dog(),true);log;')).toBe('WN');
+  }
+  const other = 'function p<V:type extends boolean>(x:any,t:V):Other{log+="X";return new Other();}';
+  expect(evaluated(types + 'let log="";' + wide + narrow + other
+    + 'const v:Other=p(new Dog(),true);log;')).toBe('X');
+});

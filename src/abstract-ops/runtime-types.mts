@@ -6785,8 +6785,8 @@ export function* OverloadSignatureOf(fn: Value, resolveAnnotations = true, optio
   // `{ r(uint8), r<T>(T) }` died with "'T' is not defined" before the concrete
   // member could be chosen. The parameters bind to ~parameter~ records for the
   // resolution, and the signature carries their Type Parameter Records, so the
-  // resolver can rank a generic member (overloads.mts, the Generic tier) and the
-  // call that selects it binds them from the arguments as any generic call does.
+  // resolver can infer and rank direct receiving types. The selected function
+  // binds its parameters on entry as any generic call does.
   // A generic CLASS's constructor is a generic signature over the CLASS's
   // parameters: `Reflect.typeOf(Box)` for `class Box<T> { constructor(v: T) }`
   // is `<T>(v: T) => Box.<T>`, as `Reflect.typeOf(f)` for `function f<T>(x: T):

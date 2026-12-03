@@ -16,8 +16,9 @@ import { Q } from '../completion.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } from './template-argument.mts';
-import type { ParameterRecord, SignatureRecord, TypeRecord, NarrowingRecord } from './records.mts';
-import { AbstractMethodDeclaration, ImplementedAbstractMethods, anyType, mentionsTypeParameter } from './records.mts';
+import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
+import { AbstractMethodDeclaration, ImplementedAbstractMethods, anyType, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
+import { directOverloadBindings } from './direct-overload-inference.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
@@ -42,13 +43,13 @@ export type OverloadParameter = ParameterRecord;
  */
 export interface OverloadSignature {
   readonly View?: SignatureRecord;
+  readonly TypeParameters?: readonly TypeParameterRecord[];
   readonly Parameters: readonly OverloadParameter[];
   readonly Function: Value;
   /**
    * proposal-runtime-types #sec-overloading-on-return-type: "a signature is
    * identified by its return type as well as its parameter types". The return
-   * type does NOT participate in ranking - it participates in filtering, after
-   * ranking - so it is carried here and read only by the tie-break below.
+   * type filters candidates by context before their arguments are ranked.
    */
   readonly ReturnType?: TypeRecord;
   readonly Narrows?: readonly NarrowingRecord[];
@@ -241,12 +242,8 @@ const enum Tier {
   // select `Span`. A `ReadonlySpan` argument can only select the second.
   Lent = 3.25,
   StructuralWidening = 3.5,
-  // #sec-overload-resolution: the parameter is a TYPE PARAMETER of a generic
-  // member, which binds from the argument at the call. Viable, and below every
-  // concrete match: "a concrete position beats a type parameter". The
-  // instantiate-then-rank rule with specificity as the tie-break belongs with
-  // the inference plumbing; this tier orders concrete over generic without
-  // running inference in the ranking.
+  // A provisional rank for placement and for inference that needs evidence
+  // outside the directly bound, fixed by-value fragment.
   Generic = 4,
   // The parameter is the `any` type: an untyped catch-all that accepts anything.
   CatchAll = 5,
@@ -331,8 +328,7 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
     return Tier.CatchAll;
   }
   // A TYPE PARAMETER of a generic member binds from the argument at the call,
-  // so it admits every argument - at the Generic tier, below every concrete
-  // match.
+  // so it can participate in placement before its binding is available.
   if (paramType.Kind === 'parameter') {
     if (paramType.Constraint?.Kind === 'family-pattern' && !IsAssignable(argType, paramType.Constraint)) return null;
     return Tier.Generic;
@@ -464,7 +460,7 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
  * positions and the owning declared parameter.
  */
 type Receiver = NonNullable<ReturnType<ReturnType<typeof PlanReferenceArguments>['match']>>['receivers'];
-type RankedSignature = { omittedPlain?: boolean, sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
+type RankedSignature = { inferred?: boolean, result?: TypeRecord, omittedPlain?: boolean, sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
 type ArgumentNames = readonly Pick<ArgumentItem<unknown>, 'name' | 'referenceRun'>[];
 type NumericArgumentAdmission = (index: number, target: TypeRecord) => boolean | undefined;
 
@@ -719,17 +715,21 @@ function compareFamilyConstraints(a: RankedSignature, b: RankedSignature): numbe
   return sign;
 }
 
-function compareFixedPositions(a: RankedSignature, b: RankedSignature): number {
-  let sign = 0;
+function compareWrittenPositions(a: RankedSignature, b: RankedSignature): number {
+  let aBetter = false, bBetter = false;
   for (let i = 0; i < a.receivers.length; i += 1) {
-    const ap = a.receivers[i]?.parameter;
-    const bp = b.receivers[i]?.parameter;
-    if (!ap || !bp || ap.Rest === bp.Rest) continue;
-    const here = ap.Rest ? 1 : -1;
-    if (sign !== 0 && sign !== here) return 0;
-    sign = here;
+    const ap = a.receivers[i]?.parameter, bp = b.receivers[i]?.parameter;
+    if (!ap || !bp) continue;
+    if (ap.Rest !== bp.Rest) {
+      if (ap.Rest) bBetter = true;
+      else aBetter = true;
+    }
+    if (a.inferred || b.inferred) {
+      if (ap.Type.Kind !== 'parameter' && bp.Type.Kind === 'parameter') aBetter = true;
+      if (bp.Type.Kind !== 'parameter' && ap.Type.Kind === 'parameter') bBetter = true;
+    }
   }
-  return sign;
+  return Number(bBetter) - Number(aBetter);
 }
 
 /** The outcome of resolving a call against a set of signatures. */
@@ -765,7 +765,7 @@ export function resolveOverloadByTypes(
 ): OverloadResolution {
   const ranked = signatures.map((sig) => signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, numericArgumentAdmits))
     .filter((candidate): candidate is RankedSignature => candidate !== null);
-  return selectRankedOverloads(ranked, contextualType);
+  return selectRankedOverloads(rankDirectBindings(ranked, valueTypes, contextualType), contextualType);
 }
 
 /** A forced placement already identifies each receiver. Use the usual match
@@ -793,6 +793,60 @@ export function countedRefinementWins(narrow: OverloadSignature, wide: OverloadS
   return wins('wide', wide) && wins('narrow', narrow);
 }
 
+function fixedValuePlacement({ sig, receivers }: RankedSignature): boolean {
+  return receivers.length === sig.Parameters.length && sig.Parameters.every((p) =>
+    !p.Rest && !p.Optional && !p.Ref && p.Initial === undefined && p.Type.Kind !== 'reference');
+}
+
+function contextAdmits(row: RankedSignature, context?: TypeRecord): boolean {
+  const result = row.result ?? row.sig.ReturnType;
+  return !context || !result || IsAssignable(result, context);
+}
+
+/** Keep the declared callable, the written positions for specificity and the
+ * original groups for invocation. Only the receiving ranks and result change. */
+function rankDirectBinding(row: RankedSignature, valueTypes: readonly TypeRecord[]): RankedSignature | undefined {
+  const { sig, receivers, indices } = row;
+  const binders = sig.TypeParameters ?? sig.View?.TypeParameters;
+  if (!binders?.length) return row.tiers.includes(Tier.Generic) ? undefined : row;
+  if (!fixedValuePlacement(row)) return undefined;
+  const bindings = directOverloadBindings(binders, receivers.map((r) => r.type), indices.map((i) => valueTypes[i]));
+  if (!bindings) return undefined;
+  const result = sig.ReturnType && mentionsTypeParameter(sig.ReturnType)
+    ? substituteFreeTypeParameters(sig.ReturnType, bindings, binders.map((p) => p.Declaration)) : sig.ReturnType;
+  const tiers = [...row.tiers], instantiated = [...receivers];
+  for (let i = 0; i < receivers.length; i += 1) {
+    const r = receivers[i];
+    if (r.type.Kind !== 'parameter') continue;
+    const type = bindings.get(r.type.Name)!;
+    const tier = argumentTier(valueTypes[indices[i]], type);
+    if (tier === null) return undefined;
+    tiers[i] = tier;
+    instantiated[i] = { ...r, type };
+  }
+  return { ...row, tiers, receivers: instantiated, inferred: true, result: result ?? undefined };
+}
+
+function rankDirectBindings(candidates: RankedSignature[], valueTypes: readonly TypeRecord[], context?: TypeRecord): RankedSignature[] {
+  if (!candidates.some(({ sig }) => (sig.TypeParameters ?? sig.View?.TypeParameters)?.length)) return candidates;
+  const computed = candidates.map((row) => rankDirectBinding(row, valueTypes));
+  const pending = candidates.filter((_, i) => !computed[i]);
+  if (pending.length) {
+    // An unresolved contender cannot change the ranking of the other rows
+    // when even a fixed closed position is strictly worse than a viable
+    // candidate's worst match. Ties still need the missing inference.
+    let bestWorst = Infinity;
+    for (const row of computed) {
+      if (!row || row.sig.View?.[AbstractMethodDeclaration] || !contextAdmits(row, context)
+          || (context && mentionsTypeParameter(row.result ?? row.sig.ReturnType ?? null))) continue;
+      bestWorst = Math.min(bestWorst, row.tiers.reduce((worst, tier) => Math.max(worst, tier), 0));
+    }
+    if (!pending.every((row) => fixedValuePlacement(row)
+        && row.receivers.some((r, i) => row.tiers[i] > bestWorst && !mentionsTypeParameter(r.type)))) return candidates;
+  }
+  return candidates.map((row, i) => computed[i] ?? row);
+}
+
 function selectRankedOverloads(candidates: readonly RankedSignature[], contextualType?: TypeRecord, counts?: readonly number[]): OverloadResolution {
   let discharged: Set<ParseNode.AbstractMethodDefinition> | undefined;
   const viable: RankedSignature[] = [];
@@ -816,9 +870,7 @@ function selectRankedOverloads(candidates: readonly RankedSignature[], contextua
     // signature a call selects never depends on a function body", which is why a
     // signature carrying no declared return is left alone here rather than
     // filtered out.
-    if (contextualType !== undefined
-        && sig.ReturnType !== undefined && sig.ReturnType !== null
-        && !IsAssignable(sig.ReturnType, contextualType)) {
+    if (!contextAdmits(ranked, contextualType)) {
       continue;
     }
     const implemented = sig.View?.[ImplementedAbstractMethods];
@@ -840,7 +892,7 @@ function selectRankedOverloads(candidates: readonly RankedSignature[], contextua
   const compare = (a: typeof viable[number], b: typeof viable[number]) =>
     compareTiers(a.tiers, b.tiers, counts)
       || compareByLiteralRank(a, b)
-      || compareFixedPositions(a, b)
+      || compareWrittenPositions(a, b)
       || compareFamilyConstraints(a, b);
   // Specificity is a partial order: retain every undominated candidate so an
   // incomparable signature cannot disappear merely because it was declared first.
@@ -859,7 +911,7 @@ function selectRankedOverloads(candidates: readonly RankedSignature[], contextua
     if (contextualType) {
       const surviving = best.filter(
         (candidate) => candidate.sig.ReturnType !== undefined && candidate.sig.ReturnType !== null
-          && IsAssignable(candidate.sig.ReturnType, contextualType),
+          && IsAssignable(candidate.result ?? candidate.sig.ReturnType, contextualType),
       );
       if (surviving.length === 1) {
         return { Kind: 'resolved', Signature: surviving[0]!.sig, Groups: surviving[0]!.groups };
@@ -980,5 +1032,5 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     }
     if (admits) viable.push(ranked);
   }
-  return selectRankedOverloads(viable, contextualType);
+  return selectRankedOverloads(rankDirectBindings(viable, valueTypes, contextualType), contextualType);
 }

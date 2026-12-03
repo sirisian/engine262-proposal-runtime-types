@@ -1,5 +1,6 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value } from '../value.mts';
+import { directInferenceEvidence, directOverloadBindings, nominalClass } from './direct-overload-inference.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
 import { makePrimitive, mentionsTypeParameter, substituteTypeParameters, type Known, type SignatureRecord, type TypeParameterRecord, type TypeRecord } from './records.mts';
 import { IsSubtype, SameType } from './relations.mts';
@@ -42,12 +43,9 @@ function isBinder(type: TypeRecord, binder: TypeParameterRecord): boolean {
     && (!type.CapturedDeclaration || type.CapturedDeclaration === binder.Declaration);
 }
 
-function nominalClass(type: TypeRecord): type is Extract<TypeRecord, { Kind: 'nominal' }> {
-  return type.Kind === 'nominal' && (type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression');
-}
-
 function candidate(arm: Arm, inputs: readonly TypeRecord[] = arm.inputs) {
-  return { Parameters: arm.signature.Parameters.map((p, i) => ({ ...p, Type: inputs[i] })), Function: Value.undefined };
+  return { Parameters: arm.signature.Parameters.map((p, i) => ({ ...p, Type: inputs[i] })),
+    TypeParameters: inputs === arm.inputs ? arm.binders : undefined, Function: Value.undefined };
 }
 
 /** On the wider call T is inferred from the ancestor. The concrete arm wins
@@ -195,6 +193,52 @@ function sharedInputConflict(a: Arm, b: Arm): Conflict | undefined {
   return undefined;
 }
 
+/** Keep the supplied companion at each position. A repeated binder can
+ * receive different types, and each arm computes its own join from that list. */
+function anchoredInputConflict(wide: Arm, narrow: Arm): Conflict | undefined {
+  const wider = [...wide.inputs], narrower = [...narrow.inputs];
+  const free: number[] = [];
+  let refined = false, anchored = false;
+  for (let i = 0; i < wider.length; i += 1) {
+    const w = wider[i], n = narrower[i];
+    if (w.Kind === 'parameter' && n.Kind === 'parameter') {
+      free.push(i);
+      continue;
+    }
+    // A union can be inferred from several actual values. A union formal
+    // alone supplies no runtime value having that union as its exact type.
+    if ([w, n].some((t) => t.Kind !== 'parameter' && (t.Kind === 'union' || !directInferenceEvidence(t)))) return undefined;
+    if (w.Kind === 'parameter' || n.Kind === 'parameter') {
+      const anchor = w.Kind === 'parameter' ? n : w;
+      wider[i] = narrower[i] = anchor;
+      anchored = true;
+    } else if (!SameType(w, n)) {
+      if (!nominalClass(w) || !nominalClass(n) || w.Declaration === n.Declaration || !IsSubtype(n, w, [])) return undefined;
+      refined = true;
+    }
+  }
+  if (!anchored || !refined) return undefined;
+  const rows = [candidate(wide), candidate(narrow)];
+  const result = (arm: Arm, args: readonly TypeRecord[]) => {
+    const bindings = directOverloadBindings(arm.binders, arm.inputs, args);
+    if (!bindings) return undefined;
+    if (!mentionsTypeParameter(arm.result)) return arm.result;
+    if (arm.result.Kind === 'parameter' && arm.binders.some((p) => isBinder(arm.result, p))) return bindings.get(arm.result.Name);
+    return undefined;
+  };
+  for (const name of free.length ? ['boolean', 'string'] : ['boolean']) {
+    const representative = makePrimitive(name);
+    for (const i of free) wider[i] = narrower[i] = representative;
+    const w = result(wide, wider), n = result(narrow, narrower);
+    if (!w || !n || w.Kind === 'any' || n.Kind === 'any' || IsSubtype(n, w, [])) continue;
+    const first = resolveOverloadByTypes(rows, wider), second = resolveOverloadByTypes(rows, narrower);
+    if (first.Kind === 'resolved' && first.Signature === rows[0] && second.Kind === 'resolved' && second.Signature === rows[1]) {
+      return { wider: w, narrower: n };
+    }
+  }
+  return undefined;
+}
+
 /** Ordinary inferred calls only. Specialized replacements have their owner's
  * distinct contract. An absent witness supplies no result obligation here. */
 export function genericOverloadResultConflict(first: SignatureRecord, firstDeclaration: Declaration,
@@ -207,5 +251,5 @@ export function genericOverloadResultConflict(first: SignatureRecord, firstDecla
     const conflict = a.binders.length ? fallbackConflict(a, b) : fallbackConflict(b, a);
     if (conflict) return conflict;
   }
-  return sharedInputConflict(a, b);
+  return sharedInputConflict(a, b) ?? anchoredInputConflict(a, b) ?? anchoredInputConflict(b, a);
 }
