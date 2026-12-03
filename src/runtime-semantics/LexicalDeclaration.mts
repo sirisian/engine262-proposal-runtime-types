@@ -27,7 +27,7 @@ import { InitializerTokensOf } from './ClassDefinitionEvaluation.mts';
 import {
   surroundingAgent,
   GetValue,
-  InitializeReferencedBinding,
+  InitializeReferencedBinding, PutValue,
   CopyValueClassInstance,
   ResolveBinding,
   LookupTypeDefault,
@@ -36,6 +36,26 @@ import {
   CreateDataProperty,
   GetResultValue, EvaluateResultValue, RetainBindingResult, RetainSymbolBinding, RetainClassExpressionBinding,
 } from '#self';
+
+/** Initialize an explicitly inferred binding and retain its type for later stores. */
+export function* EvaluateTypedInitializer(node: ParseNode.LexicalBinding | ParseNode.VariableDeclaration,
+  identifier: ParseNode.BindingIdentifier, initializer: ParseNode.TypedInitializer): PlainEvaluator {
+  const lhs = Q(yield* ResolveBinding(StringValue(identifier), undefined, identifier.strict));
+  const expression = initializer.AssignmentExpression;
+  const rhs = EnsureCompletion(yield* EvaluateResultValue(expression));
+  if (rhs.Type !== 'normal') return rhs;
+  const { value, type } = Q(yield* EnforceInferredBinding(node, rhs.Value, expression, rhs));
+  if (node.type === 'VariableDeclaration') {
+    Q(yield* PutValue(lhs, value));
+  } else {
+    Q(yield* InitializeReferencedBinding(lhs, value));
+  }
+  if (type) {
+    recordDeclaredType(lhs, type);
+    RetainBindingResult(lhs, rhs);
+  }
+  return NormalCompletion(undefined);
+}
 
 /** https://tc39.es/ecma262/#sec-let-and-const-declarations-runtime-semantics-evaluation */
 //   LexicalBinding :
@@ -83,15 +103,7 @@ function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBindi
     return NormalCompletion(undefined);
   }
   if (TypedInitializer) {
-    // proposal-runtime-types: the typed-assignment declaration `let a := X`
-    // (README "Typed Assignment"). The binding's type is inferred from X, which
-    // already carries its own type (`:=` and casts produce typed values), so the
-    // value is bound as-is with no separate annotation to enforce.
-    const bindingId = StringValue(BindingIdentifier!);
-    const lhs = X(ResolveBinding(bindingId, undefined, strict));
-    const rhs = Q(yield* Evaluate(TypedInitializer.AssignmentExpression));
-    const value = Q(yield* GetValue(rhs));
-    return yield* InitializeReferencedBinding(lhs, value);
+    return yield* EvaluateTypedInitializer(node, BindingIdentifier!, TypedInitializer);
   }
   if (Initializer) {
     // 1. Let bindingId be StringValue of BindingIdentifier.

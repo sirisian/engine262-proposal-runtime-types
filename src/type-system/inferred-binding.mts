@@ -83,12 +83,16 @@ export function* EnforceInferredBinding(node: object, value: Value, initializer?
   let writtenInitializer = initializer;
   while (writtenInitializer?.type === 'ParenthesizedExpression') writtenInitializer = writtenInitializer.Expression;
   target = CompleteCreatedFunctionResult(target, value, writtenInitializer ?? undefined);
-  target = WithoutFreshAccessors(target, writtenInitializer);
+  // Fresh accessors enforce their own results when read. Skip them only for
+  // this initialization; replacements must satisfy the complete storage type.
+  const admission = WithoutFreshAccessors(target, writtenInitializer);
   // Inference preserves an existing value. Do not promote an already
   // conforming plain aggregate into typed storage merely to check it.
-  if (!Q(yield* IsOfType(value, target))) {
-    value = Q(yield* RequireType(value, target));
+  if (!Q(yield* IsOfType(value, admission))) {
+    value = Q(yield* RequireType(value, admission));
   }
-  RetainCheckedResult(completion, target);
+  // The completion certifies only fields admitted here. A later accessor
+  // read obtains its own result and its own captured declaration identity.
+  RetainCheckedResult(completion, admission);
   return { value, type: target };
 }

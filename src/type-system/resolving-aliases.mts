@@ -4,6 +4,7 @@ import type { AbstractModuleRecord } from '../modules.mts';
 import { Value, JSStringValue } from '../value.mts';
 import { isModuleNamespaceObject } from '../abstract-ops/module-namespace-exotic-objects.mts';
 import type { TypeRecord } from './records.mts';
+import { CyclicModuleRecord, GetImportedModule } from '#self';
 
 /**
  * proposal-runtime-types #sec-type-alias-declarations: "An alias may refer to
@@ -158,32 +159,44 @@ export function resolvedDeclaration(environment: EnvironmentRecord, declaration:
 }
 
 /** Locate a foreign declaration's actual source Module Environment through the
- * linked import graph. This reads import metadata, never binding values, and
+ * linked import graph. This follows import records and initialized namespace slots. It
  * does not initialize a module or choose among local declaration activations.
  */
 export function declarationModuleEnvironment(environment: EnvironmentRecord, declaration: ParseNode): EnvironmentRecord | undefined {
   let source = declaration;
   while (source.parent) source = source.parent;
   if (source.type !== 'Module') return undefined;
-  const seen = new Set<EnvironmentRecord>();
-  const pending: (EnvironmentRecord | null | undefined)[] = [environment];
-  let found: EnvironmentRecord | undefined;
-  while (pending.length) {
-    const at = pending.pop();
-    if (!at || seen.has(at)) continue;
-    seen.add(at);
+  const pending: AbstractModuleRecord[] = [];
+  // Named imports identify their producer directly. An immutable namespace
+  // holds its Module Record in an internal slot, including a re-export barrel
+  // that has no local binding for the class. No ECMAScript property is read.
+  for (let at: EnvironmentRecord | null = environment; at; at = at.OuterEnv) {
     if (!(at instanceof DeclarativeEnvironmentRecord) && !(at instanceof GlobalEnvironmentRecord)) return undefined;
     const holder = at instanceof GlobalEnvironmentRecord ? at.DeclarativeRecord : at;
     for (const binding of holder.bindings.values()) {
-      if (!binding.indirect) continue;
-      const [module] = (binding as unknown as { target: [AbstractModuleRecord, JSStringValue] }).target;
-      if ('ECMAScriptCode' in module && module.ECMAScriptCode === source && module.Environment) {
-        if (found && found !== module.Environment) return undefined;
-        found = module.Environment;
+      if (binding.indirect) {
+        const [module] = (binding as unknown as { target: [AbstractModuleRecord, JSStringValue] }).target;
+        pending.push(module);
+      } else if (!binding.mutable && binding.initialized && binding.value && isModuleNamespaceObject(binding.value)) {
+        pending.push(binding.value.Module);
       }
-      pending.push(module.Environment);
     }
-    pending.push(at.OuterEnv);
+  }
+  const seen = new Set<AbstractModuleRecord>();
+  let found: EnvironmentRecord | undefined;
+  while (pending.length) {
+    const module = pending.pop()!;
+    if (seen.has(module)) continue;
+    seen.add(module);
+    if ('ECMAScriptCode' in module && module.ECMAScriptCode === source && module.Environment) {
+      if (found && found !== module.Environment) return undefined;
+      found = module.Environment;
+    }
+    if (module.Environment && module instanceof CyclicModuleRecord) {
+      for (const request of module.RequestedModules) {
+        if (request.Phase !== 'source') pending.push(GetImportedModule(module, request));
+      }
+    }
   }
   return found;
 }

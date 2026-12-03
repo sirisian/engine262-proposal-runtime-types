@@ -503,3 +503,33 @@ test('the pass does not answer where it has not processed what supplies the defa
   // pass pre-processes. So a tuple of them is left to the run time too.
   expect(value('value class P { a: uint8; } let d: [P, P]; d[0].a = (1 := uint8); String(d[1].a);')).toBe('0');
 });
+
+for (const kind of ['let', 'var']) {
+  test(`${kind} retains an inferred callable contract for writes through any`, () => {
+    expectOk(`${kind} f:=x=>x;const keep=f;function assign(v:any){f=v;}let caught=0;
+      try { assign(3); } catch(e) { if(!(e instanceof TypeError))throw e; caught++; }
+      if(caught!==1||f!==keep||f("old")!=="old")throw Error();
+      assign(x=>x+1);if(f(5)!==6)throw Error();`);
+  });
+
+  test(`${kind} instantiates inferred storage for each generic call`, () => {
+    expectOk(`function make<T:type>(initial:T){${kind} v:=initial;return (x:any)=>{v=x;return v;};}
+      const a=make.<string>("start");const b=make.<number>(0);
+      if(a("one")!=="one"||b(2)!==2)throw Error();
+      let caught=0;try{b("wrong");}catch(e){if(!(e instanceof TypeError))throw e;caught++;}
+      if(caught!==1)throw Error();`);
+  });
+
+  test(`${kind} retains an inferred accessor type without invoking it at initialization`, () => {
+    expectOk(`let reads=0;${kind} box:={get x():number{reads++;return 7;}};
+      if(reads!==0)throw Error();let caught=0;const wrong:any={x:"bad"};
+      try{box=wrong;}catch(e){if(!(e instanceof TypeError))throw e;caught++;}
+      if(caught!==1||box.x!==7||reads!==1)throw Error();`);
+  });
+}
+
+test('a stored untyped signature retains its independently inferred result on replacement', () => {
+  expectOk(`class Dog{}let f:=b=>new Dog();const bad:any=(b:boolean):string=>"s";let caught=0;
+    try{f=bad;}catch(e){if(!(e instanceof TypeError))throw e;caught++;}
+    if(caught!==1)throw Error();`);
+});

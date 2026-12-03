@@ -9,7 +9,7 @@ import { Evaluate, type PlainEvaluator } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { StringValue, IsAnonymousFunctionDefinition, type FunctionDeclaration } from '../static-semantics/all.mts';
 import { Value } from '../value.mts';
-import { recordDeclaredType , copiesOnBinding } from './LexicalDeclaration.mts';
+import { copiesOnBinding, EvaluateTypedInitializer, recordDeclaredType } from './LexicalDeclaration.mts';
 import { NamedEvaluation, BindingInitialization } from './all.mts';
 import { surroundingAgent, LookupTypeDefault } from '#self';
 import {
@@ -30,14 +30,7 @@ function* Evaluate_VariableDeclaration(node: ParseNode.VariableDeclaration): Pla
   const { BindingIdentifier, Initializer, TypedInitializer, BindingPattern, TypeAnnotation } = node;
   if (BindingIdentifier) {
     if (TypedInitializer) {
-      // proposal-runtime-types: the typed-assignment declaration `var b := X`
-      // (README "Typed Assignment"). X carries its own inferred type, so the
-      // value is bound as-is.
-      const bindingId = StringValue(BindingIdentifier);
-      const lhs = Q(yield* ResolveBinding(bindingId, undefined, BindingIdentifier.strict));
-      const rhs = Q(yield* Evaluate(TypedInitializer.AssignmentExpression));
-      const value = Q(yield* GetValue(rhs));
-      return Q(yield* PutValue(lhs, value));
+      return yield* EvaluateTypedInitializer(node, BindingIdentifier, TypedInitializer);
     }
     if (!Initializer) {
       // proposal-runtime-types #sec-defaultvalueof answers "the value a binding
