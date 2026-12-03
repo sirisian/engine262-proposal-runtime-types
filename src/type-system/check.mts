@@ -92,7 +92,6 @@ import { NondeterministicMember } from './evaluable-fragment.mts';
 import { ExcludedGlobalReach } from './fragment-library.mts';
 import { TypeExpressionEvaluabilityViolation } from './builder-evaluability.mts';
 import { LexicalMutationAnalysis } from './lexical-mutations.mts';
-import { hasNumberSingleton } from './literal-fit.mts';
 import { needsComputedArgumentKinds, writtenArgumentParameter } from './type-argument-order.mts';
 import { ClassValueOrigins } from './class-value-origins.mts';
 import {
@@ -126,7 +125,7 @@ import { invalidTupleRest } from './tuple-rests.mts';
 import { isFloatTypeName, isIntegerTypeName, numericLibraryRows } from './numeric-signatures.mts';
 import { inferRegExpLiteralType } from './regexp-inference.mts';
 import { Atoms, AtomsOfType } from './Atoms.mts';
-import { eraseMetadata, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
+import { decimalWidthOf, eraseMetadata, hasNumberMember, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
 import { falsyPartOf, truthyPartOf, joinTypes, logicalResultType, shortCircuitPartOf } from './logical-types.mts';
 import {
   effectiveFunctionType, callableForm, sameConstructParameter, selectConstructSignature,
@@ -1336,9 +1335,9 @@ const contextualNumericConstantMembers = new WeakMap<object, TypeRecord>();
 
 // A later dynamic overload set may add a sized numeric candidate. Retain the
 // checked view so the dispatcher can identify already admitted Number values.
-const numberSingletonCallViews = new WeakMap<object, SignatureRecord>();
-export function NumberSingletonCallView(argumentsNode: object): SignatureRecord | undefined {
-  return numberSingletonCallViews.get(argumentsNode);
+const checkedNumberCallViews = new WeakMap<object, SignatureRecord>();
+export function CheckedNumberCallView(argumentsNode: object): SignatureRecord | undefined {
+  return checkedNumberCallViews.get(argumentsNode);
 }
 
 function hasNumberRepresentation(type: TypeRecord): boolean {
@@ -2158,30 +2157,6 @@ function conversionHasEffect(target: TypeRecord | null | undefined): boolean {
     && COLLECTION_LIBRARY_NAMES.has(library)
     && (target as { Arguments?: readonly unknown[] }).Arguments !== undefined
     && (target as { Arguments: readonly unknown[] }).Arguments.length > 0;
-}
-
-/** The width of a decimal type, or *undefined* where the type is not one. */
-function decimalWidthOf(t: TypeRecord): 32 | 64 | 128 | undefined {
-  // A PARAMETERIZATION is unwrapped as a literal type is: `decimal128.<{ scale:
-  // 2 }>` is a decimal of width 128, and metadata does not change the width.
-  //
-  // Without this a literal at a parameterized decimal position was never
-  // recorded from its digits - the recording is gated on this width - so it
-  // stayed a Number, and `19.9 := Cents` then asked whether a Number is a
-  // member of `decimal128` and refused it. `19.9 := decimal128` worked for the
-  // same reason in reverse: there the width is found, the digits are read, and
-  // a decimal reaches the conversion.
-  const unwrapped = t.Kind === 'parameterized' ? t.Base : t;
-  const base = unwrapped.Kind === 'literal' ? unwrapped.Base : unwrapped;
-  if (base.Kind !== 'primitive') {
-    return undefined;
-  }
-  switch (base.Name) {
-    case 'decimal32': return 32;
-    case 'decimal64': return 64;
-    case 'decimal128': return 128;
-    default: return undefined;
-  }
 }
 
 /**
@@ -46144,11 +46119,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // candidate must leave neither diagnostics nor contextual marks.
         // Binding and ranking can ask about the same source/target twice.
         let tried: Map<TypeRecord, boolean>[] | undefined;
+        const literalAt = (index: number) => !!sources[index] && isNumericConstantExpression(commaFinalOperand(sources[index]));
         const numericArgumentAdmits = (index: number, target: TypeRecord): boolean | undefined => {
           const original = sourceTypes[index];
           if (target.Kind === 'union' && original?.Kind === 'literal' && original.Value instanceof NumberValue && IsAssignable(original, target)) return true;
+          if (!literalAt(index)) {
+            const domain = original?.Kind === 'literal' ? original.Base : original;
+            return domain?.Kind === 'primitive' && domain.Name === 'number' ? false : undefined;
+          }
           const node = commaFinalOperand(sources[index]);
-          if (!isNumericConstantExpression(node)) return undefined;
           tried ??= [];
           const targets = tried[index] ??= new Map();
           const cached = targets.get(target);
@@ -46170,7 +46149,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // in ranking - it filters what ranking left tied - so this is
           // read only by that tie-break.
           contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType,
-          undefined, undefined, namedItems, numericArgumentAdmits,
+          undefined, undefined, namedItems, { admits: numericArgumentAdmits, literalAt },
         );
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
@@ -46460,7 +46439,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const checkCallArguments = (c: { CallExpression?: ParseNode, Arguments?: readonly ParseNode[] | null }, callee: Known, n: ParseNode): void => {
     if (c.Arguments) {
       journalDelete(abstractCallSignatures, c.Arguments);
-      journalDelete(numberSingletonCallViews, c.Arguments);
+      journalDelete(checkedNumberCallViews, c.Arguments);
     }
     if (!callee && c.CallExpression && c.Arguments && n.type === 'CallExpression') {
       const application = pendingStoredApplication(c.CallExpression);
@@ -47267,8 +47246,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         : chosen;
       checkedCallSignatures.set(c, effective);
       if (effective.Parameters.some((p) => !p.Ref && (p.Rest
-        ? PlanReferenceArguments([p]).contracts.some((leaf) => !leaf.byReference && hasNumberSingleton(leaf.type)) : hasNumberSingleton(p.Type)))) {
-        journalSet(numberSingletonCallViews, c.Arguments, effective);
+        ? PlanReferenceArguments([p]).contracts.some((leaf) => !leaf.byReference && hasNumberMember(leaf.type)) : hasNumberMember(p.Type)))) {
+        journalSet(checkedNumberCallViews, c.Arguments, effective);
       }
       if (fixedAbstractMethod(effective) || effective[ImplementedAbstractMethods]?.length
           || (effective[MethodContractDeclaration]?.type === 'MethodSignature' && supplied.some((arg) => arg.type === 'NamedArgument'))) {

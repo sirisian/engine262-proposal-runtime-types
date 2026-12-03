@@ -1,6 +1,6 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value } from '../value.mts';
-import { directInferenceEvidence, directOverloadBindings, nominalClass } from './direct-overload-inference.mts';
+import { directInferenceEvidence, directOverloadBindings, knownEmptyInput, nominalClass } from './direct-overload-inference.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
 import { makePrimitive, mentionsTypeParameter, substituteTypeParameters, type Known, type SignatureRecord, type TypeParameterRecord, type TypeRecord } from './records.mts';
 import { IsSubtype, SameType } from './relations.mts';
@@ -31,7 +31,7 @@ function fixedArm(signature: SignatureRecord, declaration: Declaration): Arm | u
   const { parameters, returnType, writtenReturn, node } = declaration;
   if (!writtenReturn || !returnType || returnType.Kind === 'any' || signature.ThisType || signature.Narrows?.length
       || (node as { WhereClauses?: readonly unknown[] }).WhereClauses?.length
-      || !parameters.length || !parameters.every((t): t is TypeRecord => !!t && t.Kind !== 'any')
+      || !parameters.length || !parameters.every((t): t is TypeRecord => !!t && t.Kind !== 'any' && !knownEmptyInput(t))
       || signature.Parameters.some((p) => p.Optional || p.Rest || p.Ref || p.Initial !== undefined)) return undefined;
   const binders = signature.TypeParameters ?? [];
   if (binders.some((p) => p.Kind !== 'type' || p.Variadic || p.Arity !== 0)) return undefined;

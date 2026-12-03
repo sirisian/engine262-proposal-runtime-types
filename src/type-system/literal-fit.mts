@@ -1,3 +1,4 @@
+import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { BigIntValue, NumberValue, SymbolValue } from '../value.mts';
 import type { TypeRecord } from './records.mts';
 import { fitsNumericType } from './runtime.mts';
@@ -120,8 +121,34 @@ export const keyAdmittedBy = (key: string | SymbolValue, keyType: TypeRecord): b
   return false;
 };
 
-/** A receiving type can preserve the original Number through a singleton. */
-export function hasNumberSingleton(type: TypeRecord): boolean {
-  return type.Kind === 'literal' ? type.Value instanceof NumberValue
-    : type.Kind === 'union' && type.Members.some((member) => member.Kind === 'literal' && member.Value instanceof NumberValue);
+/** The width of a decimal type, or *undefined* where the type is not one. */
+export function decimalWidthOf(t: TypeRecord): 32 | 64 | 128 | undefined {
+  // A PARAMETERIZATION is unwrapped as a literal type is: `decimal128.<{ scale:
+  // 2 }>` is a decimal of width 128, and metadata does not change the width.
+  //
+  // Without this a literal at a parameterized decimal position was never
+  // recorded from its digits - the recording is gated on this width - so it
+  // stayed a Number, and `19.9 := Cents` then asked whether a Number is a
+  // member of `decimal128` and refused it. `19.9 := decimal128` worked for the
+  // same reason in reverse: there the width is found, the digits are read, and
+  // a decimal reaches the conversion.
+  const unwrapped = t.Kind === 'parameterized' ? t.Base : t;
+  const base = unwrapped.Kind === 'literal' ? unwrapped.Base : unwrapped;
+  if (base.Kind !== 'primitive') {
+    return undefined;
+  }
+  switch (base.Name) {
+    case 'decimal32': return 32;
+    case 'decimal64': return 64;
+    case 'decimal128': return 128;
+    default: return undefined;
+  }
+}
+
+/** A checked receiver preserves Number through its primitive domain or a
+ * matching singleton. Use SameValue on the already evaluated occurrence. */
+export function hasNumberMember(type: TypeRecord, value?: NumberValue): boolean {
+  const accepts = (member: TypeRecord) => (member.Kind === 'primitive' && member.Name === 'number')
+    || (member.Kind === 'literal' && member.Value instanceof NumberValue && (!value || SameValue(member.Value, value)));
+  return type.Kind === 'union' ? type.Members.some(accepts) : accepts(type);
 }

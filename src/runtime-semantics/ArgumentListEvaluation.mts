@@ -437,12 +437,18 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
 export function* SelectCallView(views: readonly SignatureRecord[], items: readonly ArgumentItem<Value>[], func: Value, context?: TypeRecord, numericInputs?: CallNumericInputs) {
   const candidates = views.map((View) => ({ View, Parameters: View.Parameters, ReturnType: View.Return ?? undefined,
     Untyped: (View as SignatureRecord & { Untyped?: boolean }).Untyped, Function: Value.undefined }));
-  const sourceAdmits = numericInputs?.size ? (i: number, target: TypeRecord) => {
-    const source = items[i].source;
-    const destination = source && numericInputs.get(source)?.destinations.get(target);
-    return destination === undefined ? undefined : destination !== null;
+  const source = numericInputs?.size ? {
+    literalAt: (i: number) => {
+      const input = items[i].source;
+      return input !== undefined && numericInputs.has(input);
+    },
+    admits: (i: number, target: TypeRecord) => {
+      const input = items[i].source;
+      const destination = input && numericInputs.get(input)?.destinations.get(target);
+      return destination === undefined ? undefined : destination !== null;
+    },
   } : undefined;
-  const resolution = Q(yield* resolveOverloadChecked(candidates, items.map((item) => item.value), context, items, sourceAdmits));
+  const resolution = Q(yield* resolveOverloadChecked(candidates, items.map((item) => item.value), context, items, source));
   if (resolution.Kind === 'none') return Throw.TypeError('no overload of $1 matches these arguments', func);
   if (resolution.Kind === 'ambiguous') return Throw.TypeError('the call to $1 is ambiguous between overloads', func);
   return { signature: resolution.Signature.View!, groups: resolution.Groups };

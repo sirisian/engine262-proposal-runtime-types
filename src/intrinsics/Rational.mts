@@ -266,6 +266,16 @@ function integerArg(v: Value): bigint | null {
   return null;
 }
 
+/** Whether an evaluated Number can cross this rational boundary without overflow. */
+export function rationalAdmitsNumber(value: NumberValue, type: unknown): boolean {
+  const width = rationalWidthOf(type);
+  if (!Number.isFinite(value.value) || Number.isNaN(width)) return false;
+  if (width === Number.POSITIVE_INFINITY) return true;
+  if (Number.isInteger(value.value)) return rationalPartsFitWidth(BigInt(value.value), 1n, width);
+  const fraction = exactFractionOf(value);
+  return fraction !== null && rationalPartsFitWidth(fraction.num, fraction.den, width);
+}
+
 /**
  * The exact value of a numeric source as a fraction in lowest terms, or *null*
  * where the source is not one this conversion reaches.

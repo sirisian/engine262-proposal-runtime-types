@@ -22,12 +22,12 @@ export function AbstractMethodCallOf(args: Arguments, target: Value): AbstractMe
   return call?.target === target ? call : undefined;
 }
 
-const numberSingletonViews = new WeakMap<Arguments, { target: Value, view: SignatureRecord }>();
-export function SetNumberSingletonView(args: Arguments, target: Value, view: SignatureRecord): void {
-  numberSingletonViews.set(args, { target, view });
+const checkedNumberViews = new WeakMap<Arguments, { target: Value, view: SignatureRecord }>();
+export function SetCheckedNumberView(args: Arguments, target: Value, view: SignatureRecord): void {
+  checkedNumberViews.set(args, { target, view });
 }
-export function NumberSingletonViewOf(args: Arguments, target: Value): SignatureRecord | undefined {
-  const entry = numberSingletonViews.get(args);
+export function CheckedNumberViewOf(args: Arguments, target: Value): SignatureRecord | undefined {
+  const entry = checkedNumberViews.get(args);
   return entry?.target === target ? entry.view : undefined;
 }
 
