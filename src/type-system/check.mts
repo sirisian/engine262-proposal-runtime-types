@@ -21,14 +21,14 @@ import { NumericValue } from '../static-semantics/NumericValue.mts';
 import { LexicallyDeclaredNames } from '../static-semantics/LexicallyDeclaredNames.mts';
 import { VarDeclaredNames } from '../static-semantics/VarDeclaredNames.mts';
 import { PropName } from '../static-semantics/PropName.mts';
-import { ConstructorMethod } from '../static-semantics/ConstructorMethod.mts';
+import { ConstructorMethod, ConstructorMethods } from '../static-semantics/ConstructorMethod.mts';
 import { refineLeftHandSideExpression } from '../runtime-semantics/AssignmentExpression.mts';
 import { firstUnreadableControl, readClassControls, readFieldControls, layoutControlsIn } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { FirstEvaluabilityViolation, FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
 import { isRangeObject, endpointOf, type RangeObject } from '../intrinsics/Range.mts';
 import type { EnvironmentRecord } from '../execution-context/Environment.mts';
 import { ContractFormals, ContractFormalName, SameContractCapture, SameContractPredicate } from './contract-parameters.mts';
-import { MethodContractDeclaration } from './records.mts';
+import { instantiateClassBodySelf, MethodContractDeclaration } from './records.mts';
 import { exactOfLiteralText } from './exact-real.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
@@ -8994,19 +8994,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     readonly declaration: ParseNode;
   }
 
-  const conversionClassCases = new WeakMap<ParseNode, ParseNode[]>();
+  const classCasesByPrimary = new WeakMap<ParseNode, ParseNode[]>();
+  const classCasesOf = (primary: ParseNode): ParseNode[] => {
+    let cases = classCasesByPrimary.get(primary);
+    if (!cases) {
+      cases = aliasCasesOf(primary);
+      classCasesByPrimary.set(primary, cases);
+    }
+    return cases;
+  };
+  const selectedClassCase = (owner: Extract<TypeRecord, { Kind: 'nominal' }>, application?: GenericDefaultCheck['application']) => {
+    const primary = owner.Declaration as ParseNode.ClassDeclaration;
+    if (!owner.Arguments.length || primary.TypeParameters?.ListKind !== 'parameters') return undefined;
+    const cases = classCasesOf(primary);
+    return cases.length ? aliasCaseSelection(primary, cases, primary.BindingIdentifier?.name ?? '', owner.Arguments, application) : undefined;
+  };
   /** Use the selected class body's members, with the primary's arguments
    * and the selected case's captures in the declaration's annotation scope. */
   const conversionMembers = (owner: TypeRecord) => {
     if (!nominalClass(owner)) return undefined;
     const primary = owner.Declaration as ParseNode.ClassDeclaration | ParseNode.ClassExpression;
     if (!owner.Arguments.length) return { body: primary.ClassTail.ClassBody ?? [], resolve: resolveType };
-    let cases = conversionClassCases.get(primary);
-    if (!cases) {
-      cases = aliasCasesOf(primary);
-      conversionClassCases.set(primary, cases);
-    }
-    const chosen = cases.length ? aliasCaseSelection(primary, cases, primary.BindingIdentifier?.name ?? '', owner.Arguments) : undefined;
+    const chosen = selectedClassCase(owner);
     if (chosen === 'open') return undefined;
     const body = (chosen?.Declaration ?? primary) as typeof primary;
     const parameters = primary.TypeParameters?.TypeParameterList ?? [];
@@ -11679,17 +11688,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const instance = instanceTypeOf(origin.declaration);
     return instance?.Kind === 'nominal' ? { ...instance, Arguments: selected.arguments } : null;
   };
-  const selectedConstructorObject = (origin: ClassOrigin): Known => {
+  const isMemberReceiver = (expression: ParseNode): boolean => {
+    let use = expression;
+    while (use.parent?.type === 'ParenthesizedExpression') use = use.parent;
+    return use.parent?.type === 'MemberExpression' && use.parent.MemberExpression === use;
+  };
+  const selectedConstructorObject = (origin: ClassOrigin, requireSelection = false): Known => {
     const shape = classObjectTypeOfNode(origin.declaration);
     if (!origin.arguments) return shape;
     const selected = constructorSelectionOf(origin);
     if (!selected) return null;
     const parameters = origin.declaration.TypeParameters?.TypeParameterList ?? [];
-    const specialized = substituteFreeTypeParameters(shape, new Map(parameters.map((parameter, i) =>
-      [parameter.BindingIdentifier.name, selected.arguments[i]])), parameters);
+    const instance = selectedConstructorInstance(origin);
+    const caseShape = instance?.Kind === 'nominal' ? selectedClassStructure(instance, true, requireSelection) : undefined;
+    const specialized = caseShape !== undefined ? caseShape : substituteFreeTypeParameters(shape,
+      new Map(parameters.map((parameter, i) => [parameter.BindingIdentifier.name, selected.arguments[i]])), parameters);
     if (![...partialDeclarations].some((part) => partialPrimaryOf(part) === origin.declaration)
       && PublishedPartialContributions(origin.declaration, true).length === 0) return specialized;
-    const instance = selectedConstructorInstance(origin);
     const merged = instance?.Kind === 'nominal'
       ? withPartialStructure({ ...instance, Structure: specialized ?? undefined }, true) : null;
     return merged?.Kind === 'nominal' ? merged.Structure ?? null : specialized;
@@ -12119,7 +12134,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // parameter; runtime initialization remains governed by the ordinary TDZ.
     const binding = ResolveBindingDeclaration(reference, reference.name);
     const origin = binding ? stableClassOrigin(reference) : undefined;
-    if (origin?.arguments) return selectedConstructorObject(origin);
+    if (origin?.arguments) return selectedConstructorObject(origin, isMemberReceiver(reference));
     const node = origin && !origin.arguments ? origin.declaration : !binding ? classNodes.get(reference.name) : undefined;
     if (!node || (!binding && shadowedByProgram(reference.name))) return null;
     if (![...partialDeclarations].some((part) => partialPrimaryOf(part) === node)
@@ -12169,7 +12184,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const origin = heritageOriginOf(node);
     let baseObject = origin ? classObjectTypeOfNode(origin.declaration) : null;
     const selectedBase = origin?.arguments ? constructorSelectionOf(origin) : undefined;
-    if (selectedBase && origin) baseObject = selectedConstructorObject(origin);
+    if (selectedBase && origin) baseObject = selectedConstructorObject(origin, true);
     else if (baseObject && origin?.arguments && patternExpression((node as ParseNode.ClassDeclaration).ClassTail?.ClassHeritage ?? undefined)?.type === 'TypeArgumentsExpression') {
       const pushed = pushTypeParameterScopeOf(node, 'type-only');
       try {
@@ -13790,7 +13805,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     classBodySelfInProgress.add(part);
     try {
       const args = argumentsOfSelf();
-      const marker = IsPartialDeclaration(part) ? { PartialSelf: part } : {};
+      const marker = { ClassBodySelf: part };
       if (recursive) return CanonicalizeType({ Kind: 'nominal', Declaration: primary, Arguments: args, ...marker });
       const own = IsPartialDeclaration(part) ? classOverOwnParameters(primary) : classInstanceType(part);
       return own?.Kind === 'nominal' ? withPartialStructure({ ...own, Declaration: primary, Arguments: args, ...marker }) : own;
@@ -13987,7 +14002,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * capture bindings; *undefined* when none applies; 'open' when an argument
    * is not yet known, so the primary's right-hand side must not be assumed.
    */
-  const aliasCaseSelection = (primary: ParseNode, cases: readonly ParseNode[], name: string, args: readonly (TypeRecord | number)[], application?: ParseNode.TypeReference):
+  const aliasCaseSelection = (primary: ParseNode, cases: readonly ParseNode[], name: string, args: readonly (TypeRecord | number)[], application?: GenericDefaultCheck['application']):
     { Declaration: ParseNode, Bindings: Map<string, TypeRecord> } | 'open' | undefined => {
     if (args.some((a) => typeof a !== 'number' && mentionsTypeParameter(a))) return 'open';
     type D = ParseNode & { TypeParameters?: ParseNode.TypeParameters | null };
@@ -14014,7 +14029,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     let pendingDefault = false;
     const defaultOf = (index: number) => {
       if (defaults.has(index)) return defaults.get(index);
-      const value = selectorDefaultAt(binders, index, args, primary.type === 'TypeAliasDeclaration' ? application ?? primary : undefined);
+      const value = selectorDefaultAt(binders, index, args, application ?? (primary.type === 'TypeAliasDeclaration' ? primary : undefined));
       if (value === undefined) pendingDefault = true;
       defaults.set(index, value);
       return value;
@@ -14052,6 +14067,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return undefined;
     }
     if (result.Kind !== 'selected' || !result.Case.Declaration) return undefined;
+    if (unresolvedFilters.has(result.Case.Declaration)) return 'open';
     const bindings = new Map<string, TypeRecord>();
     for (const b of result.Bindings ?? []) {
       if (typeof b.Value !== 'number') bindings.set(b.Capture.Name, b.Value);
@@ -14152,6 +14168,52 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
   };
+  const constructorReturnExpressions = (list: readonly ParseNode[] | undefined): ParseNode[] => {
+    const returns: ParseNode[] = [];
+    const collect = (at: ParseNode): void => {
+      if (at.type === 'ReturnStatement') {
+        if (at.Expression) returns.push(at.Expression);
+        return;
+      }
+      if (isFunctionLiteral(at) || /(?:Function|Generator)Declaration$/.test(at.type) || ['ClassDeclaration', 'ClassExpression', 'MethodDefinition'].includes(at.type)) return;
+      for (const [key, value] of Object.entries(at)) {
+        if (['parent', 'location', 'sourceText'].includes(key)) continue;
+        for (const child of Array.isArray(value) ? value : [value]) {
+          if (child && typeof child === 'object' && 'type' in child) collect(child as ParseNode);
+        }
+      }
+    };
+    list?.forEach(collect);
+    return returns;
+  };
+  // An ordinary construction may yield the object returned by its constructor,
+  // including a base constructor. Only successful paths matter for a receiver.
+  const preservesInstance = new WeakMap<ParseNode, boolean>();
+  const constructionPreservesInstance = (cls: ParseNode, path = new Set<ParseNode>()): boolean => {
+    const known = preservesInstance.get(cls);
+    if (known !== undefined) return known;
+    if (path.has(cls) || (cls.type !== 'ClassDeclaration' && cls.type !== 'ClassExpression')) return false;
+    path.add(cls);
+    const keepsThis = !classDecorators(cls)?.length && ConstructorMethods(cls.ClassTail.ClassBody ?? []).every((ctor) =>
+      constructorReturnExpressions(ctor.FunctionBody?.FunctionStatementList).every((expression) => {
+        const value = patternExpression(expression);
+        return !!value && ['ThisExpression', 'NullLiteral', 'BooleanLiteral', 'NumericLiteral', 'BigIntLiteral',
+          'StringLiteral', 'VoidExpression'].includes(value.type);
+      }));
+    const base = keepsThis && cls.ClassTail.ClassHeritage ? heritageClassOf(cls) : undefined;
+    const result = keepsThis && (!cls.ClassTail.ClassHeritage || !!base && [base, ...classCasesOf(base)].every((body) => constructionPreservesInstance(body, new Set(path))));
+    preservesInstance.set(cls, result);
+    return result;
+  };
+  const constructionMayReplaceInstance = (type: Known): boolean => {
+    if (!type || !nominalClass(type) || !type.Arguments.length) return false;
+    const primary = type.Declaration as ParseNode.ClassDeclaration;
+    const cases = classCasesOf(primary);
+    if (!cases.length || [primary, ...cases].every((cls) => constructionPreservesInstance(cls))) return false;
+    const chosen = selectedClassCase(type);
+    return chosen === 'open' || !constructionPreservesInstance(chosen?.Declaration ?? primary);
+  };
+
   // #sec-interfaces-semantics: implements does not add [[Call]] to an instance.
   // Inspect construction without executing it or assuming all classes return this.
   const classCallCapability = (node: ParseNode, seen = new Set<ParseNode>()): Known | 'noncallable' => {
@@ -14162,21 +14224,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const constructor = classBodyOf(node).find((member) => member.type === 'MethodDefinition'
       && !member.static && classElementKey(member.ClassElementName) === 'constructor') as ParseNode.MethodDefinition | undefined;
     const list = constructor?.FunctionBody?.FunctionStatementList;
-    const returns: ParseNode[] = [];
-    const collect = (at: ParseNode): void => {
-      if (at.type === 'ReturnStatement') {
-        if (at.Expression) returns.push(at.Expression);
-        return;
-      }
-      if (isFunctionLiteral(at) || ['FunctionDeclaration', 'ClassDeclaration', 'ClassExpression', 'MethodDefinition'].includes(at.type)) return;
-      for (const [key, value] of Object.entries(at)) {
-        if (['parent', 'location', 'sourceText'].includes(key)) continue;
-        for (const child of Array.isArray(value) ? value : [value]) {
-          if (child && typeof child === 'object' && 'type' in child) collect(child as ParseNode);
-        }
-      }
-    };
-    list?.forEach(collect);
+    const returns = constructorReturnExpressions(list);
     if (returns.length) {
       // A single unconditional function result has an ordinary callable contract.
       if (list?.length === 1 && list[0].type === 'ReturnStatement' && isFunctionLiteral(patternExpression(returns[0])!)) {
@@ -19646,7 +19694,32 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       ? { sequence: sequences[0]!, members: members as Extract<TypeRecord, { Kind: 'object' }>[] } : null;
   };
 
+  /** A case refines the public members of one application without changing
+   * its nominal identity. Read the producer's published shape on imports. */
+  const selectedClassStructure = (owner: Extract<TypeRecord, { Kind: 'nominal' }>, staticMembers: boolean, requireSelection = true): Known | undefined => {
+    if (!nominalClass(owner) || !owner.Arguments.length) return undefined;
+    const primary = owner.Declaration as ParseNode.ClassDeclaration;
+    const chosen = selectedClassCase(owner, requireSelection ? primary.TypeParameters ?? undefined : undefined);
+    if (!chosen) return undefined;
+    // The primary promises instance members across cases. Its statics are
+    // properties of one constructor and need evidence of the selected body.
+    if (chosen === 'open') return staticMembers ? null : undefined;
+    const kase = chosen.Declaration as ParseNode.ClassDeclaration;
+    const instance = staticMembers ? undefined : instanceTypeOf(kase);
+    const template = staticMembers ? classObjectTypeOfNode(kase) : instance?.Kind === 'nominal' ? instance.Structure : undefined;
+    if (!template) return null;
+    const captures = kase.TypeParameters?.Captures ?? [];
+    return substituteFreeTypeParameters(instantiateClassBodySelf(template, kase, owner), chosen.Bindings, captures);
+  };
+
   const structureOf = (t: Known): Known => {
+    if (t && nominalClass(t) && !contributionReceiverTypes.has(t)) {
+      const selected = selectedClassStructure(t, false);
+      if (selected) {
+        const receiver = { ...t, Structure: selected, PartialBaseStructure: selected };
+        t = receiver;
+      }
+    }
     t = withPartialStructure(t);
     if (t && t.Kind === 'nominal') {
       let s = t.Structure;
@@ -27660,6 +27733,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return withPatternScope(node, () => {
       let type = aggregateValue(withPartialStructure(inferStaticType(node)));
+      if (node.type === 'NewExpression' && constructionMayReplaceInstance(type)) return null;
       if ((!type || type.Kind === 'any') && (node.type === 'IdentifierReference' || node.type === 'MemberExpression'
         || node.type === 'LogicalANDExpression' || node.type === 'LogicalORExpression' || node.type === 'CoalesceExpression')
         && producesTypedInitializer(node, true)) type = immutableCallable(node) ?? type;
@@ -28214,6 +28288,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               observePendingApplication(specialization);
             }
             checkSpecializedDeclaration(declaration, bindings);
+            if (origin && constructorSelections.has(specialization)) {
+              return selectedConstructorObject({ ...origin, arguments: specialization.TypeArguments }, isMemberReceiver(specialization));
+            }
             if ([...partialDeclarations].some((part) => partialPrimaryOf(part) === declaration)
               || PublishedPartialContributions(declaration, true).length > 0) {
               const merged = withPartialStructure({ ...classTarget,
@@ -28232,8 +28309,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // first, since it is the nearer mistake.
             reportType('rt-generic-argument', node, '$1 is not generic and takes no type arguments', Value((bare as { name: string }).name));
           }
-          return origin && constructorSelections.has(specialization)
-            ? selectedConstructorObject({ ...origin, arguments: specialization.TypeArguments }) : base;
+          return base;
         }
         // The same rule for any other KNOWN, non-generic Static Type: a
         // primitive, an object type, a tuple, an array - `x.<uint8>` for a `let
@@ -29127,7 +29203,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'MemberExpression': {
         if (node.Expression && !computedMemberQueries.has(node)) return computedMemberType(node);
         const namespaceClass = namespaceClassOrigin(node);
-        if (namespaceClass && !namespaceClass.bounded) return selectedConstructorObject(namespaceClass);
+        if (namespaceClass && !namespaceClass.bounded) return selectedConstructorObject(namespaceClass, isMemberReceiver(node));
         // A namespace selects the exporting binding; its object spelling is
         // not a new independent annotation for an inferred literal contract.
         const exported = importedNamespaceMember(node);
@@ -47676,6 +47752,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const stablePromiseSource = new Map<ParseNode, boolean>();
   const promiseExecutorScalarCall = (node: ParseNode): boolean => {
     if (node.type === 'NewExpression') {
+      let target: ParseNode = node.MemberExpression;
+      while (target.type === 'TypeArgumentsExpression' || target.type === 'ParenthesizedExpression') target = target.Expression;
+      if (target.type !== 'IdentifierReference' || target.name !== 'Promise' || ResolveBindingDeclaration(target, 'Promise')) return false;
       const executor = node.Arguments?.[0];
       if (!executor || !isFunctionLiteral(executor)) {
         // #sec-typed-promise-executors: invalid scalar inputs do not erase the
@@ -47684,9 +47763,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (executor && !knownNonObject(staticType(executor))) return false;
         if (!inertScalarAnnotations(root)) return false;
       }
-      let target: ParseNode = node.MemberExpression;
-      while (target.type === 'TypeArgumentsExpression' || target.type === 'ParenthesizedExpression') target = target.Expression;
-      return target.type === 'IdentifierReference' && target.name === 'Promise' && !ResolveBindingDeclaration(target, 'Promise');
+      return true;
     }
     if (node.type !== 'CallExpression' || node.CallExpression.type !== 'IdentifierReference') return false;
     const binding = ResolveBindingDeclaration(node.CallExpression, node.CallExpression.name);
@@ -47732,9 +47809,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const memo = weak ? stableWeakSource : name === 'Promise' ? stablePromiseSource : stableIntrinsicSource;
     let stable = memo.get(site);
     if (stable === undefined) {
-      stable = weak ? intrinsicSourceIsStable(root, realm, (node) => node.type === 'AssignmentRestElement' && objectSpreadItems(node) !== null, site)
-        : name === 'Promise' ? intrinsicSourceIsStable(root, realm, promiseExecutorScalarCall, site)
-          : intrinsicSourceIsStable(root, realm, undefined, site);
+      // Describing a Promise executor can request the same origin while its
+      // evidence is being collected. That inner query has no proof yet.
+      memo.set(site, false);
+      try {
+        stable = weak ? intrinsicSourceIsStable(root, realm, (node) => node.type === 'AssignmentRestElement' && objectSpreadItems(node) !== null, site)
+          : name === 'Promise' ? intrinsicSourceIsStable(root, realm, promiseExecutorScalarCall, site)
+            : intrinsicSourceIsStable(root, realm, undefined, site);
+      } catch (error) {
+        memo.delete(site);
+        throw error;
+      }
       memo.set(site, stable);
     }
     if (!stable || hasDirectEval) return false;

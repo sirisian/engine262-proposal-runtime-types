@@ -5,7 +5,7 @@ import { CallableGroupHostFor, SelectorDefaultOf } from './component-patterns.mt
 import { MatchSpecializationList, SpecializationPatternError } from './specialization-patterns.mts';
 import { IsSubtype } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
-import { instantiatePartialClassSelf, makePrimitive, substituteTypeParameters, type TypeRecord } from './records.mts';
+import { instantiateClassBodySelf, makePrimitive, substituteTypeParameters, type TypeRecord } from './records.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 
 export function IsPartialDeclaration(node: unknown): boolean {
@@ -82,7 +82,7 @@ export function BoundPartialStructure(
   type: Extract<TypeRecord, { Kind: 'nominal' }>, part: PartialStructureContribution, bindings: ReadonlyMap<string, TypeRecord>,
 ): TypeRecord | null {
   const template = part.Structure();
-  return template && substituteTypeParameters(instantiatePartialClassSelf(template, part.Declaration, type), bindings);
+  return template && substituteTypeParameters(instantiateClassBodySelf(template, part.Declaration, type), bindings);
 }
 
 /** A partial's operator types use its own source context and the particular
@@ -93,7 +93,7 @@ export function BoundPartialConversionType(
 ): TypeRecord | null {
   if (BareClassBodySelf(node) === part.Declaration) return type;
   const written = part.ConversionType?.(node);
-  return written ? substituteTypeParameters(instantiatePartialClassSelf(written, part.Declaration, type), bindings) : null;
+  return written ? substituteTypeParameters(instantiateClassBodySelf(written, part.Declaration, type), bindings) : null;
 }
 
 export function IsInstanceConversion(member: ParseNode): member is ParseNode.OperatorDefinition & { Type: ParseNode.Type } {

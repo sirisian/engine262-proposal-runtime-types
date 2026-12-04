@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectEarlyError, expectThrown } from '../harness.mts';
+import { evaluated, expectEarlyError, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * #sec-callable-overload-contracts and #sec-matching-specialization-lists: the
@@ -434,8 +434,14 @@ test('the bare name in a type position is the class over its own parameters', ()
 });
 
 test('a same-type parameter is this specialization; outside the body, the defaults', () => {
-  expectEarlyError(`value class N<T: type extends value = string> { v: T; constructor(v: T) { this.v = v; } link(o: N): string { return 'ok'; } }
-    new N.<uint8>((1 := uint8)).link(new N.<string>('x'));`, 'StaticTypeError');
+  const family = `value class N<T: type extends value = string> {
+    v: T; constructor(v: T) { this.v = v; } link(o: N): string { return 'ok'; }
+  }`;
+  expect(observeScript(`${family} const K = N; new K.<uint8>((1 := uint8)).link(new K.<string>('x'));`))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-assignability' } });
+  // Reading the method can affect the mutable Script-global constructor used by the argument.
+  expect(observeScript(`${family} new N.<uint8>((1 := uint8)).link(new N.<string>('x'));`))
+    .toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
   expect(evaluated(`value class B<T: type extends value = string> { v: T; constructor(v: T) { this.v = v; } }
     function outside(x: B): string { return String(Reflect.typeOf(x)); } outside(new B('s'));`)).toBe('B.<string>');
 });
@@ -540,8 +546,13 @@ test('new C.<[...Ts, T]>(...) inside C stays open; its arguments are checked per
   expect(evaluated(`class Acc<Ts: type extends [].<any> = []> { #v: Ts; constructor(v: Ts) { this.#v = v; }
     add<T: type>(x: T): Acc.<[...Ts, T]> { return new Acc.<[...Ts, T]>([...this.#v, x]); } get(): Ts { return this.#v; } }
     const r = new Acc.<[]>([]).add.<boolean>(true).add.<string>('z').get(); String(r.length) + ':' + String(r[0]) + r[1];`)).toBe('2:truez');
-  // Opaque is not unbounded: a bare parameter is still refused against a constraint.
-  expectEarlyError('class B<T: type extends [].<any> = []> { } function g<U: type>(): string { new B.<U>(); return \'x\'; }', 'StaticTypeError');
+  const family = 'class B<T: type extends [].<any> = []> {}';
+  // An immutable constructor keeps the bound even in a never-called generic.
+  expect(observeScript(`${family} const K = B; function g<U: type>() { new K.<U>(); }`))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-generic-constraint' } });
+  expect(evaluated(`${family} function g<U: type>() { new B.<U>(); } 'unused';`)).toBe('unused');
+  expect(evaluated(`${family} class Free<X: type> {} function g<U: type>() { new B.<U>(); return 'ok'; }
+    B = Free; g.<number>();`)).toBe('ok');
 });
 
 // Cases of a variadic owner (#sec-variadic-parameters).

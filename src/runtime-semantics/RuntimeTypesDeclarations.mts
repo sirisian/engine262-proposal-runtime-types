@@ -54,7 +54,7 @@ import { GetValue } from '../abstract-ops/all.mts';
 import { protocolInterfaceRecord } from '../type-system/iteration-types.mts';
 import { CanonicalizeType } from '../type-system/intern.mts';
 import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
-import { InjectedClassOf, instantiatePartialClassSelf, mentionsTypeParameter, parameter, type TypeRecord, type SignatureRecord } from '../type-system/records.mts';
+import { InjectedClassOf, instantiateClassBodySelf, mentionsTypeParameter, parameter, type TypeRecord, type SignatureRecord } from '../type-system/records.mts';
 import { beginResolvingAlias, endResolvingAlias, tieAliasKnot, recordResolvedAlias, recordGenericAliasDeclaration } from '../type-system/resolving-aliases.mts';
 import { FirstInlineCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
@@ -2769,7 +2769,7 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
       const contribution = DeclaredClassContractOf(part.Declaration);
       if (!bound || !contribution) continue;
       const readPart = function* () {
-        const closeSelf = (type: TypeRecord): TypeRecord => instantiate(instantiatePartialClassSelf(type, part.Declaration, partialApplication)!);
+        const closeSelf = (type: TypeRecord): TypeRecord => instantiate(instantiateClassBodySelf(type, part.Declaration, partialApplication)!);
         const shape = closeSelf(contribution.Structure);
         Assert(shape.Kind === 'object');
         return { shape, operators: new Map([...contribution.Operators].map(([key, type]) => [key, closeSelf(type)])) };

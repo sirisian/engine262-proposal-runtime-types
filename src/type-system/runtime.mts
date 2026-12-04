@@ -57,7 +57,7 @@ import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-libra
 import type { ParameterRecord, SignatureRecord, TypeRecord } from './records.mts';
 import { joinTypes } from './logical-types.mts';
 import { literalFitsNumericType } from './literal-fit.mts';
-import { InjectedClassOf, instantiatePartialClassSelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setDeferredOperatorImpl, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
+import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setDeferredOperatorImpl, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
 import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
 } from './budget.mts';
@@ -552,7 +552,7 @@ function instantiatePublishedReturn(value: unknown, application?: ReadonlyMap<st
   let published = declaration && PublishedReturnTypeOf(declaration);
   if (published && fn.TypeParameterFrame) {
     for (const [partial, self] of partialSelfBindings.get(fn.TypeParameterFrame) ?? []) {
-      if (self.Kind === 'nominal') published = instantiatePartialClassSelf(published, partial, self)!;
+      if (self.Kind === 'nominal') published = instantiateClassBodySelf(published, partial, self)!;
     }
   }
   if (!published || !mentionsTypeParameter(published)) return published;
