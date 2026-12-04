@@ -18,12 +18,12 @@
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
-import { NewTypeParameterEnvironment, bindTypeParameter, TypeNodeToTypeRecord, markValueParameterBinding, pushTypeParameterFrame, popTypeParameterFrame, BindTypeParameterTyped, BindTypeArgumentRecordsInto, RuntimeTypeOf, valueArguments as argumentTypeOracle } from '../type-system/runtime.mts';
+import { InCapturedTypeContext, type CapturedTypeContext, NewTypeParameterEnvironment, bindTypeParameter, TypeNodeToTypeRecord, markValueParameterBinding, pushTypeParameterFrame, popTypeParameterFrame, BindTypeParameterTyped, BindTypeArgumentRecordsInto, RuntimeTypeOf, valueArguments as argumentTypeOracle } from '../type-system/runtime.mts';
 import { resolveOverloadChecked, resolveOverloadByTypes, describeParameters, assignArguments, type OverloadSignature } from '../type-system/overloads.mts';
 import { displayType, builtinTypeRecord, makePrimitive, anyType, restElementType, type ParameterRecord, type TypeRecord } from '../type-system/records.mts';
 import { IsSubtype } from '../type-system/relations.mts';
-import { MatchSpecializationList, SpecializationPatternsOf } from '../type-system/specialization-patterns.mts';
-import { AnalyzeCallableGroup, SelectSpecialization, OwnerClausesRejected } from '../type-system/specialization-selection.mts';
+import { MatchSpecializationList, MatchSpecializationListWithDefaults, SpecializationPatternsOf } from '../type-system/specialization-patterns.mts';
+import { AnalyzeCallableGroup, SelectSpecialization, SelectApplicableSpecialization, OwnerClausesRejected } from '../type-system/specialization-selection.mts';
 import { CallableGroupHostFor, FixedTypeSubtrees, MatchStandaloneCase } from '../type-system/component-patterns.mts';
 import { BindNamedArguments, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { ReferenceValue } from '../value.mts';
@@ -213,7 +213,7 @@ function FrameOfBindings(bindings: readonly { Capture: { Name: string, Declarati
  * no case applies and the primary's body runs. Two maximal cases are a
  * TypeError naming both.
  */
-export function* SelectClassCase(primary: Declaration, cases: readonly Declaration[], args: readonly (TypeRecord | number)[]):
+export function* SelectClassCase(primary: Declaration, cases: readonly Declaration[], args: readonly Argument[], primaryContext?: CapturedTypeContext):
   PlainEvaluator<{ Declaration: Declaration, Frame: Map<string, TypeRecord> } | undefined> {
   if (cases.length === 0) return undefined;
   const name = primary.BindingIdentifier?.name ?? '';
@@ -221,11 +221,44 @@ export function* SelectClassCase(primary: Declaration, cases: readonly Declarati
   const { analysis, host } = Q(yield* AnalyzeGroupAtRuntime(members, name));
   const owner = analysis.Owners.find((o) => o.Node === primary);
   if (!owner) return undefined;
-  const filled = args as readonly Argument[];
+  const binders = primary.TypeParameters!.TypeParameterList;
+  const parameters = owner.Parameters!.map((p, i) => ({ ...p, DefaultSource: binders[i].TypeParameterDefault ?? undefined }));
+  const defaults = new Map<number, TypeRecord>();
+  function* readDefault(index: number): PlainEvaluator<TypeRecord> {
+    const cached = defaults.get(index);
+    if (cached) return cached;
+    const earlier = binders.slice(0, index);
+    const frame = new Map<string, TypeRecord>();
+    for (const [i, binder] of earlier.entries()) {
+      const arg = args[i];
+      bindTypeParameter(frame, binder.BindingIdentifier.name, typeof arg === 'number'
+        ? { Kind: 'literal', Value: Value(arg), Base: makePrimitive('number') } : arg, binder);
+    }
+    const bind = function* (): PlainEvaluator<TypeRecord> {
+      const context = surroundingAgent.runningExecutionContext;
+      const previous = context.LexicalEnvironment;
+      context.LexicalEnvironment = NewTypeParameterEnvironment(previous, earlier, frame);
+      try {
+        const values = Q(yield* BindTypeArgumentRecordsInto([binders[index]], [], [], frame, name));
+        return values[0];
+      } finally {
+        context.LexicalEnvironment = previous;
+      }
+    };
+    const record = Q(yield* (primaryContext ? InCapturedTypeContext(primaryContext, bind) : bind()));
+    defaults.set(index, record);
+    return record;
+  }
   const attached = [];
   for (const a of analysis.Attached) {
     if (a.Owner !== owner) continue;
-    const matched = MatchSpecializationList(a.Case.List!, owner.Parameters as never, filled as never, host as never);
+    const steps = MatchSpecializationListWithDefaults(a.Case.List!, parameters as never, args, host);
+    let step = steps.next();
+    while (!step.done) {
+      const value = Q(yield* readDefault(step.value));
+      step = steps.next(value);
+    }
+    const matched = step.value;
     if (matched === 'no-match') continue;
     // #sec-generic-where: a specialization's `where` clauses are its
     // selection filter. One whose clauses do not all hold for the
@@ -261,9 +294,9 @@ export function* SelectClassCase(primary: Declaration, cases: readonly Declarati
       }
       if (!holds) continue;
     }
-    attached.push({ List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label });
+    attached.push({ c: { List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label }, b: matched });
   }
-  const result = SelectSpecialization(attached, owner.Parameters as never, filled as never, host as never);
+  const result = SelectApplicableSpecialization(attached, parameters as never, host, (q) => defaults.get(q));
   if (result.Kind === 'ambiguous') {
     return Throw.TypeError('$1 both apply to this application of $2, and neither is more specific; declare a case for it',
       Value(result.Cases.map((c) => c.Label).join(' and ')), Value(name));

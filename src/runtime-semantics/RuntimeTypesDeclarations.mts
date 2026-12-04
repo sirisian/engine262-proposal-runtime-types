@@ -2234,7 +2234,7 @@ function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode
   pushTypeParameterFrame(frame);
   try {
     if (extension.node.TypeParameters) {
-      const selected = Q(yield* SelectClassCase(primary as never, [extension.node] as never, args));
+      const selected = Q(yield* SelectClassCase(primary as never, [extension.node] as never, args, ClassTypeContextOf(ClassFamilyOf(ctor))));
       if (!selected) return undefined;
       for (const [name, type] of selected.Frame) frame.set(name, type);
     }

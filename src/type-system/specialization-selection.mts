@@ -51,6 +51,8 @@ type Term<S> =
   | { readonly t: 'computed', readonly node: ParseNode };
 
 /** A parameter's run: one term, or a sequence for a variadic parameter. */
+type RankingDefault<S> = (index: number, prefix?: readonly (S | undefined)[]) => S | undefined;
+
 type Slot<S> = { readonly one: Term<S> } | { readonly run: readonly Item<S>[] };
 
 interface Item<S> {
@@ -75,8 +77,9 @@ function isSpread(node: ParseNode): boolean {
 class TermBuilder<S> {
   private readonly captures: ReadonlyMap<string, ParseNode.CaptureBinding>;
 
-  constructor(private readonly host: SpecificityHost<S>, list: ParseNode.TypeParameters) {
-    this.captures = new Map((list.Captures ?? []).map((c) => [c.BindingIdentifier.name, c]));
+  constructor(private readonly host: SpecificityHost<S>, list: ParseNode.TypeParameters | null,
+    private readonly primaryTerms?: ReadonlyMap<string, Term<S>>) {
+    this.captures = new Map((list?.Captures ?? []).map((c) => [c.BindingIdentifier.name, c]));
   }
 
   private capture(name: string): Term<S> {
@@ -98,14 +101,16 @@ class TermBuilder<S> {
       return true;
     }
     const name = typeof n.type === 'string' ? bareName(n) : undefined;
-    if (name !== undefined && (name === '_' || this.captures.has(name))) {
+    if (name !== undefined && (name === '_' || this.captures.has(name) || this.primaryTerms?.has(name))) {
       return true;
     }
     return Object.keys(n).some((k) => k !== 'parent' && k !== 'location' && k !== 'sourceText' && this.mentions((n as unknown as Record<string, unknown>)[k]));
   }
 
-  term(node: ParseNode): Term<S> {
+  term(node: ParseNode, sample?: S): Term<S> {
     const name = bareName(node);
+    const primary = name === undefined ? undefined : this.primaryTerms?.get(name);
+    if (primary) return primary;
     if (name === '_' && node.type === 'TypeReference') {
       return { t: 'wild' };
     }
@@ -116,47 +121,78 @@ class TermBuilder<S> {
       return this.capture(name);
     }
     if (node.type === 'TypeReference' && node.TypeArguments && this.mentions(node.TypeArguments)) {
-      const constructor = this.host.constructorOf(node.TypeName);
+      const constructor = this.host.constructorOf(node.TypeName, sample);
       if (!constructor) {
+        if (this.primaryTerms) return { t: 'computed', node };
         throw new SpecializationPatternError('no-component', `\`${node.TypeName.sourceText}\` names no constructor`, node);
       }
       const items = node.TypeArguments.TypeArgumentList as unknown as ParseNode[];
       return {
-        t: 'app', ctor: constructor.Name, constructor, slots: this.slots(constructor.Parameters, items, items.map(typeArgumentNameOf), (q) => constructor.defaultOf(q, [])),
+        t: 'app', ctor: constructor.Name, constructor, slots: this.slots(constructor.Parameters, items, items.map(typeArgumentNameOf), (q) => constructor.defaultOf(q, []),
+          sample === undefined ? undefined : constructor.argumentsOf(sample) ?? undefined),
       };
     }
     if (node.type === 'ArrayType' && this.mentions([node.ArrayExtent, node.TypeArguments])) {
       const element = node.TypeArguments?.TypeArgumentList[0] as unknown as ParseNode | undefined;
+      const array = sample === undefined ? null : this.host.arrayOf(sample);
       return {
         t: 'array',
-        extent: node.ArrayExtent === null ? 'dynamic' : this.term(node.ArrayExtent as unknown as ParseNode),
-        element: element ? this.term(element) : { t: 'wild' },
+        extent: node.ArrayExtent === null ? 'dynamic' : this.term(node.ArrayExtent as unknown as ParseNode, array?.Extent === 'dynamic' ? undefined : array?.Extent),
+        element: element ? this.term(element, array?.Element) : { t: 'wild' },
       };
     }
     if (node.type === 'TupleType' && this.mentions(node.TupleElementList)) {
-      return { t: 'seq', items: node.TupleElementList.map((e) => ({ term: this.term(e.Type as unknown as ParseNode), spread: e.Rest })) };
+      const elements = sample === undefined || node.TupleElementList.some((e) => e.Rest) ? null : this.host.sequenceOf(sample);
+      return { t: 'seq', items: node.TupleElementList.map((e, i) => ({ term: this.term(e.Type as unknown as ParseNode, elements?.[i]), spread: e.Rest })) };
     }
     if (this.mentions(node)) {
       return { t: 'computed', node };
     }
-    return { t: 'fixed', value: this.host.resolveFixed(node) };
+    return { t: 'fixed', value: sample ?? this.host.resolveFixed(node) };
   }
 
-  slots(parameters: readonly PatternSlotParameter<S>[], items: readonly ParseNode[], names: readonly (string | undefined)[], defaults?: (q: number) => S | undefined): Slot<S>[] {
+  slots(parameters: readonly PatternSlotParameter<S>[], items: readonly ParseNode[], names: readonly (string | undefined)[], defaults?: RankingDefault<S>, samples?: readonly S[]): Slot<S>[] {
     const assigned = assignTypeArguments(parameters, items, names, () => true);
     if (!assigned.ok) {
       throw new SpecializationPatternError(assigned.kind, 'the pattern cannot be assigned to the parameters', items[0]);
     }
+    const preceding = new Map<string, Term<S>>();
+    const hasSource = parameters.some((p) => p.DefaultSource);
     return assigned.runs.map((run, q): Slot<S> => {
       if (parameters[q].Variadic) {
-        return { run: run.map((n) => ({ term: this.term(n), spread: isSpread(n) })) };
+        const itemsOfRun = run.map((n) => ({ term: this.term(n), spread: isSpread(n) }));
+        preceding.set(parameters[q].Name, { t: 'seq', items: itemsOfRun });
+        return { run: itemsOfRun };
       }
-      if (run.length === 0) {
-        const fallback = defaults?.(q);
-        // An omitted slot stands for the default: a fixed fact, never a wildcard.
-        return { one: fallback === undefined ? { t: 'wild' } : { t: 'fixed', value: fallback } };
+      let term: Term<S>;
+      const source = parameters[q].DefaultSource;
+      if (run.length) {
+        term = this.term(run[0], samples?.[q]);
+        // Give an anonymous argument an internal identity if a later default
+        // repeats it. This name is never visible as a capture in a case body.
+        if (term.t === 'wild' && hasSource) {
+          term = { t: 'capture', name: '\u0000' + q, bound: null };
+        }
+      } else if (source) {
+        const declaration = new TermBuilder(this.host, null, preceding);
+        const reference = bareName(source);
+        const prior = reference === undefined ? undefined : preceding.get(reference);
+        if (prior) {
+          term = prior;
+        } else {
+          const prefix = parameters.slice(0, q).map((p) => preceding.get(p.Name));
+          const sample = defaults?.(q, prefix.map((t) => t?.t === 'fixed' ? t.value : undefined));
+          const open = new Map([...preceding].filter(([, t]) => t.t !== 'fixed'));
+          if (sample !== undefined && !new TermBuilder(this.host, null, open).mentions(source)) term = { t: 'fixed', value: sample };
+          else if (declaration.mentions(source)) term = declaration.term(source, sample);
+          else term = { t: 'computed', node: source };
+        }
+      } else {
+        const fixed = defaults?.(q);
+        term = fixed === undefined ? { t: 'wild' } : { t: 'fixed', value: fixed };
       }
-      return { one: this.term(run[0]) };
+      preceding.set(parameters[q].Name, term);
+      return { one: term };
     });
   }
 }
@@ -171,6 +207,9 @@ class Inclusion<S> {
   constructor(private readonly host: SpecificityHost<S>) {}
 
   private sameTerm(a: Term<S>, b: Term<S>): boolean {
+    // A default repeating an earlier slot reuses its whole term, including
+    // an array or tuple whose individual components are still open.
+    if (a === b) return true;
     if (a.t !== b.t) {
       return false;
     }
@@ -318,7 +357,7 @@ export interface SpecializationCase<S> {
   readonly _slots?: Slot<S>[];
 }
 
-function slotsOf<S>(c: SpecializationCase<S>, primary: readonly PatternSlotParameter<S>[], host: SpecificityHost<S>, defaultOf?: (q: number) => S | undefined): Slot<S>[] {
+function slotsOf<S>(c: SpecializationCase<S>, primary: readonly PatternSlotParameter<S>[], host: SpecificityHost<S>, defaultOf?: RankingDefault<S>): Slot<S>[] {
   const entries = SpecializationPatternsOf(c.List);
   return new TermBuilder(host, c.List).slots(primary, entries, entries.map(() => undefined), defaultOf);
 }
@@ -332,7 +371,7 @@ export function PatternIncludes<S>(
   specific: SpecializationCase<S>,
   primary: readonly PatternSlotParameter<S>[],
   host: SpecificityHost<S>,
-  defaultOf?: (q: number) => S | undefined,
+  defaultOf?: RankingDefault<S>,
 ): boolean {
   const g = slotsOf(general, primary, host, defaultOf);
   const s = slotsOf(specific, primary, host, defaultOf);
@@ -348,7 +387,7 @@ export function CompareSpecificity<S>(
   b: SpecializationCase<S>,
   primary: readonly PatternSlotParameter<S>[],
   host: SpecificityHost<S>,
-  defaultOf?: (q: number) => S | undefined,
+  defaultOf?: RankingDefault<S>,
 ): Specificity {
   const aInB = PatternIncludes(b, a, primary, host, defaultOf);
   const bInA = PatternIncludes(a, b, primary, host, defaultOf);
@@ -386,10 +425,15 @@ export function SelectSpecialization<S>(
       applicable.push({ c, b: matched });
     }
   }
-  if (applicable.length === 0) {
-    return { Kind: 'none' };
-  }
-  const defaults = defaultOf ? (q: number) => defaultOf(q, bindings) : undefined;
+  return SelectApplicableSpecialization(applicable, primary, host, defaultOf && ((q) => defaultOf(q, bindings)));
+}
+
+/** Rank the matches remaining after declaration-specific filters have run. */
+export function SelectApplicableSpecialization<S>(
+  applicable: readonly { c: SpecializationCase<S>, b: CaptureBindingRecord<S>[] }[],
+  primary: readonly PatternSlotParameter<S>[], host: SpecificityHost<S>, defaults?: RankingDefault<S>,
+): SelectionResult<S> {
+  if (applicable.length === 0) return { Kind: 'none' };
   const winner = applicable.find((x) => applicable.every((y) => x === y || CompareSpecificity(x.c, y.c, primary, host, defaults) === 'more'));
   if (winner) {
     return { Kind: 'selected', Case: winner.c, Bindings: winner.b };
@@ -407,7 +451,7 @@ export function FindDuplicateCases<S>(
   cases: readonly SpecializationCase<S>[],
   primary: readonly PatternSlotParameter<S>[],
   host: SpecificityHost<S>,
-  defaultOf?: (q: number) => S | undefined,
+  defaultOf?: RankingDefault<S>,
 ): [SpecializationCase<S>, SpecializationCase<S>][] {
   const out: [SpecializationCase<S>, SpecializationCase<S>][] = [];
   for (let i = 0; i < cases.length; i += 1) {
@@ -511,11 +555,23 @@ function acceptsStructure<S>(owner: CallableDeclaration<S>, list: ParseNode.Type
   if (!assigned.ok) {
     return false;
   }
+  const capturedSlots = new Map<string, PatternSlotParameter<S>>();
+  assigned.runs.forEach((run, q) => {
+    for (const entry of run) {
+      if (entry.type === 'CaptureBinding') capturedSlots.set(entry.BindingIdentifier.name, parameters[q]);
+    }
+  });
   return assigned.runs.every((run, q) => run.every((entry) => {
     // A capture or wildcard takes its slot's domain, so it fits any slot;
     // a nested application fits where its constructor's result could.
     if (entry.type === 'CaptureBinding' || bareName(entry) === '_') {
       return true;
+    }
+    const captured = capturedSlots.get(bareName(entry) ?? '');
+    if (captured) {
+      const slot = parameters[q];
+      return captured.Kind === slot.Kind && (slot.Kind !== 'value' || captured.Domain === undefined
+        || slot.Domain === undefined || host.sameArgument(captured.Domain, slot.Domain));
     }
     return terms.mentions(entry) ? host.admitsStructure(entry, parameters[q]) : host.admits(entry, parameters[q]);
   }));

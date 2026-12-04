@@ -333,6 +333,9 @@ export function declaredConstraintOf(node: ParseNode.Type): TypeRecord | undefin
 }
 
 const declaredDefaults = new WeakMap<ParseNode.Type, TypeRecord>();
+export function declaredDefaultOf(node: ParseNode.Type): TypeRecord | undefined {
+  return declaredDefaults.get(node);
+}
 export function rememberDeclaredDefault(node: ParseNode.Type, record: TypeRecord): void {
   declaredDefaults.set(node, record);
 }
@@ -356,7 +359,7 @@ export function typeParameterRecordsOf(list: readonly ParseNode.TypeParameter[] 
     ConstraintNode: tp.TypeParameterConstraint ?? null,
     Constraint: tp.TypeParameterConstraint ? declaredConstraintOf(tp.TypeParameterConstraint) : undefined,
     DefaultNode: (tp as unknown as { TypeParameterDefault?: ParseNode.Type | null }).TypeParameterDefault ?? null,
-    Default: tp.TypeParameterDefault ? declaredDefaults.get(tp.TypeParameterDefault) : undefined,
+    Default: tp.TypeParameterDefault ? declaredDefaultOf(tp.TypeParameterDefault) : undefined,
     Declaration: tp,
     Captures: genericTypeCaptures.get(tp),
   }));

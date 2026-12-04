@@ -1,8 +1,8 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value, type SymbolValue } from '../value.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
-import { CallableGroupHostFor } from './component-patterns.mts';
-import { MatchSpecializationList } from './specialization-patterns.mts';
+import { CallableGroupHostFor, SelectorDefaultOf } from './component-patterns.mts';
+import { MatchSpecializationList, SpecializationPatternError } from './specialization-patterns.mts';
 import { IsSubtype } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
 import { instantiatePartialClassSelf, makePrimitive, substituteTypeParameters, type TypeRecord } from './records.mts';
@@ -60,9 +60,17 @@ export function PartialBindings(type: TypeRecord, part: PartialStructureContribu
     ? { Kind: 'literal', Value: Value(argument), Base: makePrimitive('number') } : argument;
   parameters.forEach((p, i) => bindings.set(p.BindingIdentifier.name, record(type.Arguments[i])));
   if (part.Declaration.TypeParameters) {
-    const matched = MatchSpecializationList(part.Declaration.TypeParameters, parameters.map((p) => ({
-      Name: p.BindingIdentifier.name, Variadic: !!p.IsVariadic, HasDefault: !!p.TypeParameterDefault,
-    })), type.Arguments, CallableGroupHostFor(part.Resolve, (a, b) => IsSubtype(a, b, [])));
+    let matched;
+    try {
+      matched = MatchSpecializationList(part.Declaration.TypeParameters, parameters.map((p) => ({
+        Name: p.BindingIdentifier.name, Variadic: !!p.IsVariadic, HasDefault: !!p.TypeParameterDefault,
+      })), type.Arguments, CallableGroupHostFor(part.Resolve, (a, b) => IsSubtype(a, b, [])),
+      (q, args) => SelectorDefaultOf(parameters, q, args, part.Resolve));
+    } catch (error) {
+      // Declaration validation reports an invalid selector even on an unused part.
+      if (error instanceof SpecializationPatternError) return null;
+      throw error;
+    }
     if (matched === 'no-match') return null;
     for (const capture of matched) bindings.set(capture.Capture.Name, record(capture.Value));
   }

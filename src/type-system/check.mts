@@ -43,8 +43,8 @@ import { LibraryInstanceMembersOf } from './library-members.mts';
 import { ProvenArrayMembers } from './array-intrinsics.mts';
 import { specializedVectorMethod, vectorSpecialization, SetVectorConstantIndex, vectorIndexOf } from './vector-specialization.mts';
 import { BlockCapturesOf, MatchSpecializationList, SpecializationPatternError, NestedComponentCapturesOf, PrimitiveDeclaresParameters, SpecializationPatternsOf, ValidateSpecializationList } from './specialization-patterns.mts';
-import { AnalyzeCallableGroup, SelectSpecialization, RecordOwnerClauseRejection, RecordDisjointCases } from './specialization-selection.mts';
-import { IsUnknownMetadataCapture, MatchComponentListRaw, MatchComponentOperand, InstantiateComponentType, BindMetadataCaptures, CallableGroupHostFor, PrimitiveSlotParameters, MatchStandaloneCase, FixedTypeSubtrees } from './component-patterns.mts';
+import { AnalyzeCallableGroup, CompareSpecificity, SelectSpecialization, SelectApplicableSpecialization, RecordOwnerClauseRejection, RecordDisjointCases } from './specialization-selection.mts';
+import { IsUnknownMetadataCapture, MatchComponentListRaw, MatchComponentOperand, SelectorDefaultOf, InstantiateComponentType, BindMetadataCaptures, CallableGroupHostFor, PrimitiveSlotParameters, MatchStandaloneCase, FixedTypeSubtrees } from './component-patterns.mts';
 import { StaticIterationContribution, AsyncIterationContribution, StaticDelegationContribution, StaticFlatteningContribution } from './iteration-contribution.mts';
 import { FirstClassInlineCycle, type InlineField } from './inline-layout.mts';
 import { MissingLiteralSymbol, OrdinaryPrototypeLacks } from './literal-prototype.mts';
@@ -804,7 +804,7 @@ export function DefaultConversionChecksOf(root: object): readonly DefaultConvers
 }
 
 export interface GenericDefaultCheck {
-  readonly application: ParseNode.TypeArgumentsExpression | ParseNode.TypeReference | ParseNode.CallExpression | ParseNode.NewExpression;
+  readonly application: ParseNode.TypeArgumentsExpression | ParseNode.TypeReference | ParseNode.CallExpression | ParseNode.NewExpression | ParseNode.TypeAliasDeclaration;
   readonly node: ParseNode.Type;
   readonly parameters: readonly TypeParameterRecord[];
   readonly bindings: ReadonlyMap<string, TypeRecord>;
@@ -13954,7 +13954,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * capture bindings; *undefined* when none applies; 'open' when an argument
    * is not yet known, so the primary's right-hand side must not be assumed.
    */
-  const aliasCaseSelection = (primary: ParseNode, cases: readonly ParseNode[], name: string, args: readonly (TypeRecord | number)[]):
+  const aliasCaseSelection = (primary: ParseNode, cases: readonly ParseNode[], name: string, args: readonly (TypeRecord | number)[], application?: ParseNode.TypeReference):
     { Declaration: ParseNode, Bindings: Map<string, TypeRecord> } | 'open' | undefined => {
     if (args.some((a) => typeof a !== 'number' && mentionsTypeParameter(a))) return 'open';
     type D = ParseNode & { TypeParameters?: ParseNode.TypeParameters | null };
@@ -13975,22 +13975,52 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const owner = analysis.Owners.find((o) => o.Node === primary);
     if (!owner) return undefined;
-    let result: { Kind: string, Case?: { Declaration: ParseNode }, Bindings?: readonly { Capture: { Name: string }, Value: TypeRecord | number }[], Cases?: readonly { Label: string }[] };
+    const binders = (primary as D).TypeParameters!.TypeParameterList;
+    const parameters = owner.Parameters!.map((p, i) => ({ ...p, DefaultSource: binders[i].TypeParameterDefault ?? undefined }));
+    const defaults = new Map<number, TypeRecord | number | undefined>();
+    let pendingDefault = false;
+    const defaultOf = (index: number) => {
+      if (defaults.has(index)) return defaults.get(index);
+      let value = SelectorDefaultOf(binders, index, args, (node) => resolveType(node as ParseNode.Type));
+      if (value === undefined || (typeof value !== 'number' && value.Kind === 'deferred')) {
+        value = undefined;
+        const node = binders[index].TypeParameterDefault;
+        if (node && primary.type === 'TypeAliasDeclaration') {
+          // A closed annotation needs the selected right-hand side. The ordinary
+          // metered pass decides a computed default with the producer's bindings.
+          const records = typeParameterRecordsOf(binders);
+          const bindings = new Map<string, TypeRecord>();
+          args.slice(0, index).forEach((arg, i) => bindings.set(records[i].Name, typeof arg === 'number'
+            ? { Kind: 'literal', Value: Value(arg), Base: makePrimitive('number') } : arg));
+          const check: GenericDefaultCheck = { application: application ?? primary, node, parameters: records,
+            bindings, captures: records[index].Captures, sourceModule: importedDeclarationSourceModule(binders[index]) };
+          value = EvaluatedGenericType(check);
+          if (!value && !describingGenericDefaults.size) genericDefaults.push(check);
+        }
+        if (value === undefined) pendingDefault = true;
+      }
+      defaults.set(index, value);
+      return value;
+    };
+    const unresolvedFilters = new Set<ParseNode>();
+    let result: ReturnType<typeof SelectSpecialization<TypeRecord | number>>;
     try {
-      const attached = analysis.Attached.filter((a) => {
-        if (a.Owner !== owner) return false;
-        const matched = MatchSpecializationList(a.Case.List! as never, owner.Parameters as never, args as never, host as never);
-        if (matched === 'no-match') return false;
-        // #sec-generic-where: a class specialization's `where` clauses are
-        // its selection filter. One a constant application decides against
-        // is not applicable; one it cannot decide stays a candidate, and the
-        // application decides when it is evaluated.
+      const attached = [];
+      for (const a of analysis.Attached) {
+        if (a.Owner !== owner) continue;
+        const matched = MatchSpecializationList(a.Case.List!, parameters as never, args, host, defaultOf);
+        if (matched === 'no-match') continue;
         const node = a.Case.Node as ParseNode & { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } };
         const filter = /^Class/.test(node.type) ? node.ClassTail?.WhereClauses ?? [] : [];
-        return filter.length === 0
-          || staticFilterVerdict({ WhereClauses: filter } as unknown as ParseNode, matched as unknown as readonly { Capture: { Name: string }, Value: TypeRecord | number }[], null) !== false;
-      }).map((a) => ({ List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label }));
-      result = SelectSpecialization(attached as never, owner.Parameters as never, args as never, host as never) as typeof result;
+        if (filter.length) {
+          const verdict = staticFilterVerdict({ WhereClauses: filter } as unknown as ParseNode, matched, null);
+          if (verdict === false) continue;
+          if (verdict !== true) unresolvedFilters.add(a.Case.Node);
+        }
+        attached.push({ c: { List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label }, b: matched });
+      }
+      if (pendingDefault) return 'open';
+      result = SelectApplicableSpecialization(attached, parameters as never, host, (q) => defaults.get(q));
     } catch (e) {
       // A pattern the host cannot expose is a diagnostic, never a host crash.
       if (!(e instanceof SpecializationPatternError)) throw e;
@@ -13998,10 +14028,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return undefined;
     }
     if (result.Kind === 'ambiguous') {
+      // A filter whose truth is still open supplies no witness that two
+      // maximal cases can both be selected. The application checks it.
+      if (result.Cases.filter((candidate) => candidate.Declaration && !unresolvedFilters.has(candidate.Declaration)).length < 2) return 'open';
       reportType('rt-specialization-contract', primary, '$1', Value(`${(result.Cases ?? []).map((c) => c.Label).join(' and ')} both apply to this application of \`${name}\`, and neither is more specific; declare a case for it`));
       return undefined;
     }
-    if (result.Kind !== 'selected' || !result.Case) return undefined;
+    if (result.Kind !== 'selected' || !result.Case.Declaration) return undefined;
     const bindings = new Map<string, TypeRecord>();
     for (const b of result.Bindings ?? []) {
       if (typeof b.Value !== 'number') bindings.set(b.Capture.Name, b.Value);
@@ -14015,11 +14048,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * deferred application reaches here from substitution once its arguments
    * close.
    */
-  const resolveClosedAliasApplication = (aliasDecl: ParseNode, args: readonly (TypeRecord | number)[]): Known => {
+  const resolveClosedAliasApplication = (aliasDecl: ParseNode, args: readonly (TypeRecord | number)[], application?: ParseNode.TypeReference): Known => {
     const decl = aliasDecl as unknown as { BindingIdentifier?: { name: string } | null, TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null, Type?: ParseNode.Type | null };
     const name = decl.BindingIdentifier?.name ?? '';
     const params = decl.TypeParameters?.TypeParameterList ?? [];
-    const chosen = aliasCaseSelection(aliasDecl, aliasCasesOf(aliasDecl), name, args);
+    const chosen = aliasCaseSelection(aliasDecl, aliasCasesOf(aliasDecl), name, args, application);
     if (chosen === 'open' || !decl.Type) return null;
     const rightHandSide = chosen ? (chosen.Declaration as unknown as { Type: ParseNode.Type }).Type : decl.Type;
     const bindings = new Map<string, TypeRecord>();
@@ -18261,7 +18294,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                   // Deferred: selected by substitution once the arguments close.
                   return { Kind: 'deferred', Operator: genericDeclaration as unknown as object, Operands: familyArgs } as unknown as Known;
                 }
-                return resolveClosedAliasApplication(genericDeclaration as unknown as ParseNode, familyArgs);
+                return resolveClosedAliasApplication(genericDeclaration as unknown as ParseNode, familyArgs, node);
               }
               const chosen = aliasCaseSelection(genericDeclaration as unknown as ParseNode, familyCases, appliedName, familyArgs);
               if (chosen && chosen !== 'open') {
@@ -18601,7 +18634,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               let caseBindings: Map<string, TypeRecord> | null = null;
               const familyCases = aliasCasesOf(aliasDecl as unknown as ParseNode);
               if (familyCases.length > 0) {
-                const chosen = aliasCaseSelection(aliasDecl as unknown as ParseNode, familyCases, parameterizedName, args as readonly (TypeRecord | number)[]);
+                const chosen = aliasCaseSelection(aliasDecl as unknown as ParseNode, familyCases, parameterizedName, args as readonly (TypeRecord | number)[], node);
                 if (chosen === 'open') {
                   // Deferred: which case applies is decided once the
                   // arguments close, when substitution selects it; until then the
@@ -36940,7 +36973,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * #sec-specialization-lists: whether two cases of one list have clauses no
    * application satisfies together, by the declaration-time judgment: the
    * first's clauses are premises and the second's are walked under them.
-   * Decided only where both name their captures alike, position by position.
+   * A direct capture corresponds to the capture at the same primary position.
    * The verdict is shared with the run time.
    */
   const disjointCaseVerdicts = new WeakMap<object, WeakSet<object>>();
@@ -36957,21 +36990,38 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const before = captureFlow();
     const mark = errors.length;
     const logged = impossibleTestVerdicts.length;
+    const depth = frames.length;
     frames.push(emptyFrame());
     try {
       const names = capturesOf(first);
-      if (names.join('\u0000') !== capturesOf(second).join('\u0000')) return false;
+      const otherNames = capturesOf(second);
+      const correspondence = new Map(names.flatMap((name, i) => name && otherNames[i] ? [[name, otherNames[i]] as const] : []));
+      if (!correspondence.size) return false;
       for (const [name, domain] of captureDomainsOf(first)) declare(name, domain);
-      const usable = (clause: ParseNode.WhereClause): boolean => {
+      const usable = (clause: ParseNode.WhereClause, available: ReadonlySet<string>): boolean => {
         const predicate = clause.RefinementPredicate as ParseNode;
         return !whereClauseNamesReturn(predicate) && !whereClauseNamesThis(predicate) && !whereClauseAssigns(predicate)
-          && LexicalFreeReferences(predicate).every((reference) => names.includes(reference.name));
+          && LexicalFreeReferences(predicate).every((reference) => available.has(reference.name));
       };
-      for (const clause of a.filter(usable)) {
+      const left = new Set(correspondence.keys());
+      const right = new Set(correspondence.values());
+      for (const clause of a.filter((clause) => usable(clause, left))) {
         const outcome = walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
         if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
       }
-      for (const clause of b.filter(usable)) {
+      if ([...correspondence].some(([name, other]) => name !== other)) {
+        // Transfer the facts about each shared coordinate into a fresh scope,
+        // including numeric intervals. Renaming or swapping the captures must
+        // leave the first predicate's facts intact until they have been read.
+        const facts = new Map(frames[frames.length - 1].bindings);
+        frames.push(emptyFrame());
+        for (const [name, other] of correspondence) {
+          declare(other, facts.get(name) ?? null);
+          const intervals = facts.get(piecesKey(name));
+          if (intervals) declareNarrowed(piecesKey(other), intervals);
+        }
+      }
+      for (const clause of b.filter((clause) => usable(clause, right))) {
         const from = impossibleTestVerdicts.length;
         const outcome = walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
         if (impossibleTestVerdicts.slice(from).includes('never-succeeds')) {
@@ -36983,7 +37033,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     } catch {
       disjoint = false;
     } finally {
-      frames.pop();
+      frames.length = depth;
       errors.splice(mark);
       impossibleTestVerdicts.length = logged;
       restoreFlow(before);
@@ -53308,7 +53358,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         return parts.join('\u0001');
       };
-      const seenLists = new Map<string, Map<string, ParseNode.ClassDeclaration>>();
+      const declaredCases = new Map<ParseNode.TypeParameters, {
+        declaration: ParseNode.ClassDeclaration, list: ParseNode.TypeParameters, key: string | null, omitted: boolean,
+      }[]>();
       for (const c of classes) {
         const list = listOf(c);
         const name = c.BindingIdentifier?.name;
@@ -53377,20 +53429,29 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
         }
         if (diagnostics.length > 0 || IsPartialDeclaration(c)) continue;
-        const key = listKey(list, primary);
-        if (key === null) continue;
-        const family = seenLists.get(name!) ?? new Map<string, ParseNode.ClassDeclaration>();
-        seenLists.set(name!, family);
-        const earlier = family.get(key);
-        // Two specializations of one list whose clauses no application
-        // satisfies together are two cases, and each is selected by its own.
-        if (earlier && casesClausesDisjoint(earlier, c)) {
-          family.set(`${key}\u0000${family.size}`, c);
-        } else if (earlier) {
-          report(`\`class ${name}${list.sourceText}\` repeats the specialization \`class ${name}${listOf(earlier)!.sourceText}\` for the same applications; no application could choose between them, so remove one`);
-        } else {
-          family.set(key, c);
+        const previous = declaredCases.get(primary) ?? [];
+        const entries = SpecializationPatternsOf(list);
+        const runs = assignTypeArgumentsShared(slots, entries, entries.map(() => undefined), () => true);
+        const omitted = runs.ok && runs.runs.some((run, i) => !run.length && !slots[i].Variadic && slots[i].HasDefault);
+        const key = omitted ? null : listKey(list, primary);
+        const coverage = slots.map((p, i) => ({ ...p, DefaultSource: primary.TypeParameterList[i].TypeParameterDefault ?? undefined }));
+        const earlier = previous.find((candidate) => {
+          let equal = key !== null && key === candidate.key;
+          if (omitted || candidate.omitted) {
+            try {
+              equal = CompareSpecificity({ List: candidate.list }, { List: list }, coverage, classFamilyHost,
+                (q, prefix) => SelectorDefaultOf(primary.TypeParameterList, q, prefix ?? [], (node) => resolveType(node as ParseNode.Type))) === 'equal';
+            } catch (error) {
+              if (!(error instanceof SpecializationPatternError)) throw error;
+            }
+          }
+          return equal && !casesClausesDisjoint(candidate.declaration, c);
+        });
+        if (earlier) {
+          report(`\`class ${name}${list.sourceText}\` repeats the specialization \`class ${name}${earlier.list.sourceText}\` for the same applications; no application could choose between them, so remove one`);
         }
+        previous.push({ declaration: c, list, key, omitted });
+        declaredCases.set(primary, previous);
       }
     }
     // The static deferral: a direct call into a function group with a case.

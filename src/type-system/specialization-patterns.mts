@@ -39,8 +39,11 @@ export interface CaptureBindingRecord<S> {
 
 /** A parameter of a nested constructor, or of the primary declaration. */
 export interface PatternSlotParameter<S> extends TypeArgumentSlotParam {
+  readonly Kind?: 'type' | 'value';
   /** The parameter's resolved domain, where the caller knows it. */
   readonly Domain?: S;
+  /** The primary declaration owns this expression, including its earlier parameters. */
+  readonly DefaultSource?: ParseNode.Type;
   /** The count of `_` holes the parameter declares. */
   readonly Arity?: number;
   /** A metadata position, where a written capture domain selects the meta type. */
@@ -73,7 +76,7 @@ export interface SpecializationMatchHost<S> {
   /** #sec-structural-matching, for a fixed leaf in ~type-subject~ mode. */
   structuralMatch(subject: S, fixed: S): boolean;
   /** The constructor a nested application names, resolved in the capture scope; *null* if it names none. */
-  constructorOf(name: ParseNode.TypeName): NestedConstructor<S> | null;
+  constructorOf(name: ParseNode.TypeName, sample?: S): NestedConstructor<S> | null;
   /** An array subject's extent (a constant, or ~dynamic~) and element, or *null*. */
   arrayOf(subject: S): { readonly Extent: S | 'dynamic', readonly Element: S } | null;
   /** A tuple subject's elements, or *null*. */
@@ -302,23 +305,22 @@ class Matcher<S> {
       return false;
     }
     const items = pattern.TypeArguments!.TypeArgumentList as unknown as ParseNode[];
-    return this.matchRuns(constructor.Parameters, items, items.map(typeArgumentNameOf), args, constructor.Name, pattern,
-      (q, supplied) => constructor.defaultOf(q, supplied));
+    return finishMatch(this.matchRuns(constructor.Parameters, items, items.map(typeArgumentNameOf), args, constructor.Name, pattern),
+      (q) => constructor.defaultOf(q, args));
   }
 
   /**
    * Assigns _items_ to _parameters_ by the rules of BindTypeArguments, without
    * evaluating any, and matches each parameter's run against its argument.
    */
-  matchRuns(
+  *matchRuns(
     parameters: readonly PatternSlotParameter<S>[],
     items: readonly ParseNode[],
     names: readonly (string | undefined)[],
     args: readonly S[],
     owner: string,
     at: ParseNode,
-    defaultOf: (q: number, args: readonly S[]) => S | undefined,
-  ): boolean {
+  ): Generator<number, boolean, S | undefined> {
     const runs = assignRuns(parameters, items, names, owner, at);
     for (let q = 0; q < parameters.length; q += 1) {
       const parameter = parameters[q];
@@ -336,7 +338,7 @@ class Matcher<S> {
       }
       if (run.length === 0) {
         // An omitted entry stands for the default, never for a wildcard.
-        const fallback = defaultOf(q, args);
+        const fallback = yield q;
         if (fallback === undefined || argument === undefined || !this.host.sameArgument(argument, fallback)) {
           return false;
         }
@@ -454,6 +456,12 @@ function assignRuns<S>(
   }
 }
 
+function finishMatch<S, R>(steps: Generator<number, R, S | undefined>, defaultOf: (q: number) => S | undefined): R {
+  let step = steps.next();
+  while (!step.done) step = steps.next(defaultOf(step.value));
+  return step.value;
+}
+
 /** The arguments of a specialization list, in order. */
 export function SpecializationPatternsOf(list: ParseNode.TypeParameters): ParseNode[] {
   return (list.SpecializationEntryList ?? []).map((e) => e.Pattern as unknown as ParseNode);
@@ -475,13 +483,21 @@ export function MatchSpecializationList<S>(
   host: SpecializationMatchHost<S>,
   defaultOf: (q: number, bindings: readonly S[]) => S | undefined = () => undefined,
 ): CaptureBindingRecord<S>[] | 'no-match' {
+  return finishMatch(MatchSpecializationListWithDefaults(list, primary, bindings, host), (q) => defaultOf(q, bindings));
+}
+
+/** Runtime defaults are evaluated only when matching reaches the omitted slot. */
+export function* MatchSpecializationListWithDefaults<S>(
+  list: ParseNode.TypeParameters, primary: readonly PatternSlotParameter<S>[],
+  bindings: readonly S[], host: SpecializationMatchHost<S>,
+): Generator<number, CaptureBindingRecord<S>[] | 'no-match', S | undefined> {
   if (list.ListKind !== 'specialization') {
     throw new SpecializationPatternError('not-a-specialization', 'only a specialization list is matched; a mixed list declares an overload of its own', list);
   }
   const captures = CaptureRecordsOf(list.Captures ?? []);
   const matcher = new Matcher(host, captures, 'specialization');
   const items = SpecializationPatternsOf(list);
-  if (!matcher.matchRuns(primary, items, items.map(() => undefined), bindings, 'the primary declaration', list, defaultOf)) {
+  if (!(yield* matcher.matchRuns(primary, items, items.map(() => undefined), bindings, 'the primary declaration', list))) {
     return 'no-match';
   }
   return matcher.finish() ? matcher.result(captures) : 'no-match';

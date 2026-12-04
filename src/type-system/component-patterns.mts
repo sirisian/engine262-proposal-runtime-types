@@ -23,8 +23,9 @@ import { skipDebugger } from '../evaluator.mts';
 import { EnsureCompletion } from '../completion.mts';
 import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumericBinaryOperator.mts';
 import { Value } from '../value.mts';
+import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { MetadataEntries, MetadataStorageKey } from './metadata-keys.mts';
-import { builtinTypeRecord, makePrimitive, CanonicalWidthArgument, substituteTypeParameters, type TypeRecord, type MetadataRecord } from './records.mts';
+import { builtinTypeRecord, makePrimitive, CanonicalWidthArgument, declaredDefaultOf, substituteTypeParameters, type TypeRecord, type MetadataRecord } from './records.mts';
 import { SameType, IsAssignable } from './relations.mts';
 import { literalFitsNumericType } from './literal-fit.mts';
 import {
@@ -253,6 +254,25 @@ export function InstantiateComponentType(
   return resolve(node);
 }
 
+/** Describe an omitted selector slot using the primary's own default and the
+ * actual arguments preceding it. The checker retains the declaration-scoped
+ * description even when the part or consumer comes from another source. */
+export function SelectorDefaultOf(parameters: readonly ParseNode.TypeParameter[], index: number,
+  args: readonly (Argument | undefined)[], resolve: (node: ParseNode) => TypeRecord | null): Argument | undefined {
+  const source = parameters[index]?.TypeParameterDefault;
+  if (!source) return undefined;
+  const frame = new Map<string, TypeRecord>();
+  for (let i = 0; i < index && i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === undefined) continue;
+    frame.set(parameters[i].BindingIdentifier.name, typeof arg === 'number'
+      ? { Kind: 'literal', Value: Value(arg), Base: makePrimitive('number') } : arg);
+  }
+  const known = declaredDefaultOf(source) ?? resolve(source);
+  if (!known) return undefined;
+  return substituteTypeParameters(known, frame) ?? undefined;
+}
+
 /** The part of _metadata_ whose keys _shape_, an object type, declares; all of it where the shape is not an object type. */
 function PortionByShape(metadata: MetadataRecord, shape: TypeRecord | null): MetadataRecord {
   const properties = (shape as { Kind?: string, Properties?: readonly { key?: unknown }[] } | null)?.Properties;
@@ -334,11 +354,16 @@ function componentHost(resolve: (node: ParseNode) => TypeRecord | null, unknownS
     structuralMatch: same,
     // A primitive that declares no parameters takes its `.<...>` as METADATA:
     // one metadata parameter, whose argument is the parameterized type itself.
-    constructorOf: (typeName) => {
+    constructorOf: (typeName, sample) => {
       const inner = typeName.IdentifierReference.name;
       // #sec-matchspecializationpattern: a nominal application exposes the
       // receiving declaration's parameters, with identity resolved lexically.
-      const nominal = resolve(typeName as unknown as ParseNode);
+      // During ordering, an already matched default supplies the components of
+      // its result, without repeating a computation to inspect a fixed leaf.
+      const sampled = typeof sample === 'object' && sample.Kind === 'nominal' ? sample : null;
+      const binding = sampled && ResolveBindingDeclaration(typeName, inner);
+      const nominal = resolve(typeName as unknown as ParseNode)
+        ?? (sampled && (!binding || binding.node === sampled.Declaration || binding.kind === 'import') ? sampled : null);
       if (nominal?.Kind === 'nominal') {
         const declared = (nominal.Declaration as { TypeParameters?: ParseNode.TypeParameters | null }).TypeParameters?.TypeParameterList;
         const intrinsic = nominal.LibraryName ? intrinsicParameters(nominal.LibraryName) : undefined;
