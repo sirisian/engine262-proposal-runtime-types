@@ -4,6 +4,7 @@ import { directInferenceEvidence, directOverloadBindings, knownEmptyInput, nomin
 import { resolveOverloadByTypes } from './overloads.mts';
 import { makePrimitive, mentionsTypeParameter, substituteTypeParameters, type Known, type SignatureRecord, type TypeParameterRecord, type TypeRecord } from './records.mts';
 import { IsAssignable, IsSubtype, SameType } from './relations.mts';
+import { SubstituteTypeArguments } from './runtime.mts';
 
 interface Declaration {
   parameters: readonly Known[];
@@ -246,7 +247,7 @@ type ClassConversion = (source: TypeRecord, target: TypeRecord) => 'none' | 'fou
  * conversion can establish the wider promise. Only actual winners incur it. */
 function conversionInputConflict(wide: Arm, narrow: Arm, conversion: ClassConversion): Conflict | undefined {
   if (!mentionsTypeParameter(wide.result) && !mentionsTypeParameter(narrow.result) && IsSubtype(narrow.result, wide.result, [])) return undefined;
-  if (!wide.inputs.some((t) => nominalClass(t) && !t.Arguments.length)) return undefined;
+  if (!wide.inputs.some(nominalClass)) return undefined;
   const args = [...narrow.inputs], free: number[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const w = wide.inputs[i], n = args[i];
@@ -270,9 +271,12 @@ function conversionInputConflict(wide: Arm, narrow: Arm, conversion: ClassConver
       const pivot = args[i];
       if (!nominalClass(pivot)) continue;
       const wider = [...args], seen = new Set([pivot.Declaration]);
-      for (let base = pivot.Base; base && nominalClass(base) && !seen.has(base.Declaration); base = base.Base) {
+      let child = pivot;
+      while (child.Base) {
+        const base = SubstituteTypeArguments(child.Base, child.Declaration, child.Arguments);
+        if (!nominalClass(base) || seen.has(base.Declaration) || !directInferenceEvidence(base)) break;
         seen.add(base.Declaration);
-        if (!directInferenceEvidence(base)) break;
+        child = base;
         wider[i] = base;
         let converted = false;
         const usable = wide.inputs.every((target, k) => {

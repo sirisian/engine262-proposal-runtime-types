@@ -59,7 +59,11 @@ export function OrdinaryNominalPrototype(type: TypeRecord): ObjectValue | undefi
   if (type.Kind !== 'nominal' || type.Arguments.length) return undefined;
   const declaration = (type.Declaration as { type?: string } | undefined)?.type;
   if (declaration !== 'ClassDeclaration' && declaration !== 'ClassExpression') return undefined;
-  const constructor = type.Constructor;
+  return OrdinaryClassPrototype(type.Constructor);
+}
+
+/** Read the permanent prototype descriptor of an already evaluated class. */
+export function OrdinaryClassPrototype(constructor: Value | undefined): ObjectValue | undefined {
   if (!(constructor instanceof ObjectValue) || constructor.GetOwnProperty !== ObjectValue.prototype.GetOwnProperty) return undefined;
   const prototype = constructor.properties.get(Value('prototype'));
   if (!(prototype?.Value instanceof ObjectValue) || prototype.Writable !== Value.false || prototype.Configurable !== Value.false) return undefined;

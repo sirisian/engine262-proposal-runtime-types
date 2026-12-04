@@ -997,7 +997,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       }
       constructorDeclarations.push({ Function: constructorFunctions[index], Signature: signature });
     }
-    RegisterOrdinaryConstructors(F, constructorDeclarations);
+    RegisterOrdinaryConstructors(F, proto, constructorDeclarations);
     RecordMemberDeclaration(F, 'constructor', {
       parameters,
       type: constructorType,

@@ -17,6 +17,7 @@ import { rationalAdmitsNumber } from '../intrinsics/Rational.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { Q } from '../completion.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
+import { OrdinaryConversionSource } from './ordinary-conversions.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } from './template-argument.mts';
 import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
@@ -1107,11 +1108,13 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
   // Cache only the pairs actually queried by placement. A provisional yes
   // lets a whole fixed list be planned at once. A failed proof may expose a
   // different rest placement; each new pair is settled at most once.
+  const sources = new Map<number, TypeRecord | undefined>();
   const conversions = new Map<TypeRecord, Map<number, boolean>>();
   const pending: { index: number, target: TypeRecord }[] = [];
   const conversionAdmits: DeclaredConversionAdmission = (index, target) => {
-    const from = valueTypes[index];
-    if (!nominalClass(from) || from.Arguments.length || !nominalClass(target) || target.Arguments.length) return false;
+    if (!nominalClass(target)) return false;
+    if (!sources.has(index)) sources.set(index, OrdinaryConversionSource(referents[index]));
+    if (!sources.get(index)) return false;
     let row = conversions.get(target);
     if (!row) {
       row = new Map();
@@ -1132,7 +1135,7 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
       ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission, undefined, conversionAdmits);
       if (!pending.length) break;
       for (const { index, target } of pending) {
-        const plan = Q(yield* PlanOrdinaryNominalConversion(referents[index], target));
+        const plan = Q(yield* PlanOrdinaryNominalConversion(referents[index], target, sources.get(index)));
         conversions.get(target)!.set(index, !!plan && 'candidate' in plan);
       }
       pending.length = 0;

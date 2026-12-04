@@ -107,7 +107,7 @@ import {
   typeArgumentNameOf as typeArgumentNameOfShared,
   assignTypeArguments as assignTypeArgumentsShared,
 } from './type-argument-order.mts';
-import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, SignatureNarrowingsSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, SignatureNarrowingsSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, ClassImplements, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
@@ -8981,22 +8981,51 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     readonly declaration: ParseNode;
   }
 
-  const conversionClassBody = (type: TypeRecord): readonly ParseNode[] | null => {
-    if (type.Kind !== 'nominal') {
-      return null;
+  const conversionClassCases = new WeakMap<ParseNode, ParseNode[]>();
+  /** Use the selected class body's members, with the primary's arguments
+   * and the selected case's captures in the declaration's annotation scope. */
+  const conversionMembers = (owner: TypeRecord) => {
+    if (!nominalClass(owner)) return undefined;
+    const primary = owner.Declaration as ParseNode.ClassDeclaration | ParseNode.ClassExpression;
+    if (!owner.Arguments.length) return { body: primary.ClassTail.ClassBody ?? [], resolve: resolveType };
+    let cases = conversionClassCases.get(primary);
+    if (!cases) {
+      cases = aliasCasesOf(primary);
+      conversionClassCases.set(primary, cases);
     }
-    const decl = (type as unknown as { Declaration?: ParseNode }).Declaration;
-    return (decl as unknown as {
-      ClassTail?: { ClassBody?: readonly ParseNode[] | null } | null,
-    } | undefined)?.ClassTail?.ClassBody ?? null;
+    const chosen = cases.length ? aliasCaseSelection(primary, cases, primary.BindingIdentifier?.name ?? '', owner.Arguments) : undefined;
+    if (chosen === 'open') return undefined;
+    const body = (chosen?.Declaration ?? primary) as typeof primary;
+    const parameters = primary.TypeParameters?.TypeParameterList ?? [];
+    const binders = [...parameters, ...(body === primary ? [] : body.TypeParameters?.Captures ?? [])];
+    const bindings = new Map<string, TypeRecord>();
+    parameters.forEach((parameter, i) => {
+      const actual = owner.Arguments[i];
+      if (actual !== undefined) bindings.set(parameter.BindingIdentifier.name, typeof actual === 'number'
+        ? { Kind: 'literal', Value: Value(actual), Base: makePrimitive('number') } : actual);
+    });
+    for (const [name, bound] of chosen?.Bindings ?? []) bindings.set(name, bound);
+    const scope = new Map<string, Known | null>(binders.map((p) => [p.BindingIdentifier.name, null]));
+    retainTypeArgumentDeclarations(scope, binders, bindings);
+    const resolve = (node: ParseNode.Type): Known => {
+      typeParameterScopes.push(scope);
+      try {
+        const written = substituteFreeTypeParameters(resolveType(node), bindings, binders);
+        if (written?.Kind === 'nominal' && !written.Arguments.length && (written.Declaration === primary || written.Declaration === body)) return owner;
+        return written;
+      } finally {
+        typeParameterScopes.pop();
+      }
+    };
+    return { body: body.ClassTail.ClassBody ?? [], resolve };
   };
 
   /** Whether a declared parameter type admits the source - assignability, or a literal fitting a numeric type. */
-  const parameterAdmits = (annotation: { Type: ParseNode.Type } | null | undefined, source: TypeRecord): { admits: boolean, parameter: TypeRecord | null } => {
+  const parameterAdmits = (resolve: (node: ParseNode.Type) => Known, annotation: { Type: ParseNode.Type } | null | undefined, source: TypeRecord): { admits: boolean, parameter: TypeRecord | null } => {
     if (!annotation) {
       return { admits: true, parameter: null };
     }
-    const want = resolveType(annotation.Type);
+    const want = resolve(annotation.Type);
     return { admits: !!want && (IsAssignable(source, want) || literalFitsNumericType(source, want)), parameter: want ?? null };
   };
 
@@ -9008,9 +9037,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * the clause says it does.
    */
   const convertingConstructors = (target: TypeRecord, source: TypeRecord): ApplicableConversion[] => {
-    const body = conversionClassBody(target);
+    const members = conversionMembers(target);
     const found: ApplicableConversion[] = [];
-    for (const member of body ?? []) {
+    if (!members) return found;
+    for (const member of members.body) {
       if ((member as { type?: string }).type !== 'MethodDefinition') {
         continue;
       }
@@ -9027,7 +9057,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (params.length !== 1) {
         continue;
       }
-      const { admits, parameter } = parameterAdmits((params[0] as unknown as {
+      const { admits, parameter } = parameterAdmits(members.resolve, (params[0] as unknown as {
         TypeAnnotation?: { Type: ParseNode.Type } | null,
       }).TypeAnnotation, source);
       if (admits) {
@@ -9048,13 +9078,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const sourceConversionCount = (source: TypeRecord, target: TypeRecord): number => {
     const seen = new Set<ParseNode>();
-    for (let owner: TypeRecord | undefined = source; owner && nominalClass(owner) && !seen.has(owner.Declaration); owner = owner.Base) {
+    for (let owner: TypeRecord | undefined = source; owner && nominalClass(owner) && !seen.has(owner.Declaration); owner = owner.Base && SubstituteTypeArguments(owner.Base, owner.Declaration, owner.Arguments)) {
       seen.add(owner.Declaration);
       let count = 0;
-      for (const member of conversionClassBody(owner) ?? []) {
+      const members = conversionMembers(owner);
+      if (!members) break;
+      for (const member of members.body) {
         if (member.type !== 'OperatorDefinition' || member.static || member.OperatorName || !member.Type
             || !member.FunctionBody || member.FormalParameters?.length) continue;
-        const to = resolveType(member.Type);
+        const to = members.resolve(member.Type);
         if (to && SameType(to, target)) count += 1;
       }
       if (count) return count;
@@ -9071,17 +9103,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const inboundConversions = (target: TypeRecord, source: TypeRecord): ApplicableConversion[] => {
     const found: ApplicableConversion[] = [];
-    for (const member of conversionClassBody(target) ?? []) {
+    const members = conversionMembers(target);
+    if (!members) return found;
+    for (const member of members.body) {
       if (member.type !== 'OperatorDefinition' || member.static || member.OperatorName || !member.Type || !member.FunctionBody) continue;
       const params = member.FormalParameters ?? [];
       if (params.length !== 1) {
         continue;
       }
-      const to = resolveType(member.Type);
+      const to = members.resolve(member.Type);
       if (!to || !SameType(to, target)) {
         continue;
       }
-      const { admits, parameter } = parameterAdmits((params[0] as unknown as { TypeAnnotation?: { Type: ParseNode.Type } | null }).TypeAnnotation, source);
+      const { admits, parameter } = parameterAdmits(members.resolve, (params[0] as unknown as { TypeAnnotation?: { Type: ParseNode.Type } | null }).TypeAnnotation, source);
       if (admits) {
         found.push({ form: 'inbound', parameter, declaration: member });
       }
@@ -9112,14 +9146,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // Only ordinary declaration-context admission is evidence during overload
   // comparison. The selected boundary still owns its full parameter check.
-  const directClassParameter = (candidate: ApplicableConversion): boolean => {
+  const directClassParameter = (candidate: ApplicableConversion, source: TypeRecord): boolean => {
     const d = candidate.declaration;
     const p = d.type === 'MethodDefinition' ? d.UniqueFormalParameters?.[0]
       : d.type === 'OperatorDefinition' ? d.FormalParameters?.[0] : undefined;
     if (p?.type !== 'SingleNameBinding' || p.Ref
         || (d.type === 'OperatorDefinition' && (p.Initializer || p.Optional))) return false;
     const t = candidate.parameter;
-    return !t || t.Kind === 'any' || (nominalClass(t) && !t.Arguments.length && !IsValueTypeClass(t));
+    return !t || t.Kind === 'any' || (nominalClass(t) && !mentionsTypeParameter(t) && !IsValueTypeClass(t))
+      || (t.Kind === 'nominal' && t.Declaration.type === 'InterfaceDeclaration' && ClassImplements(source, t.Declaration, t));
   };
 
   /**
@@ -9132,7 +9167,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const resolveConversion = (target: TypeRecord, source: TypeRecord, classEvidence = false): { kind: 'none' } | { kind: 'ambiguous', form: ApplicableConversion['form'] } | { kind: 'found', form: ApplicableConversion['form'] } => {
     const constructors = convertingConstructors(target, source);
     if (constructors.length > 0) {
-      if (classEvidence && !constructors.every(directClassParameter)) return { kind: 'none' };
+      if (classEvidence && !constructors.every((c) => directClassParameter(c, source))) return { kind: 'none' };
       const best = mostSpecificConversions(constructors);
       // Two parameter types neither of which is the other's subtype are not yet
       // an ambiguity. The conversion is the construction `new T(v)`, "the
@@ -9161,7 +9196,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (sourceCount === 1) return { kind: 'found', form: 'operator' };
     const inbound = inboundConversions(target, source);
     if (inbound.length > 0) {
-      if (classEvidence && !inbound.every(directClassParameter)) return { kind: 'none' };
+      if (classEvidence && !inbound.every((c) => directClassParameter(c, source))) return { kind: 'none' };
       const best = mostSpecificConversions(inbound);
       return best.length > 1 ? { kind: 'ambiguous', form: 'inbound' } : { kind: 'found', form: 'inbound' };
     }
@@ -9169,7 +9204,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const classConversion = (from: TypeRecord, to: TypeRecord) =>
-    nominalClass(from) && !from.Arguments.length && nominalClass(to) && !to.Arguments.length
+    nominalClass(from) && !mentionsTypeParameter(from) && nominalClass(to) && !mentionsTypeParameter(to)
       ? resolveConversion(to, from, true).kind : 'none';
 
   const selectClassOverload = (choices: readonly OperatorSignature[], types: readonly TypeRecord[], usableOnly = false) =>

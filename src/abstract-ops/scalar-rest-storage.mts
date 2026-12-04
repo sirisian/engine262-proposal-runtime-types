@@ -1,25 +1,33 @@
 import { AssignScalarRests, ScalarRestsAccept, ScalarRestMember, ScalarRestOwner, ScalarRestValues, ScalarRestGuardsAccept, ScalarRestLengthAllowed, type ScalarRestPattern } from '../type-system/scalar-rests.mts';
 import { CarriedTypeRecordOf, DefaultValueOf, RuntimeTypeOf } from '../type-system/runtime.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, type TupleStorageShape } from '../type-system/tuple-storage.mts';
-import { IsSubtype } from '../type-system/relations.mts';
-import { resolveOverload, type OverloadSignature } from '../type-system/overloads.mts';
+import { ClassImplements, IsSubtype } from '../type-system/relations.mts';
+import { resolveOverload, resolveOverloadByTypes, type OverloadSignature } from '../type-system/overloads.mts';
 import { displayType, anyType, type TypeRecord } from '../type-system/records.mts';
 import { ObjectValue, ReferenceValue, Value, type Descriptor } from '../value.mts';
 import { Q, EnsureCompletion, type ThrowCompletion } from '../completion.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { RequireType, ConvertValue, ScalarRestConversionApplicable, LookupClassOperator } from './runtime-types.mts';
-import { SameValue, Throw, isDecimalObject, isRationalObject, isFloat128Object, OrdinaryNominalPrototype, OrdinaryNominalPath, IsValueTypeClass, ConstructSelectedOrdinaryConstructor, Call, IsCallable, IsConstructor, AcquireNominalPrototype, OrdinarySourceConversions, OrdinaryInboundConversions, OrdinaryConstructors } from '#self';
+import { SameValue, Throw, isDecimalObject, isRationalObject, isFloat128Object, OrdinaryConversionClass, OrdinaryConversionSource, OrdinaryNominalPath, IsValueTypeClass, ConstructSelectedOrdinaryConstructor, Call, IsCallable, IsConstructor, AcquireNominalPrototype, OrdinarySourceConversions, OrdinaryInboundConversions, OrdinaryConstructors } from '#self';
 
 type Convert = (value: Value, type: TypeRecord) => ValueEvaluator;
 export type ScalarRestItem = { value?: Value, convert?: boolean };
 type Candidate = { value?: Value, execute?: () => ValueEvaluator, error?: ThrowCompletion };
-type Admission = { parameter: TypeRecord } | { failure: ThrowCompletion } | { unsupported: true } | undefined;
+type Admission = { parameter: TypeRecord } | { failure: ThrowCompletion } | { structural: true } | { unsupported: true } | undefined;
 type Planned = { candidate: Candidate } | { failure: ThrowCompletion } | { unsupported: true } | undefined;
+
+function classParameterMember(value: ObjectValue, type: TypeRecord & { Kind: 'nominal' }, prototype: ObjectValue, source?: TypeRecord): boolean | undefined {
+  const path = OrdinaryNominalPath(value, prototype);
+  if (path === undefined) return undefined;
+  // Distinct applied prototypes can be related by declared variance or by
+  // an instantiated base. Only a class found on this ordinary path is evidence.
+  return path !== null || (!!type.Arguments.length && !!source && IsSubtype(source, type, []));
+}
 
 /** Pure declaration-context parameter admission. Unknown effectful checks are
  * distinguished from a proved inapplicable parameter: they cannot justify
  * falling through to a lower-precedence conversion form. */
-function* ordinaryParameterAdmission(value: Value, fn: Value, declared?: TypeRecord, allowOptional = false): PlainEvaluator<Admission> {
+function* ordinaryParameterAdmission(value: Value, source: TypeRecord | undefined, fn: Value, declared?: TypeRecord, allowOptional = false): PlainEvaluator<Admission> {
   const formals = (fn as { FormalParameters?: readonly {
     type: string, Initializer?: unknown, TypeAnnotation?: unknown, Ref?: boolean, Optional?: boolean,
   }[] }).FormalParameters;
@@ -42,13 +50,19 @@ function* ordinaryParameterAdmission(value: Value, fn: Value, declared?: TypeRec
       return { parameter: target };
     }
     if (target.Kind === 'nominal' && value instanceof ObjectValue) {
-      const prototype = OrdinaryNominalPrototype(target);
+      if (target.Declaration.type === 'InterfaceDeclaration') {
+        if (!source) return { unsupported: true };
+        // Only a declared relation contributes to ordinary class ranking.
+        // A sole structural boundary retains its general receiving operation.
+        return ClassImplements(source, target.Declaration, target) ? { parameter: target } : { structural: true };
+      }
+      const prototype = OrdinaryConversionClass(target)?.prototype;
       if (prototype) {
-        const path = OrdinaryNominalPath(value, prototype);
+        const admitted = classParameterMember(value, target, prototype, source);
         // An ordinary nonmember rules out this direct parameter. Trying to
         // manufacture its type would require a second user conversion.
-        if (path === undefined) return { unsupported: true };
-        return path === null ? undefined : { parameter: target };
+        if (admitted === undefined) return { unsupported: true };
+        return admitted ? { parameter: target } : undefined;
       }
     }
     if (!ScalarRestMember(value, target)) {
@@ -66,29 +80,35 @@ function* ordinaryParameterAdmission(value: Value, fn: Value, declared?: TypeRec
 
 /** Preserve one selected callable and its receiver/argument. A completed
  * selected conversion establishes its own exact obligation. */
-function nominalOperation(type: TypeRecord & { Kind: 'nominal' }, execute: () => ValueEvaluator): Candidate {
+function nominalOperation(type: TypeRecord & { Kind: 'nominal' }, prototype: ObjectValue, execute: () => ValueEvaluator): Candidate {
   return { execute: function* () {
     const result = Q(yield* execute());
-    if (!ScalarRestMember(result, type)) return Throw.TypeError('$1', Value('a conversion returned a value outside its selected target'));
+    if (!(result instanceof ObjectValue) || !classParameterMember(result, type, prototype, type.Arguments.length ? OrdinaryConversionSource(result) : undefined)) return Throw.TypeError('$1', Value('a conversion returned a value outside its selected target'));
     Q(AcquireNominalPrototype(result, type));
     return result;
   } };
 }
 
-export function* PlanOrdinaryNominalConversion(value: Value, type: TypeRecord): PlainEvaluator<Planned> {
+export function* PlanOrdinaryNominalConversion(value: Value, type: TypeRecord, sourceType?: TypeRecord): PlainEvaluator<Planned> {
   // Non-rest value-class targets use the same selection proof. Their selected
   // operators already enforce return copying; scalar-rest domains still exclude
   // these targets, and value-class parameters retain their separate proof gate.
-  if (type.Kind !== 'nominal' || !OrdinaryNominalPrototype(type) || value instanceof ReferenceValue) return { unsupported: true };
+  if (type.Kind !== 'nominal' || value instanceof ReferenceValue) return { unsupported: true };
+  const targetClass = OrdinaryConversionClass(type);
+  if (!targetClass) return { unsupported: true };
+  const from = sourceType ?? OrdinaryConversionSource(value);
+  if (type.Arguments.length && !from) return { unsupported: true };
+  let structural = false;
   let failure: ThrowCompletion | undefined;
-  const ctor = type.Constructor;
+  const { constructor: ctor, prototype } = targetClass;
   if (ctor && IsConstructor(ctor)) {
     const constructors = OrdinaryConstructors(ctor);
     if (!constructors) return { unsupported: true };
     const applicable: OverloadSignature[] = [];
     for (const entry of constructors) {
-      const admission = Q(yield* ordinaryParameterAdmission(value, entry.Function, entry.Signature, true));
+      const admission = Q(yield* ordinaryParameterAdmission(value, from, entry.Function, entry.Signature, true));
       if (admission && 'unsupported' in admission) return admission;
+      if (admission && 'structural' in admission) structural = true;
       if (admission && 'failure' in admission) failure ??= admission.failure;
       if (admission && 'parameter' in admission) {
         const parameters = entry.Signature?.Kind === 'function' ? entry.Signature.Signatures[0]?.Parameters : undefined;
@@ -99,11 +119,11 @@ export function* PlanOrdinaryNominalConversion(value: Value, type: TypeRecord): 
     // Use the ordinary call ranking after pure admission has removed failed
     // candidates. Arity-only selection, first-declaration selection and a
     // separate subtype-only constructor ranking would disagree with new C(v).
-    const selected = resolveOverload(applicable, [value]);
+    const selected = from ? resolveOverloadByTypes(applicable, [from]) : resolveOverload(applicable, [value]);
     if (selected.Kind === 'ambiguous') return { candidate: { error: Throw.TypeError('$1', Value('ambiguous converting constructor for the selected target')) } };
     if (selected.Kind === 'resolved') {
       const body = selected.Signature.Function;
-      return { candidate: nominalOperation(type, function* (): ValueEvaluator {
+      return { candidate: nominalOperation(type, prototype, function* (): ValueEvaluator {
         return Q(yield* ConstructSelectedOrdinaryConstructor(ctor, [value], body));
       }) };
     }
@@ -112,27 +132,28 @@ export function* PlanOrdinaryNominalConversion(value: Value, type: TypeRecord): 
   if (source.length > 1) return { candidate: { error: Throw.TypeError('$1', Value('ambiguous source conversion for the selected target')) } };
   if (source.length === 1) {
     const fn = source[0]!.Function;
-    return { candidate: nominalOperation(type, function* (): ValueEvaluator {
+    return { candidate: nominalOperation(type, prototype, function* (): ValueEvaluator {
       return Q(yield* Call(fn, value, []));
     }) };
   }
   const inbound: { fn: Value, parameter: TypeRecord }[] = [];
-  for (const entry of OrdinaryInboundConversions(type)) {
+  for (const entry of OrdinaryInboundConversions(type, prototype)) {
     if (!IsCallable(entry.Function)) continue;
-    const admission = Q(yield* ordinaryParameterAdmission(value, entry.Function, entry.Signature));
+    const admission = Q(yield* ordinaryParameterAdmission(value, from, entry.Function, entry.Signature));
     if (admission && 'unsupported' in admission) return admission;
     if (admission && 'parameter' in admission) inbound.push({ fn: entry.Function, parameter: admission.parameter });
+    if (admission && 'structural' in admission) structural = true;
     if (admission && 'failure' in admission) failure ??= admission.failure;
   }
   const best = inbound.filter((a) => !inbound.some((b) => IsSubtype(b.parameter, a.parameter, []) && !IsSubtype(a.parameter, b.parameter, [])));
   if (best.length > 1) return { candidate: { error: Throw.TypeError('$1', Value('ambiguous inbound conversion for the selected target')) } };
   if (best.length === 1) {
     const fn = best[0]!.fn;
-    return { candidate: nominalOperation(type, function* (): ValueEvaluator {
+    return { candidate: nominalOperation(type, prototype, function* (): ValueEvaluator {
       return Q(yield* Call(fn, Value.undefined, [value]));
     }) };
   }
-  return failure ? { failure } : undefined;
+  return failure ? { failure } : structural ? { unsupported: true } : undefined;
 }
 
 /** These real numeric values use ObjectValue only as an interpreter
