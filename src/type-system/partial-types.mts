@@ -41,6 +41,7 @@ export interface PartialStructureContribution {
   readonly Declaration: ParseNode.ClassDeclaration | ParseNode.InterfaceDeclaration;
   readonly Structure: () => TypeRecord | null;
   readonly Resolve: (node: ParseNode) => TypeRecord | null;
+  readonly ConversionType?: (node: ParseNode.Type) => TypeRecord | null;
   readonly Operator?: (key: string) => TypeRecord | null;
 }
 
@@ -76,6 +77,22 @@ export function BoundPartialStructure(
   return template && substituteTypeParameters(instantiatePartialClassSelf(template, part.Declaration, type), bindings);
 }
 
+/** A partial's operator types use its own source context and the particular
+ * application receiving its contribution, including captured parameters. */
+export function BoundPartialConversionType(
+  type: Extract<TypeRecord, { Kind: 'nominal' }>, part: PartialStructureContribution,
+  bindings: ReadonlyMap<string, TypeRecord>, node: ParseNode.Type,
+): TypeRecord | null {
+  if (BareClassBodySelf(node) === part.Declaration) return type;
+  const written = part.ConversionType?.(node);
+  return written ? substituteTypeParameters(instantiatePartialClassSelf(written, part.Declaration, type), bindings) : null;
+}
+
+export function IsInstanceConversion(member: ParseNode): member is ParseNode.OperatorDefinition & { Type: ParseNode.Type } {
+  return member.type === 'OperatorDefinition' && !member.OperatorName && !!member.Type && !member.static
+    && (member.FormalParameters?.length ?? 0) <= 1;
+}
+
 /** #sec-partial-classes: all matching extensions contribute, with no winner. */
 export function MergePartialStructures(
   type: TypeRecord,
@@ -104,7 +121,7 @@ export function MergePartialStructures(
     ? structure.Properties.filter((property) => !lookupOnly.has(property.key)).map((property) => property.key) : []);
   const operatorKeys = (declaration: object): Set<string> => new Set(
     ((declaration as ParseNode.ClassDeclaration).ClassTail?.ClassBody ?? [])
-      .filter((member): member is ParseNode.OperatorDefinition => member.type === 'OperatorDefinition')
+      .filter((member): member is ParseNode.OperatorDefinition => member.type === 'OperatorDefinition' && !IsInstanceConversion(member))
       .map((member) => `${member.static ? 'static ' : ''}operator ${operatorTableKey(member)}`),
   );
   const operators = operatorKeys(type.Declaration);

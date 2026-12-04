@@ -6,9 +6,11 @@ import { CreateGenericAliasRecord } from '../type-system/generic-alias-context.m
 import { LexicalFreeReferences, ResolveBindingDeclaration } from '../type-system/compile-time-evaluability.mts';
 import { InstallTypeLayoutProperties } from '../type-system/layout-properties.mts';
 import { RememberArrayCapacity } from '../type-system/array-capacity-origin.mts';
-import { IsPartialDeclaration, MergePartialStructures, RuntimePartialContributions, PartialBindings, type PartialStructureContribution } from '../type-system/partial-types.mts';
+import { IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, MergePartialStructures, RuntimePartialContributions, PartialBindings, type PartialStructureContribution } from '../type-system/partial-types.mts';
 import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
-import { RecordClassDenotation } from '../type-system/class-denotation.mts';
+import { OwnOrdinaryConversions } from '../type-system/ordinary-conversions.mts';
+import { OrdinaryClassPrototype } from '../type-system/nominal-prototype.mts';
+import { PublishedClassDenotation, RecordClassDenotation } from '../type-system/class-denotation.mts';
 import { keyAdmittedBy } from '../type-system/literal-fit.mts';
 import { operatorTableKey } from '../type-system/overloads.mts';
 import { FixedTypeSubtrees } from '../type-system/component-patterns.mts';
@@ -63,7 +65,7 @@ import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvi
 import { InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { bindLibraryTypeArguments, RememberLibraryApplication } from '../type-system/library-type-arguments.mts';
 import { substituteParameterRecords } from '../type-system/relations.mts';
-import { needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf } from '../type-system/type-argument-order.mts';
+import { assignTypeArguments, needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf } from '../type-system/type-argument-order.mts';
 import { builtinTypeRecord, displayType, propertyKeyValue } from '../type-system/records.mts';
 import { markBuiltinFunctionAsConstructor } from '../abstract-ops/function-operations.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
@@ -77,10 +79,10 @@ import {
 } from '../abstract-ops/all.mts';
 import { R as MathematicalValue } from "../abstract-ops/all.mjs";
 import { ThrowCompletion } from '../completion.mts';
-import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity } from '../execution-context/Environment.mts';
+import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, ResolveInitializedBinding } from '../execution-context/Environment.mts';
 import { intrinsicDeclarationName } from '../type-system/records.mts';
 import { libraryTypeRecord } from '../type-system/records.mts';
-import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, OwnInstanceDeclarationsOf } from './ClassDefinitionEvaluation.mts';
+import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, OwnInstanceDeclarationsOf, InstallClassConversion, ValidatePartialClassConversions, type PartialClassConversion } from './ClassDefinitionEvaluation.mts';
  import { Evaluate_PropertyName } from './PropertyName.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
 import { InitializeBoundName } from './BindingInitialization.mts';
@@ -2217,7 +2219,7 @@ function* RegisterPartialInterface(node: ParseNode.InterfaceDeclaration): PlainE
 }
 
 function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode.ClassDeclaration, ctor: Value,
-  args: readonly (TypeRecord | number)[]): PlainEvaluator<void> {
+  args: readonly (TypeRecord | number)[], conversions: PartialClassConversion[]): PlainEvaluator<void> {
   const context = surroundingAgent.runningExecutionContext;
   const priorEnvironment = context.LexicalEnvironment;
   const priorPrivate = context.PrivateEnvironment;
@@ -2247,7 +2249,7 @@ function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode
     // transient type frame alone cannot resolve later reads from method bodies.
     context.LexicalEnvironment = NewTypeParameterEnvironment(extension.environment,
       [...primary.TypeParameters?.TypeParameterList ?? [], ...extension.node.TypeParameters?.Captures ?? []], frame);
-    Q(yield* PartialClassMergeEvaluation(ctor as never, extension.node.ClassTail));
+    Q(yield* PartialClassMergeEvaluation(ctor as never, extension.node.ClassTail, conversions));
   } finally {
     popTypeParameterFrame();
     context.LexicalEnvironment = priorEnvironment;
@@ -2273,6 +2275,58 @@ function mergePartialClassStructure(record: Extract<TypeRecord, { Kind: 'nominal
   return conflict !== undefined ? Throw.TypeError('$1 is already declared on this class', Value(conflict)) : merged;
 }
 
+/** Check an already registered destination using only existing bindings and
+ * its actual arguments. A match never forms a class, runs a type expression,
+ * or asks a getter. Unknown patterns are compared when their types are formed. */
+function knownPartialTargetMatches(node: ParseNode.Type, target: TypeRecord | number, environment: EnvironmentRecord,
+  bindings: ReadonlyMap<string, TypeRecord | number>, part?: ParseNode.ClassDeclaration, self?: TypeRecord, valueParameter = false, defaults = new Set<ParseNode.TypeParameter>()): boolean {
+  if (node.type === 'LiteralType' && valueParameter && node.kind === 'number') {
+    const stored = typeof target === 'number' ? target
+      : target.Kind === 'literal' && (target.Value instanceof NumberValue || isTypedNumber(target.Value)) ? target.Value.value : undefined;
+    return Object.is(stored, node.negated ? -Number(node.value) : node.value);
+  }
+  if (typeof target === 'number' || node.type !== 'TypeReference' || node.TypeName.MemberNames.length) return false;
+  const name = node.TypeName.IdentifierReference.name;
+  const binding = ResolveBindingDeclaration(node, name);
+  if (!node.TypeArguments) {
+    if (part && self && BareClassBodySelf(node) === part) return SameType(self, target);
+    if ((!binding || binding.kind === 'type-parameter') && bindings.has(name)) {
+      const bound = bindings.get(name)!;
+      return typeof bound !== 'number' && SameType(bound, target);
+    }
+  }
+  const known = PublishedClassDenotation(environment, name);
+  if (!known || (binding && binding.kind !== 'import' && binding.node !== known.declaration)) {
+    if (node.TypeArguments) return false;
+    const held = ResolveInitializedBinding(environment, name);
+    if (held?.value && !held.mutable && isTypeObject(held.value)) return SameType(held.value.TypeRecord, target);
+    const builtin = !binding && !held && builtinTypeRecord(name);
+    return !!builtin && SameType(builtin, target);
+  }
+  const parameters = known.declaration.TypeParameters?.TypeParameterList ?? [];
+  if (!parameters.length) return !node.TypeArguments && SameType(known.record, target);
+  if (target.Kind !== 'nominal' || target.Declaration !== known.declaration
+    || target.DeclarationIdentity !== ClassFamilyIdentityOf(known.constructor)
+    || target.Arguments.length !== parameters.length || parameters.some((p) => p.IsVariadic)) return false;
+  const args = node.TypeArguments?.TypeArgumentList ?? [];
+  if (args.some((arg) => (arg as { IsSpread?: boolean }).IsSpread)) return false;
+  const assigned = assignTypeArguments(parameters.map((p) => ({
+    Name: p.BindingIdentifier.name, Variadic: false, HasDefault: !!p.TypeParameterDefault,
+  })), args, args.map(typeArgumentNameOf), () => true);
+  if (!assigned.ok) return false;
+  const earlier = new Map<string, TypeRecord | number>();
+  const declaring = ClassTypeEnvironmentOf(known.constructor);
+  return parameters.every((p, i) => {
+    const supplied = assigned.runs[i][0];
+    const argument = target.Arguments[i];
+    const matches = supplied ? knownPartialTargetMatches(supplied, argument, environment, bindings, part, self, !!p.IsValueParameter, defaults)
+      : !!declaring && !!p.TypeParameterDefault && !defaults.has(p) && knownPartialTargetMatches(p.TypeParameterDefault,
+        argument, declaring, earlier, undefined, undefined, !!p.IsValueParameter, new Set([...defaults, p]));
+    earlier.set(p.BindingIdentifier.name, argument);
+    return matches;
+  });
+}
+
 function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration, node: ParseNode.ClassDeclaration, family: Value): PlainEvaluator<() => PlainCompletion<void>> {
   const frame = new Map<string, TypeRecord>();
   for (const parameter of [...(primary.TypeParameters?.TypeParameterList ?? []), ...(node.TypeParameters?.Captures ?? [])]) {
@@ -2290,6 +2344,7 @@ function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration, node
   const identity = ClassFamilyIdentityOf(family);
   const parts = RuntimePartialContributions(identity);
   const contribution = { Declaration: node, Structure: () => published.Structure ?? null, Resolve: (type: ParseNode) => types.get(type) ?? null };
+  const operators = (node.ClassTail.ClassBody ?? []).filter(IsInstanceConversion);
   const records = () => NominalRecordsOf(primary).filter((record) => record.Kind === 'nominal' && record.DeclarationIdentity === identity);
   const plan = (targets: readonly TypeRecord[]): PlainCompletion<TypeRecord[]> => {
     const updates: TypeRecord[] = [];
@@ -2297,6 +2352,19 @@ function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration, node
     for (const record of targets) {
       Assert(record.Kind === 'nominal');
       const body = record.Constructor && selectedDeclarations.get(record.Constructor as object);
+      if (operators.length && record.Constructor) {
+        const prototype = OrdinaryClassPrototype(record.Constructor);
+        const existing = prototype && OwnOrdinaryConversions(prototype);
+        if (existing?.length) {
+          const bindings = PartialBindings(record, contribution);
+          if (bindings) for (const entry of existing) {
+            if (operators.some((member) => !member.FormalParameters?.length === entry.Source && knownPartialTargetMatches(member.Type, entry.Target,
+              surroundingAgent.runningExecutionContext.LexicalEnvironment, bindings, node, record))) {
+              return Throw.TypeError('$1 is already declared on this class', Value('operator ' + displayType(entry.Target)));
+            }
+          }
+        }
+      }
       updates.push(Q(mergePartialClassStructure(record, body ?? primary, proposed)));
     }
     return updates;
@@ -2322,6 +2390,7 @@ function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration, node
 
 /** #sec-partial-classes: extend existing applications and every later one. */
 export function* RegisterPartialClass(ctor: Value, node: ParseNode.ClassDeclaration): PlainEvaluator<void> {
+  const conversions: PartialClassConversion[] = [];
   const declaration = GenericClassDeclarationOf(ctor);
   const extension: PartialClassExtension = { node, environment: surroundingAgent.runningExecutionContext.LexicalEnvironment,
     privateEnvironment: surroundingAgent.runningExecutionContext.PrivateEnvironment,
@@ -2331,18 +2400,21 @@ export function* RegisterPartialClass(ctor: Value, node: ParseNode.ClassDeclarat
     if (type && isTypeObject(type) && type.TypeRecord.Kind === 'nominal' && type.TypeRecord.Declaration.type === 'ClassDeclaration') {
       const primary = type.TypeRecord.Declaration;
       const commit = Q(yield* PreparePartialClassStructure(primary, node, ctor));
-      Q(yield* ApplyPartialClass(extension, primary, ctor, type.TypeRecord.Arguments));
+      Q(yield* ApplyPartialClass(extension, primary, ctor, type.TypeRecord.Arguments, conversions));
+      Q(ValidatePartialClassConversions(conversions));
       Q(commit());
     } else {
       const context = surroundingAgent.runningExecutionContext;
       const priorPrivate = context.PrivateEnvironment;
       context.PrivateEnvironment = Q(PartialPrivateEnvironment(extension, ctor));
       try {
-        Q(yield* PartialClassMergeEvaluation(ctor as never, node.ClassTail));
+        Q(yield* PartialClassMergeEvaluation(ctor as never, node.ClassTail, conversions));
+        Q(ValidatePartialClassConversions(conversions));
       } finally {
         context.PrivateEnvironment = priorPrivate;
       }
     }
+    conversions.forEach(InstallClassConversion);
     return undefined;
   }
   const extensions = partialClassExtensions.get(ClassFamilyOf(ctor)) ?? [];
@@ -2351,10 +2423,12 @@ export function* RegisterPartialClass(ctor: Value, node: ParseNode.ClassDeclarat
   for (const specialized of classSpecializations.get(ClassFamilyOf(ctor))?.values() ?? []) {
     const type = LookupClassType(specialized);
     if (type && isTypeObject(type) && type.TypeRecord.Kind === 'nominal') {
-      Q(yield* ApplyPartialClass(extension, declaration, specialized, type.TypeRecord.Arguments));
+      Q(yield* ApplyPartialClass(extension, declaration, specialized, type.TypeRecord.Arguments, conversions));
     }
   }
+  Q(ValidatePartialClassConversions(conversions));
   Q(commit());
+  conversions.forEach(InstallClassConversion);
   const registered = partialClassExtensions.get(ClassFamilyOf(ctor)) ?? extensions;
   registered.push(extension);
   partialClassExtensions.set(ClassFamilyOf(ctor), registered);
@@ -3208,6 +3282,7 @@ function* SpecializeFromFrame(
   // implemented-interface graph and layout have both been admitted.
   try {
     let specialized;
+    const conversions: PartialClassConversion[] = [];
     try {
       const className = Value(declaration.BindingIdentifier?.name ?? '');
       specialized = EnsureCompletion(yield* ClassDefinitionEvaluation(
@@ -3229,7 +3304,7 @@ function* SpecializeFromFrame(
         // application being admitted. Evaluate them once while the constructor
         // is still in progress, before verifying its complete declaration graph.
         for (const extension of partialClassExtensions.get(family) ?? []) {
-          Q(yield* ApplyPartialClass(extension, declaration, specialized.Value as Value, argRecords));
+          Q(yield* ApplyPartialClass(extension, declaration, specialized.Value as Value, argRecords, conversions));
         }
       }
     } finally {
@@ -3246,8 +3321,10 @@ function* SpecializeFromFrame(
       Implements: Q(yield* ResolveImplementedInterfaces(body, ctor, argRecords)),
       Base: RuntimeClassBaseOf(ctor) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
     }, body, RuntimePartialContributions(ClassFamilyIdentityOf(family))));
+    Q(ValidatePartialClassConversions(conversions));
     Q(yield* InstallTypeLayoutProperties(ctor as ObjectValue, record));
     AssociateClassType(ctor, GetTypeObject(record));
+    conversions.forEach(InstallClassConversion);
     byArgs.set(cacheKey, ctor);
     selectedDeclarations.set(ctor as object, body);
     if (body !== declaration) {

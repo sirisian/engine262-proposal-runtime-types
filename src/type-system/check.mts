@@ -53,7 +53,7 @@ import { OriginalLibraryFunction, ProvenLibraryOperations } from './library-oper
 import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-arguments.mts';
 import { ProvenStaticLibraryOperations } from './static-library-origin.mts';
 import { ProvenArrayCapacityMembers } from './array-capacity-origin.mts';
-import { IsPartialDeclaration, BareClassBodySelf, ClassBodySelfOwner, MergePartialStructures, PartialBindings, BoundPartialStructure, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
+import { IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, ClassBodySelfOwner, MergePartialStructures, PartialBindings, BoundPartialStructure, BoundPartialConversionType, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
 import { VectorMaskMethodSignature } from './vector-signatures.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { CompletionPaths, CompletionValues } from './completion-values.mts';
@@ -9022,6 +9022,48 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return { body: body.ClassTail.ClassBody ?? [], resolve };
   };
 
+  function* conversionOperatorBodies(owner: TypeRecord, parts?: readonly PartialStructureContribution[]) {
+    const own = conversionMembers(owner);
+    if (!own || owner.Kind !== 'nominal') return;
+    yield own;
+    for (const part of parts ?? classPartialContributions(owner.Declaration)) {
+      if (part.Declaration.type !== 'ClassDeclaration') continue;
+      const body = part.Declaration.ClassTail.ClassBody ?? [];
+      if (!body.some((member) => member.type === 'OperatorDefinition' && !member.OperatorName && member.Type)) continue;
+      // A nested installer's contract is local to its activation. Walking
+      // that body during checking cannot publish evidence into its caller.
+      let region = part.Declaration.parent;
+      while (region && !CAPTURING.test(region.type)) region = region.parent;
+      if (region) {
+        let use = gateNode;
+        while (use && use !== region) use = use.parent;
+        if (!use) continue;
+      }
+      const bindings = PartialBindings(owner, part);
+      if (bindings) yield { body, resolve: (node: ParseNode.Type) => BoundPartialConversionType(owner, part, bindings, node) };
+    }
+  }
+
+  // The selected body owns the existing groups. Separate partials can
+  // contribute conversions with different directions or destination types.
+  function checkPartialConversionTargets(owner: TypeRecord, parts: readonly PartialStructureContribution[], collision: (key: string) => void): void {
+    if (!parts.some((part) => part.Declaration.type === 'ClassDeclaration'
+      && part.Declaration.ClassTail.ClassBody?.some(IsInstanceConversion))) return;
+    const previous: { source: boolean, target: TypeRecord }[] = [];
+    for (const members of conversionOperatorBodies(owner, parts)) {
+      const current: typeof previous = [];
+      for (const member of members.body) {
+        if (!IsInstanceConversion(member)) continue;
+        const target = members.resolve(member.Type);
+        if (!target) continue;
+        const source = !member.FormalParameters?.length;
+        if (previous.some((other) => other.source === source && SameType(other.target, target))) collision('operator ' + displayType(target));
+        current.push({ source, target });
+      }
+      previous.push(...current);
+    }
+  }
+
   /** Whether a declared parameter type admits the source - assignability, or a literal fitting a numeric type. */
   const parameterAdmits = (resolve: (node: ParseNode.Type) => Known, annotation: { Type: ParseNode.Type } | null | undefined, source: TypeRecord): { admits: boolean, parameter: TypeRecord | null } => {
     if (!annotation) {
@@ -9083,13 +9125,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (let owner: TypeRecord | undefined = source; owner && nominalClass(owner) && !seen.has(owner.Declaration); owner = owner.Base && SubstituteTypeArguments(owner.Base, owner.Declaration, owner.Arguments)) {
       seen.add(owner.Declaration);
       let count = 0;
-      const members = conversionMembers(owner);
-      if (!members) break;
-      for (const member of members.body) {
-        if (member.type !== 'OperatorDefinition' || member.static || member.OperatorName || !member.Type
-            || !member.FunctionBody || member.FormalParameters?.length) continue;
-        const to = members.resolve(member.Type);
-        if (to && SameType(to, target)) count += 1;
+      for (const members of conversionOperatorBodies(owner)) {
+        for (const member of members.body) {
+          if (member.type !== 'OperatorDefinition' || member.static || member.OperatorName || !member.Type
+              || !member.FunctionBody || member.FormalParameters?.length) continue;
+          const to = members.resolve(member.Type);
+          if (to && SameType(to, target)) count += 1;
+        }
       }
       if (count) return count;
     }
@@ -9105,21 +9147,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const inboundConversions = (target: TypeRecord, source: TypeRecord): ApplicableConversion[] => {
     const found: ApplicableConversion[] = [];
-    const members = conversionMembers(target);
-    if (!members) return found;
-    for (const member of members.body) {
-      if (member.type !== 'OperatorDefinition' || member.static || member.OperatorName || !member.Type || !member.FunctionBody) continue;
-      const params = member.FormalParameters ?? [];
-      if (params.length !== 1) {
-        continue;
-      }
-      const to = members.resolve(member.Type);
-      if (!to || !SameType(to, target)) {
-        continue;
-      }
-      const { admits, parameter } = parameterAdmits(members.resolve, (params[0] as unknown as { TypeAnnotation?: { Type: ParseNode.Type } | null }).TypeAnnotation, source);
-      if (admits) {
-        found.push({ form: 'inbound', parameter, declaration: member });
+    for (const members of conversionOperatorBodies(target)) {
+      for (const member of members.body) {
+        if (member.type !== 'OperatorDefinition' || member.static || member.OperatorName || !member.Type || !member.FunctionBody) continue;
+        const params = member.FormalParameters ?? [];
+        if (params.length !== 1) {
+          continue;
+        }
+        const to = members.resolve(member.Type);
+        if (!to || !SameType(to, target)) {
+          continue;
+        }
+        const { admits, parameter } = parameterAdmits(members.resolve, (params[0] as unknown as { TypeAnnotation?: { Type: ParseNode.Type } | null }).TypeAnnotation, source);
+        if (admits) {
+          found.push({ form: 'inbound', parameter, declaration: member });
+        }
       }
     }
     return found;
@@ -10362,6 +10404,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const partialContribution = (part: ParseNode, staticMembers = false): PartialStructureContribution => ({
     Declaration: part as ParseNode.ClassDeclaration | ParseNode.InterfaceDeclaration,
     Resolve: (node) => resolveType(node as ParseNode.Type),
+    ConversionType: (node) => {
+      const scope = pushTypeParameterScopeOf(part);
+      try {
+        return resolveType(node);
+      } finally {
+        if (scope) typeParameterScopes.pop();
+      }
+    },
     Operator: (key) => {
       if (part.type !== 'ClassDeclaration') return null;
       const definitions = (part.ClassTail.ClassBody ?? []).filter((member): member is ParseNode.OperatorDefinition =>
@@ -10399,16 +10449,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     },
   });
+  const classPartialContributions = (primary: ParseNode, staticMembers = false): PartialStructureContribution[] => {
+    const local = [...partialDeclarations].filter((part) => partialPrimaryOf(part) === primary);
+    return [...PublishedPartialContributions(primary, staticMembers).filter((part) => !local.includes(part.Declaration)),
+      ...local.map((part) => partialContribution(part, staticMembers))];
+  };
   const withPartialStructure = (type: Known, staticMembers = false): Known => {
     if (type?.Kind !== 'nominal' || partialStructuresInProgress.has(type.Declaration)) return type;
-    const local = [...partialDeclarations].filter((p) => partialPrimaryOf(p) === type.Declaration);
-    const published = PublishedPartialContributions(type.Declaration, staticMembers).filter((p) => !local.includes(p.Declaration));
-    if (local.length === 0 && published.length === 0) return type;
+    const parts = classPartialContributions(type.Declaration, staticMembers);
+    if (!parts.length) return type;
     partialStructuresInProgress.add(type.Declaration);
     try {
-      return MergePartialStructures(type, [...published, ...local.map((part) => partialContribution(part, staticMembers))], (key) => {
+      const collision = (key: string): void => {
         reportType('rt-duplicate-member', root, '$1 is already declared on this type', Value(key));
-      }, staticMembers);
+      };
+      if (!staticMembers) checkPartialConversionTargets(type, parts, collision);
+      return MergePartialStructures(type, parts, collision, staticMembers);
     } finally {
       partialStructuresInProgress.delete(type.Declaration);
     }
@@ -25970,10 +26026,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     while (receiver?.Kind === 'nominal' && !seen.has(receiver)) {
       seen.add(receiver);
       const declaration = receiver.Declaration as ParseNode | undefined;
-      const local = [...partialDeclarations].filter((part) => partialPrimaryOf(part) === declaration);
-      const additions = [...PublishedPartialContributions(receiver.Declaration).filter((p) => !local.includes(p.Declaration)),
-        ...local.map((part) => partialContribution(part))];
-      for (const part of additions) {
+      for (const part of classPartialContributions(receiver.Declaration)) {
         const bindings = PartialBindings(receiver, part);
         if (!bindings) continue;
         const operator = part.Operator?.(key);

@@ -1,9 +1,10 @@
 import { operatorTableKey } from '../type-system/overloads.mts';
+import { OwnOrdinaryConversions, type OrdinaryConversionDeclaration } from '../type-system/ordinary-conversions.mts';
 import type { OverloadSignature } from '../type-system/overloads.mts';
 import { SetIntegrityLevel, TestIntegrityLevel, SealTypedInstance } from '../abstract-ops/all.mts';
 import { currentTypeParameterFrame, RegisterDeclaredZero, pushTypeParameterFrame, popTypeParameterFrame, RetainTypeParameterEnvironment } from '../type-system/runtime.mts';
 import { TypeNodeToTypeRecord, IsOfType } from '../type-system/runtime.mts';
-import { COLLECTION_LIBRARY_NAMES } from '../type-system/relations.mts';
+import { COLLECTION_LIBRARY_NAMES, SameType } from '../type-system/relations.mts';
 import { ClassParticipatesInTypes } from '../type-system/class-participation.mts';
 import { AbstractMethodDeclaration, displayType, typeParameterRecordsOf, parameterFromDeclaration, mentionsTypeParameter } from '../type-system/records.mts';
 import { CallDecorator, OpenDecorationContext, CloseDecorationContext, MergeInheritedOverloads } from '../abstract-ops/runtime-types.mts';
@@ -35,7 +36,7 @@ import {
 } from '../static-semantics/all.mts';
 import {
   Q, X,
-  AbruptCompletion,
+  AbruptCompletion, type PlainCompletion,
 } from '../completion.mts';
 import { __ts_cast__, OutOfRange, type Mutable } from '../utils/language.mts';
 import type { Location, ParseNode } from '../parser/ParseNode.mts';
@@ -1317,50 +1318,11 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
           const opFn = OrdinaryFunctionCreate(surroundingAgent.intrinsic('%Function.prototype%'), 'operator', e.FormalParameters, e.FunctionBody, 'non-lexical-this', env, privEnv);
           Q(yield* AddClassOperator(e.static ? F : proto, operatorTableKey(e), opFn));
         }
-        // sec-user-defined-conversions form 2: `operator` T `()`, a parameterless
-        // member declaring a conversion FROM this class to T.
-        //
-        // The guard above requires [[OperatorName]], which a conversion leaves
-        // null - the parser puts the target in [[Type]] instead - so every
-        // conversion was parsed and never registered, and the declaration was
-        // inert. Note there are THREE loops over class members in this file; this
-        // is the one class bodies actually take.
-        //
-        // Keyed by the target's DISPLAY, which the boundary derives the same way
-        // from the annotation's resolved record, so both sides agree without
-        // sharing one.
-        const conversionType = (e as unknown as { Type?: ParseNode.Type }).Type;
-        // Register a generic conversion when its own application supplies the
-        // target and signature bindings, without applying declaration defaults.
-        if (e.type === 'OperatorDefinition' && !e.OperatorName && conversionType && unspecializedGeneric) {
-          continue;
-        }
-        // Form 3, `operator T(value: S)`: declared on the TARGET and taking a
-        // parameter, so it registers under a fixed key on the target's prototype
-        // rather than under the target's display - the boundary reaches it from
-        // the target type, not from the source value.
-        if (e.type === 'OperatorDefinition' && !e.OperatorName && conversionType
-          && e.FunctionBody && (e.FormalParameters?.length ?? 0) === 1) {
-          const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
-          const privEnv = surroundingAgent.runningExecutionContext.PrivateEnvironment;
-          const opFn = OrdinaryFunctionCreate(surroundingAgent.intrinsic('%Function.prototype%'), 'operator', e.FormalParameters as never, e.FunctionBody, 'non-lexical-this', env, privEnv);
-          RegisterClassOperator(e.static ? F : proto, 'convert-from', opFn);
-          if (!e.static) {
-            const target = Q(yield* TypeNodeToTypeRecord(conversionType));
-            const signature = Q(yield* MemberFunctionTypeRecord(e));
-            RegisterOrdinaryConversion(proto, { Target: target, Function: opFn, Signature: signature, Source: false });
-          }
-          continue;
-        }
-        if (e.type === 'OperatorDefinition' && !e.OperatorName && conversionType && e.FunctionBody) {
-          const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
-          const privEnv = surroundingAgent.runningExecutionContext.PrivateEnvironment;
-          const resolved = Q(yield* TypeNodeToTypeRecord(conversionType));
-          const opFn = OrdinaryFunctionCreate(surroundingAgent.intrinsic('%Function.prototype%'), 'operator', (e.FormalParameters ?? []) as never, e.FunctionBody, 'non-lexical-this', env, privEnv);
-          RegisterClassOperator(e.static ? F : proto, `convert ${displayType(resolved as never)}`, opFn);
-          if (!e.static && (e.FormalParameters?.length ?? 0) === 0) {
-            RegisterOrdinaryConversion(proto, { Target: resolved, Function: opFn, Source: true });
-          }
+        if (e.type === 'OperatorDefinition' && !e.OperatorName && e.Type && e.FunctionBody) {
+          // The concrete application supplies the parameter bindings.
+          if (unspecializedGeneric) continue;
+          InstallClassConversion(Q(yield* PrepareClassConversion(e, e.static ? F : proto)));
+          if (e.FormalParameters?.length === 1) continue;
         }
         // proposal-runtime-types decorators.md "Order": a declaration's
         // sub-targets apply before the declaration itself. An OperatorDefinition
@@ -1929,6 +1891,53 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   }
 }
 
+/** Form the callable and its types in the declaring lexical and private
+ * environment. A partial publishes these prepared entries only on success. */
+export interface PreparedClassConversion {
+  owner: Value;
+  key: string;
+  fn: Value;
+  entry?: OrdinaryConversionDeclaration;
+}
+
+export type PartialClassConversion = PreparedClassConversion & { group: object };
+
+export function ValidatePartialClassConversions(prepared: readonly PartialClassConversion[]): PlainCompletion<void> {
+  if (!prepared.length) return undefined;
+  const previous = new Map<Value, PartialClassConversion[]>();
+  for (const candidate of prepared) {
+    const { owner, entry, group } = candidate;
+    if (!entry) continue;
+    const others = previous.get(owner) ?? [];
+    if (OwnOrdinaryConversions(owner).some((other) => other.Source === entry.Source && SameType(other.Target, entry.Target)) || others.some((other) => other.group !== group
+      && other.entry?.Source === entry.Source && SameType(other.entry.Target, entry.Target))) {
+      return Throw.TypeError('$1 is already declared on this class', Value('operator ' + displayType(entry.Target)));
+    }
+    others.push(candidate);
+    previous.set(owner, others);
+  }
+  return undefined;
+}
+
+function* PrepareClassConversion(operator: ParseNode.OperatorDefinition, owner: Value): PlainEvaluator<PreparedClassConversion> {
+  const inbound = operator.FormalParameters?.length === 1;
+  const context = surroundingAgent.runningExecutionContext;
+  const fn = OrdinaryFunctionCreate(surroundingAgent.intrinsic('%Function.prototype%'), 'operator',
+    operator.FormalParameters ?? [], operator.FunctionBody!, 'non-lexical-this', context.LexicalEnvironment, context.PrivateEnvironment);
+  if (operator.static && inbound) return { owner, fn, key: 'convert-from' };
+  const target = Q(yield* TypeNodeToTypeRecord(operator.Type!));
+  const key = inbound ? 'convert-from' : `convert ${displayType(target)}`;
+  const signature = inbound ? Q(yield* MemberFunctionTypeRecord(operator)) : undefined;
+  const entry = !operator.static && (operator.FormalParameters?.length ?? 0) <= 1
+    ? { Target: target, Function: fn, Signature: signature, Source: !inbound } : undefined;
+  return { owner, fn, key, entry };
+}
+
+export function InstallClassConversion({ owner, key, fn, entry }: PreparedClassConversion): void {
+  RegisterClassOperator(owner, key, fn);
+  if (entry) RegisterOrdinaryConversion(owner, entry);
+}
+
 /**
  * proposal-runtime-types (README "Class Extension"): merge the members of a
  * `partial class` body into an existing class rather than creating a new one. The
@@ -1941,7 +1950,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
  * running execution context's, since a partial declaration is evaluated where it
  * is written.
  */
-export function* PartialClassMergeEvaluation(F: FunctionObject, ClassTail: ParseNode.ClassTail): PlainEvaluator<void> {
+export function* PartialClassMergeEvaluation(F: FunctionObject, ClassTail: ParseNode.ClassTail, conversions: PartialClassConversion[]): PlainEvaluator<void> {
   const ClassBody = ClassTail.ClassBody;
   if (!ClassBody) {
     return undefined;
@@ -1982,6 +1991,7 @@ export function* PartialClassMergeEvaluation(F: FunctionObject, ClassTail: Parse
   if (!(proto instanceof ObjectValue)) {
     return Throw.TypeError('$1 cannot be extended by a partial class', F);
   }
+  const group = {};
   const elements = NonConstructorElements(ClassBody);
   for (const e of elements) {
     if (e.type === 'OperatorDefinition' || e.type === 'AbstractMethodDefinition') {
@@ -1990,6 +2000,9 @@ export function* PartialClassMergeEvaluation(F: FunctionObject, ClassTail: Parse
         const privEnv = surroundingAgent.runningExecutionContext.PrivateEnvironment;
         const opFn = OrdinaryFunctionCreate(surroundingAgent.intrinsic('%Function.prototype%'), 'operator', e.FormalParameters, e.FunctionBody, 'non-lexical-this', env, privEnv);
         Q(yield* AddClassOperator(e.static ? F : proto, operatorTableKey(e), opFn));
+      }
+      if (e.type === 'OperatorDefinition' && !e.OperatorName && e.Type && e.FunctionBody) {
+        conversions.push({ ...Q(yield* PrepareClassConversion(e, e.static ? F : proto)), group });
       }
       // An AbstractMethodDefinition is
       // intercepted here and never reaches ClassElementEvaluation, which is

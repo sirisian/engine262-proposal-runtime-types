@@ -29,6 +29,11 @@ export function RegisterOrdinaryConversion(owner: Value, entry: OrdinaryConversi
   declarations.set(owner, [...(declarations.get(owner) ?? []), entry]);
 }
 
+/** Read registered groups on exactly this prototype, without an inherited lookup. */
+export function OwnOrdinaryConversions(owner: Value): readonly OrdinaryConversionDeclaration[] {
+  return declarations.get(owner) ?? [];
+}
+
 /** The nearest registered class on the current ordinary path. The public
  * prototype.constructor property can be replaced or shadowed at any time. */
 export function OrdinaryConversionSource(value: Value): TypeRecord | undefined {
