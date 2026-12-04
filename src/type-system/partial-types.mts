@@ -2,7 +2,8 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value, type SymbolValue } from '../value.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
 import { CallableGroupHostFor, SelectorDefaultOf } from './component-patterns.mts';
-import { MatchSpecializationList, SpecializationPatternError } from './specialization-patterns.mts';
+import { assignTypeArguments } from './type-argument-order.mts';
+import { MatchSpecializationList, SpecializationPatternError, SpecializationPatternsOf } from './specialization-patterns.mts';
 import { IsSubtype } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
 import { instantiateClassBodySelf, makePrimitive, substituteTypeParameters, type TypeRecord } from './records.mts';
@@ -41,6 +42,7 @@ export interface PartialStructureContribution {
   readonly Declaration: ParseNode.ClassDeclaration | ParseNode.InterfaceDeclaration;
   readonly Structure: () => TypeRecord | null;
   readonly Resolve: (node: ParseNode) => TypeRecord | null;
+  readonly AdmitValuePattern?: (parameter: ParseNode.TypeParameter, pattern: TypeRecord) => TypeRecord;
   readonly ConversionType?: (node: ParseNode.Type) => TypeRecord | null;
   readonly Operator?: (key: string) => TypeRecord | null;
 }
@@ -62,9 +64,23 @@ export function PartialBindings(type: TypeRecord, part: PartialStructureContribu
   if (part.Declaration.TypeParameters) {
     let matched;
     try {
-      matched = MatchSpecializationList(part.Declaration.TypeParameters, parameters.map((p) => ({
-        Name: p.BindingIdentifier.name, Variadic: !!p.IsVariadic, HasDefault: !!p.TypeParameterDefault,
-      })), type.Arguments, CallableGroupHostFor(part.Resolve, (a, b) => IsSubtype(a, b, [])),
+      const slots = parameters.map((p) => ({ Name: p.BindingIdentifier.name, Variadic: !!p.IsVariadic, HasDefault: !!p.TypeParameterDefault }));
+      const fixed = new Map<ParseNode, ParseNode.TypeParameter>();
+      if (part.AdmitValuePattern && parameters.some((p) => p.IsValueParameter && !p.IsVariadic)) {
+        const patterns = SpecializationPatternsOf(part.Declaration.TypeParameters);
+        const assigned = assignTypeArguments(slots, patterns, patterns.map(() => undefined), () => true);
+        if (assigned.ok) parameters.forEach((p, i) => {
+          if (p.IsValueParameter && !p.IsVariadic) for (const pattern of assigned.runs[i]) {
+            if (pattern.type === 'LiteralType') fixed.set(pattern, p);
+          }
+        });
+      }
+      const resolve = (node: ParseNode): TypeRecord | null => {
+        const written = part.Resolve(node);
+        const parameter = fixed.get(node);
+        return written && parameter ? part.AdmitValuePattern!(parameter, written) : written;
+      };
+      matched = MatchSpecializationList(part.Declaration.TypeParameters, slots, type.Arguments, CallableGroupHostFor(resolve, (a, b) => IsSubtype(a, b, [])),
       (q, args) => SelectorDefaultOf(parameters, q, args, part.Resolve));
     } catch (error) {
       // Declaration validation reports an invalid selector even on an unused part.

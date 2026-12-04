@@ -1682,6 +1682,17 @@ export function PublishedClassObjectTypeOf(declaration: ParseNode): Known {
   return publishedClassObjectTypes.get(declaration) ?? null;
 }
 
+interface ConditionalPartialConflict {
+  derived: ParseNode;
+  base: Extract<TypeRecord, { Kind: 'nominal' }>;
+  key: string | SymbolValue;
+  rule: TypeDiagnosticRule;
+}
+const conditionalPartialConflicts = new WeakMap<ParseNode, readonly ConditionalPartialConflict[]>();
+export function ConditionalPartialConflictsOf(part: ParseNode): readonly ConditionalPartialConflict[] {
+  return conditionalPartialConflicts.get(part) ?? [];
+}
+
 /** Declaration evidence, before interface members augment the lookup shape. */
 export interface DeclaredClassContract {
   Structure: Extract<TypeRecord, { Kind: 'object' }>;
@@ -1806,7 +1817,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   const restorePartials = SnapshotModulePartialPublications(members.keys());
   const classPublications = entries.flatMap(({ module }) => [...ExportedClassNodesOf(module)?.values() ?? []]
     .map((node) => ({ node, type: publishedClassTypes.get(node), constructors: publishedConstructSignatures.get(node),
-      statics: publishedClassObjectTypes.get(node), contract: declaredClassContracts.get(node) })));
+      statics: publishedClassObjectTypes.get(node), contract: declaredClassContracts.get(node), partialConflicts: conditionalPartialConflicts.get(node) })));
   const interfacePublications = entries.flatMap(({ module }) => [...ExportedInterfaceNodesOf(module)?.values() ?? []]
     .map((node) => ({ node, type: checkedInterfaceTypes.get(node) })));
   const depend = (producer: ParseNode.Module, consumer: ParseNode.Module): void => {
@@ -1903,11 +1914,12 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
       for (const [table, entries] of saved) {
         for (const [node, type] of entries) restoreSourceEntry(table, node, type);
       }
-      for (const { node, type, constructors, statics, contract } of classPublications) {
+      for (const { node, type, constructors, statics, contract, partialConflicts } of classPublications) {
         restoreSourceEntry(publishedClassTypes, node, type);
         restoreSourceEntry(publishedConstructSignatures, node, constructors);
         restoreSourceEntry(publishedClassObjectTypes, node, statics);
         restoreSourceEntry(declaredClassContracts, node, contract);
+        restoreSourceEntry(conditionalPartialConflicts, node, partialConflicts);
       }
       for (const { node, type } of interfacePublications) restoreSourceEntry(checkedInterfaceTypes, node, type);
       for (const prior of previous) {
@@ -10483,6 +10495,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!name) return undefined;
     const target = ResolveBindingDeclaration(node, name);
     const binding = target?.node;
+    if (node.type === 'ClassDeclaration' && node.BindingIdentifier && classValueOrigins.has(node.BindingIdentifier)) {
+      const observed = classValueOrigins.get(node.BindingIdentifier);
+      const source = observed?.source;
+      if (source?.type === 'ClassDeclaration' || source?.type === 'ClassExpression') {
+        if (!observed?.arguments && !observed?.deeper) return source;
+      }
+      // A reassigned constructor name no longer proves that a partial extends
+      // the class declared under that spelling.
+      if (target?.kind === 'class' && assignedNames.has(name)) return undefined;
+    }
     if (node.type === 'ClassDeclaration' && target?.kind === 'const' && target.initializer) {
       const origins = invocationFact(target.initializer)?.classTargets;
       if (origins?.length === 1 && !origins[0].arguments) return origins[0].declaration;
@@ -10492,6 +10514,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return primary !== node ? primary : undefined;
   };
   const partialContribution = (part: ParseNode, staticMembers = false): PartialStructureContribution => ({
+    AdmitValuePattern: (parameter, pattern) => admittedValueArgument(parameter, pattern),
     Declaration: part as ParseNode.ClassDeclaration | ParseNode.InterfaceDeclaration,
     Resolve: (node) => resolveType(node as ParseNode.Type),
     ConversionType: (node) => {
@@ -11728,7 +11751,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     ClassTail?: { ClassBody?: readonly ParseNode[] | null } | null,
   }).ClassTail?.ClassBody ?? [];
   type ClassOrigin = ImportedConstructorOrigin;
-  const classValueOrigins = ClassValueOrigins(root, (read) => globalBindingMutations.bindingIsStableAtKnownInvocations(read),
+  const { observations: classValueOrigins, containsPartial } = ClassValueOrigins(root, (read) => globalBindingMutations.bindingIsStableAtKnownInvocations(read),
     (node) => globalBindingMutations.transparentlyConstructed(node), classCasesOf, globalBindingMutations.intrinsicAdmission);
   const constructorSelections = new WeakMap<ParseNode, ConstructorSelection>();
   // Contribution queries can reach a const before its ordinary source walk.
@@ -11921,7 +11944,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const origin = namespaceClassOrigin(node);
       return origin && (!origin.bounded || bounded) ? origin : undefined;
     }
-    if (node.type !== 'IdentifierReference') return undefined;
+    if (node.type !== 'IdentifierReference' && !(node.type === 'BindingIdentifier'
+      && node.parent?.type === 'ClassDeclaration' && IsPartialDeclaration(node.parent))) return undefined;
     let source: ParseNode = node;
     while (source.parent) source = source.parent;
     if (source === root && hasDirectEval) return undefined;
@@ -12275,13 +12299,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // same rule and the same order the instance merge uses. An own method
     // keeps the inherited arms it does not override (Question BX), and is
     // judged against them.
+    const overrides: { key: string | SymbolValue, own: SignatureRecord, inherited: SignatureRecord }[] = [];
     const staticArms = withInheritedArms(node, Properties as never as readonly { key: string | SymbolValue, type: TypeRecord }[],
-      ownMethodKeys(node, true, acc.methods, acc.fieldProperties), baseProperties as never, origin?.declaration, true, parts, partialBase);
-    staticArms.forEach((property, index) => {
-      const own = Properties[index] as unknown as { key: string | SymbolValue, type: TypeRecord };
-      if (property === own || own.type?.Kind !== 'function' || property.type?.Kind !== 'function') return;
-      checkInheritedArms(node, own.key, property.type.Signatures.slice(0, own.type.Signatures.length), property.type.Signatures.slice(own.type.Signatures.length));
-    });
+      ownMethodKeys(node, true, acc.methods, acc.fieldProperties), baseProperties as never, origin?.declaration, true, parts, partialBase,
+      (key, own, inherited) => overrides.push({ key, own, inherited }));
     const merged = baseProperties
       ? [...baseProperties.filter((p) => !Properties.some((own) => own.key === p.key)), ...staticArms]
       : staticArms;
@@ -12290,6 +12311,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       : null;
     classObjectTypeMemo.set(node, built);
     inferClassMethods(acc, () => built);
+    for (const { key, own, inherited } of overrides) checkExactOverride(node, key, own, inherited, partialBase, node);
+    staticArms.forEach((property, index) => {
+      const own = Properties[index] as unknown as { key: string | SymbolValue, type: TypeRecord };
+      if (property === own || own.type?.Kind !== 'function' || property.type?.Kind !== 'function') return;
+      checkInheritedArms(node, own.key, property.type.Signatures.slice(0, own.type.Signatures.length), property.type.Signatures.slice(own.type.Signatures.length));
+    });
     publishedClassObjectTypes.set(node, built);
     return built;
   };
@@ -12500,23 +12527,61 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // A part in an enclosing statement list has executed before a later class
   // in that activation. A different branch or a deferred body proves no order.
-  const partsByList = new WeakMap<ParseNode, readonly ParseNode[]>();
+  const partsByList = new WeakMap<ParseNode, readonly ParseNode.ClassDeclaration[]>();
+  const classPartsInList = (list: ParseNode): readonly ParseNode.ClassDeclaration[] => {
+    const known = partsByList.get(list);
+    if (known) return known;
+    const statements = nodeField<readonly ParseNode[]>(list, 'StatementList') ?? nodeField<readonly ParseNode[]>(list, 'FunctionStatementList')
+      ?? nodeField<readonly ParseNode[]>(list, 'ModuleItemList') ?? nodeField<readonly ParseNode[]>(list, 'ClassStaticBlockStatementList');
+    if (!Array.isArray(statements)) return [];
+    const parts: ParseNode.ClassDeclaration[] = [];
+    for (const item of statements as readonly ParseNode[]) {
+      const declaration = item.type === 'ExportDeclaration' ? item.Declaration ?? item.ClassDeclaration : item;
+      if (declaration?.type === 'ClassDeclaration' && IsPartialDeclaration(declaration)) parts.push(declaration);
+    }
+    partsByList.set(list, parts);
+    return parts;
+  };
   const precedingClassParts = (cls: ParseNode): ParseNode[] => {
     const preceding: ParseNode[] = [];
     for (let item: ParseNode | undefined = cls; item?.parent; item = item.parent) {
       if (item !== cls && CAPTURING.test(item.type)) break;
-      const list: ParseNode = item.parent;
-      const statements = nodeField<readonly ParseNode[]>(list, 'StatementList') ?? nodeField<readonly ParseNode[]>(list, 'FunctionStatementList')
-        ?? nodeField<readonly ParseNode[]>(list, 'ModuleItemList') ?? nodeField<readonly ParseNode[]>(list, 'ClassStaticBlockStatementList');
-      if (!Array.isArray(statements)) continue;
-      let parts = partsByList.get(list);
-      if (!parts) {
-        parts = statements.filter((part) => part.type === 'ClassDeclaration' && IsPartialDeclaration(part));
-        partsByList.set(list, parts);
-      }
-      for (const part of parts) if (part.location.endIndex <= item.location.startIndex) preceding.push(part);
+      for (const part of classPartsInList(item.parent)) if (part.location.endIndex <= item.location.startIndex) preceding.push(part);
     }
     return preceding;
+  };
+
+  // A direct declaration or a class expression in a simple lexical initializer
+  // is created in this list's activation. Do not cross a branch or deferred body.
+  const classStatementList = (cls: ParseNode): ParseNode | undefined => {
+    let item = cls;
+    while (item.parent?.type === 'ParenthesizedExpression') item = item.parent;
+    if (item.parent?.type === 'LexicalBinding' && item.parent.Initializer === item
+      && item.parent.BindingIdentifier && item.parent.parent?.type === 'LexicalDeclaration') item = item.parent.parent;
+    if (item.parent?.type === 'ExportDeclaration' && !item.parent.Decorators?.length) item = item.parent;
+    return item.parent;
+  };
+  type MethodGroups = Map<string | SymbolValue, readonly SignatureRecord[]>;
+  type ClassGroups = { instance?: MethodGroups, static?: MethodGroups };
+  const earlierMethodGroups = new WeakMap<ParseNode, Map<ParseNode, ClassGroups>>();
+  const rememberMethodGroups = (cls: ParseNode, properties: readonly { key: string | SymbolValue, type: TypeRecord }[],
+    keys: ReadonlySet<string | SymbolValue>, staticMembers: boolean): void => {
+    if (keys.size === 0 || IsPartialDeclaration(cls) || !(cls.type === 'ClassDeclaration' || cls.type === 'ClassExpression')
+      || !cls.ClassTail.ClassHeritage || cls.TypeParameters || classDecorators(cls)?.length) return;
+    const list = classStatementList(cls);
+    if (!list || !containsPartial.has(list)) return;
+    const groups: MethodGroups = new Map();
+    for (const { key, type } of properties) if (keys.has(key) && type?.Kind === 'function'
+      && type.Signatures.some((arm) => !(arm as DeclaredOverload).Untyped)) groups.set(key, type.Signatures);
+    if (!groups.size) return;
+    let classes = earlierMethodGroups.get(list);
+    if (!classes) {
+      classes = new Map();
+      earlierMethodGroups.set(list, classes);
+    }
+    const sides = classes.get(cls) ?? {};
+    sides[staticMembers ? 'static' : 'instance'] = groups;
+    classes.set(cls, sides);
   };
 
   /**
@@ -12648,7 +12713,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const withInheritedArms = <P extends { key: string | SymbolValue, type: TypeRecord }>(cls: ParseNode, properties: readonly P[], methodKeys: ReadonlySet<string | SymbolValue>,
     inherited: readonly { key: unknown, type?: TypeRecord | null, openMethod?: 'instance' | 'static' }[] | null, base: ParseNode | undefined, isStatic: boolean,
-    parts: readonly ParseNode[], receiver: Known): P[] => {
+    parts: readonly ParseNode[], receiver: Known, exact?: (key: string | SymbolValue, own: SignatureRecord, inherited: SignatureRecord) => void): P[] => {
+    rememberMethodGroups(cls, properties, methodKeys, isStatic);
     const open = methodKeys.size > 0 && openMethodHeritage(cls);
     if (!open && (!base || (!inherited && !parts.length))) return [...properties];
     return properties.map((property) => {
@@ -12661,6 +12727,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const result = openRead ? { ...property, openMethod: isStatic ? 'static' as const : 'instance' as const } : property;
       const method = base ? inheritedMethodType(base, property.key, isStatic, parts, receiver, from?.type ?? null) : null;
       if (method?.Kind !== 'function') return result;
+      if (exact) for (const mine of property.type.Signatures) for (const parent of method.Signatures) {
+        if (sameParameterTypes(mine, parent)) exact(property.key, mine, parent);
+      }
       const kept = keptInheritedArms(property.type.Signatures, method.Signatures);
       if (kept.length === 0) return result;
       const own = property.type.Signatures.map((body) => {
@@ -12697,6 +12766,32 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return keys;
   };
 
+  const checkExactOverride = (n: ParseNode, key: string | SymbolValue, sig: SignatureRecord, base: SignatureRecord, bareBase: Known, at: ParseNode, diagnose = reportType): void => {
+    if (sig.Parameters.some((q, k) => !!q.Ref !== !!base.Parameters[k].Ref) || !SignatureNarrowingsSubtype(sig, base)) {
+      diagnose('rt-inherited-contract', at, '$1 changes an inherited reference or narrowing contract', Value(String(key)));
+    }
+    if (![...sig.Parameters, ...base.Parameters].some((p) => mentionsTypeParameter(p.Type)) && !OverrideParametersSubtype(sig, base)) {
+      diagnose('rt-inherited-contract', at, '$1 cannot bind every argument list admitted by the inherited signature', Value(String(key)));
+    }
+    // #sec-inferred-return-types: publication supplies the return
+    // contract wherever an explicit annotation would be consulted.
+    const returned = sig.Return ?? sig.InferredReturn;
+    const inheritedReturn = base.Return ?? base.InferredReturn;
+    if (!returned || !inheritedReturn || returned.Kind === 'any' || inheritedReturn.Kind === 'any'
+      || mentionsTypeParameter(returned) || mentionsTypeParameter(inheritedReturn)) {
+      return;
+    }
+    // The class being declared is not yet a registered subtype of its
+    // base - its record is under construction - so a covariant return
+    // naming the class itself (`f(): B` over `f(): A`) stands in for
+    // the base it extends: `B <: bareBase` by construction, and if
+    // `bareBase <: inherited` then so is `B`.
+    if (!IsSubtype(returned, inheritedReturn, []) && !(returned.Kind === 'nominal' && returned.Declaration === n
+      && bareBase && IsSubtype(bareBase, inheritedReturn, []))) {
+      diagnose('rt-inherited-contract', at, '$1 changes the return type of an inherited signature from $2 to $3; an override may narrow a return but not change it', Value(String(key)), Value(displayType(inheritedReturn)), Value(displayType(returned)));
+    }
+  };
+
   /**
    * Question BX: the declaration rules a set that spans a class chain needs,
    * judged between each own arm of _property_ and each inherited arm _kept_
@@ -12714,7 +12809,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * Rule state it so. A witness is an argument list of the types one arm
    * declares, or of types both admit at each position.
    */
-  const checkInheritedArms = (cls: ParseNode, key: string | SymbolValue, own: readonly SignatureRecord[], kept: readonly SignatureRecord[]): void => {
+  const checkInheritedArms = (cls: ParseNode, key: string | SymbolValue, own: readonly SignatureRecord[], kept: readonly SignatureRecord[], at: ParseNode = cls, diagnose = reportType): void => {
     const plain = (signature: SignatureRecord) => !(signature as { Untyped?: boolean }).Untyped && !(signature.TypeParameters?.length)
       && !(signature.Parameters as readonly ParameterRecord[]).some((p) => !p.Type || p.Type.Kind === 'any' || mentionsTypeParameter(p.Type));
     const membersOf = (t: TypeRecord): readonly TypeRecord[] => (t.Kind === 'union' ? (t as { Members: readonly TypeRecord[] }).Members : [t]);
@@ -12727,7 +12822,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             && ((!mine.Return && !theirs.Return) || (mine.Return && theirs.Return && SameType(mine.Return, theirs.Return)))
             && [...mine.Parameters, ...theirs.Parameters].every((p) => p.Type)
             && ambiguousOnOmittedTail(mine.Parameters, theirs.Parameters)) {
-          reportType('rt-overload-declaration', cls, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
+          diagnose('rt-overload-declaration', at, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
           return;
         }
         if (!plain(mine) || !plain(theirs)) continue;
@@ -12755,7 +12850,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (selectClassOverload([left], witness, true).Kind !== 'resolved' || selectClassOverload([right], witness, true).Kind !== 'resolved') continue;
           const chosen = selectClassOverload([left, right], witness);
           if (chosen.Kind === 'ambiguous') {
-            reportType('rt-overload-declaration', cls, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
+            diagnose('rt-overload-declaration', at, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
             return;
           }
           if (chosen.Kind !== 'resolved') continue;
@@ -12764,7 +12859,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const won = winner.Return ?? winner.InferredReturn;
           const lost = loser.Return ?? loser.InferredReturn;
           if (!won || !lost || won.Kind === 'any' || lost.Kind === 'any' || mentionsTypeParameter(won) || mentionsTypeParameter(lost) || IsSubtype(won, lost, [])) continue;
-          reportType('rt-inherited-contract', cls, winner === mine
+          diagnose('rt-inherited-contract', at, winner === mine
             ? '$1 declares an overload of $2 that a call selects in place of an inherited one for the arguments both accept, so it may narrow the inherited return type $3 but not change it to $4'
             : '$1 declares an overload of $2 that an inherited one is selected in place of for the arguments both accept, so its return type $4 must admit the inherited $3',
           Value(classNameForDiagnostics(cls) ?? 'the class'), name, Value(displayType(winner === mine ? lost : won)), Value(displayType(winner === mine ? won : lost)));
@@ -12772,6 +12867,96 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
       }
     }
+  };
+
+  const inheritedAcross = (key: string | SymbolValue, side: 'instance' | 'static', signatures: readonly SignatureRecord[],
+    between: readonly ParseNode[], groups: Map<ParseNode, ClassGroups>, priorParts: readonly ParseNode[]): readonly SignatureRecord[] => {
+    let incoming = signatures;
+    const isStatic = side === 'static';
+    for (const middle of between) {
+      if ((middle as ParseNode.ClassDeclaration).TypeParameters && classCasesOf(middle).length) return [];
+      // An unresolved computed name can be the intervening field or accessor.
+      if (classBodyOf(middle).some((m) => {
+        const name = nodeField<ParseNode.ClassElementName>(m, 'ClassElementName');
+        return !!nodeField<boolean>(m, 'static') === isStatic && name?.type === 'PropertyName' && classElementKey(name) === undefined;
+      })) return [];
+      // A contribution already installed on an intermediate can also mask the
+      // new group. Do not establish a conflict across a partially known shape.
+      if (priorParts.some((p) => partialPrimaryOf(p) === middle && declaresMethod(p, key, isStatic) !== undefined)) return [];
+      const method = declaresMethod(middle, key, isStatic);
+      if (method === undefined) continue;
+      const nearer = method && groups.get(middle)?.[side]?.get(key);
+      if (!nearer) return [];
+      incoming = keptInheritedArms(nearer, incoming);
+    }
+    return incoming;
+  };
+
+  // A direct registration is ordered with earlier siblings. In an enclosing
+  // list a conditional path or a deferred invocation must actually reach the
+  // registration before the two declarations can conflict.
+  const visibleDerivedGroups = function* visibleDerivedGroups(part: ParseNode.ClassDeclaration) {
+    const direct = classStatementList(part);
+    let deferred = false;
+    for (let item: ParseNode | undefined = part; item?.parent; item = item.parent) {
+      if (CAPTURING.test(item.type)) deferred = true;
+      const groups = earlierMethodGroups.get(item.parent);
+      if (!groups) continue;
+      for (const [cls, sides] of groups) {
+        if (deferred || cls.location.endIndex <= item.location.startIndex) yield { cls, sides, groups, direct: item.parent === direct };
+      }
+    }
+  };
+
+  const checkPartialGroup = (part: ParseNode.ClassDeclaration, cls: ParseNode, sides: ClassGroups, groups: Map<ParseNode, ClassGroups>,
+    base: Extract<TypeRecord, { Kind: 'nominal' }>, directBase: Known, between: readonly ParseNode[], priorParts: readonly ParseNode[], reportFor: (key: string | SymbolValue) => typeof reportType): void => {
+    for (const side of ['instance', 'static'] as const) {
+      const own = sides[side];
+      if (!own) continue;
+      const isStatic = side === 'static';
+      if (![...own.keys()].some((key) => declaresMethod(part, key, isStatic))) continue;
+      const contribution = partialContribution(part, isStatic);
+      const bindings = PartialBindings(base, contribution);
+      if (!bindings) continue;
+      const shape = BoundPartialStructure(base, contribution, bindings);
+      if (shape?.Kind !== 'object') continue;
+      for (const { key, type } of shape.Properties) {
+        const mine = own.get(key);
+        if (!mine || type?.Kind !== 'function' || !declaresMethod(part, key, isStatic)) continue;
+        const diagnose = reportFor(key);
+        const incoming = inheritedAcross(key, side, type.Signatures, between, groups, priorParts);
+        for (const sig of mine) for (const parent of incoming) {
+          if (sameParameterTypes(sig, parent)) checkExactOverride(cls, key, sig, parent, directBase, part, diagnose);
+        }
+        checkInheritedArms(cls, key, mine, keptInheritedArms(mine, incoming), part, diagnose);
+      }
+    }
+  };
+
+  const checkLatePartialMethods = (part: ParseNode.ClassDeclaration): void => {
+    conditionalPartialConflicts.delete(part);
+    if (!part.BindingIdentifier || part.ClassTail.WhereClauses?.length) return;
+    const target = stableClassOrigin(part.BindingIdentifier);
+    const priorParts = precedingClassParts(part);
+    const pending: ConditionalPartialConflict[] = [];
+    for (const { cls, sides, groups, direct } of visibleDerivedGroups(part)) {
+      const child = instanceTypeOf(cls);
+      if (child?.Kind !== 'nominal') continue;
+      const between: ParseNode[] = [];
+      for (let base = child.Base; base?.Kind === 'nominal' && !between.includes(base.Declaration); base = base.Base) {
+        if (!target || target.declaration === base.Declaration) {
+          const ancestor = base;
+          const reportFor = (key: string | SymbolValue): typeof reportType => target && !target.arguments && direct ? reportType : (rule) => {
+            if (!pending.some((p) => p.derived === cls && p.base === ancestor && p.key === key && p.rule === rule)) {
+              pending.push({ derived: cls, base: ancestor, key, rule });
+            }
+          };
+          checkPartialGroup(part, cls, sides, groups, base, child.Base ?? null, between, priorParts, reportFor);
+        }
+        between.push(base.Declaration);
+      }
+    }
+    if (pending.length) conditionalPartialConflicts.set(part, pending);
   };
 
   const validateOverloadDeclaration = (name: string, existing: readonly DeclaredOverload[], signature: DeclaredOverload): void => {
@@ -14940,31 +15125,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (!overrides) {
               continue;
             }
-            if (a.some((q, k) => !!q.Ref !== !!b[k].Ref) || !SignatureNarrowingsSubtype(sig, base)) {
-              reportType('rt-inherited-contract', n, '$1 changes an inherited reference or narrowing contract', Value(String(own.key)));
-            }
-            if (![...a, ...b].some((p) => mentionsTypeParameter(p.Type)) && !OverrideParametersSubtype(sig, base)) {
-              reportType('rt-inherited-contract', n, '$1 cannot bind every argument list admitted by the inherited signature', Value(String(own.key)));
-            }
-            // #sec-inferred-return-types: publication supplies the return
-            // contract wherever an explicit annotation would be consulted.
-            const returned = sig.Return ?? sig.InferredReturn;
-            const inheritedReturn = base.Return ?? base.InferredReturn;
-            if (!returned || !inheritedReturn || returned.Kind === 'any' || inheritedReturn.Kind === 'any'
-              || mentionsTypeParameter(returned) || mentionsTypeParameter(inheritedReturn)) {
-              continue;
-            }
-            // The class being declared is not yet a registered subtype of its
-            // base - its record is under construction - so a covariant return
-            // naming the class itself (`f(): B` over `f(): A`) stands in for
-            // the base it extends: `B <: bareBase` by construction, and if
-            // `bareBase <: inherited` then so is `B`.
-            const derivedReturn = returned.Kind === 'nominal' && (returned as { Declaration?: unknown }).Declaration === n && bareBase
-              ? bareBase as TypeRecord
-              : returned;
-            if (!IsSubtype(derivedReturn, inheritedReturn, [])) {
-              reportType('rt-inherited-contract', n, '$1 changes the return type of an inherited signature from $2 to $3; an override may narrow a return but not change it', Value(String(own.key)), Value(displayType(inheritedReturn)), Value(displayType(returned)));
-            }
+            checkExactOverride(n, own.key, sig, base, bareBase, n);
           }
         }
       }
@@ -53022,6 +53183,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
           }
         }
+        if (n.type === 'ClassDeclaration' && IsPartialDeclaration(n)) checkLatePartialMethods(n);
         if (instanceType) {
           thisTypeFrames.push(instanceType);
         }

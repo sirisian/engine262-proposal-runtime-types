@@ -62,9 +62,10 @@ const join = (into: State, a: State, b: State): void => {
 export function ClassValueOrigins(root: ParseNode,
   globalBindingIsStable: (read: ParseNode.IdentifierReference) => boolean,
   transparentlyConstructed: (node: ParseNode.ClassDeclaration) => boolean,
-  casesOf: (node: ParseNode) => readonly ParseNode[], intrinsic: (type: ParseNode.Type) => string | undefined): WeakMap<ParseNode, Origin | undefined> {
+  casesOf: (node: ParseNode) => readonly ParseNode[], intrinsic: (type: ParseNode.Type) => string | undefined) {
   const applications = ClassApplicationEffects(casesOf, intrinsic);
   const observations = new WeakMap<ParseNode, Origin | undefined>();
+  const containsPartial = new WeakSet<ParseNode>();
   const bindings = new Map<ParseNode, Map<string, Binding>>();
   const written = new Set<Binding>();
   const captured = new Set<Binding>();
@@ -599,6 +600,11 @@ export function ClassValueOrigins(root: ParseNode,
     }
     if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
       const partial = node.type === 'ClassDeclaration' && node.ClassModifiers?.includes('partial');
+      // Registration reads its target before a computed key or a decorator can change the binding.
+      if (partial && node.BindingIdentifier) {
+        observe(node.BindingIdentifier as Node, read(node.BindingIdentifier as Node, state));
+        for (let scope = node.parent; scope && !containsPartial.has(scope); scope = scope.parent) containsPartial.add(scope);
+      }
       const generic = !!node.TypeParameters?.TypeParameterList.length && !partial;
       const dormant = isClassCase(node) || partial && applications.coldPartials.has(node as ParseNode.ClassDeclaration);
       // A case executes only if selected. A generic partial can apply to zero
@@ -851,5 +857,5 @@ export function ClassValueOrigins(root: ParseNode,
       for (const key of bodyKeys) visit(node[key], state);
     }
   }
-  return observations;
+  return { observations, containsPartial };
 }

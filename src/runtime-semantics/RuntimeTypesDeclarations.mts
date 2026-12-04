@@ -23,7 +23,7 @@ import { IsGenericBuiltin } from '../type-system/generic-builtins.mts';
 import { BigIntValue, NumberValue, ObjectValue, SymbolValue, Value, isTypedNumber, wellKnownSymbols, Descriptor } from '../value.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
 import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
-import { SelfThisTypeRecord, PatternLiteralTypeOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
+import { SelfThisTypeRecord, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { SelectClassCase, CaseGroupMembers, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
@@ -2388,8 +2388,37 @@ function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration, node
   };
 }
 
+// The checker found an overlap, but could not prove which family the partial
+// would extend. Read the previously evaluated class identities in this lexical
+// activation. Neither a mutable source binding nor an accessor is read again.
+function checkPartialDescendantContracts(ctor: Value, node: ParseNode.ClassDeclaration): PlainCompletion<void> {
+  const environment = surroundingAgent.runningExecutionContext.LexicalEnvironment;
+  for (const conflict of ConditionalPartialConflictsOf(node)) {
+    const derived = LexicalClassFamily(conflict.derived, environment);
+    const type = derived && LookupClassType(derived);
+    if (!isTypeObject(type) || type.TypeRecord.Kind !== 'nominal') continue;
+    for (let base = type.TypeRecord.Base; base?.Kind === 'nominal'; base = base.Base) {
+      if (base.Declaration !== conflict.base.Declaration || !(base.Constructor instanceof ObjectValue)
+        || (ctor !== base.Constructor && ctor !== ClassFamilyOf(base.Constructor))) continue;
+      const expected = conflict.base.Arguments;
+      if (base.Arguments.length !== expected.length || !base.Arguments.every((argument, i) => {
+        const known = expected[i];
+        if (typeof argument === 'number' || typeof known === 'number') return argument === known;
+        const bound = InstantiateCheckedBindings(new Map([['argument', known]]), environment).get('argument')!;
+        return SameType(argument, bound);
+      })) continue;
+      const key = typeof conflict.key === 'string' ? Value(conflict.key) : conflict.key;
+      return conflict.rule === 'rt-overload-declaration'
+        ? Throw.TypeError('partial method $1 would make an inherited overload ambiguous', key)
+        : Throw.TypeError('partial method $1 would invalidate an inherited callable contract', key);
+    }
+  }
+  return undefined;
+}
+
 /** #sec-partial-classes: extend existing applications and every later one. */
 export function* RegisterPartialClass(ctor: Value, node: ParseNode.ClassDeclaration): PlainEvaluator<void> {
+  Q(checkPartialDescendantContracts(ctor, node));
   const conversions: PartialClassConversion[] = [];
   const declaration = GenericClassDeclarationOf(ctor);
   const extension: PartialClassExtension = { node, environment: surroundingAgent.runningExecutionContext.LexicalEnvironment,
