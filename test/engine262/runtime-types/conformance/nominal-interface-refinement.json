@@ -96,9 +96,9 @@
       "value": "false"
     },
     {
-      "name": "an undeclared class is refused at a visible interface assignment",
-      "source": "interface Has<T:type>{get():T;} class E{get():E{return this;}}const x:Has.<E>=new E();",
-      "error": "StaticTypeError"
+      "name": "a recursive class value supplies its method without a declared refinement",
+      "source": "interface Has<T:type>{get():T;} class E{get():E{return this;}}const x:Has.<E>=new E();String(x.get() instanceof E)+','+String(Reflect.isAssignable(E, Has.<E>));",
+      "value": "true,false"
     },
     {
       "name": "declaration checking still refuses a missing member",

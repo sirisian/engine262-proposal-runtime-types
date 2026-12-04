@@ -107,7 +107,7 @@ import {
   typeArgumentNameOf as typeArgumentNameOfShared,
   assignTypeArguments as assignTypeArgumentsShared,
 } from './type-argument-order.mts';
-import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, SignatureNarrowingsSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, ClassImplements, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, SignatureNarrowingsSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
@@ -117,6 +117,7 @@ import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
 import { nominalClass } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
+import { WithoutFreshAccessors } from './inferred-binding.mts';
 import { resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
@@ -9276,7 +9277,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     resolveOverloadByTypes(choices, types, undefined, types, undefined, undefined, undefined, (i, target) => {
       const conversion = classConversion(types[i], target);
       return usableOnly ? conversion === 'found' : conversion !== 'none';
-    });
+    }, structureOf);
 
   /**
    * Set while an inferred type argument is judged against its parameter's
@@ -9602,6 +9603,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       report(erasedSource, erasedTarget, at);
     }
+  };
+
+  const requireValueAssignable = (source: Known, target: Known, at: ParseNode = root) => {
+    if (source && target) {
+      if (ClassValueFitsInterface(source, target, structureOf)) return;
+      if (source.Kind === 'union' && source.Members.some((member) => ClassValueFitsInterface(member, target, structureOf))) {
+        for (const member of source.Members) requireValueAssignable(member, target, at);
+        return;
+      }
+    }
+    requireAssignable(source, target, at);
   };
 
   /**
@@ -11980,7 +11992,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               && !sameFieldContract(contract!, prior)) {
             reportType('rt-duplicate-member', cls, 'repeated field $1 has incompatible storage contracts', typeof key === 'string' ? Value(key) : key);
           }
-          if (prior && element.Initializer) requireAssignable(staticTypeIn(element.Initializer, prior.type), prior.type);
+          if (prior && element.Initializer) requireValueAssignable(staticTypeIn(element.Initializer, prior.type), prior.type);
           if (contract && !prior) slots.set(key, contract);
         }
       }
@@ -21447,7 +21459,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const judged = constructed.Extent === 'dynamic' || typeof constructed.Extent === 'number'
         ? constructed
         : CanonicalizeType({ Kind: 'array', Element: constructed.Element, Extent: 'dynamic' } as unknown as TypeRecord);
-      requireAssignable(staticTypeIn(source, judged as Known), judged as Known, source);
+      requireValueAssignable(staticTypeIn(source, judged as Known), judged as Known, source);
       return;
     }
     if (notIterable(sourceType)) {
@@ -24794,7 +24806,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // attached only to its direct literal, and never propagates into them.
       const fromEndpoint = (n: ParseNode | null): TypeRecord | null => {
         const t = staticTypeIn(n as ParseNode | null, contextualElement);
-        if (t && contextualElement && n) requireAssignable(t, contextualElement, n);
+        if (t && contextualElement && n) requireValueAssignable(t, contextualElement, n);
         return t && t.Kind === 'literal' ? t.Base : t;
       };
       const start = fromEndpoint(r.RangeStart as ParseNode | null);
@@ -27819,7 +27831,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (resolved.error) reportType('rt-vector-argument', node, '$1', Value(resolved.error));
       if (resolved.argument) {
         const args = expandValueSpreads(node.Arguments ?? []);
-        if (args[0]?.type !== 'AssignmentRestElement') requireAssignable(args[0] ? staticTypeIn(args[0], resolved.argument) : undefinedType, resolved.argument, node as ParseNode);
+        if (args[0]?.type !== 'AssignmentRestElement') requireValueAssignable(args[0] ? staticTypeIn(args[0], resolved.argument) : undefinedType, resolved.argument, node as ParseNode);
       }
     }
     return resolved.result;
@@ -31076,12 +31088,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (rest && minimumPosition >= target.Elements.length) candidates.push(restElementType(rest.Type));
         const wanted = candidates.reduce<Known>((joined, type) => joined ? joinTypes(joined, type) : type, null);
         if (spread) {
-          requireAssignable(spreadElementAt(element.AssignmentExpression, wanted), wanted, node as ParseNode);
+          requireValueAssignable(spreadElementAt(element.AssignmentExpression, wanted), wanted, node as ParseNode);
           uncertain = true;
         } else {
           const fixedPosition = target.Elements[minimumPosition];
           const position = uncertain ? wanted : fixedPosition?.Rest ? restElementType(fixedPosition.Type) : fixedPosition?.Type ?? wanted;
-          requireAssignable(element.type === 'Elision' ? undefinedType : receivedTypeIn(element, position), position, node as ParseNode);
+          requireValueAssignable(element.type === 'Elision' ? undefinedType : receivedTypeIn(element, position), position, node as ParseNode);
           minimumPosition += 1;
         }
       }
@@ -31109,7 +31121,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       elements.forEach((element, index) => {
         const position = TupleStorageTypeAt(shape, index, elements.length)!;
-        requireAssignable(element.type === 'Elision' ? undefinedType : receivedTypeIn(element, position), position, node);
+        requireValueAssignable(element.type === 'Elision' ? undefinedType : receivedTypeIn(element, position), position, node);
       });
       for (let i = elements.length; i < TuplePrefixLength(shape); i += 1) {
         const position = TuplePrefixElement(target, i)!;
@@ -31173,7 +31185,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         ? fixed[i]!.Type as Known
         : (restIndex === -1 ? null : restElementType(target.Elements[restIndex]!.Type) as Known);
       if (position) {
-        requireAssignable(el.type === 'Elision' ? undefinedType : receivedTypeIn(el as ParseNode, position), position, node as ParseNode);
+        requireValueAssignable(el.type === 'Elision' ? undefinedType : receivedTypeIn(el as ParseNode, position), position, node as ParseNode);
       }
     });
     for (const position of fixed.slice(elements.length)) {
@@ -31258,17 +31270,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if ((el as ParseNode).type === 'SpreadElement') {
         spread = true;
         const operand = (el as ParseNode.SpreadElement).AssignmentExpression;
-        requireAssignable(spreadElementAt(operand, target.Element), target.Element, node as ParseNode);
+        requireValueAssignable(spreadElementAt(operand, target.Element), target.Element, node as ParseNode);
         walk(el as ParseNode);
         continue;
       }
       if ((el as ParseNode).type === 'Elision') {
         count += 1;
-        requireAssignable(undefinedType, target.Element, node as ParseNode);
+        requireValueAssignable(undefinedType, target.Element, node as ParseNode);
         continue;
       }
       count += 1;
-      requireAssignable(receivedTypeIn(el as ParseNode, target.Element), target.Element, node as ParseNode);
+      requireValueAssignable(receivedTypeIn(el as ParseNode, target.Element), target.Element, node as ParseNode);
       walk(el as ParseNode);
     }
     // "A fixed extent `[N].<T>` requires the literal to have length N", which
@@ -31432,7 +31444,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       if (member.type === 'IdentifierReference') {
         const wanted = propertyContract(member.name);
-        if (wanted) requireAssignable(staticType(member), wanted.type, node as ParseNode);
+        if (wanted) requireValueAssignable(staticType(member), wanted.type, node as ParseNode);
       }
       if (!member || (member as ParseNode).type !== 'PropertyDefinition') {
         walk(member as ParseNode);
@@ -31523,7 +31535,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // marker stays the marker for every comparison; only the reading site
         // sees a structure.
         contextualThisOwners.set(def.AssignmentExpression, target as Known);
-        requireAssignable(receivedTypeIn(def.AssignmentExpression, declared.type), declared.type, node as ParseNode);
+        requireValueAssignable(receivedTypeIn(def.AssignmentExpression, declared.type), declared.type, node as ParseNode);
       }
       // #sec-literal-freshness: "an own property the expected type neither
       // declares nor admits through an index signature is a type error,
@@ -39722,7 +39734,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (clause.IsBlock) markCompletionContext(clause.Body, armContext);
         const result = clause.IsThrow ? neverType
           : clause.IsBlock ? null : staticTypeIn(clause.Body, armContext);
-        if (!clause.IsThrow && !clause.IsBlock) requireAssignable(result, armContext);
+        if (!clause.IsThrow && !clause.IsBlock) requireValueAssignable(result, armContext);
         if (tested && !clause.IsThrow && !me.All) {
           const edges = clause.IsBlock
             ? testedCompletion(clause.Body as ParseNode.Block, tested.deciding, tested.truthiness, tested.visit)
@@ -41002,8 +41014,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const mark = errors.length;
     try {
       const source = receivedTypeIn(expression, target);
-      if (provenance) withProvenance(expression, () => requireAssignable(source, target, expression));
-      else requireAssignable(source, target, expression);
+      if (provenance) withProvenance(expression, () => requireValueAssignable(source, target, expression));
+      else requireValueAssignable(source, target, expression);
     } finally {
       initializerInputs = previous;
     }
@@ -41104,7 +41116,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (binding.storeTarget) {
             const target = binding.storeTarget;
             const source = staticTypeIn(binding.expression, target);
-            if (!inputs.size) withProvenance(binding.expression, () => requireAssignable(source, target, binding.expression));
+            if (!inputs.size) withProvenance(binding.expression, () => requireValueAssignable(source, target, binding.expression));
             inferred = storedDomain(source, target) ?? target;
           } else if (binding.reference) inferred = locationType(binding.expression);
           else inferred = preparedInitializerType(binding);
@@ -44131,7 +44143,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (access?.get) {
       const result = operatorResult(access.get, access.arguments, member);
       if (result?.Kind === 'reference') {
-        requireAssignable(staticTypeIn(value, result.Target), result.Target, target as ParseNode);
+        requireValueAssignable(staticTypeIn(value, result.Target), result.Target, target as ParseNode);
         return true;
       }
     }
@@ -44167,7 +44179,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const checkStoreResult = (target: ParseNode, value: ParseNode): void => {
     if (checkIndexStore(target, value) || checkVectorSelfStore(target, value)) return;
-    for (const type of locationWriteTypes(target)) requireAssignable(receivedTypeIn(value, type), type, target as ParseNode);
+    for (const type of locationWriteTypes(target)) requireValueAssignable(receivedTypeIn(value, type), type, target as ParseNode);
   };
 
   const builtinUpdateFailures = new WeakSet<ParseNode>();
@@ -44452,7 +44464,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         report(makePrimitive('object'), target!);
         return;
       }
-      requireAssignable(value.expression ? staticTypeIn(value.expression, target) : value.type, target);
+      requireValueAssignable(value.expression ? staticTypeIn(value.expression, target) : value.type, target);
     };
     if (node.Initializer) {
       // The default is an independently written typed boundary, even when a
@@ -44652,7 +44664,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (node.Initializer) {
         const target = targetNode as ParseNode;
         const wanted = locationType(target);
-        requireAssignable(staticTypeIn(node.Initializer, wanted), wanted);
+        requireValueAssignable(staticTypeIn(node.Initializer, wanted), wanted);
       }
       checkPattern(targetNode as PatternNode, source, false, false, frame, selected);
       return;
@@ -44664,7 +44676,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (source.ordinaryObject && ordinaryObjectArgumentFails(wanted)) report(makePrimitive('object'), wanted!);
       checkStoreResult(target, source.expression ?? typedExpressionView(target, source.type));
       if (node.Initializer) {
-        requireAssignable(staticTypeIn(node.Initializer, wanted), wanted);
+        requireValueAssignable(staticTypeIn(node.Initializer, wanted), wanted);
       }
       walk(target);
       assignmentStoreEffects(target);
@@ -44762,7 +44774,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     if (annotation) {
       const target = node.Optional ? joinTypes(annotation, undefinedType) : annotation;
-      requireAssignable(source.expression ? argumentStaticType(source.expression, target) : source.type, target);
+      requireValueAssignable(source.expression ? argumentStaticType(source.expression, target) : source.type, target);
       source = { type: target, annotated: true };
     }
     if (node.BindingIdentifier) return;
@@ -45221,7 +45233,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const producesUndefined = conciseVoid
               && (produced as { Name?: string } | null)?.Name === 'undefined';
             if (!producesUndefined) {
-              requireAssignable(produced ?? enumeratorReceivedType(expr, conciseReturn), conciseReturn);
+              requireValueAssignable(produced ?? enumeratorReceivedType(expr, conciseReturn), conciseReturn);
             }
           }
         }
@@ -45715,7 +45727,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         reportType('rt-builtin-argument', call, 'the replacement callback cannot bind the supplied match arguments');
       }
     } else if (operation.kind === 'copy') {
-      for (const entry of operation.entries) requireAssignable(argumentStaticType(entry, operation.element), operation.element);
+      for (const entry of operation.entries) requireValueAssignable(argumentStaticType(entry, operation.element), operation.element);
     }
   };
 
@@ -45889,7 +45901,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (argument.type === 'AssignmentRestElement' || argument.type === 'NamedArgument') return;
       // The contract is the written type argument, so a literal argument is
       // judged against it as it is against a typed parameter.
-      withProvenance(argument, () => requireAssignable(staticTypeIn(argument, T), T));
+      withProvenance(argument, () => requireValueAssignable(staticTypeIn(argument, T), T));
     };
     const elements = (argument: ParseNode | undefined, thenables: boolean): void => {
       const literal = argument ? patternExpression(argument) : undefined;
@@ -46101,7 +46113,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const declaration = value.type === 'PropertyDefinition' ? value : null;
       const source = declaration?.TypeAnnotation ? resolveType(declaration.TypeAnnotation.Type)
         : argumentStaticType(declaration ? declaration.AssignmentExpression : value, target);
-      requireAssignable(source, target);
+      requireValueAssignable(source, target);
     };
     if (operation.name === 'assign') {
       for (const source of args.slice(1)) {
@@ -46391,6 +46403,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return destination;
   };
 
+  const dispatchUsesProperty = (target: TypeRecord, keys: ReadonlySet<string | SymbolValue>): boolean => {
+    if (target.Kind === 'parameter') return true;
+    if (target.Kind === 'union' || target.Kind === 'intersection') return target.Members.some((member) => dispatchUsesProperty(member, keys));
+    const shape = target.Kind === 'nominal' && target.Declaration.type === 'InterfaceDeclaration' ? target.Structure : target;
+    return shape?.Kind === 'object' && (shape.IndexSignatures.length > 0 || shape.Properties.some((property) => keys.has(property.key)));
+  };
+
   const checkedCallSignatures = new WeakMap<object, SignatureRecord>();
   // #sec-published-return-types: selection uses declared signatures alone;
   // result inference and argument checking ask the same resolver in the current context.
@@ -46478,20 +46497,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // give callers a result contract that no completed call selects.
         if (unresolvedTypes.size && argTypes.some((arg) => (arg?.Kind === 'nominal' || arg?.Kind === 'union')
           && candidates.some((candidate) => candidate.Parameters.some((p) => NominalAssignmentEvidence(arg, p.Type) === 'pending')))) return null;
+        // Runtime shape discovery reads ordinary data descriptors. An accessor
+        // on a fresh literal supplies no dispatch member. A saved literal can
+        // have been redefined, including to data of a different type.
+        const context = contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType;
+        const ordinaryTypes = (argTypes as TypeRecord[]).slice();
+        for (const [i, type] of ordinaryTypes.entries()) {
+          if (type.Kind !== 'object' || !sources[i]) continue;
+          const operand = commaFinalOperand(sources[i]);
+          const binding = operand.type === 'IdentifierReference' ? ResolveBindingDeclaration(operand, operand.name) : null;
+          const origin = operand.type === 'ObjectLiteral' ? operand : objectLiteralOfType.get(type)
+            ?? (binding?.kind === 'const' && binding.initializer ? commaFinalOperand(binding.initializer) : null);
+          const data = WithoutFreshAccessors(type, origin);
+          if (data.Kind !== 'object' || data.Properties.length === type.Properties.length) continue;
+          if (origin !== operand) {
+            const dataKeys = new Set(data.Properties.map((property) => property.key));
+            const keys = new Set(type.Properties.filter((property) => !dataKeys.has(property.key)).map((property) => property.key));
+            if (candidates.some((candidate) => (!context || !candidate.ReturnType || candidate.TypeParameters?.length
+                || IsAssignable(candidate.ReturnType, context)) && PlanReferenceArguments(candidate.Parameters).contracts
+              .some(({ byReference, type: target }) => !byReference && dispatchUsesProperty(target, keys)))) return null;
+          }
+          ordinaryTypes[i] = data;
+        }
         const resolution = resolveOverloadByTypes(
-          candidates as never,
-          argTypes as TypeRecord[],
-          // The contextual type staticTypeIn recorded on this node, where
-          // its position gave one. The return type does not participate
-          // in ranking - it filters what ranking left tied - so this is
-          // read only by that tie-break.
-          contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType,
+          candidates as never, ordinaryTypes, context,
           undefined, undefined, namedItems, { admits: numericArgumentAdmits, literalAt },
           (i, target) => {
             const original = sourceTypes[i];
             const from = original?.Kind === 'reference' ? original.Target : original;
             return !!from && classConversion(from, target) !== 'none';
-          },
+          }, structureOf,
         );
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
@@ -46937,9 +46972,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // An open rest pack is bound by the specialization.
             if (!wanted || !mentionsTypeParameter(wanted)) {
               if (spread) {
-                requireAssignable(spreadElementAt(argument.AssignmentExpression, wanted), wanted, n as ParseNode);
+                requireValueAssignable(spreadElementAt(argument.AssignmentExpression, wanted), wanted, n as ParseNode);
               } else {
-                requireAssignable(receivedArgumentType(argument, wanted), wanted, n as ParseNode);
+                requireValueAssignable(receivedArgumentType(argument, wanted), wanted, n as ParseNode);
               }
             }
           }
@@ -47577,7 +47612,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         const optionalHere = slot?.Optional === true;
         if (!(optionalHere && argType && (argType as { Name?: string }).Name === 'undefined')) {
-          requireAssignable(argType ?? enumeratorReceivedType(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg, checkedParam),
+          requireValueAssignable(argType ?? enumeratorReceivedType(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg, checkedParam),
             checkedParam, n as ParseNode);
         }
       });
@@ -49742,7 +49777,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const annotation = (n as ParseNode.PropertyDefinition & { TypeAnnotation?: ParseNode.TypeAnnotation }).TypeAnnotation;
         if (annotation) {
           const declared = resolveType(annotation.Type);
-          withProvenance(n.AssignmentExpression, () => requireAssignable(receivedTypeIn(n.AssignmentExpression, declared), declared));
+          withProvenance(n.AssignmentExpression, () => requireValueAssignable(receivedTypeIn(n.AssignmentExpression, declared), declared));
         }
         // #sec-void-type (round 4, Q5): an object literal's property value
         // stores the value, so it is a position that depends on it; the run
@@ -50006,7 +50041,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (completionContexts.has(n)) {
           const contextual = completionContexts.get(n)!;
           const type = staticTypeIn(n.Expression, contextual);
-          requireAssignable(type, contextual);
+          requireValueAssignable(type, contextual);
           completionValues.set(n, type);
         }
         return;
@@ -50333,7 +50368,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               }
             }
           } else {
-            requireAssignable(staticTypeIn(init, underlying), underlying);
+            requireValueAssignable(staticTypeIn(init, underlying), underlying);
           }
           walk(init);
         }
@@ -51264,7 +51299,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // rather than the initializer that could never satisfy it.
             checkPattern(n.BindingPattern, { type: annotatedType, typed: true, annotated: true,
               expression: n.Initializer ?? undefined, immutableCopy: isConstDeclaration }, true, true, bindingFrame);
-            if (n.Initializer) requireAssignable(staticTypeIn(n.Initializer, annotatedType), annotatedType);
+            if (n.Initializer) requireValueAssignable(staticTypeIn(n.Initializer, annotatedType), annotatedType);
           } else {
             const source = { type: n.Initializer ? staticType(n.Initializer) : null,
               expression: n.Initializer ?? undefined, immutableCopy: isConstDeclaration };
@@ -51949,7 +51984,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (y.hasStar && y.AssignmentExpression && resumedDelegations.has(n as ParseNode.YieldExpression)) {
           const forwarded = generatorParameters(generator)?.Next;
           const receiving = generatorParameters(staticType(y.AssignmentExpression))?.Next;
-          if (forwarded && receiving) requireAssignable(forwarded, receiving);
+          if (forwarded && receiving) requireValueAssignable(forwarded, receiving);
         }
         const yieldedType = generatorParameters(generator)?.Yield ?? null;
         if (yieldedType) {
@@ -51961,7 +51996,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (!y.hasStar && y.AssignmentExpression && flowLive && literalObject(y.AssignmentExpression)) recordConstantRefinement(n, yieldedType, staticType(y.AssignmentExpression));
           const yielded = generator?.Kind === 'nominal' && generator.LibraryName === 'AsyncGenerator' ? awaitedType(produced) : produced;
           generatorContributions.at(-1)?.yielded.push(yielded);
-          requireAssignable(yielded ?? (y.hasStar ? null : enumeratorReceivedType(y.AssignmentExpression, yieldedType)), yieldedType);
+          requireValueAssignable(yielded ?? (y.hasStar ? null : enumeratorReceivedType(y.AssignmentExpression, yieldedType)), yieldedType);
         }
         walk(y.AssignmentExpression);
         invalidateCapturedAliases();
@@ -52199,13 +52234,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           if (access?.get && access.set && compoundChecksLikeAssignment(a.AssignmentOperator, staticType(indexed))) {
             const result = staticType(indexed);
-            requireAssignable(staticTypeIn(a.AssignmentExpression, result), result);
+            requireValueAssignable(staticTypeIn(a.AssignmentExpression, result), result);
             checkIndexStore(indexed, typedExpressionView(n, result));
           }
           if (access?.get && !access.set) {
             const result = operatorResult(access.get, access.arguments, indexed);
             if (result?.Kind === 'reference' && compoundChecksLikeAssignment(a.AssignmentOperator, result.Target)) {
-              requireAssignable(compoundStoreSource(a, result.Target), result.Target);
+              requireValueAssignable(compoundStoreSource(a, result.Target), result.Target);
             }
           }
         }
@@ -52222,7 +52257,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (patternExpression(a.LeftHandSideExpression)?.type === 'CallExpression') {
           for (const target of locationWriteTypes(a.LeftHandSideExpression)) {
             if (compoundChecksLikeAssignment(a.AssignmentOperator, target)) {
-              requireAssignable(compoundStoreSource(a, target), target);
+              requireValueAssignable(compoundStoreSource(a, target), target);
             }
           }
         }
@@ -52235,8 +52270,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (compoundChecksLikeAssignment(a.AssignmentOperator, target)) {
               const source = compoundStoreSource(a, target);
               if (a.AssignmentOperator === '=') withProvenance(a.AssignmentExpression,
-                () => requireAssignable(source, target, a.AssignmentExpression));
-              else requireAssignable(source, target);
+                () => requireValueAssignable(source, target, a.AssignmentExpression));
+              else requireValueAssignable(source, target);
             }
           }
         } else if (judgedAssignmentOperator(a.AssignmentOperator) && a.LeftHandSideExpression.type === 'SuperProperty') {
@@ -52247,7 +52282,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const property = superMember(a.LeftHandSideExpression);
           const target = (property as { writeType?: TypeRecord } | undefined)?.writeType ?? property?.type ?? null;
           if (target && compoundChecksLikeAssignment(a.AssignmentOperator, target)) {
-            requireAssignable(compoundStoreSource(a, target), target);
+            requireValueAssignable(compoundStoreSource(a, target), target);
           }
         } else if (judgedAssignmentOperator(a.AssignmentOperator) && a.LeftHandSideExpression.type === 'MemberExpression') {
           // #table-check-sites rows 4 and 5, statically: a store whose target
@@ -52266,7 +52301,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           } else if (memberWriteTypes(a.LeftHandSideExpression as ParseNode.MemberExpression).length > 0) {
             for (const written of memberWriteTypes(a.LeftHandSideExpression as ParseNode.MemberExpression)) {
               if (compoundChecksLikeAssignment(a.AssignmentOperator, written)) {
-                requireAssignable(compoundStoreSource(a, written), written);
+                requireValueAssignable(compoundStoreSource(a, written), written);
               }
             }
           } else if (objType && objType.Kind === 'array' && m.Expression) {
@@ -52280,7 +52315,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             target = staticType(a.LeftHandSideExpression);
           }
           if (target && compoundChecksLikeAssignment(a.AssignmentOperator, target)) {
-            requireAssignable(compoundStoreSource(a, target), target);
+            requireValueAssignable(compoundStoreSource(a, target), target);
           }
         }
         if (logicalEntry) {
@@ -52391,7 +52426,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const contextualVoid = (context as { Kind?: string } | null)?.Kind === 'void'
             && returnContextIsContextual[returnContextIsContextual.length - 1] === true;
           if (!voidAdmitsUndefined && !contextualVoid) {
-            requireAssignable(returned ?? enumeratorReceivedType(expr, context), context);
+            requireValueAssignable(returned ?? enumeratorReceivedType(expr, context), context);
           }
           // The elision condition, per return. A `return` with NO expression
           // hands back *undefined*, which is the same unproven case as falling

@@ -8,7 +8,7 @@
 // overload-resolution and literal-overload-ranking clauses.
 
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { NumberValue, ReferenceValue, Value } from '../value.mts';
+import { NumberValue, ObjectValue, ReferenceValue, Value } from '../value.mts';
 import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { GetValue } from '../abstract-ops/reference-operations.mts';
 import { PlanOrdinaryNominalConversion } from '../abstract-ops/scalar-rest-storage.mts';
@@ -28,7 +28,7 @@ import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
 import { BindNamedArguments, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
-import { ArrayWithMembers, ClassImplements, InterfaceExtends, IsAssignable, IsSubtype, SameType } from './relations.mts';
+import { ArrayWithMembers, ClassImplements, ClassValueFitsInterface, InterfaceExtends, IsAssignable, IsSubtype, SameType } from './relations.mts';
 import { RuntimeTypeOf, ConstraintAdmits, fitsNumericType, IsOfType } from './runtime.mts';
 
 /**
@@ -342,6 +342,33 @@ function establishedNumberDomain(type: TypeRecord): TypeRecord {
     ? type.Base : type;
 }
 
+// An evaluated Object can report `any` (an untyped Proxy). Keep that answer
+// for generic inference and reflection. During dispatch the object category
+// alone cannot establish that it supplies a particular member or class.
+const opaqueObjectArgument: TypeRecord = { Kind: 'any' };
+const objectCategory: TypeRecord = { Kind: 'object', Properties: [], IndexSignatures: [] };
+
+function runtimeArgumentType(value: Value): TypeRecord {
+  const type = templateArgumentTypeOf(value) ?? RuntimeTypeOf(value);
+  return value instanceof ObjectValue && type.Kind === 'any' ? opaqueObjectArgument : type;
+}
+
+function acceptsOpaqueObject(target: TypeRecord): boolean {
+  switch (target.Kind) {
+    case 'any': return true;
+    case 'parameter': return !target.Constraint || acceptsOpaqueObject(target.Constraint);
+    case 'object': return !target.Properties.length && !target.IndexSignatures.length;
+    case 'nominal': {
+      const shape = target.Structure;
+      return target.LibraryName === undefined && target.Declaration.type === 'InterfaceDeclaration'
+        && shape?.Kind === 'object' && acceptsOpaqueObject(shape);
+    }
+    case 'union': return target.Members.some(acceptsOpaqueObject);
+    case 'intersection': return target.Members.every(acceptsOpaqueObject);
+    default: return false;
+  }
+}
+
 /**
  * The tier at which `argType` (the runtime type of an argument value) matches
  * `paramType`, or null if it is not assignable at all. A parameter typed `any` is
@@ -349,7 +376,8 @@ function establishedNumberDomain(type: TypeRecord): TypeRecord {
  * whose base is the parameter type ranks above an ordinary assignable widening,
  * which is the distinction literal-overload-ranking draws.
  */
-function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
+function argumentTier(argType: TypeRecord, paramType: TypeRecord, describe?: DescribeStructure): Tier | null {
+  if (argType === opaqueObjectArgument) return acceptsOpaqueObject(paramType) ? argumentTier(objectCategory, paramType) : null;
   const domain = establishedNumberDomain(argType);
   if (domain !== argType && IsAssignable(domain, paramType)) return argumentTier(domain, paramType);
   // #sec-readonly-span-type: see `Tier.Lent`.
@@ -471,9 +499,11 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
   // numeric arm above - a single declaration accepts the argument, so a
   // signature must not be discarded for a reason the single form does not
   // apply. It ranks as an ordinary widening, below an exact match.
-  if (paramType.Kind === 'nominal' && paramType.Structure !== undefined
-      && (paramType.Declaration as { type?: string } | undefined)?.type === 'InterfaceDeclaration'
-      && IsAssignable(argType, paramType.Structure)) {
+  const interfaceShape = paramType.Kind === 'nominal' && paramType.Declaration.type === 'InterfaceDeclaration'
+    ? paramType.Structure : undefined;
+  if (nominalClass(argType) && argType.LibraryName === undefined && (!interfaceShape || interfaceShape.Kind === 'object')) {
+    if (ClassValueFitsInterface(argType, paramType, describe)) return Tier.StructuralWidening;
+  } else if (interfaceShape && IsAssignable(argType, interfaceShape)) {
     // A class or interface that declared no relation to the parameter's
     // interface reaches it by structure alone, below one that declared it.
     // A built-in class is the same: a `Set` reaches an interface of the
@@ -497,6 +527,7 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord): Tier | null {
 type Receiver = NonNullable<ReturnType<ReturnType<typeof PlanReferenceArguments>['match']>>['receivers'];
 type RankedSignature = { inferred?: boolean, result?: TypeRecord, omittedPlain?: boolean, sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
 type ArgumentNames = readonly Pick<ArgumentItem<unknown>, 'name' | 'referenceRun'>[];
+type DescribeStructure = (type: TypeRecord) => TypeRecord | null;
 type DeclaredConversionAdmission = (index: number, target: TypeRecord) => boolean;
 type NumericArgumentAdmission = (index: number, target: TypeRecord) => boolean | undefined;
 /** Construction evidence belongs to this source occurrence, never to the
@@ -507,23 +538,24 @@ interface NumericSource {
 }
 
 /** A borrow is invariant at a ref position and decays only at a value position. */
-function receivingTier(source: TypeRecord, valueType: TypeRecord, target: TypeRecord, ref: boolean, optional = false): Tier | null {
+function receivingTier(source: TypeRecord, valueType: TypeRecord, target: TypeRecord, ref: boolean, optional = false, describe?: DescribeStructure): Tier | null {
   const wanted = target.Kind === 'reference' ? target.Target : target;
   if (ref || target.Kind === 'reference') {
     if (source.Kind !== 'reference') return null;
     const location = source.Target;
     if (location.Kind !== 'any' && wanted.Kind !== 'any'
         && !mentionsTypeParameter(location) && !mentionsTypeParameter(wanted) && !SameType(location, wanted)) return null;
-    return argumentTier(location.Kind === 'any' ? valueType : location, wanted);
+    const referent = valueType === opaqueObjectArgument ? anyType : valueType;
+    return argumentTier(location.Kind === 'any' ? referent : location, wanted);
   }
   if (optional && valueType.Kind === 'primitive' && valueType.Name === 'undefined') return Tier.Exact;
-  return argumentTier(valueType, target);
+  return argumentTier(valueType, target, describe);
 }
 
-function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission, establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission): RankedSignature | null {
+function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission, establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission, describe?: DescribeStructure): RankedSignature | null {
   const tierAt = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
     if (!ref && argTypes[i].Kind !== 'reference' && establishedMember?.(i, target)) return Tier.Exact;
-    const tier = receivingTier(argTypes[i], valueTypes[i], target, ref, optional);
+    const tier = receivingTier(argTypes[i], valueTypes[i], target, ref, optional, describe);
     if (ref || target.Kind === 'reference') return tier;
     if (tier === null && conversionAdmits?.(i, target)) return Tier.DeclaredConversion;
     if (argTypes[i].Kind === 'reference') return tier;
@@ -793,7 +825,7 @@ export type OverloadResolution =
  * equally-best is `ambiguous`; exactly one best is `resolved`.
  */
 export function resolveOverload(signatures: readonly OverloadSignature[], argValues: readonly Value[], contextualType?: TypeRecord): OverloadResolution {
-  return resolveOverloadByTypes(signatures, argValues.map((v) => templateArgumentTypeOf(v) ?? RuntimeTypeOf(v)), contextualType);
+  return resolveOverloadByTypes(signatures, argValues.map(runtimeArgumentType), contextualType);
 }
 
 /**
@@ -810,9 +842,9 @@ export function resolveOverloadByTypes(
   referenceAdmits?: (index: number, target: TypeRecord) => boolean,
   items?: ArgumentNames,
   source?: NumericSource,
-  conversionAdmits?: DeclaredConversionAdmission,
+  conversionAdmits?: DeclaredConversionAdmission, describe?: DescribeStructure,
 ): OverloadResolution {
-  const ranked = signatures.map((sig) => signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined, conversionAdmits))
+  const ranked = signatures.map((sig) => signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined, conversionAdmits, describe))
     .filter((candidate): candidate is RankedSignature => candidate !== null);
   return selectRankedOverloads(rankDirectBindings(ranked, valueTypes, contextualType, source), contextualType);
 }
@@ -1004,7 +1036,7 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
   for (const value of values) {
     const borrowed = value instanceof ReferenceValue;
     const referent = borrowed ? Q(yield* GetValue(value.Location)) : value;
-    const type = templateArgumentTypeOf(referent) ?? RuntimeTypeOf(referent);
+    const type = runtimeArgumentType(referent);
     referents.push(referent);
     valueTypes.push(type);
     args.push(borrowed ? { Kind: 'reference', Target: DeclaredReferenceLocationType(value.Location) ?? type } : type);

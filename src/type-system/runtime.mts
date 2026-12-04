@@ -3352,20 +3352,19 @@ function runtimeObjectType(value: ObjectValue, seen: Set<ObjectValue>): TypeReco
     return nominal;
   }
   // The empty object type (`object`) if there are no own properties to describe.
-  const properties: { key: string, type: TypeRecord, optional: boolean, readonly: boolean }[] = [];
+  const properties: { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean }[] = [];
   seen.add(value);
   for (const [key, desc] of (value as { properties: Map<PropertyKeyValue, Descriptor> }).properties) {
-    // Only own enumerable String-keyed data properties contribute; a Symbol key
-    // has no place in the object type's String-keyed [[Properties]], and reading
-    // an accessor would run user code, which RuntimeTypeOf must not do.
-    if (!(key instanceof JSStringValue) || desc.Enumerable !== Value.true || desc.Value === undefined) {
+    // Data descriptors expose their values without executing user code.
+    // Preserve a Symbol key by identity, including two with the same description.
+    if (desc.Enumerable !== Value.true || desc.Value === undefined) {
       continue;
     }
     const propValue = desc.Value;
     const propType = propValue instanceof ObjectValue && seen.has(propValue)
       ? makeObjectType()
       : RuntimeTypeOf2(propValue, seen);
-    properties.push({ key: key.stringValue(), type: propType, optional: false, readonly: desc.Writable === Value.false });
+    properties.push({ key: key instanceof JSStringValue ? key.stringValue() : key, type: propType, optional: false, readonly: desc.Writable === Value.false });
   }
   seen.delete(value);
   return { Kind: 'object', Properties: properties, IndexSignatures: [] };

@@ -60,6 +60,7 @@ export function WithoutFreshAccessors(target: TypeRecord, literal: ParseNode | n
     if (member.type === 'MethodDefinition' && !member.UniqueFormalParameters) accessors.add(key);
     else accessors.delete(key); // A later data property or method replaces it.
   }
+  if (!accessors.size) return target;
   return { ...target, Properties: target.Properties.filter((property) => !accessors.has(property.keyDependency ?? property.key)) };
 }
 

@@ -1062,6 +1062,29 @@ function InterfaceStructureOf(t: TypeRecord): TypeRecord | undefined {
   return t.Structure;
 }
 
+/** Extra receiving evidence for a class value at an object-member interface.
+ * Keep nominal subtyping and writable-location compatibility independent. */
+export function ClassValueFitsInterface(source: TypeRecord, target: TypeRecord,
+  describe?: (type: TypeRecord) => TypeRecord | null): boolean {
+  if (source.Kind !== 'nominal' || source.LibraryName !== undefined
+      || (source.Declaration.type !== 'ClassDeclaration' && source.Declaration.type !== 'ClassExpression')) return false;
+  if (target.Kind === 'union') return target.Members.some((member) => ClassValueFitsInterface(source, member, describe));
+  if (target.Kind === 'intersection') {
+    return target.Members.some((member) => ClassValueFitsInterface(source, member, describe))
+      && target.Members.every((member) => IsSubtype(source, member, []) || ClassValueFitsInterface(source, member, describe));
+  }
+  if (target.Kind !== 'nominal') return false;
+  const required = InterfaceStructureOf(target);
+  if (!required || ClassImplements(source, target.Declaration, target)) return false;
+  const shape = describe ? describe(source) : source.Structure && SubstituteTypeArguments(source.Structure, source.Declaration, source.Arguments);
+  const contract = describe ? describe(target) : SubstituteTypeArguments(required, target.Declaration, target.Arguments);
+  if (shape?.Kind !== 'object' || contract?.Kind !== 'object') return false;
+  const lookupOnly = source.LookupOnlyMemberKeys;
+  const members = lookupOnly?.length || shape.Properties.some((property) => property.protected)
+    ? { ...shape, Properties: shape.Properties.filter((property) => !property.protected && !lookupOnly?.includes(property.key)) } : shape;
+  return IsSubtype(members, contract, []);
+}
+
 /** A literal type whose value is a Number, which a complex position may lift. */
 function isNumericLiteralRecord(s: TypeRecord & { Kind: 'literal' }): boolean {
   return s.Value instanceof NumberValue || isTypedNumber(s.Value as Value);
