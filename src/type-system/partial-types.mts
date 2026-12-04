@@ -13,29 +13,28 @@ export function IsPartialDeclaration(node: unknown): boolean {
   return !!declaration?.Partial || !!declaration?.ClassModifiers?.includes('partial');
 }
 
-/** A bare type name in a partial body denotes that contribution's target.
- * This finds syntax only; the checker and evaluator supply their own target
- * context. No evaluated class is associated globally with a partial node.
- */
-export function PartialClassSelfOf(node: ParseNode): ParseNode.ClassDeclaration | undefined {
-  if (node.type !== 'TypeReference' || node.TypeArguments || node.TypeName.MemberNames.length) return undefined;
-  const name = node.TypeName.IdentifierReference.name;
-  const visited = new Set<ParseNode>([node]);
-  for (let owner = node.parent; owner; owner = owner.parent) {
+/** A case or partial body can name its own application. A nearer binding
+ * shadows it. The class header and heritage are outside the body. */
+export function ClassBodySelfOwner(node: ParseNode, name: string): ParseNode.ClassDeclaration | undefined {
+  let child = node;
+  let element: ParseNode | undefined;
+  for (let owner = node.parent; owner; element = child, child = owner, owner = owner.parent) {
     if ((owner.type === 'ClassDeclaration' || owner.type === 'ClassExpression') && owner.BindingIdentifier?.name === name) {
-      if (owner.type !== 'ClassDeclaration' || !IsPartialDeclaration(owner)
-        || (owner.TypeParameters && visited.has(owner.TypeParameters))
-        || (owner.ClassTail.ClassHeritage && visited.has(owner.ClassTail.ClassHeritage))) return undefined;
-      const binding = ResolveBindingDeclaration(node, name);
-      // A local alias, parameter, capture or nested declaration wins over self.
-      for (let scope = binding?.node; scope; scope = scope.parent) {
+      if (owner.type !== 'ClassDeclaration' || child !== owner.ClassTail
+        || (!IsPartialDeclaration(owner) && (owner.TypeParameters?.ListKind ?? 'parameters') === 'parameters')
+        || !owner.ClassTail.ClassBody?.some((member) => member === element)) return undefined;
+      for (let scope = ResolveBindingDeclaration(node, name)?.node; scope; scope = scope.parent) {
         if (scope === owner) return undefined;
       }
       return owner;
     }
-    visited.add(owner);
   }
   return undefined;
+}
+
+export function BareClassBodySelf(node: ParseNode): ParseNode.ClassDeclaration | undefined {
+  return node.type === 'TypeReference' && !node.TypeArguments && !node.TypeName.MemberNames.length
+    ? ClassBodySelfOwner(node, node.TypeName.IdentifierReference.name) : undefined;
 }
 
 export interface PartialStructureContribution {

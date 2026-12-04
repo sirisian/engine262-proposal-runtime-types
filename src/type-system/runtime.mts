@@ -44,7 +44,7 @@ import { ApplyValidateHook, HasMetaHooks, MetaTypeClaiming, CheckedConvertValue,
 import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
 import { isTokenStream } from '../intrinsics/TokenStream.mts';
 import { MetadataObjectFor } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
-import { GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf, ClassCaseApplication } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
 import type { OverloadSignature } from './overloads.mts';
 import { PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
@@ -81,7 +81,7 @@ import { GenericWhereVerified } from './generic-where.mts';
 import { CreateGenericAliasRecord, GenericAliasContextOf } from './generic-alias-context.mts';
 import { AliasFormationFor, BeginAliasFormation, EndAliasFormation, MatchingAliasExpansion, CompleteAliasFormation, type AliasExpansion } from './alias-formation.mts';
 import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-arguments.mts';
-import { PartialClassSelfOf, MergePartialStructures, RuntimePartialContributions, IsPartialDeclaration } from './partial-types.mts';
+import { ClassBodySelfOwner, MergePartialStructures, RuntimePartialContributions, IsPartialDeclaration } from './partial-types.mts';
 import { wrapToType } from './arithmetic.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { unifyTypeParameters, mentionsParameterNamed, substituteParametersNamed } from './unify.mts';
@@ -6346,10 +6346,17 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
     if (!(error instanceof FamilyPatternError)) throw error;
     return Throw.TypeError('$1', Value(error.message));
   }
-  const partialSelf = PartialClassSelfOf(node);
-  if (partialSelf) {
+  const selfOwner = node.type === 'TypeReference' && !node.TypeName.MemberNames.length
+    ? ClassBodySelfOwner(node, node.TypeName.IdentifierReference.name) : undefined;
+  const caseSelf = selfOwner && !IsPartialDeclaration(selfOwner)
+    ? ClassCaseApplication(selfOwner, surroundingAgent.runningExecutionContext.LexicalEnvironment) : undefined;
+  if (selfOwner && node.type === 'TypeReference' && !node.TypeArguments) {
+    if (caseSelf) {
+      const completed = LookupClassType(caseSelf.Constructor);
+      return isTypeObject(completed) ? completed.TypeRecord : caseSelf;
+    }
     for (let i = typeParameterFrames.length - 1; i >= 0; --i) {
-      const self = partialSelfBindings.get(typeParameterFrames[i])?.get(partialSelf);
+      const self = partialSelfBindings.get(typeParameterFrames[i])?.get(selfOwner);
       if (self) return self;
     }
   }
@@ -6518,8 +6525,8 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       const publishedClass = qualifiedClass ?? PublishedClassDenotation(surroundingAgent.runningExecutionContext.LexicalEnvironment, name);
       // Syntax may describe a nearer binding whose body has not run yet.
       // Never use an outer publication to bypass that ordinary shadow.
-      const classDenotation = !lexicalClassBinding || lexicalClassBinding.kind === 'import'
-        || lexicalClassBinding.node === publishedClass?.declaration ? publishedClass : undefined;
+      const classDenotation = caseSelf ? { declaration: caseSelf.Declaration, constructor: ClassFamilyOf(caseSelf.Constructor) }
+        : !lexicalClassBinding || lexicalClassBinding.kind === 'import' || lexicalClassBinding.node === publishedClass?.declaration ? publishedClass : undefined;
       {
         const bound = qualifiedClass ? null : lookupTypeParameter(name, node);
         if (bound) {

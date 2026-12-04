@@ -148,8 +148,9 @@ function declarationInListUncached(items: readonly unknown[], name: string): Bin
         if (boundNamesOf(item.VariableDeclarationList).includes(name)) return { kind: 'var', node: item };
         break;
       case 'ClassDeclaration':
-        // #sec-partial-classes: reopening a class introduces no binding.
-        if ((item.ClassModifiers as readonly string[] | null)?.includes('partial')) break;
+        // Only the primary declares the family binding, in either source order.
+        if ((item.ClassModifiers as readonly string[] | null)?.includes('partial')
+          || ((item.TypeParameters as ParseNode.TypeParameters | null)?.ListKind ?? 'parameters') !== 'parameters') break;
         if ((item.BindingIdentifier as { name?: string } | null)?.name === name) return { kind: 'class', node: item };
         break;
       case 'ImportDeclaration':

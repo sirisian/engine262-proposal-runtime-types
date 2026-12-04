@@ -1357,7 +1357,6 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
           const privEnv = surroundingAgent.runningExecutionContext.PrivateEnvironment;
           const resolved = Q(yield* TypeNodeToTypeRecord(conversionType));
           const opFn = OrdinaryFunctionCreate(surroundingAgent.intrinsic('%Function.prototype%'), 'operator', (e.FormalParameters ?? []) as never, e.FunctionBody, 'non-lexical-this', env, privEnv);
-          ((globalThis as unknown as { __z?: string[] }).__z ??= []).push('REG=' + `convert ${displayType(resolved as never)}`);
           RegisterClassOperator(e.static ? F : proto, `convert ${displayType(resolved as never)}`, opFn);
           if (!e.static && (e.FormalParameters?.length ?? 0) === 0) {
             RegisterOrdinaryConversion(proto, { Target: resolved, Function: opFn, Source: true });

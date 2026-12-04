@@ -2370,6 +2370,19 @@ const classFamilyConstructors = new WeakMap<object, Value>();
 const classBindingIdentities = new WeakMap<object, object>();
 const lexicalClassFamilies = new WeakMap<EnvironmentRecord, Map<ParseNode, Value>>();
 
+// A case has an inner class binding even while it is still in its temporal
+// dead zone. Keep the type it denotes in this evaluation's own lexical scope.
+type CaseApplication = Extract<TypeRecord, { Kind: 'nominal' }> & { Constructor: Value };
+const caseApplications = new WeakMap<EnvironmentRecord, { body: ParseNode, type: CaseApplication }>();
+
+export function ClassCaseApplication(body: ParseNode, environment: EnvironmentRecord): CaseApplication | undefined {
+  for (let scope: EnvironmentRecord | null = environment; scope; scope = scope.OuterEnv) {
+    const entry = caseApplications.get(scope);
+    if (entry?.body === body) return entry.type;
+  }
+  return undefined;
+}
+
 /** Find this declaration's evaluated family without reading a program binding. */
 export function LexicalClassFamily(declaration: ParseNode, environment: EnvironmentRecord): Value | undefined {
   for (let scope: EnvironmentRecord | null = environment; scope; scope = scope.OuterEnv) {
@@ -2450,7 +2463,7 @@ export function ClassFamilyOf(ctor: Value): Value {
 // conflating another argument list or another evaluation of the same syntax.
 // ClassDefinitionEvaluation records the fresh constructor before static fields
 // run; neither source text nor the most recently evaluated declaration is a key.
-const specializationsInProgress = new WeakMap<Value, Map<string, { declaration: ParseNode.ClassDeclaration, ctor?: Value, args?: readonly (TypeRecord | number)[] }>>();
+const specializationsInProgress = new WeakMap<Value, Map<string, { declaration: ParseNode.ClassDeclaration, ctor?: Value, args: readonly (TypeRecord | number)[] }>>();
 
 /**
  * Create the specialization for an application, whatever named it.
@@ -2594,7 +2607,15 @@ export function RegisterClassTypeEnvironment(ctor: Value, environment: Environme
   const inner = name && DeclarativeBindingIdentity(environment, Value(name));
   if (inner) classBindingIdentities.set(inner, identity);
   const progress = family && applicationKey !== undefined && specializationsInProgress.get(family)?.get(applicationKey);
-  if (progress) progress.ctor = ctor;
+  if (progress) {
+    progress.ctor = ctor;
+    if (declaration && declaration !== progress.declaration) {
+      caseApplications.set(environment, { body: declaration, type: {
+        Kind: 'nominal', Declaration: progress.declaration, DeclarationIdentity: identity,
+        Arguments: progress.args, Constructor: ctor,
+      } });
+    }
+  }
   const context = surroundingAgent.runningExecutionContext;
   classTypeContexts.set(ctor, {
     Environment: environment, PrivateEnvironment: privateEnvironment,

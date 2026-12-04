@@ -53,7 +53,7 @@ import { OriginalLibraryFunction, ProvenLibraryOperations } from './library-oper
 import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-arguments.mts';
 import { ProvenStaticLibraryOperations } from './static-library-origin.mts';
 import { ProvenArrayCapacityMembers } from './array-capacity-origin.mts';
-import { IsPartialDeclaration, PartialClassSelfOf, MergePartialStructures, PartialBindings, BoundPartialStructure, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
+import { IsPartialDeclaration, BareClassBodySelf, ClassBodySelfOwner, MergePartialStructures, PartialBindings, BoundPartialStructure, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
 import { VectorMaskMethodSignature } from './vector-signatures.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { CompletionPaths, CompletionValues } from './completion-values.mts';
@@ -4270,8 +4270,9 @@ export function CheckModule(module: ParseNode.Module, specifier?: string): Objec
     const named = declaration as { type?: string, BindingIdentifier?: { name?: string } } | undefined;
     if (named?.type === 'FunctionDeclaration' && typeof named.BindingIdentifier?.name === 'string') {
       builders.set(named.BindingIdentifier.name, declaration as ParseNode);
-    } else if (named?.type === 'ClassDeclaration' && !IsPartialDeclaration(declaration) && typeof named.BindingIdentifier?.name === 'string') {
-      classes.set(named.BindingIdentifier.name, declaration as ParseNode);
+    } else if (declaration?.type === 'ClassDeclaration' && !IsPartialDeclaration(declaration)
+        && (declaration.TypeParameters?.ListKind ?? 'parameters') === 'parameters' && declaration.BindingIdentifier) {
+      classes.set(declaration.BindingIdentifier.name, declaration);
     } else if (named?.type === 'InterfaceDeclaration' && !IsPartialDeclaration(declaration)
         && ((declaration as ParseNode.InterfaceDeclaration).TypeParameters?.ListKind ?? 'parameters') === 'parameters'
         && typeof named.BindingIdentifier?.name === 'string') {
@@ -9008,6 +9009,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const scope = new Map<string, Known | null>(binders.map((p) => [p.BindingIdentifier.name, null]));
     retainTypeArgumentDeclarations(scope, binders, bindings);
     const resolve = (node: ParseNode.Type): Known => {
+      if (body !== primary && BareClassBodySelf(node) === body) return owner;
       typeParameterScopes.push(scope);
       try {
         const written = substituteFreeTypeParameters(resolveType(node), bindings, binders);
@@ -13703,8 +13705,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * and of its bare name in a type position there.
    */
   const injectedInProgress = new Set<object>();
-  const partialSelfInProgress = new Set<ParseNode>();
-  const partialClassSelfType = (part: ParseNode.ClassDeclaration): Known => {
+  const classBodySelfInProgress = new Set<ParseNode>();
+  const classBodySelfType = (part: ParseNode.ClassDeclaration): Known => {
     const primary = partialPrimaryOf(part);
     if (primary?.type !== 'ClassDeclaration' && primary?.type !== 'ClassExpression') return null;
     const argumentsOfSelf = (): TypeRecord[] => (primary.TypeParameters?.TypeParameterList ?? []).map((p, i) => {
@@ -13712,18 +13714,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const pattern = part.TypeParameters?.SpecializationEntryList?.[i]?.Pattern;
       if (!pattern || (pattern.type === 'TypeReference' && pattern.TypeName.IdentifierReference.name === '_')) return argument;
       if (pattern.type === 'CaptureBinding') return { Kind: 'parameter', Name: pattern.BindingIdentifier.name };
-      return resolveType(pattern as ParseNode.Type) ?? argument;
+      const fixed = resolveType(pattern as ParseNode.Type);
+      return fixed && !IsPartialDeclaration(part) ? admittedValueArgument(p, fixed) : fixed ?? argument;
     });
     const scope = pushTypeParameterScopeOf(part);
-    const recursive = partialSelfInProgress.has(part);
-    partialSelfInProgress.add(part);
+    const recursive = classBodySelfInProgress.has(part);
+    classBodySelfInProgress.add(part);
     try {
       const args = argumentsOfSelf();
-      if (recursive) return CanonicalizeType({ Kind: 'nominal', Declaration: primary, Arguments: args, PartialSelf: part });
-      const own = classOverOwnParameters(primary);
-      return own?.Kind === 'nominal' ? withPartialStructure({ ...own, Arguments: args, PartialSelf: part }) : own;
+      const marker = IsPartialDeclaration(part) ? { PartialSelf: part } : {};
+      if (recursive) return CanonicalizeType({ Kind: 'nominal', Declaration: primary, Arguments: args, ...marker });
+      const own = IsPartialDeclaration(part) ? classOverOwnParameters(primary) : classInstanceType(part);
+      return own?.Kind === 'nominal' ? withPartialStructure({ ...own, Declaration: primary, Arguments: args, ...marker }) : own;
     } finally {
-      if (!recursive) partialSelfInProgress.delete(part);
+      if (!recursive) classBodySelfInProgress.delete(part);
       if (scope) typeParameterScopes.pop();
     }
   };
@@ -13757,6 +13761,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!instance || instance.Kind !== 'nominal') return null;
     const target = patternExpression((n as { MemberExpression?: ParseNode }).MemberExpression);
     if (target?.type !== 'IdentifierReference') return null;
+    const owner = ClassBodySelfOwner(target, target.name);
+    if (owner && !IsPartialDeclaration(owner)) return classBodySelfType(owner);
     const decl = (instance as unknown as { Declaration?: ParseNode }).Declaration as {
       TypeParameters?: { ListKind?: string, TypeParameterList?: readonly unknown[] } | null,
       ClassTail?: { ClassHeritage?: unknown },
@@ -13792,7 +13798,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     params.forEach((param, i) => {
       if (bindings.has(param.BindingIdentifier.name)) return;
       const pattern = entries[i]?.Pattern as { type?: string, BindingIdentifier?: { name: string } } | undefined;
-      if (!pattern) return;
+      if (!pattern || (pattern.type === 'TypeReference' && (pattern as ParseNode.TypeReference).TypeName.IdentifierReference.name === '_')) return;
       // An entry holding a capture anywhere - `const T`, or `Map.<K: string,
       // V: const E>` - is open: its parameter stays a parameter, and what
       // depends on it is compared at its bindings, not here.
@@ -17758,6 +17764,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const resolveTypeInContext = (node: ParseNode.Type): Known => {
+    // A capture in a class case's argument pattern denotes its symbolic
+    // binding when that pattern describes the current application.
+    const pattern = node as ParseNode;
+    if (pattern.type === 'CaptureBinding') return { Kind: 'parameter', Name: pattern.BindingIdentifier.name };
     // A pattern's constructor is a family, not a bare application of it.
     if ((node as ParseNode).type === 'TypeName') {
       const name = node as unknown as ParseNode.TypeName;
@@ -17797,9 +17807,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       reportType('rt-type-required', node, '$1', Value(error.message));
       return null;
     }
-    const partialSelf = PartialClassSelfOf(node);
-    if (partialSelf) {
-      const self = partialClassSelfType(partialSelf);
+    const bodyOwner = BareClassBodySelf(node);
+    if (bodyOwner) {
+      const self = classBodySelfType(bodyOwner);
       if (self) return self;
     }
     // A generic class's bare name in its own body is the class over its own
@@ -17903,7 +17913,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       }
       // A bare self type injects its class's own still-unbound parameters.
-      if (n.type === 'TypeReference' && (InjectedClassOf(n) || PartialClassSelfOf(n))) open = true;
+      if (n.type === 'TypeReference' && (InjectedClassOf(n) || BareClassBodySelf(n))) open = true;
       const name = n.type === 'TypeReference' ? n.TypeName.IdentifierReference.name
         : n.type === 'IdentifierReference' ? n.name : undefined;
       const reference = n.type === 'TypeReference' ? n.TypeName.IdentifierReference
@@ -29680,7 +29690,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // arguments has asked for the specialization and needs no adoption.
             // Contribution queries run before the ordinary class walk. Resolve
             // the constructor's source binding rather than a collected name.
-            const base = origin ? instanceTypeOf(origin.declaration) : !binding ? libraryTypeRecord(specName) : null;
+            // A case's inner class value names its evaluated specialization.
+            // An explicit application there selects a peer of the same family
+            // even when an outer value binding has no stable origin.
+            const owner = reference && ClassBodySelfOwner(reference, specName);
+            const family = owner && !IsPartialDeclaration(owner) ? partialPrimaryOf(owner) : undefined;
+            const base = family ? instanceTypeOf(family) : origin ? instanceTypeOf(origin.declaration) : !binding ? libraryTypeRecord(specName) : null;
             if (base && base.Kind === 'nominal') {
               if ((base.Declaration.type === 'ClassDeclaration' || base.Declaration.type === 'ClassExpression')
                   && spec.TypeArguments.TypeArgumentList.some((arg) => arg.type === 'ComputedType')) {
@@ -52540,7 +52555,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // for a bare name in a type position: a constructor's `this.a = a` for
         // `class A<T = uint8> { a: T; constructor(a: T) }` compares a `T` with
         // a `T`, not with a `uint8`.
-        let instanceType: Known = classOverOwnParameters(n);
+        let instanceType: Known = n.type === 'ClassDeclaration' && (n.TypeParameters?.ListKind ?? 'parameters') !== 'parameters' && !IsPartialDeclaration(n)
+          ? classBodySelfType(n) : classOverOwnParameters(n);
         if (IsPartialDeclaration(n)) {
           const primary = partialPrimaryOf(n);
           if (primary) {
