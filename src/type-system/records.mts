@@ -30,6 +30,8 @@ export interface PropertyTypeRecord {
   /** Private origin of a completed computed Symbol key; not a new type identity. */
   readonly keyDependency?: SymbolValue;
   readonly type: TypeRecord;
+  /** A ranked method with an unresolved superclass. Its declared arms still constrain overrides. */
+  readonly openMethod?: 'instance' | 'static';
   /** Effective setter contract, when distinct from the readable type. */
   readonly writeType?: TypeRecord;
   readonly optional: boolean;
@@ -764,7 +766,12 @@ export type TypeRecord =
   // may assume of the slot between two reads, not the representation.
   | { readonly Kind: 'shared', readonly Target: TypeRecord }
   | { readonly Kind: 'object', readonly Properties: readonly PropertyTypeRecord[], readonly IndexSignatures: readonly IndexSignatureRecord[] }
-  | { readonly Kind: 'function', readonly Signatures: readonly SignatureRecord[] };
+  | {
+    readonly Kind: 'function';
+    readonly Signatures: readonly SignatureRecord[];
+    /** Checker evidence of a method that requires a receiver but has an incomplete overload set. */
+    readonly OpenMethod?: true;
+  };
 
 export const anyType: TypeRecord = { Kind: 'any' };
 export const voidType: TypeRecord = { Kind: 'void' };

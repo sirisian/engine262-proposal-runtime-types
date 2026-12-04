@@ -593,7 +593,7 @@ export function ClassValueOrigins(root: ParseNode,
       // A case executes only if selected. A generic partial can apply to zero
       // or several cached constructors at registration, then to future ones.
       // Its possible writes cannot be installed as one unconditional write.
-      if (partial && !dormant && !applications.inertPartials.has(node as ParseNode.ClassDeclaration)) effect(state, node);
+      if (partial && !dormant && !applications.inertRegistration(node as ParseNode.ClassDeclaration, (name) => read(name as Node, state))) effect(state, node);
       const publication = dormant || partial ? deferredEntry(state, true) : state;
       const initialization = generic ? copy(state) : publication;
       visit(node.ClassTail.ClassHeritage, initialization);

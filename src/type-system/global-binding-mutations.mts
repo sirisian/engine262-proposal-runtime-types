@@ -427,6 +427,12 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   const write = (value: unknown, at: Node): void => {
     const node = unwrap(value);
     if (!node) return;
+    // A bare write to the object environment can replace a global
+    // constructor just as globalThis[name] can. Lexical shadows have their own cell.
+    if (node.type === 'IdentifierReference' && !ResolveBindingDeclaration(node, node.name)) {
+      if (globalName(node, true)) record(at, node.name);
+      return;
+    }
     if (node.type === 'MemberExpression') {
       if (origins(node.MemberExpression).has('global')) record(at, keyOf(node));
       return;

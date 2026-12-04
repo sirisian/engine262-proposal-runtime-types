@@ -2587,6 +2587,13 @@ export function IsAssignable(s: TypeRecord, t: TypeRecord): boolean {
   if (s.Kind === 'any' || t.Kind === 'any') {
     return true;
   }
+  // A known method across an unresolved superclass may satisfy a callable
+  // boundary at execution. It cannot supply a receiver-free signature.
+  if (s.Kind === 'function' && s.OpenMethod) {
+    if (t.Kind === 'function') return t.Signatures.every((signature) => !!signature.ThisType);
+    if (t.Kind === 'union') return t.Members.some((member) => IsAssignable(s, member));
+    if (t.Kind === 'intersection') return t.Members.every((member) => IsAssignable(s, member));
+  }
   // A refined primitive type is a subtype of its base (sec-where-clauses: a
   // value of the refined type is a base value satisfying the predicate), as an
   // object refinement already is (round 5 follow-up, Q17).

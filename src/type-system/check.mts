@@ -80,6 +80,7 @@ import { displayPropertyKey,
   parameter, parameterFromDeclaration, generatorDeclaredType, generatorParameters, typeParameterRecordsOf,
   setAliasApplicationImpl,
   badKindedArgument, restElementType, parameterTypeRecord, validateVectorType, IsFamilyRecord, InjectedClassOf, CanonicalWidthArgument, numericArgumentValue, UnderlyingOf } from './records.mts';
+import type { PropertyTypeRecord } from './records.mts';
 import { indexTypeRecord } from './index-type.mts';
 import { CanonicalizeType, isTypeObject, WhereChainOf } from './intern.mts';
 import { elementTypeOfIterable, widenForBinding } from './unify.mts';
@@ -9834,6 +9835,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return null;
   };
 
+  // A superclass can supply a better arm or install an own instance property.
+  // Only a read starting at the method's home still proves a callable receiver.
+  const openReceiverMethod: TypeRecord = { Kind: 'function', Signatures: [], OpenMethod: true };
+  const openMethodRead = (property: PropertyTypeRecord, fromSuper = false): TypeRecord => {
+    return property.openMethod === 'static' || fromSuper ? openReceiverMethod : anyTypeRecord;
+  };
+
   /** Declared member reads use the same contract for String and Symbol keys. */
   const memberReadType = (type: Known, key: string | SymbolValue, forDelete = false, useOrigins = true): Known => {
     const alternatives = useOrigins && type && contributionAlternatives.get(type);
@@ -9864,7 +9872,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (shape?.Kind !== 'object') return null;
       const property = shape.Properties.find((candidate) => candidate.key === key);
       if (property) {
-        const read = inferredPropertyType(property);
+        const read = property.openMethod ? openMethodRead(property) : inferredPropertyType(property);
         const result = property.optional ? joinTypes(read, undefinedType) : read;
         const members = literalMemberReadAnchors.get(shape);
         return members ? selectedMemberType(result, members.get(key) ?? false)
@@ -12267,7 +12275,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // same rule and the same order the instance merge uses. An own method
     // keeps the inherited arms it does not override (Question BX), and is
     // judged against them.
-    const staticArms = withInheritedArms(Properties as never as readonly { key: string | SymbolValue, type: TypeRecord }[],
+    const staticArms = withInheritedArms(node, Properties as never as readonly { key: string | SymbolValue, type: TypeRecord }[],
       ownMethodKeys(node, true, acc.methods, acc.fieldProperties), baseProperties as never, origin?.declaration, true, parts, partialBase);
     staticArms.forEach((property, index) => {
       const own = Properties[index] as unknown as { key: string | SymbolValue, type: TypeRecord };
@@ -12608,23 +12616,53 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     });
   };
 
+  // Follow declaration identities, including a known intermediate class whose
+  // own base was computed. A library class supplies no source overload arms.
+  const openMethodHeritage = (cls: ParseNode): boolean => {
+    const seen = new Set<ParseNode>();
+    for (let at: ParseNode | undefined = cls; at && !seen.has(at);) {
+      seen.add(at);
+      const heritage = (at as ParseNode.ClassDeclaration).ClassTail?.ClassHeritage;
+      if (!heritage) return false;
+      const expression = patternExpression(heritage);
+      if (expression?.type === 'NullLiteral') return false;
+      const target = expression?.type === 'TypeArgumentsExpression' ? patternExpression(expression.Expression) : expression;
+      if (target?.type === 'IdentifierReference' && !ResolveBindingDeclaration(target, target.name)) {
+        const realm = surroundingAgent.currentRealmRecord;
+        const intrinsic = (realm.Intrinsics as unknown as Record<string, Value>)[`%${target.name}%`];
+        if (intrinsic && !shadowedByProgram(target.name)
+          && !realm.GlobalEnv.DeclarativeRecord.bindings.has(Value(target.name)) && !globalBindingMutations.affects(target)
+          && intrinsicData(realm.GlobalObject, Value(target.name)) === intrinsic) return false;
+      }
+      at = heritageClassOf(at);
+      if (!at) return true;
+    }
+    return false;
+  };
+
   /**
    * _properties_, a class's own members, with each method's inherited arms
    * added, where the class's base is _base_, a class of the program, and its
    * inherited members are _inherited_. _methodKeys_ names the own members that
    * are methods: a field or an accessor of a name replaces what it masks.
    */
-  const withInheritedArms = <P extends { key: string | SymbolValue, type: TypeRecord }>(properties: readonly P[], methodKeys: ReadonlySet<string | SymbolValue>,
-    inherited: readonly { key: unknown, type?: TypeRecord | null }[] | null, base: ParseNode | undefined, isStatic: boolean,
+  const withInheritedArms = <P extends { key: string | SymbolValue, type: TypeRecord }>(cls: ParseNode, properties: readonly P[], methodKeys: ReadonlySet<string | SymbolValue>,
+    inherited: readonly { key: unknown, type?: TypeRecord | null, openMethod?: 'instance' | 'static' }[] | null, base: ParseNode | undefined, isStatic: boolean,
     parts: readonly ParseNode[], receiver: Known): P[] => {
-    if (!base || (!inherited && !parts.length)) return [...properties];
+    const open = methodKeys.size > 0 && openMethodHeritage(cls);
+    if (!open && (!base || (!inherited && !parts.length))) return [...properties];
     return properties.map((property) => {
       if (!methodKeys.has(property.key) || property.type?.Kind !== 'function') return property;
       const from = inherited?.find((candidate) => candidate.key === property.key);
-      const method = inheritedMethodType(base, property.key, isStatic, parts, receiver, from?.type ?? null);
-      if (method?.Kind !== 'function') return property;
+      // A known static field, accessor or replacing method ends lookup for
+      // this key. An unknown constructor can still shadow a prototype method.
+      const openRead = open && (!isStatic || ((!from || from.openMethod)
+        && property.type.Signatures.some((signature) => !(signature as DeclaredOverload).Untyped)));
+      const result = openRead ? { ...property, openMethod: isStatic ? 'static' as const : 'instance' as const } : property;
+      const method = base ? inheritedMethodType(base, property.key, isStatic, parts, receiver, from?.type ?? null) : null;
+      if (method?.Kind !== 'function') return result;
       const kept = keptInheritedArms(property.type.Signatures, method.Signatures);
-      if (kept.length === 0) return property;
+      if (kept.length === 0) return result;
       const own = property.type.Signatures.map((body) => {
         if (body[AbstractMethodDeclaration] || (body as DeclaredOverload).Untyped) return body;
         const discharged = kept.flatMap((view) => {
@@ -12639,7 +12677,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (overload) overloadDeclarations.set(annotated, overload);
         return annotated;
       });
-      return { ...property, type: { ...property.type, Signatures: [...own, ...kept] } as TypeRecord };
+      return { ...result, type: { ...property.type, Signatures: [...own, ...kept] } as TypeRecord };
     });
   };
 
@@ -14440,7 +14478,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       pendingAccessorReads.set(n, { contracts: dependentReads, formals: [...formals.values()] });
     } else pendingAccessorReads.delete(n);
-    const withArms = withInheritedArms(Properties, instanceMethodKeys, inheritedMembers, origin?.declaration, false, parts, base);
+    const withArms = withInheritedArms(n, Properties, instanceMethodKeys, inheritedMembers, origin?.declaration, false, parts, base);
     const effectiveDeclaredProperties = [...withArms];
     const receiver: TypeRecord = {
       Kind: 'nominal', Declaration: n,
@@ -14448,7 +14486,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         .map((parameter) => ({ Kind: 'parameter', Name: parameter.BindingIdentifier.name } as TypeRecord)),
       Structure: { Kind: 'object', Properties: baseStructure?.Kind === 'object'
         ? [...baseStructure.Properties.filter((property) => !Properties.some((own) => own.key === property.key)), ...withArms]
-        : Properties, IndexSignatures: [] },
+        : withArms, IndexSignatures: [] },
       Base: base ?? undefined,
       UnresolvedHeritage: heritage && !base && bareHeritage?.type !== 'NullLiteral' ? true : undefined,
       PendingHeritageArguments: pendingHeritageArguments || undefined,
@@ -14865,7 +14903,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     });
     const merged = baseStructure && baseStructure.Kind === 'object'
       ? [...baseStructure.Properties.filter((p) => !Properties.some((own) => own.key === p.key)), ...withArms, ...Properties.slice(withArms.length)]
-      : Properties;
+      : [...withArms, ...Properties.slice(withArms.length)];
     // #sec-typed-classes, overriding: a method whose parameter types match an
     // inherited signature's OVERRIDES it, and an override may narrow the return
     // (covariant returns) but may not change it - "cannot change the return
@@ -17833,6 +17871,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const pushedScope = pushTypeParameterScopeOf(declaration);
     try {
       const Parameters: ParameterRecord[] = [];
+      let ThisType: TypeRecord | null = null;
       for (const p of paramList) {
         const pn = p as { TypeAnnotation?: ParseNode.TypeAnnotation | null, Type?: ParseNode.Type | null, Rest?: boolean, Optional?: boolean, BindingIdentifier?: { name?: string } };
         // An unnamed parameter stores its type in [[Type]] and a named one
@@ -17842,6 +17881,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const r = pt ? resolveType(pt.Type) : { Kind: 'any' as const };
         if (!r) {
           return null;
+        }
+        if (p.IsThis) {
+          ThisType = r;
+          continue;
         }
         // A function TYPE's parameters carry
         // the same record a declaration's do, which is what lets a rest be
@@ -17869,6 +17912,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         Kind: 'function',
         Signatures: [{
           Parameters,
+          ThisType,
           Return,
           ...(fnTypeParameters && fnTypeParameters.length > 0 ? { TypeParameters: typeParameterRecordsOf(fnTypeParameters) } : {}),
         }],
@@ -28246,9 +28290,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // field were run-time only where the same accesses through a binding are
       // Early Errors. The receiver is the innermost `this` frame's [[Base]]: the
       // frame is the class currently being walked, and `super` is its base.
-      case 'SuperProperty':
+      case 'SuperProperty': {
         if (node.Expression) checkPrimitiveConversion(node.Expression, 'string');
-        return superMember(node)?.type ?? null;
+        const property = superMember(node);
+        return property?.openMethod ? openMethodRead(property, true) : property?.type ?? null;
+      }
       case 'SuperCall':
         return thisTypeFrames.at(-1) ?? null;
       case 'ContractReturn':
@@ -44184,7 +44230,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (sequence) return sequence;
       const shape = structureOf(type);
       const property = shape?.Kind === 'object' ? shape.Properties.find((p) => p.key === key) : undefined;
-      return property ? (property.optional ? joinTypes(property.type, undefinedType) : property.type) : null;
+      if (!property) return null;
+      const read = property.openMethod ? openMethodRead(property) : property.type;
+      return property.optional ? joinTypes(read, undefinedType) : read;
     };
     if (source.type?.Kind === 'union') return { type: declaredContribution(source.type) };
     const sequence = sequencePropertyContribution(source.type, key);
@@ -44193,8 +44241,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (t?.Kind === 'object') {
       const property = t.Properties.find((p) => p.key === key);
       if (property) {
-        return { type: property.optional
-          ? CanonicalizeType({ Kind: 'union', Members: [property.type, undefinedType] }) : property.type };
+        const read = property.openMethod ? openMethodRead(property) : property.type;
+        return { type: property.optional ? CanonicalizeType({ Kind: 'union', Members: [read, undefinedType] }) : read };
       }
       const index = t.IndexSignatures.find((ix) => keyAdmittedBy(key, ix.Key));
       if (index) {
@@ -48395,8 +48443,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // #sec-this-adoption: the live path of every call must supply its receiver.
   const checkCallReceiver = (expression: ParseNode, callee: Known): void => {
-    if (callee?.Kind === 'function' && callee.Signatures.length > 0
-      && callee.Signatures.every((sig) => !!(sig as { ThisType?: TypeRecord | null }).ThisType)) {
+    if (callee?.Kind === 'function' && (callee.OpenMethod || (callee.Signatures.length > 0
+      && callee.Signatures.every((sig) => !!(sig as { ThisType?: TypeRecord | null }).ThisType)))) {
       let head: ParseNode = expression;
       // Parentheses and explicit type arguments (`c.m.<4>()`) keep the
       // member access, and with it the object, underneath.

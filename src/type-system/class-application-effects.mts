@@ -32,21 +32,34 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     && (cls.TypeParameters?.SpecializationEntryList ?? []).every(({ Pattern: p }) =>
       p.type === 'LiteralType' || p.type === 'TypeReference' && !p.TypeArguments
         && !p.TypeName.MemberNames.length && (p.TypeName.IdentifierReference.name === '_' || !!intrinsic(p)));
+  // A registration can mention its primary's parameters and ordinary class
+  // denotations without applying a type builder or calling user code.
+  const registrationType = (type: ParseNode.Type | null | undefined, primary: Class): boolean => {
+    if (simpleType(type)) return true;
+    if (type?.type === 'FunctionType') return !type.TypeParameters && registrationType(type.ReturnType, primary)
+      && type.FunctionTypeParameterList.every((p) => !p.Initializer && registrationType(p.TypeAnnotation?.Type ?? p.Type, primary));
+    if (type?.type !== 'TypeReference' || type.TypeArguments || type.TypeName.MemberNames.length) return false;
+    const id = type.TypeName.IdentifierReference;
+    if (primary.TypeParameters?.TypeParameterList.some((p) => !p.IsValueParameter && p.BindingIdentifier.name === id.name)) return true;
+    const binding = ResolveBindingDeclaration(id, id.name);
+    return binding?.kind === 'class' && binding.node.type === 'ClassDeclaration' && !binding.node.TypeParameters;
+  };
   const inertKey = (key: ParseNode.ClassElementName) => key.type !== 'PropertyName'
     || primitiveKey(unwrapped(key.ComputedPropertyName));
   // The name and signature belong to definition. A method body, parameter
   // default or instance initializer only runs when invoked or constructed.
-  const simpleMembers = (cls: Class, phase: 'publish' | 'apply' | 'register') => {
+  const simpleMembers = (cls: Class, phase: 'publish' | 'apply' | 'register', primary?: Class) => {
+    const safeType = (t?: ParseNode.Type) => primary ? registrationType(t, primary) : simpleType(t);
     if (cls.Decorators?.length || cls.ClassTail.ImplementsClause?.length || cls.ClassTail.WhereClauses?.length) return false;
     return (cls.ClassTail.ClassBody ?? []).every((m) => {
       if (m.type === 'ClassStaticBlock') return phase === 'publish';
       if (m.type !== 'MethodDefinition' && m.type !== 'FieldDefinition') return false;
-      if (m.Decorators?.length || !simpleType(m.TypeAnnotation?.Type)
+      if (m.Decorators?.length || !safeType(m.TypeAnnotation?.Type)
         || phase !== 'register' && !inertKey(m.ClassElementName)) return false;
       if (m.type === 'FieldDefinition') return phase !== 'register' && !m.accessor && (!m.static || phase === 'publish');
       return !m.TypeParameters && !m.WhereClauses?.length
         && (m.UniqueFormalParameters ?? m.PropertySetParameterList ?? []).every((p) =>
-          p.type === 'SingleNameBinding' && simpleType(p.TypeAnnotation?.Type));
+          p.type === 'SingleNameBinding' && safeType(p.TypeAnnotation?.Type));
     });
   };
   // Only plain lexical references can be replayed symbolically. An assignment
@@ -60,7 +73,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     return !declaration.Ref && !declaration.TypeAnnotation && !declaration.TypedInitializer;
   };
   const initializationWrites = (cls: Class, partial: boolean): Write[] | undefined => {
-    if (!simpleMembers(cls, partial ? 'register' : 'publish')) return undefined;
+    if (!partial && !simpleMembers(cls, 'publish')) return undefined;
     const keys: Write[] = [], statics: Write[] = [];
     const account = (expr: ParseNode, into: Write[]): boolean => {
       const node = unwrapped(expr);
@@ -142,14 +155,34 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     family.cold = false;
     return true;
   };
+  const registrationPrimary = (cls: ParseNode.ClassDeclaration, read: Read): Class | undefined => {
+    const origin = cls.BindingIdentifier && reference(cls.BindingIdentifier, read);
+    const primary = origin?.source;
+    if (origin?.arguments || (primary?.type !== 'ClassDeclaration' && primary?.type !== 'ClassExpression')
+      || primary.Decorators?.length || cls.ClassTail.ClassHeritage || !simpleSelector(cls)
+      || !simpleMembers(cls, 'register', primary)) return undefined;
+    return primary;
+  };
+  // An ordinary partial can run inside a nested block or callable body,
+  // outside the statement list tracked for fresh specialization caches.
+  const inertRegistration = (cls: ParseNode.ClassDeclaration, read: Read): boolean => {
+    if (inertPartials.has(cls)) return true;
+    const primary = registrationPrimary(cls, read);
+    return !!primary && !primary.TypeParameters && !primary.ClassTail.ClassHeritage && initializationWrites(cls, true)?.length === 0;
+  };
   const definition = (cls: Class, read: Read): boolean => {
     if (isClassCase(cls)) return true;
     if (cls.type === 'ClassDeclaration' && cls.ClassModifiers?.includes('partial')) {
-      const origin = cls.BindingIdentifier && reference(cls.BindingIdentifier, read);
-      const family = origin && !origin.arguments && families.get(origin.source as Class);
-      if (!family || cls.ClassTail.ClassHeritage || !simpleSelector(cls) || !simpleMembers(cls, 'register')) return false;
+      const primary = registrationPrimary(cls, read);
+      if (!primary) return false;
       const writes = initializationWrites(cls, true);
       const inert = writes?.length === 0;
+      const family = families.get(primary);
+      if (!family) {
+        if (!inert || primary.TypeParameters || primary.ClassTail.ClassHeritage) return false;
+        inertPartials.add(cls);
+        return true;
+      }
       if (family.cold) coldPartials.add(cls);
       if (inert) inertPartials.add(cls);
       if (!family.cold && !inert) return false;
@@ -205,5 +238,5 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
   const beforeStatement = (node: ParseNode, read: Read): void => {
     if (!accounted(node, read)) families.clear();
   };
-  return { applications, coldPartials, inertPartials, beforeStatement };
+  return { applications, coldPartials, inertRegistration, beforeStatement };
 }

@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, ok, expectStaticTypeError } from '../harness.mts';
+import { evaluated, expectStaticTypeError, observeScript, ok } from '../harness.mts';
 
 // #sec-runtime-type-of-a-value: a callable's runtime type is its signature at
 // every depth. #sec-isoftype checks that signature at function-typed boundaries.
@@ -117,7 +117,9 @@ test('this-adoption at the boundary: a non-arrow function at a this-typed member
   // The reverse crossing stays refused: a method put where no `this` is supplied.
   expect(ok(`${BUS} class C { on(name: string): void {} } const f: (name: string) => void = new C().on;`)).toBe(false);
   // And an explicit `this` type is met only by a signature that declares one.
-  expect(evaluated(`type S = { x: uint8 }; ${caught('const f: (this: S) => uint8 = () => 1; r = "admitted";')}`)).not.toBe('admitted');
+  expect(observeScript('type S = { x: uint8 }; const f: (this: S) => uint8 = () => 1;'))
+    .toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-assignability' } });
+  expect(evaluated(`type S = { x: uint8 }; const source: any = (): uint8 => 1; ${caught('const f: (this: S) => uint8 = source; r = "admitted";')}`)).not.toBe('admitted');
 });
 
 test('a rest typed by a fixed tuple is positional in the relation', () => {
