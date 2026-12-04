@@ -24,7 +24,7 @@ export function isClassCase(node: Class): boolean {
 export function ClassApplicationEffects(casesOf: (node: Class) => readonly ParseNode[],
   intrinsic: (type: ParseNode.Type) => string | undefined) {
   const families = new Map<Class, { cold: boolean, writes?: Write[], completed?: Set<string> }>();
-  const applications = new WeakMap<ParseNode.TypeArgumentsExpression, Application>();
+  const applications = new WeakMap<ParseNode.TypeArguments, Application>();
   const coldPartials = new WeakSet<ParseNode.ClassDeclaration>();
   const inertPartials = new WeakSet<ParseNode.ClassDeclaration>();
   const simpleType = (type: ParseNode.Type | undefined | null) => !type || type.type === 'LiteralType' || !!intrinsic(type);
@@ -32,12 +32,12 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     && (cls.TypeParameters?.SpecializationEntryList ?? []).every(({ Pattern: p }) =>
       p.type === 'LiteralType' || p.type === 'TypeReference' && !p.TypeArguments
         && !p.TypeName.MemberNames.length && (p.TypeName.IdentifierReference.name === '_' || !!intrinsic(p)));
-  // A registration can mention its primary's parameters and ordinary class
+  // A declaration can mention its primary's parameters and ordinary class
   // denotations without applying a type builder or calling user code.
-  const registrationType = (type: ParseNode.Type | null | undefined, primary: Class): boolean => {
+  const declarationType = (type: ParseNode.Type | null | undefined, primary: Class): boolean => {
     if (simpleType(type)) return true;
-    if (type?.type === 'FunctionType') return !type.TypeParameters && registrationType(type.ReturnType, primary)
-      && type.FunctionTypeParameterList.every((p) => !p.Initializer && registrationType(p.TypeAnnotation?.Type ?? p.Type, primary));
+    if (type?.type === 'FunctionType') return !type.TypeParameters && declarationType(type.ReturnType, primary)
+      && type.FunctionTypeParameterList.every((p) => !p.Initializer && declarationType(p.TypeAnnotation?.Type ?? p.Type, primary));
     if (type?.type !== 'TypeReference' || type.TypeArguments || type.TypeName.MemberNames.length) return false;
     const id = type.TypeName.IdentifierReference;
     if (primary.TypeParameters?.TypeParameterList.some((p) => !p.IsValueParameter && p.BindingIdentifier.name === id.name)) return true;
@@ -49,7 +49,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
   // The name and signature belong to definition. A method body, parameter
   // default or instance initializer only runs when invoked or constructed.
   const simpleMembers = (cls: Class, phase: 'publish' | 'apply' | 'register', primary?: Class) => {
-    const safeType = (t?: ParseNode.Type) => primary ? registrationType(t, primary) : simpleType(t);
+    const safeType = (t?: ParseNode.Type) => primary ? declarationType(t, primary) : simpleType(t);
     if (cls.Decorators?.length || cls.ClassTail.ImplementsClause?.length || cls.ClassTail.WhereClauses?.length) return false;
     return (cls.ClassTail.ClassBody ?? []).every((m) => {
       if (m.type === 'ClassStaticBlock') return phase === 'publish';
@@ -73,7 +73,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     return !declaration.Ref && !declaration.TypeAnnotation && !declaration.TypedInitializer;
   };
   const initializationWrites = (cls: Class, partial: boolean): Write[] | undefined => {
-    if (!partial && !simpleMembers(cls, 'publish')) return undefined;
+    if (!partial && !simpleMembers(cls, 'publish', cls)) return undefined;
     const keys: Write[] = [], statics: Write[] = [];
     const account = (expr: ParseNode, into: Write[]): boolean => {
       const node = unwrapped(expr);
@@ -106,7 +106,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
   const freshFamily = (cls: Class) => {
     const parameters = cls.TypeParameters?.TypeParameterList;
     if (!parameters?.length || cls.TypeParameters?.ListKind !== 'parameters' || cls.ClassModifiers?.length
-      || cls.ClassTail.ClassHeritage || !simpleMembers(cls, 'publish')) return false;
+      || cls.ClassTail.ClassHeritage || !simpleMembers(cls, 'publish', cls)) return false;
     return parameters.every((p) => !p.Arity && !p.IsVariadic && !p.TypeParameterDefault
       && (p.IsValueParameter ? !!p.TypeParameterConstraint && !!intrinsic(p.TypeParameterConstraint) : !p.TypeParameterConstraint));
   };
@@ -116,13 +116,11 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     const origin = read(operand);
     return origin && !origin.deeper ? origin : undefined;
   };
-  const application = (node: ParseNode.TypeArgumentsExpression, read: Read) => {
-    const origin = reference(node.Expression, read);
-    if (!origin || origin.arguments) return false;
-    const family = families.get(origin.source as Class);
+  const recordApplication = (primary: Class, argsNode: ParseNode.TypeArguments): boolean => {
+    const family = families.get(primary);
     if (!family?.writes) return false;
-    const params = (origin.source as Class).TypeParameters!.TypeParameterList;
-    const args = node.TypeArguments.TypeArgumentList;
+    const params = primary.TypeParameters!.TypeParameterList;
+    const args = argsNode.TypeArgumentList;
     if (!args.every((t) => !('IsSpread' in t && t.IsSpread) && simpleType(t))) return false;
     const ordered = assignTypeArguments(params.map((p) => ({
       Name: p.BindingIdentifier.name, Variadic: false, HasDefault: false,
@@ -148,12 +146,29 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     // the application site. A TDZ throw can precede the following writes.
     const initialized = (id: ParseNode.IdentifierReference) => {
       const declaration = ResolveBindingDeclaration(id, id.name)?.node;
-      return !!node.location && !!declaration?.location && declaration.location.endIndex <= node.location.startIndex;
+      return !!argsNode.location && !!declaration?.location && declaration.location.endIndex <= argsNode.location.startIndex;
     };
     if (writes.some(({ target, source }) => !initialized(target) || !initialized(source))) return false;
-    applications.set(node, { cold: family.cold, writes });
+    applications.set(argsNode, { cold: family.cold, writes });
     family.cold = false;
     return true;
+  };
+  const application = (node: ParseNode.TypeArgumentsExpression, read: Read): boolean => {
+    const origin = reference(node.Expression, read);
+    const source = origin?.source;
+    return !origin?.arguments && (source?.type === 'ClassDeclaration' || source?.type === 'ClassExpression')
+      && recordApplication(source, node.TypeArguments);
+  };
+  const annotation = (type: ParseNode.Type): boolean => {
+    if (simpleType(type)) return true;
+    if (type.type !== 'TypeReference' || type.TypeName.MemberNames.length || !type.TypeArguments) return false;
+    // In a type position the lexical declaration denotes its family, even if
+    // its mutable constructor binding now holds a different value.
+    const id = type.TypeName.IdentifierReference;
+    const declaration = ResolveBindingDeclaration(id, id.name);
+    const primary = declaration?.node;
+    return declaration?.kind === 'class' && primary?.type === 'ClassDeclaration'
+      && recordApplication(primary, type.TypeArguments);
   };
   const registrationPrimary = (cls: ParseNode.ClassDeclaration, read: Read): Class | undefined => {
     const origin = cls.BindingIdentifier && reference(cls.BindingIdentifier, read);
@@ -233,7 +248,8 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     if (node.type === 'ExpressionStatement') return expression(node.Expression, read);
     if (node.type !== 'LexicalDeclaration' || node.Decorators?.length || node.LetOrConst === 'using' || node.BindingList.length !== 1) return false;
     const [binding] = node.BindingList;
-    return !!binding.BindingIdentifier && !binding.Ref && !binding.TypeAnnotation && !binding.TypedInitializer && expression(binding.Initializer, read);
+    return !!binding.BindingIdentifier && !binding.Ref && (!binding.TypeAnnotation || annotation(binding.TypeAnnotation.Type))
+      && !binding.TypedInitializer && expression(binding.Initializer, read);
   };
   const beforeStatement = (node: ParseNode, read: Read): void => {
     if (!accounted(node, read)) families.clear();

@@ -511,12 +511,23 @@ export function ClassValueOrigins(root: ParseNode,
       if (!['StringLiteral', 'NumericLiteral', 'BooleanLiteral', 'NullLiteral'].includes(unwrap(key.ComputedPropertyName)?.type ?? '')) effect(state, key);
     }
   };
+  const applyTypeEffects = (args: ParseNode.TypeArguments, state: State, site: Node): void => {
+    const plan = applications.applications.get(args);
+    if (!plan) {
+      effect(state, site);
+      return;
+    }
+    const before = !plan.cold && plan.writes.length ? copy(state) : undefined;
+    for (const write of plan.writes) store(write.target, read(write.source as Node, state), state);
+    if (before) join(state, before, copy(state));
+  };
   const typeEffects = (value: unknown, state: State): void => {
     if (Array.isArray(value)) {
       value.forEach((child) => typeEffects(child, state)); return;
     }
     if (!isNode(value)) return;
-    if (value.type === 'TypeArguments' || value.type === 'TypeArgumentsExpression' || value.type === 'CallExpression') {
+    if (value.type === 'TypeArguments') return applyTypeEffects(value, state, value);
+    if (value.type === 'TypeArgumentsExpression' || value.type === 'CallExpression') {
       effect(state, value);
       return;
     }
@@ -631,13 +642,7 @@ export function ClassValueOrigins(root: ParseNode,
       case 'ParenthesizedExpression': return observe(node, visit(node.Expression, state));
       case 'TypeArgumentsExpression': {
         const base = visit(node.Expression, state);
-        const plan = applications.applications.get(node);
-        if (!plan) effect(state, node);
-        else if (plan.writes.length) {
-          const before = plan.cold ? undefined : copy(state);
-          for (const write of plan.writes) store(write.target, read(write.source as Node, state), state);
-          if (before) join(state, before, copy(state));
-        }
+        applyTypeEffects(node.TypeArguments, state, node);
         return observe(node, base && { ...base, arguments: node.TypeArguments });
       }
       case 'CommaOperator': return observe(node, visit(node.ExpressionList, state));

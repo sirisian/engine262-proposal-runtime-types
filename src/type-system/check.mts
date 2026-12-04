@@ -14308,7 +14308,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!type || !nominalClass(type) || !type.Arguments.length) return false;
     const primary = type.Declaration as ParseNode.ClassDeclaration;
     const cases = classCasesOf(primary);
-    if (!cases.length || [primary, ...cases].every((cls) => constructionPreservesInstance(cls))) return false;
+    if (!cases.length) return !constructionPreservesInstance(primary);
+    if ([primary, ...cases].every((cls) => constructionPreservesInstance(cls))) return false;
     const chosen = selectedClassCase(type);
     return chosen === 'open' || !constructionPreservesInstance(chosen?.Declaration ?? primary);
   };

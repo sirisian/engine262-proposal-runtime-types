@@ -3275,8 +3275,8 @@ function makeObjectType(): TypeRecord {
  * (#sec-inferred-return-types), both as Reflect.typeOf has always reported
  * them; this is that construction, moved to where every reader shares it.
  *
- * One slot per function object: a closure's captured frame and
- * environment are fixed at creation, so the answer does not vary by caller.
+ * A closure's captured environment is fixed. An inherited dispatcher can
+ * acquire different arms when an ordinary prototype descriptor changes.
  */
 export function SignatureTypeOf(value: ObjectValue): TypeRecord {
   const slot = value as { SignatureTypeRecord?: TypeRecord };
@@ -3290,9 +3290,14 @@ export function SignatureTypeOf(value: ObjectValue): TypeRecord {
   // the derivation runs, so the nested ask answers at once and the real
   // signature replaces it on the way out.
   slot.SignatureTypeRecord = { Kind: 'function', Signatures: [{ Parameters: [], Return: null, Untyped: true }] } as unknown as TypeRecord;
-  const record = deriveSignatureType(value);
-  slot.SignatureTypeRecord = record;
-  return record;
+  let record: TypeRecord | undefined;
+  try {
+    record = deriveSignatureType(value);
+    return record;
+  } finally {
+    if (record && (value as { InheritedFrom?: unknown }).InheritedFrom === undefined) slot.SignatureTypeRecord = record;
+    else delete slot.SignatureTypeRecord;
+  }
 }
 
 /** The all-`any` catch-all: the parameters the function takes, untyped, from the nodes alone. */
@@ -3311,6 +3316,8 @@ export function ClassMethodThisTypeOf(value: ObjectValue): TypeRecord | undefine
   return fn.IsClassConstructor !== Value.true && fn.ECMAScriptCode?.parent?.parent?.type === 'ClassTail'
     ? SelfThisTypeRecord : undefined;
 }
+
+const reflectedInheritedMethods = new WeakMap<ObjectValue, { arms: readonly OverloadSignature[], type: TypeRecord }>();
 
 function deriveSignatureType(value: ObjectValue, application?: Map<string, TypeRecord>): TypeRecord {
   // A selected case's value has the case's signature with its
@@ -3379,6 +3386,11 @@ function deriveSignatureType(value: ObjectValue, application?: Map<string, TypeR
   if (declared === null || declared.length === 0) {
     return untypedSignatureOf(value);
   }
+  const live = !application && (value as { InheritedFrom?: unknown }).InheritedFrom !== undefined;
+  if (live) {
+    const prior = reflectedInheritedMethods.get(value);
+    if (prior && prior.arms.length === declared.length && declared.every((arm, index) => arm === prior.arms[index])) return prior.type;
+  }
   // A class constructor returns the class; a generic declaration's, the class
   // over its own parameters.
   let constructedType: TypeRecord | undefined;
@@ -3406,7 +3418,9 @@ function deriveSignatureType(value: ObjectValue, application?: Map<string, TypeR
       ? { TypeParameters: (o as { TypeParameters?: readonly unknown[] }).TypeParameters }
       : {}),
   }));
-  return { Kind: 'function', Signatures } as unknown as TypeRecord;
+  const type = { Kind: 'function', Signatures } as unknown as TypeRecord;
+  if (live) reflectedInheritedMethods.set(value, { arms: declared, type });
+  return type;
 }
 
 /**
