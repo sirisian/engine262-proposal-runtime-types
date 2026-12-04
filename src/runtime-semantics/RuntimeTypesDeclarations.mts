@@ -1,3 +1,5 @@
+import { CheckPartialFamilyMethod, HasPartialFamilyComparison, ordinaryTypedMethod, PublishPartialFamilyMethods } from '../type-system/partial-method-families.mts';
+import { admitNumericPattern } from '../type-system/literal-fit.mts';
 import { SourceWhereType, lookupTypeParameter } from '../type-system/runtime.mts';
 import { RegisterFunctionTypeParameterScope, copyTypeParameterFrame, bindTypeParameter, implicitFalseDefaultMatches } from '../type-system/runtime.mts';
 import { DeclaredMemberImplements } from '../type-system/implements-member.mts';
@@ -54,7 +56,7 @@ import { GetValue } from '../abstract-ops/all.mts';
 import { protocolInterfaceRecord } from '../type-system/iteration-types.mts';
 import { CanonicalizeType } from '../type-system/intern.mts';
 import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
-import { InjectedClassOf, instantiateClassBodySelf, mentionsTypeParameter, parameter, type TypeRecord, type SignatureRecord } from '../type-system/records.mts';
+import { declaredConstraintOf, MethodContractDeclaration, InjectedClassOf, instantiateClassBodySelf, mentionsTypeParameter, parameter, type TypeRecord, type SignatureRecord } from '../type-system/records.mts';
 import { beginResolvingAlias, endResolvingAlias, tieAliasKnot, recordResolvedAlias, recordGenericAliasDeclaration } from '../type-system/resolving-aliases.mts';
 import { FirstInlineCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
@@ -82,7 +84,7 @@ import { ThrowCompletion } from '../completion.mts';
 import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, ResolveInitializedBinding } from '../execution-context/Environment.mts';
 import { intrinsicDeclarationName } from '../type-system/records.mts';
 import { libraryTypeRecord } from '../type-system/records.mts';
-import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, OwnInstanceDeclarationsOf, InstallClassConversion, ValidatePartialClassConversions, type PartialClassConversion } from './ClassDefinitionEvaluation.mts';
+import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, OwnClassMemberContractsOf, OwnInstanceDeclarationsOf, InstallClassConversion, ValidatePartialClassConversions, type PartialClassConversion } from './ClassDefinitionEvaluation.mts';
  import { Evaluate_PropertyName } from './PropertyName.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
 import { InitializeBoundName } from './BindingInitialization.mts';
@@ -2218,8 +2220,38 @@ function* RegisterPartialInterface(node: ParseNode.InterfaceDeclaration): PlainE
   return undefined;
 }
 
-function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode.ClassDeclaration, ctor: Value,
-  args: readonly (TypeRecord | number)[], conversions: PartialClassConversion[]): PlainEvaluator<void> {
+// Use source contracts for preflight, then retain the actually evaluated member
+// declarations on successful publication. Instantiation here never evaluates a
+// property name, runs an annotation, or materializes a class application.
+function checkPartialApplicationMethods(ctor: Value, node: ParseNode.ClassDeclaration, application: TypeRecord,
+  bindings: ReadonlyMap<string, TypeRecord>, environment: EnvironmentRecord): PlainCompletion<void> {
+  if (application.Kind !== 'nominal') return undefined;
+  const elements: readonly ParseNode[] = node.ClassTail.ClassBody ?? [];
+  for (const isStatic of [false, true]) {
+    const shape = isStatic ? PublishedClassObjectTypeOf(node) : DeclaredClassContractOf(node)?.Structure;
+    if (shape?.Kind !== 'object') continue;
+    for (const property of shape.Properties) {
+      if (property.type?.Kind !== 'function') continue;
+      const key = property.key;
+      if (typeof key === 'string' && !HasPartialFamilyComparison(ctor, key, isStatic)) continue;
+      const own = property.type.Signatures.filter((signature) => {
+        const declaration = signature[MethodContractDeclaration];
+        return declaration && elements.includes(declaration);
+      });
+      if (!own.length || own.some((signature) => !ordinaryTypedMethod(signature[MethodContractDeclaration]))) continue;
+      const template: TypeRecord = { Kind: 'object', IndexSignatures: [], Properties: [{ ...property, type: { Kind: 'function', Signatures: own } }] };
+      const bound = instantiateTypeInFrame(instantiateClassBodySelf(template, node, application)!, bindings);
+      const checked = InstantiateCheckedBindings(new Map([['method', bound]]), environment, application).get('method');
+      if (checked?.Kind !== 'object') continue;
+      const member = checked.Properties[0];
+      if (member.type?.Kind === 'function') Q(CheckPartialFamilyMethod(ctor, { key: member.key, static: isStatic, arms: member.type.Signatures }));
+    }
+  }
+  return undefined;
+}
+
+function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode.ClassDeclaration | ParseNode.ClassExpression, ctor: Value,
+  args: readonly (TypeRecord | number)[], conversions: PartialClassConversion[]): PlainEvaluator<boolean> {
   const context = surroundingAgent.runningExecutionContext;
   const priorEnvironment = context.LexicalEnvironment;
   const priorPrivate = context.PrivateEnvironment;
@@ -2235,21 +2267,24 @@ function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode
   try {
     if (extension.node.TypeParameters) {
       const selected = Q(yield* SelectClassCase(primary as never, [extension.node] as never, args, ClassTypeContextOf(ClassFamilyOf(ctor))));
-      if (!selected) return undefined;
+      if (!selected) return false;
       for (const [name, type] of selected.Frame) frame.set(name, type);
     }
     const published = PublishedClassTypeOf(primary);
     const completed = LookupClassType(ctor as object);
-    BindPartialClassSelf(frame, extension.node, completed && isTypeObject(completed) ? completed.TypeRecord : {
+    const application: TypeRecord = completed && isTypeObject(completed) ? completed.TypeRecord : {
       ...(published?.Kind === 'nominal' ? published : {}),
       Kind: 'nominal', Declaration: primary, DeclarationIdentity: ClassFamilyIdentityOf(ctor),
       Arguments: args, Constructor: ctor, Base: RuntimeClassBaseOf(ctor),
-    });
+    };
+    BindPartialClassSelf(frame, extension.node, application);
+    Q(checkPartialApplicationMethods(ctor, extension.node, application, frame, extension.environment));
     // Each application retains its own lexical value-parameter bindings. The
     // transient type frame alone cannot resolve later reads from method bodies.
     context.LexicalEnvironment = NewTypeParameterEnvironment(extension.environment,
       [...primary.TypeParameters?.TypeParameterList ?? [], ...extension.node.TypeParameters?.Captures ?? []], frame);
     Q(yield* PartialClassMergeEvaluation(ctor as never, extension.node.ClassTail, conversions));
+    return true;
   } finally {
     popTypeParameterFrame();
     context.LexicalEnvironment = priorEnvironment;
@@ -2327,7 +2362,7 @@ function knownPartialTargetMatches(node: ParseNode.Type, target: TypeRecord | nu
   });
 }
 
-function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration, node: ParseNode.ClassDeclaration, family: Value): PlainEvaluator<() => PlainCompletion<void>> {
+function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration | ParseNode.ClassExpression, node: ParseNode.ClassDeclaration, family: Value): PlainEvaluator<() => PlainCompletion<void>> {
   const frame = new Map<string, TypeRecord>();
   for (const parameter of [...(primary.TypeParameters?.TypeParameterList ?? []), ...(node.TypeParameters?.Captures ?? [])]) {
     frame.set(parameter.BindingIdentifier.name, { Kind: 'parameter', Name: parameter.BindingIdentifier.name });
@@ -2343,7 +2378,23 @@ function* PreparePartialClassStructure(primary: ParseNode.ClassDeclaration, node
   if (published?.Kind !== 'nominal') return () => undefined;
   const identity = ClassFamilyIdentityOf(family);
   const parts = RuntimePartialContributions(identity);
-  const contribution = { Declaration: node, Structure: () => published.Structure ?? null, Resolve: (type: ParseNode) => types.get(type) ?? null };
+  const contribution: PartialStructureContribution = { Declaration: node, Structure: () => published.Structure ?? null, Resolve: (type) => types.get(type) ?? null,
+    AdmitValuePattern: (parameter, pattern) => {
+      const domain = parameter.TypeParameterDomain;
+      if (!domain) return pattern;
+      const name = domain.type === 'TypeReference' && !domain.TypeArguments && !domain.TypeName.MemberNames.length
+        && !ResolveBindingDeclaration(domain, domain.TypeName.IdentifierReference.name) ? domain.TypeName.IdentifierReference.name : undefined;
+      return admitNumericPattern(pattern, declaredConstraintOf(domain) ?? (name ? builtinTypeRecord(name) : undefined));
+    } };
+  // Validate known matches across all cached applications before changing the
+  // first one. The actual selector still runs in its own environment at install.
+  const cached = classSpecializations.get(family);
+  if (cached && !node.ClassTail.WhereClauses?.length) for (const ctor of cached.values()) {
+    const object = LookupClassType(ctor);
+    if (!isTypeObject(object) || object.TypeRecord.Kind !== 'nominal') continue;
+    const bindings = PartialBindings(object.TypeRecord, contribution);
+    if (bindings) Q(checkPartialApplicationMethods(ctor, node, object.TypeRecord, bindings, surroundingAgent.runningExecutionContext.LexicalEnvironment));
+  }
   const operators = (node.ClassTail.ClassBody ?? []).filter(IsInstanceConversion);
   const records = () => NominalRecordsOf(primary).filter((record) => record.Kind === 'nominal' && record.DeclarationIdentity === identity);
   const plan = (targets: readonly TypeRecord[]): PlainCompletion<TypeRecord[]> => {
@@ -2426,7 +2477,8 @@ export function* RegisterPartialClass(ctor: Value, node: ParseNode.ClassDeclarat
     sourceText: surroundingAgent.runningExecutionContext.ScriptOrModule };
   if (!declaration) {
     const type = LookupClassType(ctor as object);
-    if (type && isTypeObject(type) && type.TypeRecord.Kind === 'nominal' && type.TypeRecord.Declaration.type === 'ClassDeclaration') {
+    if (type && isTypeObject(type) && type.TypeRecord.Kind === 'nominal'
+      && (type.TypeRecord.Declaration.type === 'ClassDeclaration' || type.TypeRecord.Declaration.type === 'ClassExpression')) {
       const primary = type.TypeRecord.Declaration;
       const commit = Q(yield* PreparePartialClassStructure(primary, node, ctor));
       Q(yield* ApplyPartialClass(extension, primary, ctor, type.TypeRecord.Arguments, conversions));
@@ -2444,20 +2496,23 @@ export function* RegisterPartialClass(ctor: Value, node: ParseNode.ClassDeclarat
       }
     }
     conversions.forEach(InstallClassConversion);
+    PublishPartialFamilyMethods(ctor, node, OwnClassMemberContractsOf(ctor));
     return undefined;
   }
   const extensions = partialClassExtensions.get(ClassFamilyOf(ctor)) ?? [];
   if (extensions.some((entry) => entry.node === node && entry.environment === extension.environment)) return undefined;
   const commit = Q(yield* PreparePartialClassStructure(declaration, node, ClassFamilyOf(ctor)));
+  const installed: Value[] = [];
   for (const specialized of classSpecializations.get(ClassFamilyOf(ctor))?.values() ?? []) {
     const type = LookupClassType(specialized);
     if (type && isTypeObject(type) && type.TypeRecord.Kind === 'nominal') {
-      Q(yield* ApplyPartialClass(extension, declaration, specialized, type.TypeRecord.Arguments, conversions));
+      if (Q(yield* ApplyPartialClass(extension, declaration, specialized, type.TypeRecord.Arguments, conversions))) installed.push(specialized);
     }
   }
   Q(ValidatePartialClassConversions(conversions));
   Q(commit());
   conversions.forEach(InstallClassConversion);
+  for (const application of installed) PublishPartialFamilyMethods(application, node, OwnClassMemberContractsOf(application));
   const registered = partialClassExtensions.get(ClassFamilyOf(ctor)) ?? extensions;
   registered.push(extension);
   partialClassExtensions.set(ClassFamilyOf(ctor), registered);
@@ -3333,7 +3388,10 @@ function* SpecializeFromFrame(
         // application being admitted. Evaluate them once while the constructor
         // is still in progress, before verifying its complete declaration graph.
         for (const extension of partialClassExtensions.get(family) ?? []) {
-          Q(yield* ApplyPartialClass(extension, declaration, specialized.Value as Value, argRecords, conversions));
+          const target = specialized.Value as Value;
+          if (Q(yield* ApplyPartialClass(extension, declaration, target, argRecords, conversions))) {
+            PublishPartialFamilyMethods(target, extension.node, OwnClassMemberContractsOf(target));
+          }
         }
       }
     } finally {
@@ -3352,7 +3410,7 @@ function* SpecializeFromFrame(
     }, body, RuntimePartialContributions(ClassFamilyIdentityOf(family))));
     Q(ValidatePartialClassConversions(conversions));
     Q(yield* InstallTypeLayoutProperties(ctor as ObjectValue, record));
-    AssociateClassType(ctor, GetTypeObject(record));
+    Q(AssociateClassType(ctor, GetTypeObject(record)));
     conversions.forEach(InstallClassConversion);
     byArgs.set(cacheKey, ctor);
     selectedDeclarations.set(ctor as object, body);

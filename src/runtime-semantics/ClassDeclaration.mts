@@ -76,10 +76,10 @@ function* BindingClassDeclarationEvaluationImpl(ClassDeclaration: ParseNode.Clas
       if (!ClassDeclaration.TypeParameters?.TypeParameterList.length) {
         (anon as unknown as { TypeRecord?: TypeRecord }).TypeRecord = record;
         Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, anon));
-        AssociateClassType(anon, anon);
+        Q(AssociateClassType(anon, anon));
         RegisterStampedClass(ClassDeclaration, anon);
       } else {
-        AssociateClassType(anon, typeObject);
+        Q(AssociateClassType(anon, typeObject));
       }
     }
     return anon;
@@ -134,7 +134,7 @@ function* BindingClassDeclarationEvaluationImpl(ClassDeclaration: ParseNode.Clas
       // of the same source has already populated the nominal intern table.
       (value as unknown as { TypeRecord?: unknown }).TypeRecord = runtimeRecord;
       Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, value as unknown as ObjectValue));
-      AssociateClassType(value, value);
+      Q(AssociateClassType(value, value));
       // #sec-provenance: a class type carried NO origin, while an alias, an
       // interface and an enum all do - so a tool could say where every other
       // declaration form was written and nothing about a class, which is the
@@ -144,7 +144,7 @@ function* BindingClassDeclarationEvaluationImpl(ClassDeclaration: ParseNode.Clas
         OriginOfNode(ClassDeclaration as never, 'ClassDeclaration', className.stringValue()));
       RegisterStampedClass((typeObject as unknown as { TypeRecord: { Declaration: object } }).TypeRecord.Declaration, value as unknown as ObjectValue);
     } else {
-      AssociateClassType(value, typeObject);
+      Q(AssociateClassType(value, typeObject));
       // A GENERIC class: recorded on BOTH the generic Type Object and the
       // constructor, because a tool may hold either. `G` in a type position is
       // the generic; `G` in expression position is the constructor, and asking

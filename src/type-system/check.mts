@@ -108,7 +108,7 @@ import {
   typeArgumentNameOf as typeArgumentNameOfShared,
   assignTypeArguments as assignTypeArgumentsShared,
 } from './type-argument-order.mts';
-import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, SignatureNarrowingsSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
@@ -120,6 +120,7 @@ import { nominalClass } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
 import { resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
+import { ambiguousOnOmittedTail, changesReferenceContract, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
 import { BindNamedArguments, type ArgumentItem } from './named-arguments.mts';
@@ -128,7 +129,7 @@ import { invalidTupleRest } from './tuple-rests.mts';
 import { isFloatTypeName, isIntegerTypeName, numericLibraryRows } from './numeric-signatures.mts';
 import { inferRegExpLiteralType } from './regexp-inference.mts';
 import { Atoms, AtomsOfType } from './Atoms.mts';
-import { decimalWidthOf, eraseMetadata, hasNumberMember, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
+import { admitNumericPattern, decimalWidthOf, eraseMetadata, hasNumberMember, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
 import { falsyPartOf, truthyPartOf, joinTypes, logicalResultType, shortCircuitPartOf } from './logical-types.mts';
 import {
   effectiveFunctionType, callableForm, sameConstructParameter, selectConstructSignature,
@@ -11177,13 +11178,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!parameter?.IsValueParameter || parameter.IsVariadic || !parameter.TypeParameterDomain
       || argument.Kind !== 'literal' || !(argument.Value instanceof NumberValue)) return argument;
     const domain = declaredConstraintOf(parameter.TypeParameterDomain) ?? resolveType(parameter.TypeParameterDomain);
-    if (domain?.Kind !== 'primitive' || !['int', 'uint', 'float16', 'float32', 'float64'].includes(domain.Name)
-      || (domain.Name === 'int' || domain.Name === 'uint') && typeof domain.Arguments[0] !== 'number') return argument;
-    const value = argument.Value.value;
-    if (!fitsNumericType(value, domain.Name, domain.Arguments)) return argument;
-    const converted = wrapToType(value, domain);
-    if (typeof converted === 'number' && Number.isFinite(value) && !Number.isFinite(converted)) return argument;
-    return { ...argument, Value: new TypedNumberValue(converted, domain), Base: domain };
+    return admitNumericPattern(argument, domain);
   };
 
   /**
@@ -11452,7 +11447,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // meaning of an interface does not depend on the order its declarations
     // load". Taking the first and not overwriting keeps this pass order-
     // independent for the programs that are legal.
-    const declarations = declared ? declared.filter((part) => part.parent === node.parent) : [decl];
+    const declarations = declared?.filter((part) => part.parent === node.parent) ?? [];
+    // An outer namesake may already be registered while this lexical
+    // declaration is first resolved. Its own members belong to the contract
+    // even when the name pre-pass has only seen the outer declaration.
+    if (!declarations.includes(node)) declarations.unshift(node);
     // Each member paired with the INDEX of the declaration it came from, so a
     // redeclaration ACROSS declarations can be told from two members written in
     // one.
@@ -12470,20 +12469,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // A common concrete positional prefix can leave both declarations relying
   // on absent value parameters. Ask the resolver so actual ranks, required
   // reference rests and ordinary arity preference all apply to the witness.
-  const ambiguousOnOmittedTail = (a: readonly ParameterRecord[], b: readonly ParameterRecord[]): boolean => {
-    if (!a.some(admitsMissingValue) || !b.some(admitsMissingValue)) return false;
-    const requiredEnd = (params: readonly ParameterRecord[]) => params.findLastIndex((p) =>
-      !p.Optional && !p.Rest && !admitsMissingValue(p)) + 1;
-    const end = Math.max(requiredEnd(a), requiredEnd(b));
-    if (!a.slice(end).some(admitsMissingValue) || !b.slice(end).some(admitsMissingValue)) return false;
-    const candidates = [{ Parameters: a, Function: Value.undefined }, { Parameters: b, Function: Value.undefined }];
-    return [a, b].some((params) => {
-      const prefix = params.slice(0, end);
-      if (prefix.some((p) => p.Rest || p.Type.Kind === 'any' || mentionsTypeParameter(p.Type))) return false;
-      const witness = prefix.map((p): TypeRecord => p.Ref ? { Kind: 'reference', Target: p.Type } : p.Type);
-      return resolveOverloadByTypes(candidates as never, witness).Kind === 'ambiguous';
-    });
-  };
+
 
   /**
    * #sec-overload-resolution: "Two signatures declared for one name must not be
@@ -12656,11 +12642,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return list === 'specialization' || list === 'mixed' || !!(element as { BodylessOwner?: boolean }).BodylessOwner;
   });
 
-  /** #sec-typed-classes: one arm overrides another by its parameter types alone. */
-  const sameParameterTypes = (x: SignatureRecord, y: SignatureRecord): boolean => x.Parameters.length === y.Parameters.length
-    && (x.Parameters as readonly ParameterRecord[]).every((p, i) => sameConstructParameter(p.Type ?? null, (y.Parameters as readonly ParameterRecord[])[i]?.Type ?? null));
-
-
   // This relation is over individual declarations, before method grouping.
   const replacesContract = (member: MemberContract, prior: MemberContract): boolean => {
     if (member.key !== prior.key || member.kind !== prior.kind || member.static !== prior.static) return false;
@@ -12767,28 +12748,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const checkExactOverride = (n: ParseNode, key: string | SymbolValue, sig: SignatureRecord, base: SignatureRecord, bareBase: Known, at: ParseNode, diagnose = reportType): void => {
-    if (sig.Parameters.some((q, k) => !!q.Ref !== !!base.Parameters[k].Ref) || !SignatureNarrowingsSubtype(sig, base)) {
+    if (changesReferenceContract(sig, base)) {
       diagnose('rt-inherited-contract', at, '$1 changes an inherited reference or narrowing contract', Value(String(key)));
     }
-    if (![...sig.Parameters, ...base.Parameters].some((p) => mentionsTypeParameter(p.Type)) && !OverrideParametersSubtype(sig, base)) {
+    if (losesArgumentLists(sig, base)) {
       diagnose('rt-inherited-contract', at, '$1 cannot bind every argument list admitted by the inherited signature', Value(String(key)));
     }
-    // #sec-inferred-return-types: publication supplies the return
-    // contract wherever an explicit annotation would be consulted.
-    const returned = sig.Return ?? sig.InferredReturn;
-    const inheritedReturn = base.Return ?? base.InferredReturn;
-    if (!returned || !inheritedReturn || returned.Kind === 'any' || inheritedReturn.Kind === 'any'
-      || mentionsTypeParameter(returned) || mentionsTypeParameter(inheritedReturn)) {
-      return;
-    }
-    // The class being declared is not yet a registered subtype of its
-    // base - its record is under construction - so a covariant return
-    // naming the class itself (`f(): B` over `f(): A`) stands in for
-    // the base it extends: `B <: bareBase` by construction, and if
-    // `bareBase <: inherited` then so is `B`.
-    if (!IsSubtype(returned, inheritedReturn, []) && !(returned.Kind === 'nominal' && returned.Declaration === n
-      && bareBase && IsSubtype(bareBase, inheritedReturn, []))) {
-      diagnose('rt-inherited-contract', at, '$1 changes the return type of an inherited signature from $2 to $3; an override may narrow a return but not change it', Value(String(key)), Value(displayType(inheritedReturn)), Value(displayType(returned)));
+    const conflict = overrideReturnConflict(sig, base, n, bareBase);
+    if (conflict) {
+      diagnose('rt-inherited-contract', at, '$1 changes the return type of an inherited signature from $2 to $3; an override may narrow a return but not change it', Value(String(key)), Value(displayType(conflict.lost)), Value(displayType(conflict.won)));
     }
   };
 
@@ -12810,62 +12778,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * declares, or of types both admit at each position.
    */
   const checkInheritedArms = (cls: ParseNode, key: string | SymbolValue, own: readonly SignatureRecord[], kept: readonly SignatureRecord[], at: ParseNode = cls, diagnose = reportType): void => {
-    const plain = (signature: SignatureRecord) => !(signature as { Untyped?: boolean }).Untyped && !(signature.TypeParameters?.length)
-      && !(signature.Parameters as readonly ParameterRecord[]).some((p) => !p.Type || p.Type.Kind === 'any' || mentionsTypeParameter(p.Type));
-    const membersOf = (t: TypeRecord): readonly TypeRecord[] => (t.Kind === 'union' ? (t as { Members: readonly TypeRecord[] }).Members : [t]);
     const name = typeof key === 'string' ? Value(key) : key;
-    for (const mine of own) {
-      for (const theirs of kept) {
-        if (theirs[AbstractMethodDeclaration] && mine[ImplementedAbstractMethods]?.includes(theirs[AbstractMethodDeclaration])) continue;
-        if (!(mine as DeclaredOverload).Untyped && !(theirs as DeclaredOverload).Untyped
-            && !mine.TypeParameters?.length && !theirs.TypeParameters?.length
-            && ((!mine.Return && !theirs.Return) || (mine.Return && theirs.Return && SameType(mine.Return, theirs.Return)))
-            && [...mine.Parameters, ...theirs.Parameters].every((p) => p.Type)
-            && ambiguousOnOmittedTail(mine.Parameters, theirs.Parameters)) {
-          diagnose('rt-overload-declaration', at, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
-          return;
-        }
-        if (!plain(mine) || !plain(theirs)) continue;
-        const a = mine.Parameters as readonly ParameterRecord[];
-        const b = theirs.Parameters as readonly ParameterRecord[];
-        const witnesses: TypeRecord[][] = [];
-        for (const params of [a, b]) {
-          const fixed = params.filter((p) => !p.Rest);
-          const required = fixed.filter((p) => !p.Optional).length;
-          for (let count = required; count <= fixed.length; count += 1) witnesses.push(fixed.slice(0, count).map((p) => p.Type));
-        }
-        const count = Math.min(a.length, b.length);
-        if (!a.some((p) => p.Rest) && !b.some((p) => p.Rest)) {
-          const shared: TypeRecord[] = [];
-          for (let i = 0; i < count; i += 1) {
-            const common = [...membersOf(a[i]!.Type).filter((m) => IsAssignable(m, b[i]!.Type)), ...membersOf(b[i]!.Type).filter((m) => IsAssignable(m, a[i]!.Type))];
-            if (common.length === 0) break;
-            shared.push(common[0]!);
-          }
-          if (shared.length === count) witnesses.push(shared);
-        }
-        const left = { Parameters: a, Function: Value.undefined };
-        const right = { Parameters: b, Function: Value.undefined };
-        for (const witness of witnesses) {
-          if (selectClassOverload([left], witness, true).Kind !== 'resolved' || selectClassOverload([right], witness, true).Kind !== 'resolved') continue;
-          const chosen = selectClassOverload([left, right], witness);
-          if (chosen.Kind === 'ambiguous') {
-            diagnose('rt-overload-declaration', at, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
-            return;
-          }
-          if (chosen.Kind !== 'resolved') continue;
-          const winner = chosen.Signature === (left as never) ? mine : theirs;
-          const loser = winner === mine ? theirs : mine;
-          const won = winner.Return ?? winner.InferredReturn;
-          const lost = loser.Return ?? loser.InferredReturn;
-          if (!won || !lost || won.Kind === 'any' || lost.Kind === 'any' || mentionsTypeParameter(won) || mentionsTypeParameter(lost) || IsSubtype(won, lost, [])) continue;
-          diagnose('rt-inherited-contract', at, winner === mine
-            ? '$1 declares an overload of $2 that a call selects in place of an inherited one for the arguments both accept, so it may narrow the inherited return type $3 but not change it to $4'
-            : '$1 declares an overload of $2 that an inherited one is selected in place of for the arguments both accept, so its return type $4 must admit the inherited $3',
-          Value(classNameForDiagnostics(cls) ?? 'the class'), name, Value(displayType(winner === mine ? lost : won)), Value(displayType(winner === mine ? won : lost)));
-          return;
-        }
+    for (const mine of own) for (const theirs of kept) {
+      const conflict = inheritedArmConflict(mine, theirs, selectClassOverload);
+      if (!conflict) continue;
+      if (conflict.kind === 'ambiguous') {
+        diagnose('rt-overload-declaration', at, '$1 declares an overload of $2 that is ambiguous with an inherited one for some argument list', Value(classNameForDiagnostics(cls) ?? 'the class'), name);
+      } else {
+        const { derivedWins, won, lost } = conflict;
+        diagnose('rt-inherited-contract', at, derivedWins
+          ? '$1 declares an overload of $2 that a call selects in place of an inherited one for the arguments both accept, so it may narrow the inherited return type $3 but not change it to $4'
+          : '$1 declares an overload of $2 that an inherited one is selected in place of for the arguments both accept, so its return type $4 must admit the inherited $3',
+        Value(classNameForDiagnostics(cls) ?? 'the class'), name, Value(displayType(derivedWins ? lost : won)), Value(displayType(derivedWins ? won : lost)));
       }
+      return;
     }
   };
 

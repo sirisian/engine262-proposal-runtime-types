@@ -122,8 +122,11 @@ test("generic class implements", () => {
   expect(ok("interface I<T:type>{x:T;}value class C<T:type extends value> implements I.<T>{x:T;constructor(x:T){this.x=x;}}let i:I.<uint8>=new C.<uint8>(1);")).toBe(true);
 });
 
-test("generic empty interface identity", () => {
-  expectStaticTypeError("interface I<T:type>{}class C implements I.<uint8>{}let i:I.<string>=new C();");
+test('an empty generic interface admits a value while its declared application retains its identity', () => {
+  const head = 'interface I<T:type>{} class C implements I.<uint8>{} ';
+  expect(evaluated(head + 'let i:I.<string>=new C(); '
+    + '[i instanceof C, Reflect.isAssignable(type C,type I.<uint8>), Reflect.isAssignable(type C,type I.<string>)].join("/");')).toBe('true/true/false');
+  expectStaticTypeError('interface I<T:type>{x:T;} class C implements I.<uint8>{x:uint8=1;} let i:I.<string>=new C();');
 });
 
 test("generic index inherited", () => {

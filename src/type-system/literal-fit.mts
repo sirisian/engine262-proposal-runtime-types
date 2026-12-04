@@ -1,6 +1,7 @@
 import { SameValue } from '../abstract-ops/testing-comparison.mts';
-import { BigIntValue, NumberValue, SymbolValue } from '../value.mts';
+import { BigIntValue, NumberValue, SymbolValue, TypedNumberValue } from '../value.mts';
 import type { TypeRecord } from './records.mts';
+import { wrapToType } from './arithmetic.mts';
 import { fitsNumericType } from './runtime.mts';
 import { R } from '#self';
 
@@ -151,4 +152,16 @@ export function hasNumberMember(type: TypeRecord, value?: NumberValue): boolean 
   const accepts = (member: TypeRecord) => (member.Kind === 'primitive' && member.Name === 'number')
     || (member.Kind === 'literal' && member.Value instanceof NumberValue && (!value || SameValue(member.Value, value)));
   return type.Kind === 'union' ? type.Members.some(accepts) : accepts(type);
+}
+
+/** A fixed numeric pattern and its application argument use the same admitted value. */
+export function admitNumericPattern(argument: TypeRecord, domain?: TypeRecord | null): TypeRecord {
+  if (argument.Kind !== 'literal' || !(argument.Value instanceof NumberValue)) return argument;
+  if (domain?.Kind !== 'primitive' || !['int', 'uint', 'float16', 'float32', 'float64'].includes(domain.Name)
+    || (domain.Name === 'int' || domain.Name === 'uint') && typeof domain.Arguments[0] !== 'number') return argument;
+  const value = argument.Value.value;
+  if (!fitsNumericType(value, domain.Name, domain.Arguments)) return argument;
+  const converted = wrapToType(value, domain);
+  if (typeof converted === 'number' && Number.isFinite(value) && !Number.isFinite(converted)) return argument;
+  return { ...argument, Value: new TypedNumberValue(converted, domain), Base: domain };
 }

@@ -32,45 +32,16 @@ test('a class satisfies an interface it declares', () => {
   `)).toBe(true);
 });
 
-test('a class does NOT satisfy an interface it never declared', () => {
-  // REWRITTEN, and the case it was protecting is kept below rather than lost.
-  //
-  // It asserted the opposite: that a class with the right shape satisfies an
-  // interface it never mentions. #sec-issubtype relates a class to an interface
-  // only where it REFINES it - "a nominal type whose declaration extends or
-  // implements that type's declaration" - and #sec-object-types says a class has
-  // no structural form to be compared by: "a class states a construction and an
-  // identity as well as a shape, and it is the identity that its type is for".
-  //
-  // The rule is that an OBJECT TYPE asks what a value HAS and an INTERFACE asks
-  // what a class PROMISED. The ergonomic objection this test was defending
-  // against - that a class could then reach no structural position - is
-  // answered by the structural half, and that is the second assertion here.
-  expectError(`
-    interface I { a: string; }
-    value class D { a: string = 's'; }
-    function f(x: I) {}
-    f(new D());
-  `);
-  // The same class reaches an OBJECT-typed position, which is where a shape is
-  // what was asked for.
-  expect(ok(`
-    value class D { a: string = 's'; }
-    function f(x: { a: string }) {}
-    f(new D());
-  `)).toBe(true);
-  // And saying `implements` is all it takes to reach the interface.
-  expect(ok(`
-    interface I { a: string; }
-    value class D implements I { a: string = 's'; }
-    function f(x: I) {}
-    f(new D());
-  `)).toBe(true);
+test('a by-value interface parameter admits a matching class and preserves its nominal identity', () => {
+  const head = 'interface I { a:string; } value class D { a:string="s"; } ';
+  expect(evaluated(head + 'function f(x:I){return x.a;} '
+    + '[f(new D()), new D() is I, Reflect.isAssignable(type D,type I)].join("/");')).toBe('s/true/false');
+  expect(ok(head + 'function f(x:{a:string}){} f(new D());')).toBe(true);
+  expect(evaluated('interface I { a:string; } value class D implements I { a:string="s"; } '
+    + 'function f(x:I){return x.a;} [f(new D()),Reflect.isAssignable(type D,type I)].join("/");')).toBe('s/true');
 });
 
 test('a value of the wrong shape is refused', () => {
-  // The assertion that keeps the three above from passing vacuously: if
-  // satisfaction were unchecked they would all pass and so would this.
   expectError(`
     interface I { a: string; }
     value class E { b: string = 's'; }

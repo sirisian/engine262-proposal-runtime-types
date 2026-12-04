@@ -1,3 +1,4 @@
+import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
 import { ContractFormalName, ContractFormals, ContractReadsCall } from '../type-system/contract-parameters.mts';
 import { ClassFamilyIdentityOf, ClassTypeContextOf, InterfaceTypeContextOf, LexicalClassFamily } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { GeneratorTypeOfProtocol } from '../type-system/iteration-types.mts';
@@ -22,7 +23,7 @@ import { GenericWhereVerified, MarkGenericWhereVerified } from '../type-system/g
 import { sourceTextOf } from '../parser/TokensOf.mts';
 import { DeclarativeEnvironmentRecord, FunctionEnvironmentRecord, InheritedContractEnvironment, GlobalEnvironmentRecord, CreateRefBinding, RefBindingHolder, type EnvironmentRecord } from '../execution-context/Environment.mts';
 import { ResolveBindingDeclaration } from '../type-system/compile-time-evaluability.mts';
-import { Q, X, EnsureCompletion, isEvaluator, Await, Completion, NormalCompletion, ReturnCompletion, type ThrowCompletion } from '../completion.mts';
+import { Q, X, EnsureCompletion, isEvaluator, Await, Completion, NormalCompletion, ReturnCompletion, type PlainCompletion, type ThrowCompletion } from '../completion.mts';
 import { SoAStorageOf, RequireSoAReferenceLive } from '../intrinsics/SoA.mts';
 import { ConsumeEvaluationSteps, IsBudgetExhausted, EnterTypeComputation, ExitTypeComputation, BeginTypeEvaluation, EndTypeEvaluation } from '../type-system/budget.mts';
 import { CanonicalizeType, GetTypeObject, isTypeObject, ConvertToDecimal } from '../type-system/intern.mts';
@@ -6751,8 +6752,10 @@ export function RegisteredEnumOf(value: Value): TypeRecord | undefined {
 
 const classTypeObjects = new WeakMap<object, Value>();
 
-export function AssociateClassType(ctor: object, typeObject: Value): void {
+export function AssociateClassType(ctor: object, typeObject: Value): PlainCompletion<void> {
+  Q(PublishClassMethodFamily(ctor));
   classTypeObjects.set(ctor, typeObject);
+  return undefined;
 }
 
 export function LookupClassType(ctor: object): Value | undefined {

@@ -60,10 +60,10 @@ export function* Evaluate_ClassExpression(ClassExpression: ParseNode.ClassExpres
     if (!ClassExpression.TypeParameters?.TypeParameterList.length) {
       (value as unknown as { TypeRecord?: TypeRecord }).TypeRecord = runtimeRecord;
       Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, value));
-      AssociateClassType(value, value);
+      Q(AssociateClassType(value, value));
       RegisterStampedClass(ClassExpression, value);
     } else {
-      AssociateClassType(value, typeObject);
+      Q(AssociateClassType(value, typeObject));
     }
     if (Decorators?.length) {
       const name = BindingIdentifier ? StringValue(BindingIdentifier) : Value.undefined;

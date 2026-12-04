@@ -121,10 +121,10 @@ function* NamedEvaluation_ClassExpression(ClassExpression: ParseNode.ClassExpres
       // of the same source has already populated the nominal intern table.
       (value as unknown as { TypeRecord?: unknown }).TypeRecord = runtimeRecord;
       Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, value as unknown as ObjectValue));
-      AssociateClassType(value, value);
+      Q(AssociateClassType(value, value));
       RegisterStampedClass((typeObject as unknown as { TypeRecord: { Declaration: object } }).TypeRecord.Declaration, value as unknown as ObjectValue);
     } else {
-      AssociateClassType(value, typeObject);
+      Q(AssociateClassType(value, typeObject));
     }
     if (Decorators?.length) {
       const className = typeof name === 'object' && name !== null && 'stringValue' in name ? name as unknown as Value : Value.undefined;

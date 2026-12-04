@@ -1,3 +1,4 @@
+import { PrepareClassMethodFamily } from '../type-system/partial-method-families.mts';
 import { operatorTableKey } from '../type-system/overloads.mts';
 import { OwnOrdinaryConversions, type OrdinaryConversionDeclaration } from '../type-system/ordinary-conversions.mts';
 import type { OverloadSignature } from '../type-system/overloads.mts';
@@ -1106,6 +1107,9 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       }
     }
     if (surroundingAgent.feature('runtime-types')) {
+      if (!unspecializedGeneric && (ClassTail.parent?.type === 'ClassDeclaration' || ClassTail.parent?.type === 'ClassExpression')) {
+        Q(PrepareClassMethodFamily(F, constructorParent, ClassTail.parent, OwnClassMemberContractsOf(F)));
+      }
       Q(yield* MergeInheritedOverloads(proto));
       Q(yield* MergeInheritedOverloads(F));
     }
@@ -1453,6 +1457,9 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
     // its own arms' annotations are resolved; and before a static element can
     // call one.
     if (surroundingAgent.feature('runtime-types')) {
+      if (!unspecializedGeneric && (ClassTail.parent?.type === 'ClassDeclaration' || ClassTail.parent?.type === 'ClassExpression')) {
+        Q(PrepareClassMethodFamily(F, constructorParent, ClassTail.parent, OwnClassMemberContractsOf(F)));
+      }
       Q(yield* MergeInheritedOverloads(proto));
       Q(yield* MergeInheritedOverloads(F));
     }
