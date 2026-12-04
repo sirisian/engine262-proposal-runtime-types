@@ -1074,13 +1074,14 @@ export function* BindTypeArgumentRecordsInto(
   interfaceIdentity?: object,
   parameterRecords?: readonly TypeParameterRecord[],
   computedKinds?: readonly (boolean | undefined)[],
+  defaulted?: Set<ParseNode.TypeParameter>,
 ): PlainEvaluator<TypeRecord[]> {
   const context = surroundingAgent.runningExecutionContext;
   const savedEnvironment = context.LexicalEnvironment;
   const parameterEnvironment = NewTypeParameterEnvironment(savedEnvironment, params, frame);
   context.LexicalEnvironment = parameterEnvironment;
   try {
-    return yield* BindTypeArgumentRecordsInParameterEnvironment(params, records, names, frame, applied, interfaceIdentity, parameterRecords, computedKinds);
+    return yield* BindTypeArgumentRecordsInParameterEnvironment(params, records, names, frame, applied, interfaceIdentity, parameterRecords, computedKinds, defaulted);
   } finally {
     context.LexicalEnvironment = savedEnvironment;
   }
@@ -1095,6 +1096,7 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
   interfaceIdentity?: object,
   parameterRecords?: readonly TypeParameterRecord[],
   computedKinds?: readonly (boolean | undefined)[],
+  defaulted?: Set<ParseNode.TypeParameter>,
 ): PlainEvaluator<TypeRecord[]> {
   const entries = records.map((record, i) => ({ record, name: names[i], value: computedKinds?.[i] }));
   const elementBounds: (TypeRecord | null)[] = [];
@@ -1167,6 +1169,7 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
         pushTypeParameterFrame(frame);
         try {
           record = Q(yield* TypeParameterSourceRecord(q, q.TypeParameterDefault, frame, parameterRecords));
+          defaulted?.add(q);
         } finally {
           popTypeParameterFrame();
         }
@@ -1202,6 +1205,7 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
         pushTypeParameterFrame(frame);
         try {
           record = Q(yield* TypeParameterSourceRecord(q, q.TypeParameterDefault, frame, parameterRecords));
+          defaulted?.add(q);
         } finally {
           popTypeParameterFrame();
         }
@@ -2199,8 +2203,9 @@ export function* InferGenericBindings(
   preBound?: ReadonlyMap<string, TypeRecord>,
   parameterRecords?: readonly TypeParameterRecord[],
   effectiveInputs?: readonly ParameterRecord[],
+  defaulted?: Set<ParseNode.TypeParameter>,
 ): PlainEvaluator<Map<string, TypeRecord>> {
-  return yield* InferGenericBindingsFrom(typeParameters, formals, valueArguments(args), preBound, parameterRecords, effectiveInputs);
+  return yield* InferGenericBindingsFrom(typeParameters, formals, valueArguments(args), preBound, parameterRecords, effectiveInputs, defaulted);
 }
 
 /**
@@ -2256,6 +2261,7 @@ export function* InferGenericBindingsFrom(
   preBound?: ReadonlyMap<string, TypeRecord>,
   parameterRecords?: readonly TypeParameterRecord[],
   effectiveInputs?: readonly ParameterRecord[],
+  defaulted?: Set<ParseNode.TypeParameter>,
 ): PlainEvaluator<Map<string, TypeRecord>> {
   const frame = new Map<string, TypeRecord>();
   let structural: Map<string, TypeRecord> | null = null;
@@ -2426,6 +2432,7 @@ export function* InferGenericBindingsFrom(
 
       if (bound === null && tp.TypeParameterDefault) {
         bound = Q(yield* TypeParameterSourceRecord(tp, tp.TypeParameterDefault, frame, parameterRecords));
+        defaulted?.add(tp);
       }
       // #sec-type-parameters: a VALUE parameter's argument "is a value of the
       // named type", and a default or an inferred literal is an argument like

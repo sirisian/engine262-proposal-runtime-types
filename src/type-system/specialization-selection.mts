@@ -474,6 +474,7 @@ export interface CallableDeclaration<S> {
   readonly Label: string;
   /** The owner's parameters as slots, for a declaration whose list declares only parameters. */
   readonly Parameters?: readonly PatternSlotParameter<S>[];
+  readonly DefaultOf?: RankingDefault<S>;
 }
 
 export interface CallableGroupHost<S> extends SpecificityHost<S> {
@@ -584,9 +585,8 @@ function acceptsStructure<S>(owner: CallableDeclaration<S>, list: ParseNode.Type
  * accepting owners are an error naming both; none leaves it standalone. A
  * mixed list carries its own labels and never attaches.
  */
-export function AnalyzeCallableGroup<S>(declarations: readonly CallableDeclaration<S>[], host: CallableGroupHost<S>, describe?: (domain: S) => string, isTypeDomain?: (domain: S) => boolean,
-  ownerClausesReject?: (owner: CallableDeclaration<S>, declaration: CallableDeclaration<S>) => boolean,
-  casesDisjoint?: (a: object, b: object) => boolean): CallableGroup<S> {
+export function GroupCallableDeclarations<S>(declarations: readonly CallableDeclaration<S>[], host: CallableGroupHost<S>, describe?: (domain: S) => string, isTypeDomain?: (domain: S) => boolean,
+  ownerClausesReject?: (owner: CallableDeclaration<S>, declaration: CallableDeclaration<S>) => boolean): CallableGroup<S> {
   const owners = declarations.filter((d) => d.List?.ListKind === 'parameters');
   const attached: { Case: CallableDeclaration<S>, Owner: CallableDeclaration<S> }[] = [];
   const standalone: CallableDeclaration<S>[] = [];
@@ -647,11 +647,19 @@ export function AnalyzeCallableGroup<S>(declarations: readonly CallableDeclarati
       }
     }
   }
-  // Two cases of equal coverage under one owner are duplicates, whatever
-  // their capture names.
-  for (const owner of owners) {
-    const mine = attached.filter((a) => a.Owner === owner).map((a) => ({ List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label }));
-    for (const [a, b] of FindDuplicateCases(mine, owner.Parameters ?? [], host)) {
+  return { Owners: owners, Attached: attached, Standalone: standalone, Diagnostics: diagnostics };
+}
+
+/** Declaration checking can compare every pair. Application groups the same
+ * declarations and ranks only the matches whose defaults have been reached. */
+export function AnalyzeCallableGroup<S>(declarations: readonly CallableDeclaration<S>[], host: CallableGroupHost<S>, describe?: (domain: S) => string, isTypeDomain?: (domain: S) => boolean,
+  ownerClausesReject?: (owner: CallableDeclaration<S>, declaration: CallableDeclaration<S>) => boolean,
+  casesDisjoint?: (a: object, b: object) => boolean): CallableGroup<S> {
+  const group = GroupCallableDeclarations(declarations, host, describe, isTypeDomain, ownerClausesReject);
+  const diagnostics = [...group.Diagnostics];
+  for (const owner of group.Owners) {
+    const mine = group.Attached.filter((a) => a.Owner === owner).map((a) => ({ List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label }));
+    for (const [a, b] of FindDuplicateCases(mine, owner.Parameters ?? [], host, owner.DefaultOf)) {
       // Two cases whose clauses no application satisfies together are not duplicates.
       // A case with no declaration is disjoint from nothing: none was recorded for it.
       const [first, second] = [a.Declaration, b.Declaration];
@@ -659,5 +667,5 @@ export function AnalyzeCallableGroup<S>(declarations: readonly CallableDeclarati
       diagnostics.push({ kind: 'duplicate', message: `${a.Label} and ${b.Label} specialize ${owner.Label} for the same applications`, node: b.Declaration });
     }
   }
-  return { Owners: owners, Attached: attached, Standalone: standalone, Diagnostics: diagnostics };
+  return { ...group, Diagnostics: diagnostics };
 }

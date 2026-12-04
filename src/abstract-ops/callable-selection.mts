@@ -2,7 +2,7 @@
  * #sec-callable-overload-contracts, #sec-matching-specialization-lists: selecting a callable's
  * specialized case for a DIRECT EXPLICIT call, `f.<A>(x)`.
  *
- * The group's roles are rebuilt with the same `AnalyzeCallableGroup` the
+ * The group's roles are rebuilt with the same `GroupCallableDeclarations` the
  * checker runs, over a host whose written types were resolved first (the
  * matcher is synchronous), so the run time and the checker agree on owners,
  * attachment, and standalone cases. Then:
@@ -22,8 +22,8 @@ import { InCapturedTypeContext, type CapturedTypeContext, NewTypeParameterEnviro
 import { resolveOverloadChecked, resolveOverloadByTypes, describeParameters, assignArguments, type OverloadSignature } from '../type-system/overloads.mts';
 import { displayType, builtinTypeRecord, makePrimitive, anyType, restElementType, type ParameterRecord, type TypeRecord } from '../type-system/records.mts';
 import { IsSubtype } from '../type-system/relations.mts';
-import { MatchSpecializationList, MatchSpecializationListWithDefaults, SpecializationPatternsOf } from '../type-system/specialization-patterns.mts';
-import { AnalyzeCallableGroup, SelectSpecialization, SelectApplicableSpecialization, OwnerClausesRejected } from '../type-system/specialization-selection.mts';
+import { MatchSpecializationListWithDefaults, SpecializationPatternsOf, type PatternSlotParameter, type CaptureBindingRecord } from '../type-system/specialization-patterns.mts';
+import { GroupCallableDeclarations, SelectSpecialization, SelectApplicableSpecialization, OwnerClausesRejected } from '../type-system/specialization-selection.mts';
 import { CallableGroupHostFor, FixedTypeSubtrees, MatchStandaloneCase } from '../type-system/component-patterns.mts';
 import { BindNamedArguments, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { ReferenceValue } from '../value.mts';
@@ -81,12 +81,12 @@ export function ValueArityAdmits(declaration: unknown, count: number | undefined
 
 /**
  * The group's roles at run time: every written type its lists name resolved
- * first (the matcher is synchronous), then the checker's `AnalyzeCallableGroup`
+ * first (the matcher is synchronous), then the checker's `GroupCallableDeclarations`
  * over the resolved host, so both agree on owners, attachment, and standalone
  * cases.
  */
-function* AnalyzeGroupAtRuntime(members: readonly { fn: Value, declaration: Declaration }[], name: string): PlainEvaluator<{
-  analysis: ReturnType<typeof AnalyzeCallableGroup>, host: ReturnType<typeof CallableGroupHostFor>, resolve: (node: ParseNode) => TypeRecord | null,
+function* AnalyzeGroupAtRuntime(members: readonly { fn: Value, declaration: Declaration }[], name: string, classFrame: Map<string, TypeRecord> | null = null): PlainEvaluator<{
+  analysis: ReturnType<typeof GroupCallableDeclarations<Argument>>, host: ReturnType<typeof CallableGroupHostFor>, resolve: (node: ParseNode) => TypeRecord | null,
 }> {
   const resolved = new Map<object, TypeRecord>();
   const resolveAll = function* resolveAll(nodes: readonly ParseNode[]): PlainEvaluator<void> {
@@ -102,23 +102,29 @@ function* AnalyzeGroupAtRuntime(members: readonly { fn: Value, declaration: Decl
       }
     }
   };
-  for (const { declaration } of members) {
+  for (const { fn, declaration } of members) {
     const list = declaration.TypeParameters;
     if (!list) continue;
+    const written: ParseNode[] = [];
     const captureNames = new Set((list.Captures ?? []).map((c) => c.BindingIdentifier.name));
     if (list.ListKind === 'parameters') {
-      Q(yield* resolveAll((list.TypeParameterList ?? []).flatMap((tp) => [tp.TypeParameterDomain, tp.TypeParameterConstraint].filter(Boolean) as unknown as ParseNode[])));
+      written.push(...(list.TypeParameterList ?? []).flatMap((tp) => [tp.TypeParameterDomain, tp.TypeParameterConstraint].filter(Boolean) as unknown as ParseNode[]));
     } else {
       for (const entry of SpecializationPatternsOf(list)) {
-        Q(yield* resolveAll(FixedTypeSubtrees(entry, captureNames)));
+        written.push(...FixedTypeSubtrees(entry, captureNames));
       }
       // A mixed list's binders: their domains, bounds, and defaults.
-      Q(yield* resolveAll((list.TypeParameterList ?? []).flatMap((tp) => [tp.TypeParameterDomain, tp.TypeParameterConstraint, tp.TypeParameterDefault].filter(Boolean) as unknown as ParseNode[])));
+      written.push(...(list.TypeParameterList ?? []).flatMap((tp) => [tp.TypeParameterDomain, tp.TypeParameterConstraint, tp.TypeParameterDefault].filter(Boolean) as unknown as ParseNode[]));
       // A capture's `extends` bound as well as its domain: an unresolved bound
       // read as satisfied, so `const T: type extends [].<any>` admitted `string`.
       const bounds = (list.Captures ?? []).flatMap((c) => [c.TypeParameterDomain, c.TypeParameterConstraint]).filter(Boolean) as ParseNode[];
-      Q(yield* resolveAll(bounds.flatMap((bound) => [...FixedTypeSubtrees(bound, captureNames), bound])));
+      written.push(...bounds.flatMap((bound) => [...FixedTypeSubtrees(bound, captureNames), bound]));
     }
+    if (written.length === 0) continue;
+    // A fixed selector or bound belongs to the member that wrote it. A caller
+    // or importing module can bind the same identifier to a different type.
+    if (fn === Value.undefined) Q(yield* resolveAll(written));
+    else Q(yield* InCallableDeclarationContext(fn, new Map(), classFrame, () => resolveAll(written)));
   }
   const resolve = (node: ParseNode) => resolved.get(node) ?? null;
   const host = CallableGroupHostFor(resolve, (a, b) => IsSubtype(a, b, []));
@@ -129,14 +135,14 @@ function* AnalyzeGroupAtRuntime(members: readonly { fn: Value, declaration: Decl
     const domain = written ? resolve(written as unknown as ParseNode) : null;
     return {
       Name: tp.BindingIdentifier.name, Variadic: !!tp.IsVariadic, HasDefault: !!tp.TypeParameterDefault,
-      Kind: tp.IsValueParameter ? 'value' : 'type', Binder: tp, ...(domain ? { Domain: domain } : {}),
+      Kind: tp.IsValueParameter ? 'value' : 'type', Binder: tp, DefaultSource: tp.TypeParameterDefault ?? undefined, ...(domain ? { Domain: domain } : {}),
     };
   });
   const declarations = members.map((m) => ({
     Node: m.declaration, List: m.declaration.TypeParameters ?? null, Label: labelOf(m.declaration),
     Parameters: m.declaration.TypeParameters?.ListKind === 'parameters' ? ownerParameters(m.declaration) : undefined,
   }));
-  const analysis = AnalyzeCallableGroup(declarations as never, host);
+  const analysis = GroupCallableDeclarations(declarations as never, host);
   // Fixed value patterns take their owner's domain just as explicit values and
   // defaults do. Otherwise the bound uint32 4 would not match the written 4.
   for (const { Owner, Case } of analysis.Attached) {
@@ -196,15 +202,68 @@ function FrameOfBindings(bindings: readonly { Capture: { Name: string, Declarati
   return frame;
 }
 
-/**
- * #sec-callable-overload-contracts: an IMPLICIT call, `f(x)`, into a
- * group holding a case. Ordinary value resolution chooses among the owner (its
- * binding inferred, as any generic call's), the additive cases, and the
- * standalone cases - a replacement is reached only through its owner. When the
- * owner wins, its inferred binding selects among its attached replacements
- * (as an explicit call's arguments would), else its body runs; a bodyless
- * owner no replacement matches is no viable overload.
- */
+interface SelectorDefaultRequest {
+  readonly Owner: Declaration;
+  readonly Index: number;
+  readonly Arguments: readonly Argument[];
+}
+
+type CaseReply = boolean | Argument | undefined;
+type Owner = { readonly Node: ParseNode, readonly Parameters?: readonly PatternSlotParameter<Argument>[] };
+
+/** An application default already used by the owner is the witness for that
+ * slot. An explicitly supplied argument needs the owner's default only after
+ * the preceding selector entries have matched. Each owner has its own cache. */
+function* MatchOwnerCase(owner: Owner, list: ParseNode.TypeParameters, args: readonly Argument[],
+  host: ReturnType<typeof CallableGroupHostFor>, defaults: Map<number, Argument | undefined>,
+  defaulted?: ReadonlySet<ParseNode.TypeParameter>): Generator<SelectorDefaultRequest, CaptureBindingRecord<Argument>[] | 'no-match', CaseReply> {
+  const steps = MatchSpecializationListWithDefaults(list, owner.Parameters ?? [], args, host);
+  const declaration = owner.Node as Declaration;
+  let step = steps.next();
+  while (!step.done) {
+    const index = step.value;
+    if (!defaults.has(index)) {
+      const value = defaulted?.has(declaration.TypeParameters!.TypeParameterList[index])
+        ? args[index] : (yield { Owner: declaration, Index: index, Arguments: args }) as Argument | undefined;
+      defaults.set(index, value);
+    }
+    step = steps.next(defaults.get(index));
+  }
+  return step.value;
+}
+
+/** Run in the owner's declaration context, with preceding arguments bound in
+ * parameter order. Ordinary binding applies the declared value domain too. */
+function* EvaluateSelectorDefault(request: SelectorDefaultRequest, name: string): PlainEvaluator<TypeRecord> {
+  const binders = request.Owner.TypeParameters!.TypeParameterList;
+  const earlier = binders.slice(0, request.Index);
+  const frame = new Map<string, TypeRecord>();
+  earlier.forEach((binder, i) => {
+    const arg = request.Arguments[i];
+    bindTypeParameter(frame, binder.BindingIdentifier.name, typeof arg === 'number'
+      ? { Kind: 'literal', Value: Value(arg), Base: makePrimitive('number') } : arg, binder);
+  });
+  const context = surroundingAgent.runningExecutionContext;
+  const previous = context.LexicalEnvironment;
+  context.LexicalEnvironment = NewTypeParameterEnvironment(previous, earlier, frame);
+  try {
+    const values = Q(yield* BindTypeArgumentRecordsInto([binders[request.Index]], [], [], frame, name));
+    return values[0];
+  } finally {
+    context.LexicalEnvironment = previous;
+  }
+}
+
+function* CompleteOwnerMatch(steps: ReturnType<typeof MatchOwnerCase>,
+  read: (request: SelectorDefaultRequest) => PlainEvaluator<TypeRecord>): PlainEvaluator<CaptureBindingRecord<Argument>[] | 'no-match'> {
+  let step = steps.next();
+  while (!step.done) {
+    const value = Q(yield* read(step.value));
+    step = steps.next(value);
+  }
+  return step.value;
+}
+
 /**
  * #sec-specialization-lists: the case of a CLASS family an application selects - the
  * unique most specific case whose list matches the application's arguments,
@@ -221,44 +280,13 @@ export function* SelectClassCase(primary: Declaration, cases: readonly Declarati
   const { analysis, host } = Q(yield* AnalyzeGroupAtRuntime(members, name));
   const owner = analysis.Owners.find((o) => o.Node === primary);
   if (!owner) return undefined;
-  const binders = primary.TypeParameters!.TypeParameterList;
-  const parameters = owner.Parameters!.map((p, i) => ({ ...p, DefaultSource: binders[i].TypeParameterDefault ?? undefined }));
-  const defaults = new Map<number, TypeRecord>();
-  function* readDefault(index: number): PlainEvaluator<TypeRecord> {
-    const cached = defaults.get(index);
-    if (cached) return cached;
-    const earlier = binders.slice(0, index);
-    const frame = new Map<string, TypeRecord>();
-    for (const [i, binder] of earlier.entries()) {
-      const arg = args[i];
-      bindTypeParameter(frame, binder.BindingIdentifier.name, typeof arg === 'number'
-        ? { Kind: 'literal', Value: Value(arg), Base: makePrimitive('number') } : arg, binder);
-    }
-    const bind = function* (): PlainEvaluator<TypeRecord> {
-      const context = surroundingAgent.runningExecutionContext;
-      const previous = context.LexicalEnvironment;
-      context.LexicalEnvironment = NewTypeParameterEnvironment(previous, earlier, frame);
-      try {
-        const values = Q(yield* BindTypeArgumentRecordsInto([binders[index]], [], [], frame, name));
-        return values[0];
-      } finally {
-        context.LexicalEnvironment = previous;
-      }
-    };
-    const record = Q(yield* (primaryContext ? InCapturedTypeContext(primaryContext, bind) : bind()));
-    defaults.set(index, record);
-    return record;
-  }
+  const defaults = new Map<number, Argument | undefined>();
+  const read = (request: SelectorDefaultRequest) => primaryContext
+    ? InCapturedTypeContext(primaryContext, () => EvaluateSelectorDefault(request, name)) : EvaluateSelectorDefault(request, name);
   const attached = [];
   for (const a of analysis.Attached) {
     if (a.Owner !== owner) continue;
-    const steps = MatchSpecializationListWithDefaults(a.Case.List!, parameters as never, args, host);
-    let step = steps.next();
-    while (!step.done) {
-      const value = Q(yield* readDefault(step.value));
-      step = steps.next(value);
-    }
-    const matched = step.value;
+    const matched = Q(yield* CompleteOwnerMatch(MatchOwnerCase(owner, a.Case.List!, args, host, defaults), read));
     if (matched === 'no-match') continue;
     // #sec-generic-where: a specialization's `where` clauses are its
     // selection filter. One whose clauses do not all hold for the
@@ -296,7 +324,7 @@ export function* SelectClassCase(primary: Declaration, cases: readonly Declarati
     }
     attached.push({ c: { List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label }, b: matched });
   }
-  const result = SelectApplicableSpecialization(attached, parameters as never, host, (q) => defaults.get(q));
+  const result = SelectApplicableSpecialization(attached, owner.Parameters as never, host, (q) => defaults.get(q));
   if (result.Kind === 'ambiguous') {
     return Throw.TypeError('$1 both apply to this application of $2, and neither is more specific; declare a case for it',
       Value(result.Cases.map((c) => c.Label).join(' and ')), Value(name));
@@ -307,6 +335,15 @@ export function* SelectClassCase(primary: Declaration, cases: readonly Declarati
   return { Declaration: result.Case.Declaration as Declaration, Frame: frame };
 }
 
+/**
+ * #sec-callable-overload-contracts: an IMPLICIT call, `f(x)`, into a
+ * group holding a case. Ordinary value resolution chooses among the owner (its
+ * binding inferred, as any generic call's), the additive cases, and the
+ * standalone cases - a replacement is reached only through its owner. When the
+ * owner wins, its inferred binding selects among its attached replacements
+ * (as an explicit call's arguments would), else its body runs; a bodyless
+ * owner no replacement matches is no viable overload.
+ */
 export function* DispatchCaseGroup(
   overloaded: Value,
   args: readonly Value[],
@@ -315,7 +352,8 @@ export function* DispatchCaseGroup(
   callContext: TypeRecord | undefined,
 ): ValueEvaluator {
   const members = CaseGroupMembers(overloaded) ?? [];
-  const { analysis, host } = Q(yield* AnalyzeGroupAtRuntime(members, name));
+  const classFrame = classFrameOfObject(thisValue);
+  const { analysis, host } = Q(yield* AnalyzeGroupAtRuntime(members, name, classFrame));
   const declarationOf = (fn: Value) => members.find((m) => m.fn === fn)?.declaration;
   // The checker records each attached case's role; unrecorded is a replacement.
   const replacements = new Set<object>(analysis.Attached
@@ -343,18 +381,22 @@ export function* DispatchCaseGroup(
       .filter((a) => a.Owner === owner && replacements.has(a.Case.Node as object) && ValueArityAdmits(a.Case.Node, args.length))
       .map((a) => ({ List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label }));
     if (attached.length > 0) {
-      const inferred = Q(yield* InferGenericCallBindings(chosen as never, args));
+      const defaulted = new Set<ParseNode.TypeParameter>();
+      const inferred = Q(yield* InCallableDeclarationContext(chosen, new Map(), classFrame, () =>
+        InferGenericCallBindings(chosen as never, args, undefined, undefined, defaulted)));
       const ownerArgs = (owner.Parameters ?? []).map((p) => inferred?.get(p.Name));
       if (ownerArgs.every((a) => a !== undefined)) {
+        const defaults = new Map<number, Argument | undefined>();
+        const read = (request: SelectorDefaultRequest) => InCallableDeclarationContext(chosen, new Map(), classFrame, () => EvaluateSelectorDefault(request, name));
         const remaining = [];
         for (const candidate of attached) {
-          const matched = MatchSpecializationList(candidate.List, owner.Parameters as never, ownerArgs as TypeRecord[], host as never);
+          const matched = Q(yield* CompleteOwnerMatch(MatchOwnerCase(owner, candidate.List, ownerArgs as TypeRecord[], host, defaults, defaulted), read));
           if (matched === 'no-match') continue;
           const fn = members.find((m) => m.declaration === candidate.Declaration)!.fn;
           const frame = Q(yield* TypedFrameOfBindings(candidate.Declaration, matched as never));
-          if (Q(yield* CaseFilterHolds(fn, frame, classFrameOfObject(thisValue)))) remaining.push(candidate);
+          if (Q(yield* CaseFilterHolds(fn, frame, classFrame))) remaining.push({ c: candidate, b: matched });
         }
-        const result = SelectSpecialization(remaining, owner.Parameters as never, ownerArgs as TypeRecord[], host as never);
+        const result = SelectApplicableSpecialization(remaining, owner.Parameters as never, host, (q) => defaults.get(q));
         if (result.Kind === 'ambiguous') {
           return Throw.TypeError('$1', Value(`${result.Cases.map((c) => c.Label).join(' and ')} both apply to this call, and neither is more specific than the other`));
         }
@@ -531,7 +573,7 @@ function OrderByLabels(labels: readonly (string | undefined)[], args: readonly T
  * filter. Both use the same ordering without selecting an inapplicable winner.
  */
 export function* SelectCase(
-  analysis: ReturnType<typeof AnalyzeCallableGroup>,
+  analysis: ReturnType<typeof GroupCallableDeclarations<Argument>>,
   args: readonly TypeRecord[],
   names: readonly (string | undefined)[],
   valueCount: number | undefined,
@@ -541,7 +583,8 @@ export function* SelectCase(
   describe: (t: TypeRecord) => string,
   name: string,
   boundOwners: ReadonlyMap<ParseNode, readonly TypeRecord[]>,
-): Generator<CaseCandidate, CaseSelection, boolean> {
+  defaulted: ReadonlySet<ParseNode.TypeParameter>,
+): Generator<CaseCandidate | SelectorDefaultRequest, CaseSelection, CaseReply> {
   const tuple = `(${args.map((a, i) => `${names[i] !== undefined ? `${names[i]}: ` : ''}${describe(a)}`).join(', ')})`;
   const unknown = new Set<string>();
   // Whether some candidate took the labels: then a label is not what failed.
@@ -554,18 +597,19 @@ export function* SelectCase(
       continue;
     }
     labelsTaken = true;
+    const defaults = new Map<number, Argument | undefined>();
     const attached = [];
     for (const a of analysis.Attached) {
       if (a.Owner !== owner || !ValueArityAdmits(a.Case.Node, valueCount)) continue;
-      const matched = MatchSpecializationList(a.Case.List!, owner.Parameters as never, filled, host as never);
+      const matched = yield* MatchOwnerCase(owner, a.Case.List!, filled, host, defaults, defaulted);
       if (matched === 'no-match') continue;
       const bindings = (matched as readonly { Capture: { Name: string, Declaration?: ParseNode.CaptureBinding }, Value: Argument }[])
         .map((b) => ({ Name: b.Capture.Name, Value: b.Value }));
       if (yield { Declaration: a.Case.Node, Bindings: bindings }) {
-        attached.push({ List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label });
+        attached.push({ c: { List: a.Case.List!, Declaration: a.Case.Node, Label: a.Case.Label }, b: matched });
       }
     }
-    const result = SelectSpecialization(attached, owner.Parameters as never, filled, host as never);
+    const result = SelectApplicableSpecialization(attached, owner.Parameters as never, host, (q) => defaults.get(q));
     if (result.Kind === 'selected') {
       return { Kind: 'case', Declaration: result.Case.Declaration!, Bindings: (result.Bindings as readonly { Capture: { Name: string, Declaration?: ParseNode.CaptureBinding }, Value: TypeRecord | number }[]).map((b) => ({ Name: b.Capture.Name, Value: b.Value })) };
     }
@@ -750,13 +794,14 @@ export function* SelectExplicitCase(
     args.push(record);
     names.push((node as { ArgumentName?: string }).ArgumentName);
   }
-  const { analysis, host, resolve } = Q(yield* AnalyzeGroupAtRuntime(members, name));
+  const { analysis, host, resolve } = Q(yield* AnalyzeGroupAtRuntime(members, name, classFrame));
   const fnOf = (node: ParseNode) => members.find((m) => m.declaration === node)!.fn;
   const boundOwners = new Map<ParseNode, readonly TypeRecord[]>();
+  const defaulted = new Set<ParseNode.TypeParameter>();
   for (const owner of analysis.Owners) {
     const fn = fnOf(owner.Node);
     const bound = EnsureCompletion(yield* InCallableDeclarationContext(fn, new Map(), classFrame, function* bindOwner() {
-      return yield* BindTypeArgumentRecordsInto((owner.Node as Declaration).TypeParameters?.TypeParameterList ?? [], args as TypeRecord[], names, new Map(), name);
+      return yield* BindTypeArgumentRecordsInto((owner.Node as Declaration).TypeParameters?.TypeParameterList ?? [], args as TypeRecord[], names, new Map(), name, undefined, undefined, undefined, defaulted);
     }));
     if (bound.Type === 'normal') boundOwners.set(owner.Node, bound.Value as readonly TypeRecord[]);
     else if (IsFamilyConstraintEvaluationFailure(bound.Value)) return bound;
@@ -765,7 +810,7 @@ export function* SelectExplicitCase(
   const values = items?.map((a) => a.value);
   const namedArguments = items?.some((a) => a.name !== undefined) ? items : undefined;
   const selection = SelectCase(analysis as never, args as TypeRecord[], names, namedArguments ? undefined : values?.length, host, resolve,
-    (a, b) => IsSubtype(a, b, []), displayType, name, boundOwners);
+    (a, b) => IsSubtype(a, b, []), displayType, name, boundOwners, defaulted);
   const types = new Map<Value, TypeRecord>();
   if (values) {
     const oracle = argumentTypeOracle(values);
@@ -779,6 +824,11 @@ export function* SelectExplicitCase(
   let step = selection.next();
   while (!step.done) {
     const candidate = step.value;
+    if ('Owner' in candidate) {
+      const value = Q(yield* InCallableDeclarationContext(fnOf(candidate.Owner), new Map(), classFrame, () => EvaluateSelectorDefault(candidate, name)));
+      step = selection.next(value);
+      continue;
+    }
     const fn = fnOf(candidate.Declaration);
     const frame = Q(yield* TypedFrameOfBindings(candidate.Declaration, candidate.Bindings.map((b) => ({ Capture: { Name: b.Name }, Value: b.Value }))));
     const accepted = Q(yield* InCallableDeclarationContext(fn, frame, classFrame, function* admitCase() {

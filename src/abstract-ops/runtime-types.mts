@@ -5769,7 +5769,7 @@ export function functionTypeParameters(fn: AnnotatedFunction): readonly ParseNod
  * call arguments. A non-generic function returns null; the caller then does not
  * push a frame.
  */
-export function* InferGenericCallBindings(fn: AnnotatedFunction, args: readonly (Value | undefined)[], preBound?: ReadonlyMap<string, TypeRecord>, callContext?: TypeRecord): PlainEvaluator<Map<string, TypeRecord> | null> {
+export function* InferGenericCallBindings(fn: AnnotatedFunction, args: readonly (Value | undefined)[], preBound?: ReadonlyMap<string, TypeRecord>, callContext?: TypeRecord, defaulted?: Set<ParseNode.TypeParameter>): PlainEvaluator<Map<string, TypeRecord> | null> {
   const typeParameters = functionTypeParameters(fn);
   if (!typeParameters) {
     // proposal-runtime-types: a METHOD of a generic class has no type
@@ -5820,7 +5820,7 @@ export function* InferGenericCallBindings(fn: AnnotatedFunction, args: readonly 
       seeded = merged;
     }
   }
-  return Q(yield* InferGenericBindings(typeParameters, formals, values, seeded, AdoptedTypeParametersOf(fn as object), adoptedTypeParameters.get(fn)?.Inputs));
+  return Q(yield* InferGenericBindings(typeParameters, formals, values, seeded, AdoptedTypeParametersOf(fn as object), adoptedTypeParameters.get(fn)?.Inputs, defaulted));
 }
 
 /**

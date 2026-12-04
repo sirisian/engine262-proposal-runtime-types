@@ -258,7 +258,7 @@ export function InstantiateComponentType(
  * actual arguments preceding it. The checker retains the declaration-scoped
  * description even when the part or consumer comes from another source. */
 export function SelectorDefaultOf(parameters: readonly ParseNode.TypeParameter[], index: number,
-  args: readonly (Argument | undefined)[], resolve: (node: ParseNode) => TypeRecord | null): Argument | undefined {
+  args: readonly (Argument | undefined)[], resolve: (node: ParseNode) => TypeRecord | null): TypeRecord | undefined {
   const source = parameters[index]?.TypeParameterDefault;
   if (!source) return undefined;
   const frame = new Map<string, TypeRecord>();
