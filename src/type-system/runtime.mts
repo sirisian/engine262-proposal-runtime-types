@@ -34,8 +34,9 @@ import { ArrayCreate, CreateDataPropertyOrThrow, OrdinaryObjectCreate, OrdinaryG
 import { EnsureCompletion } from '../completion.mts';
 import { isArrayExoticObject } from '../abstract-ops/array-objects.mts';
 import { CopyValueClassInstance, ValueAggregateOf } from '../abstract-ops/testing-comparison.mts';
-import { ConvertValue, DeclaredInverseOf, OverloadSignatureOf, DispatchSignaturesOf, functionTypeParameters, AdoptedTypeParametersOf, MetadataAsObject, RequireType, ApplyMetaHook, MetadataShape, MetadataRangeElementShape, MetadataSatisfiesShape, NormalizeMetadataRecord, CheckMetadataRecord, SnapshotMetadataValue, IsMetadataAtom } from '../abstract-ops/runtime-types.mts';
-import { SelectClassCase, SelectionOfValue } from '../abstract-ops/callable-selection.mts';
+import { ConvertValue, DeclaredInverseOf, classFrameOfObject, OverloadSignatureOf, DispatchSignaturesOf, functionTypeParameters, AdoptedTypeParametersOf, MetadataAsObject, RequireType, ApplyMetaHook, MetadataShape, MetadataRangeElementShape, MetadataSatisfiesShape, NormalizeMetadataRecord, CheckMetadataRecord, SnapshotMetadataValue, IsMetadataAtom } from '../abstract-ops/runtime-types.mts';
+import { PrepareExplicitCall } from '../runtime-semantics/CallExpression.mts';
+import { SelectClassCase, SelectionOfValue, WithSelectedInvocation } from '../abstract-ops/callable-selection.mts';
 import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumericBinaryOperator.mts';
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
@@ -345,19 +346,7 @@ export function* AllDefaultsFrame(declaration: unknown): PlainEvaluator<Map<stri
     return undefined;
   }
   const frame = new Map<string, TypeRecord>();
-  for (const p of params) {
-    const name = p.BindingIdentifier?.name;
-    pushTypeParameterFrame(frame);
-    let record;
-    try {
-      record = Q(yield* TypeNodeToTypeRecord((p as unknown as { TypeParameterDefault: ParseNode.Type }).TypeParameterDefault));
-    } finally {
-      popTypeParameterFrame();
-    }
-    if (name) {
-      Q(yield* BindTypeParameterTyped(frame, name, record, p));
-    }
-  }
+  Q(yield* BindTypeArgumentRecordsInto(params, [], [], frame, 'the default application'));
   return frame;
 }
 
@@ -627,8 +616,8 @@ function TypeParameterSourceContext(record: TypeParameterRecord | undefined): Ca
 function* TypeParameterSourceRecord(parameter: ParseNode.TypeParameter, node: ParseNode.Type,
   bindings: ReadonlyMap<string, TypeRecord>, records?: readonly TypeParameterRecord[]): PlainEvaluator<TypeRecord> {
   const captured = TypeParameterSourceContext(records?.find((record) => record.Declaration === parameter));
-  if (captured) return yield* TypeNodeToTypeRecordInContext(node, captured, bindings);
-  return yield* TypeNodeToTypeRecord(node);
+  const resolve = () => ResolveTypeParameterSource(node, parameter);
+  return yield* (captured ? InCapturedTypeContext(captured, resolve, bindings) : resolve());
 }
 
 /** Run declaration work with isolated captured bindings, restoring on failure. */
@@ -1274,120 +1263,7 @@ export function* BindTypeArgumentRecords(
   argNames: readonly (string | undefined)[],
   applied: string,
 ): PlainEvaluator<TypeRecord[]> {
-  const elementBounds: (TypeRecord | null)[] = [];
-  for (const q of params) {
-    let bound: TypeRecord | null = null;
-    if (q.IsVariadic && q.TypeParameterConstraint) {
-      const c = EnsureCompletion(yield* TypeNodeToTypeRecord(q.TypeParameterConstraint));
-      if (c.Type === 'normal') {
-        bound = packElementTypeOf(c.Value as TypeRecord);
-      }
-    }
-    elementBounds.push(bound);
-  }
-  const assigned = assignTypeArguments(
-    params.map((q) => ({ Name: q.BindingIdentifier?.name ?? '', Variadic: q.IsVariadic === true, HasDefault: !!q.TypeParameterDefault })),
-    argRecords,
-    argNames,
-    (j, r) => (elementBounds[j] ? packElementAdmits(r, elementBounds[j]!) : true),
-  );
-  if (!assigned.ok) {
-    return typeArgumentBindingError(assigned.kind, applied, (assigned as { name?: string }).name);
-  }
-  const frame = new Map<string, TypeRecord>();
-  const out: TypeRecord[] = [];
-  for (let j = 0; j < params.length; j += 1) {
-    const q = params[j]!;
-    const run = assigned.runs[j]!;
-    const name = q.BindingIdentifier?.name;
-    let record: TypeRecord;
-    if (q.IsVariadic) {
-      if (run.length === 0 && q.TypeParameterDefault) {
-        pushTypeParameterFrame(frame);
-        try {
-          record = Q(yield* TypeNodeToTypeRecord(q.TypeParameterDefault));
-        } finally {
-          popTypeParameterFrame();
-        }
-      } else {
-        const elements: TypeRecord[] = [];
-        for (let r of run) {
-          if (q.IsValueParameter && r.Kind === 'literal' && elementBounds[j]) {
-            const converted = EnsureCompletion(yield* CheckedConvertValue(r.Value as Value, elementBounds[j] as never));
-            if (converted.Type !== 'normal') {
-              return converted as never;
-            }
-            r = { ...r, Value: converted.Value as Value, Base: elementBounds[j] as TypeRecord } as TypeRecord;
-          }
-          elements.push(r);
-        }
-        record = CanonicalizeType({ Kind: 'tuple', Elements: elements.map((t) => ({ Type: t, Rest: false, Initial: 'none' as const })) } as TypeRecord);
-      }
-      if (q.TypeParameterConstraint) {
-        const c = EnsureCompletion(yield* TypeNodeToTypeRecord(q.TypeParameterConstraint));
-        if (c.Type === 'normal' && packConstraintRefuses((record as { Elements: readonly { Type: TypeRecord }[] }).Elements.map((e) => e.Type), c.Value as TypeRecord)) {
-          return Throw.TypeError('$1 is not assignable to $2', Value(displayType(record)), Value(displayType(c.Value as TypeRecord)));
-        }
-      }
-    } else if (run.length === 0) {
-      if (!q.TypeParameterDefault) {
-        return Throw.TypeError('the type parameter $1 of $2 has no argument and no default', Value(name ?? String(j)), Value(applied));
-      }
-      pushTypeParameterFrame(frame);
-      try {
-        record = Q(yield* TypeNodeToTypeRecord(q.TypeParameterDefault));
-      } finally {
-        popTypeParameterFrame();
-      }
-    } else {
-      record = run[0]!;
-      // The CONSTRAINT. #sec-bindtypearguments states it as a step of the one
-      // operation "every application site performs: a type reference, an
-      // expression-position application, `new`, a heritage clause, an explicit
-      // call, and the explicit half of a call whose remaining parameters are
-      // inferred" - "If _constraint_ is not ~none~ and IsSubtype(_v_,
-      // _constraint_, a new empty List) is *false*, throw a *TypeError*
-      // exception."
-      //
-      // This twin checked one only on its variadic path, so `<T: uint8>` was
-      // enforced for `f.<string>(x)` and not here. A constraint that binds in
-      // one position and not another is not a constraint: #sec-issubtype has a
-      // parameter "a subtype of itself and of its constraint" inside the
-      // declaration, and that reading is sound only where applications honour
-      // it.
-      //
-      // A ~literal~ argument CONVERTS rather than being refused, which is the
-      // same order the node-based binder takes: `Box.<5>` at `<T: uint8>` is the
-      // literal entering the value space, not a mismatch.
-      if (q.TypeParameterConstraint) {
-        pushTypeParameterFrame(frame);
-        let c;
-        try {
-          c = EnsureCompletion(yield* TypeNodeToTypeRecord(q.TypeParameterConstraint));
-        } finally {
-          popTypeParameterFrame();
-        }
-        if (c.Type !== 'normal') {
-          return c as never;
-        }
-        const constraint = c.Value as TypeRecord;
-        if (record.Kind === 'literal') {
-          const converted = EnsureCompletion(yield* CheckedConvertValue(record.Value as Value, constraint as never));
-          if (converted.Type !== 'normal') {
-            return converted as never;
-          }
-          record = { ...record, Value: converted.Value as Value, Base: constraint } as TypeRecord;
-        } else if (!Q(yield* ConstraintAdmits(record, constraint))) {
-          return Throw.TypeError('$1 is not assignable to $2', Value(displayType(record)), Value(displayType(constraint)));
-        }
-      }
-    }
-    if (name) {
-      frame.set(name, record);
-    }
-    out.push(record);
-  }
-  return out;
+  return yield* BindTypeArgumentRecordsInto(params, argRecords, argNames, new Map(), applied);
 }
 
 /**
@@ -6230,6 +6106,18 @@ function declarationNamed(from: ParseNode, name: string): ParseNode | null {
   return null;
 }
 
+function pendingComputedType(node: ParseNode.ComputedType): TypeRecord | undefined {
+  const record = deferredFamilyDefault(node, lookupTypeParameter) ?? deferredOverUnboundParameter(node, lookupTypeParameter);
+  return record && { ...record, DefaultEnvironment: surroundingAgent.runningExecutionContext.LexicalEnvironment } as TypeRecord;
+}
+
+/** A scalar default is an argument at its declared kind. A constraint or pack default denotes a type. */
+export function ResolveTypeParameterSource(node: ParseNode.Type,
+  parameter = node.parent?.type === 'TypeParameter' ? node.parent : undefined): PlainEvaluator<TypeRecord> {
+  return parameter && parameter.TypeParameterDefault === node && !parameter.IsVariadic
+    ? ResolveWrittenTypeArgument(node, parameter) : TypeNodeToTypeRecord(node);
+}
+
 /** Evaluate the written argument in its caller. When distribution is pending,
  * record the builder result's kind and let the actual receiving slot check it. */
 export function* ResolveWrittenTypeArgument(argument: ParseNode.Type, parameter?: ParseNode.TypeParameter,
@@ -6238,6 +6126,8 @@ export function* ResolveWrittenTypeArgument(argument: ParseNode.Type, parameter?
     return yield* TypeNodeToTypeRecord(argument, true);
   }
   if ((recordKind || parameter?.IsValueParameter) && argument.type === 'ComputedType' && !(argument as { IsSpread?: boolean }).IsSpread) {
+    const deferred = pendingComputedType(argument);
+    if (deferred) return deferred;
     const completion = EnsureCompletion(yield* evaluateComputedType(argument));
     if (completion.Type !== 'normal') return completion;
     const value = completion.Value;
@@ -7900,10 +7790,8 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       return CanonicalizeType({ Kind: 'union', Members: results });
     }
     case 'ComputedType': {
-      const pendingDefault = deferredFamilyDefault(node, lookupTypeParameter);
-      if (pendingDefault) return { ...pendingDefault, DefaultEnvironment: surroundingAgent.runningExecutionContext.LexicalEnvironment } as TypeRecord;
-      const pendingApplication = deferredOverUnboundParameter(node, lookupTypeParameter);
-      if (pendingApplication) return { ...pendingApplication, DefaultEnvironment: surroundingAgent.runningExecutionContext.LexicalEnvironment } as TypeRecord;
+      const pending = pendingComputedType(node);
+      if (pending) return pending;
       // #sec-evaluatebuildercall: the callee evaluates and is called with the
       // evaluated arguments; the result must be a Type Object.
       const completion = EnsureCompletion(yield* evaluateComputedType(node));
@@ -8396,23 +8284,47 @@ function* evaluateComputedType(node: ParseNode.ComputedType): PlainEvaluator<Val
 
 function* evaluateComputedTypeBody(node: ParseNode.ComputedType): PlainEvaluator<Value> {
   let callee: Value;
+  let receiver: Value | undefined;
   if (node.Callee.type === 'ComputedType') {
     callee = Q(yield* evaluateComputedType(node.Callee));
   } else {
     const ref = Q(yield* ResolveTypeName(Value(node.Callee.TypeName.IdentifierReference.name)));
     let v = Q(yield* GetValue(ref));
     for (const part of node.Callee.TypeName.MemberNames) {
+      receiver = v;
       v = Q(yield* Get(v as ObjectValue, Value(part.name)));
     }
     callee = v;
   }
-  // The original declaration retains lexical parents. Reparsing SourceText
-  // alone cannot distinguish a captured const from a captured let, including
-  // when the function was reached through an import or a namespace.
+  const typeArgs = node.Callee.type === 'TypeReference' && node.Callee.TypeArguments;
   const violation = BuilderEvaluabilityViolation(node, callee);
-  if (violation !== undefined) {
-    return Throw.TypeError('a builder is not compile-time evaluable: $1', Value(violation));
+  if (violation !== undefined) return Throw.TypeError('a builder is not compile-time evaluable: $1', Value(violation));
+  if (!typeArgs) {
+    const args = Q(yield* evaluateBuilderArguments(node));
+    return yield* callBuilder(callee, args);
   }
+  const name = node.Callee.type === 'TypeReference' ? node.Callee.TypeName.sourceText : 'the builder';
+  const choice = Q(yield* PrepareExplicitCall(callee, typeArgs.TypeArgumentList, name, () => classFrameOfObject(receiver),
+    function* readArguments(): PlainEvaluator<{ value: Value }[]> {
+      const values = Q(yield* evaluateBuilderArguments(node));
+      return values.map((value) => ({ value }));
+    }));
+  if (!choice.frame) return Throw.TypeError('$1 does not accept explicit type arguments', Value(name));
+  if (choice.fn !== callee) {
+    const selectedViolation = BuilderEvaluabilityViolation(node, choice.fn);
+    if (selectedViolation !== undefined) return Throw.TypeError('a builder is not compile-time evaluable: $1', Value(selectedViolation));
+  }
+  const args = choice.arguments ?? Q(yield* evaluateBuilderArguments(node));
+  pushTypeParameterFrame(choice.frame);
+  try {
+    const invoke = () => callBuilder(choice.fn, args);
+    return yield* (choice.selected ? WithSelectedInvocation(choice.fn, invoke) : invoke());
+  } finally {
+    popTypeParameterFrame();
+  }
+}
+
+function* evaluateBuilderArguments(node: ParseNode.ComputedType): PlainEvaluator<Value[]> {
   const args: Value[] = [];
   for (const a of node.Arguments) {
     if (a.type === 'AssignmentRestElement') {
@@ -8426,6 +8338,10 @@ function* evaluateComputedTypeBody(node: ParseNode.ComputedType): PlainEvaluator
     const ref = Q(yield* Evaluate(a));
     args.push(Q(yield* GetValue(ref)));
   }
+  return args;
+}
+
+function* callBuilder(callee: Value, args: readonly Value[]): ValueEvaluator {
   // #sec-iscompiletimeevaluable puts
   // the discipline on what the code can NAME: a compile-time-evaluable function
   // "reads only its parameters, its own local bindings, immutable bindings whose
@@ -8559,7 +8475,7 @@ export function* ConstraintAdmits(candidate: TypeRecord, constraint: TypeRecord 
       context.LexicalEnvironment = parameters ? NewTypeParameterEnvironment(environment, parameters, frame) : environment;
     }
     try {
-      const result = EnsureCompletion(skipDebugger(TypeNodeToTypeRecord(record.DefaultNode!)));
+      const result = EnsureCompletion(skipDebugger(ResolveTypeParameterSource(record.DefaultNode!)));
       if (result.Type !== 'normal') {
         failure = result as ThrowCompletion;
         return undefined;

@@ -6,10 +6,11 @@ import { functionTypeParameters, functionWhereClauses, SpecializationWhereHolds,
 import { vectorConstantLane } from '../type-system/vector-ops.mts';
 import { VectorValue } from '../value.mts';
 import { Throw } from '../host-defined/error-messages.mts';
-import { Evaluate, type ValueEvaluator } from '../evaluator.mts';
+import { Evaluate, type PlainEvaluator, type ValueEvaluator } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ObjectValue as ObjectValueClass } from '../value.mts';
 import { RuntimeTypeOf, BindTypeArgumentsInto, BindTypeParameterTyped } from '../type-system/runtime.mts';
+import type { ArgumentItem } from '../type-system/named-arguments.mts';
 import { CaseGroupMembers, SelectExplicitCase, WithSelectedInvocation } from '../abstract-ops/callable-selection.mts';
 import { DereferenceReferenceValue } from '../abstract-ops/reference-operations.mts';
 import { OverloadSignatureOf } from '../abstract-ops/runtime-types.mts';
@@ -133,6 +134,44 @@ export function classTypeParameterFrame(ref: unknown): Map<string, TypeRecord> |
   // derivation for both, shared with the method-typing site.
   const base = (ref as { Base?: Value } | undefined)?.Base;
   return classFrameOfObject(base);
+}
+
+/** Bind a direct explicit call in its caller and select using its actual value arguments. */
+export function* PrepareExplicitCall(func: Value, typeArgs: readonly ParseNode.Type[], name: string,
+  getClassFrame: () => Map<string, TypeRecord> | null, evaluateArguments: () => PlainEvaluator<readonly ArgumentItem<Value>[]>):
+  PlainEvaluator<{ fn: Value, frame?: Map<string, TypeRecord>, selected?: boolean, arguments?: readonly Value[] }> {
+  const members = CaseGroupMembers(func);
+  if (members) {
+    const choice = Q(yield* SelectExplicitCase(members, typeArgs, name, evaluateArguments, getClassFrame()));
+    if (choice.frame) return { ...choice, selected: true };
+    func = choice.fn;
+  }
+  const params = functionTypeParameters(func as never);
+  if (!params?.length) return { fn: func };
+  const frame = new Map<string, TypeRecord>();
+  // Constraints and defaults use the declaration's parameter environment;
+  // written arguments still resolve in the caller before that scope opens.
+  Q(yield* BindTypeArgumentsInto(params, typeArgs, frame, name, func as never));
+  // A value generic binds as a value of its domain, as a class's does
+  // (#sec-type-parameters), so a clause reading it compares like with like.
+  for (const parameter of params) {
+    const parameterName = parameter.BindingIdentifier.name;
+    const bound = frame.get(parameterName);
+    if (bound && parameter.IsValueParameter) Q(yield* BindTypeParameterTyped(frame, parameterName, bound, parameter));
+  }
+  if (functionWhereClauses(func as never)?.length) {
+    const classFrame = getClassFrame();
+    if (classFrame) pushTypeParameterFrame(classFrame);
+    pushTypeParameterFrame(frame);
+    try {
+      const holds = Q(yield* InCallableDeclarationContext(func, frame, classFrame, () => SpecializationWhereHolds(func, frame)));
+      if (!holds) return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
+    } finally {
+      popTypeParameterFrame();
+      if (classFrame) popTypeParameterFrame();
+    }
+  }
+  return { fn: func, frame };
 }
 
 export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpression): ValueEvaluator {
@@ -1174,114 +1213,21 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
   const thisCall = CallExpression;
   // 8. Let tailCall be IsInTailPosition(thisCall).
   const tailCall = IsInTailPosition(thisCall);
-  // proposal-runtime-types #sec-generics: `f.<4>()` supplies the type arguments
-  // EXPLICITLY rather than leaving them to be inferred from the call's values,
-  // which is the only way to supply them when there are no values to infer from.
-  //
-  // The bindings are made active for the duration of the call, so the body sees
-  // them exactly as a specialized class's body sees its own - and a generator
-  // body started here captures them the same way. They are pushed after the
-  // callee and arguments are evaluated, so nothing in either sees them, and
-  // they take precedence over inference, which is filtered against the frames
-  // in scope.
   let explicitFrame: Map<string, TypeRecord> | undefined;
-  // #sec-matching-specialization-lists: a direct explicit call into a group
-  // holding a specialized case binds its owner, evaluates the arguments once,
-  // and selects an applicable case or the owner's fallback body.
   if (surroundingAgent.feature('runtime-types') && memberExpr.type === 'TypeArgumentsExpression') {
-    const members = CaseGroupMembers(func);
-    if (members) {
-      const inner = (memberExpr as unknown as { Expression?: { type?: string, name?: string } }).Expression;
-      const calleeName = inner?.type === 'IdentifierReference' && inner.name ? inner.name : 'this function';
-      const choice = Q(yield* SelectExplicitCase(members, memberExpr.TypeArguments.TypeArgumentList as unknown as ParseNode[], calleeName,
-        function* evaluateArguments() {
-          return yield* ArgumentListEvaluationItems(args);
-        }, classTypeParameterFrame(ref)));
-      if (choice.frame) {
-        const chosen = choice.fn;
-        pushTypeParameterFrame(choice.frame);
-        try {
-          return yield* WithSelectedInvocation(chosen, function* callSelected() {
-            return yield* EvaluateCall(chosen, ref, args, tailCall, CallExpression, choice.arguments);
-          });
-        } finally {
-          popTypeParameterFrame();
-        }
+    const inner = memberExpr.Expression;
+    const name = inner.type === 'IdentifierReference' ? inner.name : 'this function';
+    const choice = Q(yield* PrepareExplicitCall(func, memberExpr.TypeArguments.TypeArgumentList, name,
+      () => classTypeParameterFrame(ref), () => ArgumentListEvaluationItems(args)));
+    func = choice.fn;
+    explicitFrame = choice.frame;
+    if (choice.selected && explicitFrame) {
+      pushTypeParameterFrame(explicitFrame);
+      try {
+        return yield* WithSelectedInvocation(func, () => EvaluateCall(func, ref, args, tailCall, CallExpression, choice.arguments));
+      } finally {
+        popTypeParameterFrame();
       }
-      func = choice.fn;
-    }
-  }
-  if (surroundingAgent.feature('runtime-types') && memberExpr.type === 'TypeArgumentsExpression') {
-    const params = functionTypeParameters(func as never);
-    // A HIGHER-KINDED parameter binds here too. Its argument is a generic
-    // declaration, which TypeNodeToTypeRecord answers for a bare generic name
-    // in a type-ARGUMENT position (the one position a bare generic name is left
-    // as its declaration, #sec-parameterized-types). This path excluded a kinded list and
-    // deferred to the specialization-value path, which excludes it too
-    // ("bound by the explicit call alone"), so `m.<Identity>()` bound W to
-    // nothing and the body read it as `any` - a hole the removal of the `any`
-    // fallback turned into the naming error.
-    if (params && params.length > 0) {
-      const typeArgs = memberExpr.TypeArguments.TypeArgumentList;
-      const frame = new Map<string, TypeRecord>();
-      // Constraints and defaults use the declaration's parameter environment;
-      // written arguments still resolve in the caller before that scope opens.
-      Q(yield* BindTypeArgumentsInto(params, typeArgs, frame, 'the call', func as never));
-      // A value generic binds as a value of its domain, as a class's does
-      // (#sec-type-parameters), so a clause reading it compares like with like.
-      for (const parameter of params) {
-        const name = parameter.BindingIdentifier?.name;
-        const bound = name ? frame.get(name) : undefined;
-        if (name && bound && (parameter as { IsValueParameter?: boolean }).IsValueParameter) Q(yield* BindTypeParameterTyped(frame, name, bound, parameter as never));
-      }
-      // #sec-where-clauses: a `where` clause is "a compile-time-evaluable
-      // Boolean expression over its parameters, checked at each specialization
-      // once its parameters are bound. Where the expression is *false* for an
-      // application's bindings, that application is a type error, reported
-      // against the clause's source."
-      //
-      // Checked HERE, with the frame complete, because that is the moment the
-      // parameters are bound - and parsing the clause without checking it would
-      // let `where U < 4` be written and silently ignored, which is worse than
-      // the Syntax Error it replaced.
-      const whereClauses = functionWhereClauses(func as never);
-      if (whereClauses && whereClauses.length > 0) {
-        // A METHOD's clause may name the
-        // parameters of its CLASS as well as its own - `lane<I>(): T where I < N`
-        // for a `class vector<T, N>` reads both - and the frame built above holds
-        // only the call's own bindings, so `N` was "not defined".
-        //
-        // The class's bindings come from the RECEIVER: `new V.<4>().lane.<1>()`
-        // binds `N` at the instantiation, which the instance carries and the
-        // call does not. Pushed UNDER the method's frame, so a method parameter
-        // shadows a class parameter of the same name - the flattening in
-        // currentTypeParameterFrame is innermost-last.
-        const classFrame = classTypeParameterFrame(ref);
-        if (classFrame) {
-          pushTypeParameterFrame(classFrame);
-        }
-        pushTypeParameterFrame(frame);
-        try {
-          // The predicate reads the callee's type parameters by name, so it is
-          // evaluated in the callee's declaration context, where a
-          // TypeParameterEnvironment exposes them, as SpecializeGenericFunction
-          // does; evaluated in the caller's environment, a method's own
-          // parameter was "not defined" (round 5, Gap 10).
-          const verdict = Q(yield* InCallableDeclarationContext(func, frame, classFrame, function* evaluateClauses(): ValueEvaluator {
-            if (!Q(yield* SpecializationWhereHolds(func, frame))) {
-              return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
-            }
-            return Value.undefined;
-          }));
-          void verdict;
-        } finally {
-          popTypeParameterFrame();
-          if (classFrame) {
-            popTypeParameterFrame();
-          }
-        }
-      }
-      explicitFrame = frame;
     }
   }
   // THE CHECKER'S BINDINGS, where the program wrote none. The binder infers a

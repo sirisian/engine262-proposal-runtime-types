@@ -4,7 +4,7 @@ import { FirstFreeReference } from '../static-semantics/PreprocessorEvaluability
 import { ModuleEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, RefBindingHolder } from '../execution-context/Environment.mts';
 import { BoundNames } from '../static-semantics/BoundNames.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
-import { RequireType, ConvertValue, PushContractReturn, PopContractReturn, CheckedConvertValue, ApplyMetaHook, GoverningMetaTypes, LookupMetaHook, SnapshotMetadataValue, HasMetaHooks, MetaTypeClaiming, MetaTypeGoverns, MetadataPortion, LookupTypeDefault, PlanBareImplicitCasts, PlanParameterizationConversion } from '../abstract-ops/runtime-types.mts';
+import { MakeOverloadedFunction, collectOverloadGroups, RequireType, ConvertValue, PushContractReturn, PopContractReturn, CheckedConvertValue, ApplyMetaHook, GoverningMetaTypes, LookupMetaHook, SnapshotMetadataValue, HasMetaHooks, MetaTypeClaiming, MetaTypeGoverns, MetadataPortion, LookupTypeDefault, PlanBareImplicitCasts, PlanParameterizationConversion } from '../abstract-ops/runtime-types.mts';
 import {
   Evaluate_MetaDeclaration, Evaluate_RuntimeTypesBindingDeclaration, preEvaluatedTypeDeclarations,
   BeginTypeDeclarationPreparation,
@@ -16,7 +16,7 @@ import { JSStringValue, ObjectValue, Value, type SymbolValue } from '../value.mt
 import { CreateTypeDiagnostic, TypeDiagnosticApplies, TypeDiagnosticOf } from './diagnostics.mts';
 import type { TypeRecord } from './records.mts';
 import {
-  NewTypeParameterEnvironment, typeParameterBindingScopes, DefaultValueOf, ResolveWrittenTypeArgument, TypeNodeToTypeRecord, TypeNodeToTypeRecordInContext, BindTypeParameterTyped, bindTypeParameter, pushTypeParameterFrame, popTypeParameterFrame,
+  NewTypeParameterEnvironment, typeParameterBindingScopes, DefaultValueOf, ResolveTypeParameterSource, ResolveWrittenTypeArgument, TypeNodeToTypeRecord, TypeNodeToTypeRecordInContext, BindTypeParameterTyped, bindTypeParameter, pushTypeParameterFrame, popTypeParameterFrame,
   EvaluateRefinementPredicate, ValuePackView, InferGenericBindingsFrom, staticArguments, markValueParameterBinding } from './runtime.mts';
 import { GenericWhereVerified, MarkGenericWhereVerified } from './generic-where.mts';
 import { BeginRequiredModuleInputs, RequireModuleInputs, RequiredModuleInputFailure } from './required-module-inputs.mts';
@@ -26,7 +26,7 @@ import { GetTypeObject } from './intern.mts';
 import { propertyKeyValue, displayType, builtinTypeRecord, BoundTypeRecordForName, neverType } from './records.mts';
 import { isIntegerTypeName, isFloatTypeName } from './numeric-signatures.mts';
 import {
-  RecheckAfterTypeEvaluation, HasDeferredGuardChecks, HasPendingAliasContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
+  DeclarationGroup, RecheckAfterTypeEvaluation, HasDeferredGuardChecks, HasPendingAliasContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
   TakeDeferredMetadataChecks, TakeDeferredCrossingChecks, TakeDeferredMeetChecks, TakeUnclaimedKeyChecks, TakeNarrowingRequests, SetNarrowingResolutions,
   SourceMetaClaimKeysOf,
   TakeDefaultRequirements, GenericWhereChecksOf, DefaultConversionChecksOf, GenericDefaultChecksOf, SetEvaluatedGenericDefault,
@@ -363,6 +363,20 @@ export function* EvaluateGenericSource(check: Pick<GenericDefaultCheck, 'node' |
   const parameterOf = (owner: ParseNode, name: string): ParseNode.TypeParameter | undefined =>
     (owner as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } })
       .TypeParameters?.TypeParameterList?.find((parameter) => parameter.BindingIdentifier.name === name);
+  const families = new Map<ParseNode, readonly ParseNode[]>();
+  const functionsOf = (node: ParseNode): readonly ParseNode[] => {
+    const cached = families.get(node);
+    if (cached) return cached;
+    const siblings = DeclarationGroup(node);
+    let group: readonly ParseNode[] = siblings.length ? siblings : [node];
+    if (siblings.length > 1 && siblings.every((member) => member.type === 'FunctionDeclaration')) {
+      const name = siblings[0]!.BindingIdentifier?.name;
+      if (name && !collectOverloadGroups(siblings, () => name).has(name)) group = [siblings[siblings.length - 1]!];
+    }
+    for (const member of group) families.set(member, group);
+    families.set(node, group);
+    return group;
+  };
   const checked = new Set<ParseNode>();
   const available = (source: ParseNode): boolean => {
     if (checked.has(source)) return true;
@@ -384,7 +398,10 @@ export function* EvaluateGenericSource(check: Pick<GenericDefaultCheck, 'node' |
       const binding = ResolveBindingDeclaration(reference, reference.name);
       if (!binding && !builtinTypeRecord(reference.name) && !BoundTypeRecordForName(reference.name)
         && !FRAGMENT_FLOOR.includes(reference.name) && !ERROR_CONSTRUCTORS.includes(reference.name)) return false;
-      if (binding?.kind === 'function' && !available(binding.node)) return false;
+      if (binding?.kind === 'function') {
+        if (!functionsOf(binding.node).every((member) => member.type === 'FunctionDeclaration'
+            && !member.Decorators?.length && available(member))) return false;
+      }
       if (binding?.node.type === 'TypeAliasDeclaration'
           && !available(binding.node.TypeParameters ? binding.node : binding.node.Type)) return false;
     }
@@ -397,6 +414,7 @@ export function* EvaluateGenericSource(check: Pick<GenericDefaultCheck, 'node' |
   if (check.sourceModule && !producerEnvironment) return undefined;
   const declarationEnvironment = producerEnvironment ?? outer;
   const functions = new Map<ParseNode, Value>();
+  const overloads = new Map<ParseNode, Value>();
   const aliases = new Map<ParseNode, Value>();
   const activeAliases = new Set<ParseNode>();
   // Each helper has its own environment and generic frame: spelling alone
@@ -444,11 +462,15 @@ export function* EvaluateGenericSource(check: Pick<GenericDefaultCheck, 'node' |
         const binding = ResolveBindingDeclaration(reference, reference.name);
         if (check.sourceModule && isModuleBinding(reference)) continue;
         if (binding?.kind === 'function' && binding.node.type === 'FunctionDeclaration') {
-          if (!functions.has(binding.node)) {
-            const prepared = Q(yield* prepare(binding.node));
-            if (!prepared) return undefined;
+          const declarations = functionsOf(binding.node);
+          for (const member of declarations) {
+            if (!functions.has(member) && !Q(yield* prepare(member))) return undefined;
           }
-          bind(reference.name, functions.get(binding.node)!);
+          const first = declarations[0]!;
+          if (declarations.length > 1 && !overloads.has(first)) {
+            overloads.set(first, Q(yield* MakeOverloadedFunction(Value(reference.name), declarations.map((member) => functions.get(member)!))));
+          }
+          bind(reference.name, overloads.get(first) ?? functions.get(first)!);
         } else if (binding?.node.type === 'TypeAliasDeclaration') {
           const alias = binding.node;
           if (!aliases.has(alias) && alias.TypeParameters) {
@@ -486,13 +508,13 @@ export function* EvaluateGenericSource(check: Pick<GenericDefaultCheck, 'node' |
     // A live callable already supplies its declaration environment and frame.
     // Keep its actual helper closures: rebuilding one from a flattened frame
     // can replace an outer capture with an intermediate same-named binder.
-    if (runtimeEnvironment) return Q(yield* TypeNodeToTypeRecord(check.node));
+    if (runtimeEnvironment) return Q(yield* ResolveTypeParameterSource(check.node));
     const prepared = Q(yield* prepare(check.node));
     if (!prepared) return undefined;
     context.LexicalEnvironment = prepared.scope;
     pushTypeParameterFrame(prepared.frame);
     try {
-      return Q(yield* TypeNodeToTypeRecord(check.node));
+      return Q(yield* ResolveTypeParameterSource(check.node));
     } finally {
       popTypeParameterFrame();
     }

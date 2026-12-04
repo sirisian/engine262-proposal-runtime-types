@@ -2796,6 +2796,44 @@ function CollectCapturesIn(node: unknown): boolean {
   return Object.entries(node).some(([k, v]) => k !== 'parent' && k !== 'location' && CollectCapturesIn(v));
 }
 
+export function DeclarationGroup(declaration: ParseNode): ParseNode[] {
+  const unwrap = (item: ParseNode): ParseNode => (item.type === 'ExportDeclaration'
+    ? ((item as { HoistableDeclaration?: ParseNode, ClassDeclaration?: ParseNode, Declaration?: ParseNode }).HoistableDeclaration
+      ?? (item as { ClassDeclaration?: ParseNode }).ClassDeclaration ?? (item as { Declaration?: ParseNode }).Declaration ?? item)
+    : item);
+  const nameOf = (node: ParseNode | undefined): string | undefined => (node as { BindingIdentifier?: { name?: string } | null } | undefined)?.BindingIdentifier?.name;
+  if (/^(FunctionDeclaration|GeneratorDeclaration|AsyncFunctionDeclaration|AsyncGeneratorDeclaration|ClassDeclaration)$/.test(declaration.type)) {
+    const name = nameOf(declaration);
+    if (!name) return [];
+    let holder = declaration.parent as unknown;
+    if ((holder as ParseNode | undefined)?.type === 'ExportDeclaration') holder = (holder as ParseNode).parent;
+    const shape = holder as { StatementList?: readonly ParseNode[], FunctionStatementList?: readonly ParseNode[], ScriptBody?: { StatementList?: readonly ParseNode[] }, ModuleBody?: { ModuleItemList?: readonly ParseNode[] }, ModuleItemList?: readonly ParseNode[] } | undefined;
+    const list = shape?.StatementList ?? shape?.FunctionStatementList ?? shape?.ScriptBody?.StatementList ?? shape?.ModuleBody?.ModuleItemList ?? shape?.ModuleItemList
+      ?? (Array.isArray(holder) ? holder as readonly ParseNode[] : undefined);
+    const family = declaration.type === 'ClassDeclaration' ? /^ClassDeclaration$/ : /^(FunctionDeclaration|GeneratorDeclaration|AsyncFunctionDeclaration|AsyncGeneratorDeclaration)$/;
+    return (list ?? []).map(unwrap).filter((item) => family.test(item.type) && nameOf(item) === name);
+  }
+  if (/Method|OperatorDefinition/.test(declaration.type) || declaration.type === 'MethodDefinition') {
+    let owner = declaration.parent as ParseNode | undefined;
+    while (owner && owner.type !== 'ClassDeclaration' && owner.type !== 'ClassExpression' && owner.type !== 'ObjectLiteral') owner = owner.parent as ParseNode | undefined;
+    if (!owner) return [];
+    const elements = (owner.type === 'ObjectLiteral'
+      ? (owner as { PropertyDefinitionList?: readonly ParseNode[] }).PropertyDefinitionList
+      : (owner as { ClassTail?: { ClassBody?: readonly ParseNode[] | null } }).ClassTail?.ClassBody) ?? [];
+    const keyOf = (node: ParseNode): string | undefined => {
+      const element = (node as { MethodDefinition?: ParseNode }).MethodDefinition ?? node;
+      if (!/Method/.test(element.type)) return undefined;
+      const name = (element as { ClassElementName?: ParseNode }).ClassElementName;
+      const key = name ? PropName(name) : undefined;
+      return key === undefined ? undefined : `${(node as { static?: boolean }).static || (element as { static?: boolean }).static ? 'static ' : ''}${key}`;
+    };
+    const own = keyOf(declaration);
+    return own === undefined ? [] : elements.filter((element) => keyOf(element) === own)
+      .map((element) => (element as { MethodDefinition?: ParseNode }).MethodDefinition ?? element);
+  }
+  return [];
+}
+
 function isIntegerValueType(t: TypeRecord | null | undefined): boolean {
   return !!t && t.Kind === 'primitive'
     && ((t as { Name?: string }).Name === 'uint' || (t as { Name?: string }).Name === 'int');
@@ -4484,10 +4522,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const inCheckedCode = (): boolean => !gateNode || IsCheckedCode(gateNode);
   const diagnosticPhase = afterTypeEvaluation ? 'pre-evaluation' : 'static';
   /** The verdicts of the impossible-test judgment, in order, for a walk that asks what was concluded and keeps no error. */
-  const impossibleTestVerdicts: ('never-succeeds' | 'never-fails')[] = [];
+  const impossibleTestVerdicts: { node: ParseNode, fails: boolean }[] = [];
+  const predicateCannotHold = (predicate: ParseNode, from: number): boolean => {
+    const failed = new Set(impossibleTestVerdicts.slice(from).filter((verdict) => verdict.fails).map((verdict) => verdict.node));
+    const impossible = (node: ParseNode): boolean => {
+      const part = unparenthesized(node);
+      if (failed.has(part)) return true;
+      if (part.type === 'LogicalANDExpression') return impossible(part.LogicalANDExpression) || impossible(part.BitwiseORExpression);
+      if (part.type === 'LogicalORExpression') return impossible(part.LogicalORExpression) && impossible(part.LogicalANDExpression);
+      return false;
+    };
+    return impossible(predicate);
+  };
   const reportType = (code: TypeDiagnosticRule, source: unknown, message: string, ...args: readonly Formattable[]): void => {
-    if (code === 'rt-impossible-test') impossibleTestVerdicts.push(message.includes('never succeed') ? 'never-succeeds' : 'never-fails');
     const node = source && typeof source === 'object' && 'type' in source ? source as ParseNode : root;
+    if (code === 'rt-impossible-test') impossibleTestVerdicts.push({ node, fails: message.includes('never succeed') });
     ReportTypeDiagnostic(errors, code, node, diagnosticPhase, message, ...args);
     if (code === 'rt-layout' || code === 'rt-unproductive-type' || code === 'rt-inference-limit') invalidTypeGraph = true;
   };
@@ -5807,7 +5856,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           && ResolveBindingDeclaration(reference, reference.name)?.kind === 'parameter')) continue;
         const from = impossibleTestVerdicts.length;
         const outcome = walkRefinementPredicate(predicate);
-        if (impossibleTestVerdicts.slice(from).includes('never-succeeds')) {
+        if (predicateCannotHold(predicate, from)) {
           refused = clause;
           break;
         }
@@ -14057,7 +14106,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const node = a.Case.Node as ParseNode & { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } };
         const filter = /^Class/.test(node.type) ? node.ClassTail?.WhereClauses ?? [] : [];
         if (filter.length) {
-          const verdict = staticFilterVerdict({ WhereClauses: filter } as unknown as ParseNode, matched, null);
+          const verdict = staticFilterVerdict(node, matched, null);
           if (verdict === false) continue;
           if (verdict !== true) unresolvedFilters.add(a.Case.Node);
         }
@@ -15070,19 +15119,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const pdefault = (q as unknown as { TypeParameterDefault?: ParseNode.Type }).TypeParameterDefault;
       const parameters = typeParameterRecordsOf((decl as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList);
       const check: GenericDefaultCheck | undefined = pdefault ? { application, node: pdefault,
-        parameters, bindings: new Map(bindings), captures: parameters[i]?.Captures } : undefined;
+        parameters, bindings: new Map(bindings), captures: parameters[i]?.Captures, sourceModule: importedDeclarationSourceModule(q) } : undefined;
       // Resolved with the class's parameters in scope - `U = [].<T>` names T -
       // and the parameter records then replaced by the bindings so far.
       const pushed = pdefault ? pushTypeParameterScopeOf(decl) : false;
       let resolved: Known = null;
       enterFamilyPattern();
       try {
-        resolved = check ? EvaluatedGenericType(check) ?? resolveType(check.node) : null;
-        if (!resolved && check) {
+        const evaluated = check && EvaluatedGenericType(check);
+        resolved = evaluated ?? (check ? resolveType(check.node) : null);
+        if (check && !evaluated && (!resolved || resolved.Kind === 'deferred')) {
           // A present but pending default is not a missing argument. Retain
           // the application and its inputs until metered evaluation finishes.
           if (!describingGenericDefaults.size) genericDefaults.push(check);
-          resolved = deferredFamilyDefault(check.node, (parameter) => bindings.get(parameter) ?? null) ?? null;
+          resolved ??= deferredFamilyDefault(check.node, (parameter) => bindings.get(parameter) ?? null) ?? null;
         }
       } finally {
         leaveFamilyPattern();
@@ -15313,6 +15363,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (value?.Kind === 'literal') bindings.set(pr.Type.Name, value);
         }
       });
+    }
+    if (params.every((p) => !(p as ParseNode.TypeParameter).IsVariadic
+        && (bindings.has(nameOf(p)!) || (p as ParseNode.TypeParameter).TypeParameterDefault))) {
+      return fillClassDefaults(declared, params.map((p) => bindings.get(nameOf(p)!)), node as ParseNode.NewExpression);
     }
     // 3. Defaults, evaluated over the bindings so far - a default may name an
     // earlier parameter, `U = [].<T>`.
@@ -27345,15 +27399,43 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * parameter's division truncates), comparisons, and logic;
    * 'unknown' otherwise.
    */
+  /** The value of a closed explicit integer literal conversion, in its target representation. */
+  const convertedIntegerBound = (node: ParseNode): { type: TypeRecord, value: bigint } | null => {
+    const expr = unparenthesized(node);
+    let name: ParseNode.IdentifierReference;
+    let operand: ParseNode;
+    if (expr.type === 'TypedConversionExpression' && expr.Type.type === 'TypeReference'
+        && !expr.Type.TypeArguments && !expr.Type.TypeName.MemberNames.length) {
+      name = expr.Type.TypeName.IdentifierReference;
+      operand = expr.Expression;
+    } else if (expr.type === 'CallExpression' && expr.CallExpression?.type === 'IdentifierReference'
+        && expr.Arguments?.length === 1) {
+      name = expr.CallExpression;
+      operand = expr.Arguments[0]!;
+    } else return null;
+    const target = ResolveBindingDeclaration(name, name.name) ? null : builtinTypeRecord(name.name);
+    if (!isIntegerValueType(target)) return null;
+    const signed = unparenthesized(operand);
+    const literal = signed.type === 'UnaryExpression' && (signed.operator === '-' || signed.operator === '+')
+      ? unparenthesized(signed.UnaryExpression!) : signed;
+    if (literal.type !== 'NumericLiteral') return null;
+    const exact = foldIntegerConstant(signed);
+    return exact === null ? null : { type: target!, value: BigInt(wrapToType(exact, target!)) };
+  };
   const staticFilterVerdict = (kase: ParseNode, bindings: readonly { Capture: { Name: string }, Value: unknown }[], receiver: Known): boolean | 'unknown' => {
-    const clauses = (kase as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
+    const clauses = kase.type === 'ClassDeclaration' || kase.type === 'ClassExpression' ? kase.ClassTail.WhereClauses ?? []
+      : (kase as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
     if (!clauses.length) return true;
     const types = new Map<string, TypeRecord>();
     const env = new Map<string, bigint>();
     const numberOf = (v: unknown): bigint | undefined => {
-      if (typeof v === 'number' && Number.isInteger(v)) return BigInt(v);
-      const w = CanonicalWidthArgument(v as TypeRecord);
-      return typeof w === 'number' && Number.isInteger(w) ? BigInt(w) : undefined;
+      if (typeof v === 'number') return Number.isSafeInteger(v) ? BigInt(v) : undefined;
+      const record = v as TypeRecord | undefined;
+      if (record?.Kind !== 'literal') return undefined;
+      const raw = record.Value;
+      if ((raw instanceof TypedNumberValue || raw instanceof BigIntValue) && typeof raw.value === 'bigint') return raw.value;
+      const width = CanonicalWidthArgument(record);
+      return typeof width === 'number' && Number.isSafeInteger(width) ? BigInt(width) : undefined;
     };
     for (const b of bindings) {
       if (b.Value && typeof b.Value === 'object' && 'Kind' in b.Value) types.set(b.Capture.Name, b.Value as TypeRecord);
@@ -27371,6 +27453,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const operatorOf = (n: object) => Object.entries(n).find(([k, c]) => k !== 'type' && k !== 'sourceText' && typeof c === 'string'
       && ['+', '-', '*', '/', '%', '<', '>', '<=', '>=', '==', '!=', '===', '!==', '!'].includes(c as string))?.[1] as string | undefined;
     const evaluate = (n: { type: string, value?: unknown, name?: string }): bigint | boolean | undefined => {
+      if (n.type === 'RelationalExpression') {
+        const rel = n as ParseNode.RelationalExpression;
+        if (!rel.RelationalExpression || !rel.ShiftExpression || !['<', '<=', '>', '>='].includes(rel.operator as string)) return undefined;
+        const left = unparenthesized(rel.RelationalExpression as ParseNode);
+        const right = unparenthesized(rel.ShiftExpression as ParseNode);
+        const constant = convertedIntegerBound(left) ?? convertedIntegerBound(right);
+        if (constant) {
+          const subject = left.type === 'IdentifierReference' ? left : right;
+          if (subject.type !== 'IdentifierReference') return undefined;
+          const domain = captureDomainsOf(kase).get(subject.name);
+          if (!domain || !SameType(domain, constant.type)) return undefined;
+          const bound = env.get(subject.name);
+          if (bound === undefined) return undefined;
+          const [a, b] = left === subject ? [bound, constant.value] : [constant.value, bound];
+          switch (rel.operator) {
+            case '<': return a < b;
+            case '<=': return a <= b;
+            case '>': return a > b;
+            default: return a >= b;
+          }
+        }
+      }
       switch (n.type) {
         case 'NumericLiteral':
           return typeof n.value === 'number' && Number.isInteger(n.value) ? BigInt(n.value) : undefined;
@@ -36646,44 +36750,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * function's or class's group is its same-named declarations in one scope; a
    * method's is the same-named methods of one class body or object literal.
    */
-  const declarationGroup = (declaration: ParseNode): ParseNode[] => {
-    const unwrap = (item: ParseNode): ParseNode => (item.type === 'ExportDeclaration'
-      ? ((item as { HoistableDeclaration?: ParseNode, ClassDeclaration?: ParseNode, Declaration?: ParseNode }).HoistableDeclaration
-        ?? (item as { ClassDeclaration?: ParseNode }).ClassDeclaration ?? (item as { Declaration?: ParseNode }).Declaration ?? item)
-      : item);
-    const nameOf = (node: ParseNode | undefined): string | undefined => (node as { BindingIdentifier?: { name?: string } | null } | undefined)?.BindingIdentifier?.name;
-    if (/^(FunctionDeclaration|GeneratorDeclaration|AsyncFunctionDeclaration|AsyncGeneratorDeclaration|ClassDeclaration)$/.test(declaration.type)) {
-      const name = nameOf(declaration);
-      if (!name) return [];
-      let holder = declaration.parent as unknown;
-      if ((holder as ParseNode | undefined)?.type === 'ExportDeclaration') holder = (holder as ParseNode).parent;
-      const shape = holder as { StatementList?: readonly ParseNode[], FunctionStatementList?: readonly ParseNode[], ScriptBody?: { StatementList?: readonly ParseNode[] }, ModuleBody?: { ModuleItemList?: readonly ParseNode[] }, ModuleItemList?: readonly ParseNode[] } | undefined;
-      const list = shape?.StatementList ?? shape?.FunctionStatementList ?? shape?.ScriptBody?.StatementList ?? shape?.ModuleBody?.ModuleItemList ?? shape?.ModuleItemList
-        ?? (Array.isArray(holder) ? holder as readonly ParseNode[] : undefined);
-      const family = declaration.type === 'ClassDeclaration' ? /^ClassDeclaration$/ : /^(FunctionDeclaration|GeneratorDeclaration|AsyncFunctionDeclaration|AsyncGeneratorDeclaration)$/;
-      return (list ?? []).map(unwrap).filter((item) => family.test(item.type) && nameOf(item) === name);
-    }
-    if (/Method|OperatorDefinition/.test(declaration.type) || declaration.type === 'MethodDefinition') {
-      let owner = declaration.parent as ParseNode | undefined;
-      while (owner && owner.type !== 'ClassDeclaration' && owner.type !== 'ClassExpression' && owner.type !== 'ObjectLiteral') owner = owner.parent as ParseNode | undefined;
-      if (!owner) return [];
-      const elements = (owner.type === 'ObjectLiteral'
-        ? (owner as { PropertyDefinitionList?: readonly ParseNode[] }).PropertyDefinitionList
-        : (owner as { ClassTail?: { ClassBody?: readonly ParseNode[] | null } }).ClassTail?.ClassBody) ?? [];
-      const keyOf = (node: ParseNode): string | undefined => {
-        const element = (node as { MethodDefinition?: ParseNode }).MethodDefinition ?? node;
-        if (!/Method/.test(element.type)) return undefined;
-        const name = (element as { ClassElementName?: ParseNode }).ClassElementName;
-        const key = name ? PropName(name) : undefined;
-        return key === undefined ? undefined : `${(node as { static?: boolean }).static || (element as { static?: boolean }).static ? 'static ' : ''}${key}`;
-      };
-      const own = keyOf(declaration);
-      return own === undefined ? [] : elements.filter((element) => keyOf(element) === own)
-        .map((element) => (element as { MethodDefinition?: ParseNode }).MethodDefinition ?? element);
-    }
-    return [];
-  };
-  const sharesDeclarationGroup = (declaration: ParseNode): boolean => declarationGroup(declaration).length > 1;
+  const sharesDeclarationGroup = (declaration: ParseNode): boolean => DeclarationGroup(declaration).length > 1;
   /**
    * #sec-specialization-lists: a capture's domain is its position's, the
    * primary declaration's parameter at the top level. A top-level value
@@ -36696,7 +36763,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const listOf = (node: ParseNode | undefined) => (node as { TypeParameters?: ParseNode.TypeParameters | null } | undefined)?.TypeParameters ?? null;
     const list = listOf(declaration);
     if (!declaration || !list || (list.ListKind !== 'specialization' && list.ListKind !== 'mixed')) return domains;
-    const primary = declarationGroup(declaration).map(listOf)
+    const primary = DeclarationGroup(declaration).map(listOf)
       .find((candidate) => candidate && candidate.ListKind !== 'specialization' && candidate.ListKind !== 'mixed');
     // A list's arguments align with the primary's parameters by position; a
     // mixed list interleaves its own parameters with them in source order.
@@ -36947,7 +37014,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const listOf = (node: ParseNode | undefined) => (node as { TypeParameters?: ParseNode.TypeParameters | null } | undefined)?.TypeParameters ?? null;
     const list = listOf(specialization);
     if (!list || list.ListKind !== 'specialization' || !/^Class/.test(specialization.type)) return;
-    const primaryNode = declarationGroup(specialization).find((candidate) => {
+    const primaryNode = DeclarationGroup(specialization).find((candidate) => {
       const candidateList = listOf(candidate);
       return candidateList && candidateList.ListKind !== 'specialization' && candidateList.ListKind !== 'mixed';
     });
@@ -37182,7 +37249,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const usable = (clause: ParseNode.WhereClause, available: ReadonlySet<string>): boolean => {
         const predicate = clause.RefinementPredicate as ParseNode;
         return !whereClauseNamesReturn(predicate) && !whereClauseNamesThis(predicate) && !whereClauseAssigns(predicate)
-          && LexicalFreeReferences(predicate).every((reference) => available.has(reference.name));
+          && LexicalFreeReferences(predicate).every((reference) => {
+            if (available.has(reference.name)) return true;
+            const parent = reference.parent;
+            const conversion = parent?.type === 'TypeName' ? parent.parent?.parent : parent;
+            return !!conversion && convertedIntegerBound(conversion) !== null;
+          });
       };
       const left = new Set(correspondence.keys());
       const right = new Set(correspondence.values());
@@ -37205,7 +37277,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       for (const clause of b.filter((clause) => usable(clause, right))) {
         const from = impossibleTestVerdicts.length;
         const outcome = walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
-        if (impossibleTestVerdicts.slice(from).includes('never-succeeds')) {
+        if (predicateCannotHold(clause.RefinementPredicate as ParseNode, from)) {
           disjoint = true;
           break;
         }
@@ -37584,7 +37656,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (domain.width === null) {
       // A closed set's constant is read as the relational judgment reads it;
       // an integer type's and a bigint's fold exactly.
-      const c = domain.closed ? constantNumber(constant, declared) : (foldConstant(constant) ?? constantNumber(constant, declared));
+      const converted = convertedIntegerBound(constant);
+      const c = converted && SameType(converted.type, orderedBaseOf(declared)) ? converted.value
+        : domain.closed ? constantNumber(constant, declared) : (foldConstant(constant) ?? constantNumber(constant, declared));
       if (c === null || (typeof c === 'number' && !Number.isFinite(c))) return null;
       return {
         place, op, label: `${op} ${c}`,
