@@ -11721,7 +11721,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   }).ClassTail?.ClassBody ?? [];
   type ClassOrigin = ImportedConstructorOrigin;
   const classValueOrigins = ClassValueOrigins(root, (read) => globalBindingMutations.bindingIsStableAtKnownInvocations(read),
-    (node) => globalBindingMutations.transparentlyConstructed(node));
+    (node) => globalBindingMutations.transparentlyConstructed(node), classCasesOf, globalBindingMutations.intrinsicAdmission);
   const constructorSelections = new WeakMap<ParseNode, ConstructorSelection>();
   // Contribution queries can reach a const before its ordinary source walk.
   // Re-enter that declaration's prepared scope, never the querying function's.
@@ -14023,7 +14023,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
   /** #sec-specialization-lists: an alias family's CASES, in the primary's own statement list. */
-  const aliasCasesOf = (primary: ParseNode): ParseNode[] => {
+  function aliasCasesOf(primary: ParseNode): ParseNode[] {
     const name = (primary as { BindingIdentifier?: { name?: string } | null }).BindingIdentifier?.name;
     let holder = primary as { type?: string, parent?: object };
     let container = holder.parent as { type?: string, parent?: object } | undefined;
@@ -14036,7 +14036,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       { type?: string, BindingIdentifier?: { name?: string } | null, TypeParameters?: { ListKind?: string } | null } | undefined)
       .filter((d) => d !== undefined && d !== (primary as unknown) && d.type === (primary as { type?: string }).type && d.BindingIdentifier?.name === name
         && !!d.TypeParameters && d.TypeParameters.ListKind !== 'parameters' && !IsPartialDeclaration(d)) as unknown as ParseNode[];
-  };
+  }
   /** Describe a reached default with the owner's earlier arguments. A closed
    * callable or alias can require metered evaluation in the producer's scope. */
   const selectorDefaultAt = (binders: readonly ParseNode.TypeParameter[], index: number,

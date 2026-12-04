@@ -1,0 +1,209 @@
+import type { ParseNode } from '../parser/ParseNode.mts';
+import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { assignTypeArguments, typeArgumentNameOf } from './type-argument-order.mts';
+
+type Class = ParseNode.ClassDeclaration | ParseNode.ClassExpression;
+type Origin = { source: ParseNode, arguments?: ParseNode.TypeArguments, deeper?: boolean };
+type Read = (name: ParseNode.IdentifierReference | ParseNode.BindingIdentifier) => Origin | undefined;
+
+interface Write {
+  target: ParseNode.IdentifierReference;
+  source: ParseNode.IdentifierReference;
+}
+interface Application { writes: readonly Write[], cold: boolean }
+const unwrapped = (node: ParseNode): ParseNode => node.type === 'ParenthesizedExpression' ? unwrapped(node.Expression) : node;
+const primitiveKey = (node: ParseNode) => ['NumericLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(node.type);
+
+export function isClassCase(node: Class): boolean {
+  return !!node.TypeParameters && node.TypeParameters.ListKind !== 'parameters' && !node.ClassModifiers?.includes('partial');
+}
+
+/** #sec-class-value-origin-order. Follow fresh families through the declarative
+ * statements of this Script or Module. An unaccounted operation can populate a
+ * cache or register a partial through an alias, including from another Script. */
+export function ClassApplicationEffects(casesOf: (node: Class) => readonly ParseNode[],
+  intrinsic: (type: ParseNode.Type) => string | undefined) {
+  const families = new Map<Class, { cold: boolean, writes?: Write[], completed?: Set<string> }>();
+  const applications = new WeakMap<ParseNode.TypeArgumentsExpression, Application>();
+  const coldPartials = new WeakSet<ParseNode.ClassDeclaration>();
+  const inertPartials = new WeakSet<ParseNode.ClassDeclaration>();
+  const simpleType = (type: ParseNode.Type | undefined | null) => !type || type.type === 'LiteralType' || !!intrinsic(type);
+  const simpleSelector = (cls: Class) => !cls.ClassTail.WhereClauses?.length
+    && (cls.TypeParameters?.SpecializationEntryList ?? []).every(({ Pattern: p }) =>
+      p.type === 'LiteralType' || p.type === 'TypeReference' && !p.TypeArguments
+        && !p.TypeName.MemberNames.length && (p.TypeName.IdentifierReference.name === '_' || !!intrinsic(p)));
+  const inertKey = (key: ParseNode.ClassElementName) => key.type !== 'PropertyName'
+    || primitiveKey(unwrapped(key.ComputedPropertyName));
+  // The name and signature belong to definition. A method body, parameter
+  // default or instance initializer only runs when invoked or constructed.
+  const simpleMembers = (cls: Class, phase: 'publish' | 'apply' | 'register') => {
+    if (cls.Decorators?.length || cls.ClassTail.ImplementsClause?.length || cls.ClassTail.WhereClauses?.length) return false;
+    return (cls.ClassTail.ClassBody ?? []).every((m) => {
+      if (m.type === 'ClassStaticBlock') return phase === 'publish';
+      if (m.type !== 'MethodDefinition' && m.type !== 'FieldDefinition') return false;
+      if (m.Decorators?.length || !simpleType(m.TypeAnnotation?.Type)
+        || phase !== 'register' && !inertKey(m.ClassElementName)) return false;
+      if (m.type === 'FieldDefinition') return phase !== 'register' && !m.accessor && (!m.static || phase === 'publish');
+      return !m.TypeParameters && !m.WhereClauses?.length
+        && (m.UniqueFormalParameters ?? m.PropertySetParameterList ?? []).every((p) =>
+          p.type === 'SingleNameBinding' && simpleType(p.TypeAnnotation?.Type));
+    });
+  };
+  // Only plain lexical references can be replayed symbolically. An assignment
+  // to the class self binding, a property, a typed cell or a ref has different
+  // semantics. A default, callback or key coercion can execute arbitrary code.
+  const lexical = (id: ParseNode.IdentifierReference, cls: Class | undefined, writable: boolean) => {
+    if (cls?.BindingIdentifier?.name === id.name) return false;
+    const binding = ResolveBindingDeclaration(id, id.name);
+    if (!binding || binding.kind !== 'class' && binding.kind !== 'let' && (writable || binding.kind !== 'const')) return false;
+    const declaration = binding.node as ParseNode.LexicalBinding;
+    return !declaration.Ref && !declaration.TypeAnnotation && !declaration.TypedInitializer;
+  };
+  const initializationWrites = (cls: Class, partial: boolean): Write[] | undefined => {
+    if (!simpleMembers(cls, partial ? 'register' : 'publish')) return undefined;
+    const keys: Write[] = [], statics: Write[] = [];
+    const account = (expr: ParseNode, into: Write[]): boolean => {
+      const node = unwrapped(expr);
+      if (primitiveKey(node)) return true;
+      if (node.type !== 'AssignmentExpression' || node.AssignmentOperator !== '=') return false;
+      const target = unwrapped(node.LeftHandSideExpression), source = unwrapped(node.AssignmentExpression);
+      if (target.type !== 'IdentifierReference' || source.type !== 'IdentifierReference'
+        || !lexical(target, cls, true) || !lexical(source, cls, false)) return false;
+      into.push({ target, source });
+      return true;
+    };
+    for (const member of cls.ClassTail.ClassBody ?? []) {
+      if (member.type === 'ClassStaticBlock') {
+        if (!member.ClassStaticBlockBody.ClassStaticBlockStatementList.every((s) =>
+          s.type === 'EmptyStatement' || s.type === 'ExpressionStatement' && account(s.Expression, statics))) return undefined;
+        continue;
+      }
+      if (member.type !== 'MethodDefinition' && member.type !== 'FieldDefinition') return undefined;
+      const key = member.ClassElementName;
+      if (!inertKey(key) && key.type === 'PropertyName') {
+        const expr = unwrapped(key.ComputedPropertyName);
+        if (expr.type !== 'CommaOperator' || !primitiveKey(unwrapped(expr.ExpressionList.at(-1)!))
+          || !expr.ExpressionList.every((part) => account(part, keys))) return undefined;
+      }
+      if (member.type === 'FieldDefinition' && member.static && (member.TypeAnnotation
+        || member.Initializer && !account(member.Initializer, statics))) return undefined;
+    }
+    return keys.concat(statics);
+  };
+  const freshFamily = (cls: Class) => {
+    const parameters = cls.TypeParameters?.TypeParameterList;
+    if (!parameters?.length || cls.TypeParameters?.ListKind !== 'parameters' || cls.ClassModifiers?.length
+      || cls.ClassTail.ClassHeritage || !simpleMembers(cls, 'publish')) return false;
+    return parameters.every((p) => !p.Arity && !p.IsVariadic && !p.TypeParameterDefault
+      && (p.IsValueParameter ? !!p.TypeParameterConstraint && !!intrinsic(p.TypeParameterConstraint) : !p.TypeParameterConstraint));
+  };
+  const reference = (operand: ParseNode | null | undefined, read: Read) => {
+    while (operand?.type === 'ParenthesizedExpression') operand = operand.Expression;
+    if (operand?.type !== 'IdentifierReference' && operand?.type !== 'BindingIdentifier') return undefined;
+    const origin = read(operand);
+    return origin && !origin.deeper ? origin : undefined;
+  };
+  const application = (node: ParseNode.TypeArgumentsExpression, read: Read) => {
+    const origin = reference(node.Expression, read);
+    if (!origin || origin.arguments) return false;
+    const family = families.get(origin.source as Class);
+    if (!family?.writes) return false;
+    const params = (origin.source as Class).TypeParameters!.TypeParameterList;
+    const args = node.TypeArguments.TypeArgumentList;
+    if (!args.every((t) => !('IsSpread' in t && t.IsSpread) && simpleType(t))) return false;
+    const ordered = assignTypeArguments(params.map((p) => ({
+      Name: p.BindingIdentifier.name, Variadic: false, HasDefault: false,
+    })), args, args.map(typeArgumentNameOf), () => true);
+    if (!ordered.ok || !params.every((p, i) => {
+      if (!p.IsValueParameter) return true;
+      const arg = ordered.runs[i][0], domain = intrinsic(p.TypeParameterConstraint!);
+      return arg?.type === 'LiteralType' && !!domain && (domain === 'any' || domain === arg.kind
+        || arg.kind === 'number' && /^(?:u?int|float)\d*$/.test(domain));
+    })) return false;
+    let writes: readonly Write[] = family.writes;
+    if (writes.length) {
+      // Identical resolved scalar inputs guarantee a hit for this family.
+      // Different inputs may normalize to the same tuple (float32, -0).
+      // Their spelling can never establish a miss.
+      const key = JSON.stringify(ordered.runs.map(([arg]) => arg.type === 'LiteralType'
+        ? [arg.kind, arg.negated, String(arg.value)] : ['intrinsic', intrinsic(arg)]));
+      family.completed ??= new Set();
+      if (family.completed.has(key)) writes = [];
+      family.completed.add(key);
+    }
+    // A lexical write requires both cells to have finished initialization at
+    // the application site. A TDZ throw can precede the following writes.
+    const initialized = (id: ParseNode.IdentifierReference) => {
+      const declaration = ResolveBindingDeclaration(id, id.name)?.node;
+      return !!node.location && !!declaration?.location && declaration.location.endIndex <= node.location.startIndex;
+    };
+    if (writes.some(({ target, source }) => !initialized(target) || !initialized(source))) return false;
+    applications.set(node, { cold: family.cold, writes });
+    family.cold = false;
+    return true;
+  };
+  const definition = (cls: Class, read: Read): boolean => {
+    if (isClassCase(cls)) return true;
+    if (cls.type === 'ClassDeclaration' && cls.ClassModifiers?.includes('partial')) {
+      const origin = cls.BindingIdentifier && reference(cls.BindingIdentifier, read);
+      const family = origin && !origin.arguments && families.get(origin.source as Class);
+      if (!family || cls.ClassTail.ClassHeritage || !simpleSelector(cls) || !simpleMembers(cls, 'register')) return false;
+      const writes = initializationWrites(cls, true);
+      const inert = writes?.length === 0;
+      if (family.cold) coldPartials.add(cls);
+      if (inert) inertPartials.add(cls);
+      if (!family.cold && !inert) return false;
+      if (!writes || writes.length && cls.TypeParameters) family.writes = undefined;
+      else if (writes.length && family.writes) family.writes = family.writes.concat(writes);
+      return true;
+    }
+    if (freshFamily(cls)) {
+      const writes = initializationWrites(cls, false);
+      const cases = casesOf(cls);
+      const agreed = !cases.length || writes?.length === 0 && cases.every((c) => c.type === 'ClassDeclaration'
+        && !c.ClassTail.ClassHeritage && simpleSelector(c) && initializationWrites(c, false)?.length === 0);
+      families.set(cls, { cold: true, writes: agreed ? writes : undefined });
+      return true;
+    }
+    if (cls.TypeParameters || cls.ClassModifiers?.length || !simpleMembers(cls, 'apply')) return false;
+    let base: ParseNode | null = cls.ClassTail.ClassHeritage;
+    while (base?.type === 'ParenthesizedExpression') base = base.Expression;
+    if (!base) return true;
+    if (base.type === 'TypeArgumentsExpression') return application(base, read);
+    const origin = reference(base, read);
+    const source = origin?.source;
+    // A generic used as bare heritage can implicitly apply its defaults.
+    return !!source && (source.type === 'ClassDeclaration' || source.type === 'ClassExpression')
+      && !source.Decorators?.length && !(source.parent?.type === 'ExportDeclaration' && source.parent.Decorators?.length)
+      && (!source.TypeParameters || !!origin?.arguments);
+  };
+  const expression = (node: ParseNode | null, read: Read): boolean => {
+    if (!node) return true;
+    if (node.type === 'ParenthesizedExpression') return expression(node.Expression, read);
+    if (node.type === 'AssignmentExpression' && node.AssignmentOperator === '=') {
+      const target = unwrapped(node.LeftHandSideExpression), source = unwrapped(node.AssignmentExpression);
+      return target.type === 'IdentifierReference' && source.type === 'IdentifierReference'
+        && lexical(target, undefined, true) && lexical(source, undefined, false);
+    }
+    if (node.type === 'ClassExpression') return definition(node, read);
+    if (node.type === 'TypeArgumentsExpression') return application(node, read);
+    const source = reference(node, read)?.source;
+    return primitiveKey(node) || source?.type === 'ClassDeclaration' || source?.type === 'ClassExpression';
+  };
+  const accounted = (node: ParseNode, read: Read): boolean => {
+    if (node.type === 'ExportDeclaration' && !node.Decorators?.length) {
+      const declaration = node.Declaration ?? node.ClassDeclaration;
+      return !!declaration && accounted(declaration, read);
+    }
+    if (node.type === 'ClassDeclaration') return definition(node, read);
+    if (node.type === 'EmptyStatement' || node.type === 'FunctionDeclaration' && !node.Decorators?.length) return true;
+    if (node.type === 'ExpressionStatement') return expression(node.Expression, read);
+    if (node.type !== 'LexicalDeclaration' || node.Decorators?.length || node.LetOrConst === 'using' || node.BindingList.length !== 1) return false;
+    const [binding] = node.BindingList;
+    return !!binding.BindingIdentifier && !binding.Ref && !binding.TypeAnnotation && !binding.TypedInitializer && expression(binding.Initializer, read);
+  };
+  const beforeStatement = (node: ParseNode, read: Read): void => {
+    if (!accounted(node, read)) families.clear();
+  };
+  return { applications, coldPartials, inertPartials, beforeStatement };
+}
