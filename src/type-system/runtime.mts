@@ -306,6 +306,27 @@ export function specializationDepthExhausted(): ThrowCompletion | null {
   return null;
 }
 
+// A capture frame alone loses wildcard inputs and uncaptured components.
+// The original selection is active during call setup. Suspended invocations
+// retain their own declaring bindings before this frame is popped.
+const callableCaseInputs = new WeakMap<ReadonlyMap<string, TypeRecord>, { fn: object, args: readonly TypeRecord[] }>();
+
+export function RetainCallableCaseInputs(fn: object, frame: ReadonlyMap<string, TypeRecord>, args: readonly TypeRecord[]): void {
+  callableCaseInputs.set(frame, { fn, args });
+}
+
+export function CallableCaseInputs(fn: object, frame?: ReadonlyMap<string, TypeRecord>): readonly TypeRecord[] | undefined {
+  if (frame) {
+    const selected = callableCaseInputs.get(frame);
+    return selected?.fn === fn ? selected.args : undefined;
+  }
+  for (let i = typeParameterFrames.length - 1; i >= 0; i--) {
+    const selected = callableCaseInputs.get(typeParameterFrames[i]);
+    if (selected?.fn === fn) return selected.args;
+  }
+  return undefined;
+}
+
 export function pushTypeParameterFrame(frame: Map<string, TypeRecord>): void {
   typeParameterFrames.push(frame);
 }
@@ -779,6 +800,24 @@ export function* BindTypeParameterTyped(
     }
   }
   bindTypeParameter(frame, name, bound, param);
+}
+
+/** Interpret a standalone capture as its written domain, including a
+ * singleton type whose payload also represents a possible value argument. */
+export function* CallableCaptureAtDomain(record: TypeRecord, domain: TypeRecord, variadic: boolean): PlainEvaluator<TypeRecord> {
+  if (domain.Kind === 'primitive' && domain.Name === 'type') return isValueParameterBinding(record) ? { ...record } : record;
+  if (variadic && record.Kind === 'tuple') {
+    const elements = [];
+    for (const element of record.Elements) {
+      const value = Q(yield* CallableCaptureAtDomain(element.Type, domain, false));
+      elements.push({ ...element, Type: value });
+    }
+    return markValueParameterBinding({ ...record, Elements: elements });
+  }
+  if (record.Kind !== 'literal') return markValueParameterBinding({ ...record });
+  const converted = Q(yield* CheckedConvertValue(record.Value, domain));
+  const value = domain.Kind === 'primitive' ? ValueAtUnderlyingType(converted, domain) : converted;
+  return markValueParameterBinding({ ...record, Value: value, Base: domain });
 }
 
 export function bindTypeParameter(

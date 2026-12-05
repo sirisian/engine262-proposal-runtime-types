@@ -25,7 +25,7 @@ import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumeri
 import { Value } from '../value.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { MetadataEntries, MetadataStorageKey } from './metadata-keys.mts';
-import { builtinTypeRecord, makePrimitive, CanonicalWidthArgument, declaredDefaultOf, substituteTypeParameters, type TypeRecord, type MetadataRecord } from './records.mts';
+import { builtinTypeRecord, declarationParameterCount, makePrimitive, CanonicalWidthArgument, declaredDefaultOf, substituteTypeParameters, type TypeRecord, type MetadataRecord } from './records.mts';
 import { SameType, IsAssignable } from './relations.mts';
 import { literalFitsNumericType } from './literal-fit.mts';
 import {
@@ -524,6 +524,10 @@ export function FixedTypeSubtrees(node: ParseNode, names: ReadonlySet<string>): 
     // A capture's BINDING is a pattern part as much as a reference to it is,
     // as the matcher's hasPatternPart says; otherwise `[].<const E>` read as
     // fixed and its fixed leaves were never collected.
+    if (v.type === 'TypeReference') {
+      const ref = n as ParseNode.TypeReference;
+      if (!ref.TypeArguments && !ref.TypeName.MemberNames.length && ref.TypeName.IdentifierReference.name === '_') return true;
+    }
     if (v.type === 'CaptureBinding') return true;
     if (v.type === 'IdentifierReference' && typeof v.name === 'string' && names.has(v.name)) return true;
     return Object.entries(v).some(([k, x]) => k !== 'parent' && k !== 'location' && mentions(x));
@@ -638,7 +642,7 @@ export function MatchStandaloneCase(
   isSubtype: (sub: TypeRecord, sup: TypeRecord) => boolean,
   describe: (t: TypeRecord) => string,
 ): StandaloneMatch {
-  const host = componentHost(resolve);
+  const host = CallableGroupHostFor(resolve, isSubtype);
   const toBindings = (matched: readonly { Capture: { Name: string }, Value: Argument }[]) => matched.map((b) => ({
     Name: b.Capture.Name,
     Value: typeof b.Value === 'number'
@@ -662,7 +666,24 @@ export function MatchStandaloneCase(
       ? [{ Kind: 'tuple', Elements: (args as TypeRecord[]).map((t) => ({ Type: t, Rest: false, Initial: 'none' as const })) } as unknown as Argument]
       : args as Argument[];
     const matched = MatchSpecializationList(list, positions, subjects, host);
-    return matched === 'no-match' ? { Kind: 'no-match' } : { Kind: 'match', Bindings: toBindings(matched as never) };
+    if (matched === 'no-match') return { Kind: 'no-match' };
+    const bindings = toBindings(matched);
+    const byName = new Map(bindings.map((b) => [b.Name, b.Value]));
+    for (const pattern of patterns) {
+      if (pattern.type !== 'CaptureBinding' || !pattern.TypeParameterDomain) continue;
+      const domain = resolve(pattern.TypeParameterDomain);
+      const bound = byName.get(pattern.BindingIdentifier.name)!;
+      const elements = pattern.IsVariadic && bound.Kind === 'tuple' ? bound.Elements.map((e) => e.Type) : [bound];
+      if (pattern.Arity && elements.some((value) => value.Kind !== 'parameter' && declarationParameterCount(value) !== pattern.Arity)) {
+        return { Kind: 'no-match' };
+      }
+      if (!domain || (domain.Kind === 'primitive' && domain.Name === 'type')) continue;
+      if (elements.some((value) => (value.Kind !== 'literal' && value.Kind !== 'object' && value.Kind !== 'tuple')
+          || (!IsAssignable(value, domain) && !literalFitsNumericType(value, domain)))) {
+        return { Kind: 'no-match' };
+      }
+    }
+    return { Kind: 'match', Bindings: bindings };
   }
   const kinds = (list as { EntryKinds?: readonly ('argument' | 'parameter')[] }).EntryKinds ?? [];
   if (args.length > kinds.length) return { Kind: 'no-match' };

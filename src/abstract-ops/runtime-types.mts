@@ -10,7 +10,7 @@ import { GeneratorTypeOfProtocol } from '../type-system/iteration-types.mts';
 import { AdmitWherePredicate, EvaluateWherePredicate } from '../type-system/where-predicates.mts';
 import { IsWhereMetaType } from '../intrinsics/Where.mts';
 import { WithoutFreshAccessors } from '../type-system/inferred-binding.mts';
-import { FunctionTypeParameterDeclarations, bindTypeParameter, markValueParameterBinding, implicitFalseDefaultMatches } from '../type-system/runtime.mts';
+import { CallableCaseInputs, InCapturedTypeContext, copyTypeParameterFrame, FunctionTypeParameterDeclarations, bindTypeParameter, markValueParameterBinding, implicitFalseDefaultMatches } from '../type-system/runtime.mts';
 import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumericBinaryOperator.mts';
 import { PrimitiveParameterDefault } from '../type-system/specialization-patterns.mts';
 import { TakeParameterConstruction, ConstructionSelectionsOf, PreferredConstructionAlternative, type ConstructionSelections } from '../type-system/result-dependencies.mts';
@@ -71,7 +71,7 @@ import { IsCheckedCode } from '../type-system/checked-code.mts';
 import { FunctionCallSlot, isECMAScriptFunctionObject, type FunctionObject } from './function-operations.mts';
 import { Construct, IsCallable, IsConstructor, PrivateFieldAdd, PrivateMethodOrAccessorAdd, RecordClassConstructors, SealTypedInstance, ToLength, SameValue } from './all.mts';
 import { CopyValueClassInstance, DeclaredReadonlyFieldsOf, ValueAggregateOf, exactNumericValue, exactNumericEquals } from './testing-comparison.mts';
-import { IsSelectedInvocation, DispatchCaseGroup } from './callable-selection.mts';
+import { IsSelectedInvocation, DispatchCaseGroup, MatchInheritedCallableList, OrderedCallableInputs } from './callable-selection.mts';
 import { ArraySpanBackingOf, ArrayViewBackingOf, MakeArraySpan, StampTypedArray, ReadonlyElementTargetOf } from './array-view.mts';
 import { MaterializeGenericCallable } from './generic-callable-boundary.mts';
 import { AbstractMethodCallOf, CheckedNumberViewOf, NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
@@ -6253,6 +6253,7 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
 
 type ContractReading = {
   declaration: ParseNode,
+  selectorBindings?: ReadonlyMap<string, TypeRecord>,
   application?: Extract<TypeRecord, { Kind: 'nominal' }>,
   captured?: CapturedTypeContext,
   home?: ObjectValue,
@@ -6324,6 +6325,67 @@ function readOrigins(fn: object, phase: 'entries' | 'results', atCall: boolean):
     }
   }
   return readings;
+}
+
+// Matching a declaring selector depends on its evaluated scope and on the
+// complete selected inputs. A saved application can encounter a new partial.
+type SelectorBindings = Map<string, TypeRecord> | false;
+const selectorMatches = new WeakMap<readonly TypeRecord[], WeakMap<object, WeakMap<object, WeakMap<ParseNode, SelectorBindings>>>>();
+
+function contractInputs(fn: object, origins: readonly ReadContract[], additional: readonly ReadContract[] = [],
+  actualFrame?: ReadonlyMap<string, TypeRecord>): readonly TypeRecord[] | undefined {
+  const implementation = (fn as MethodSource).ECMAScriptCode?.parent;
+  const selected = (implementation as { TypeParameters?: ParseNode.TypeParameters } | undefined)?.TypeParameters;
+  if (selected && selected.ListKind !== 'parameters') return CallableCaseInputs(fn);
+  const isSelector = (origin: ReadContract) => {
+    const list = (origin.reading.declaration as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters;
+    return list && list.ListKind !== 'parameters';
+  };
+  if (!origins.some(isSelector) && !additional.some(isSelector)) return undefined;
+  const parameters = functionTypeParameters(fn);
+  const own = TypeParameterBindingsFor(parameters ?? [], actualFrame ?? currentTypeParameterFrame());
+  if (!parameters?.length || !parameters.every((p) => own.has(p.BindingIdentifier.name))) return undefined;
+  return OrderedCallableInputs(parameters, parameters.map((p) => own.get(p.BindingIdentifier.name)!));
+}
+
+function* applyContractSelectors(fn: object, origins: ReadContract[], inputs: readonly TypeRecord[] | undefined): PlainEvaluator<ReadContract[]> {
+  if (!inputs) return origins;
+  const implementation = (fn as MethodSource).ECMAScriptCode?.parent;
+  const selected = (implementation as { TypeParameters?: ParseNode.TypeParameters } | undefined)?.TypeParameters;
+  const active: ReadContract[] = [];
+  for (const origin of origins) {
+    const { reading } = origin;
+    const list = (reading.declaration as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters;
+    if (!list || reading.captured === fn && reading.declaration === implementation
+        || list.ListKind === 'parameters' && selected?.ListKind === 'parameters') {
+      active.push(origin);
+      continue;
+    }
+    const captured = reading.captured ?? fn as MethodSource;
+    const application = reading.application ?? captured;
+    let scopes = selectorMatches.get(inputs);
+    if (!scopes) selectorMatches.set(inputs, scopes = new WeakMap());
+    let applications = scopes.get(captured);
+    if (!applications) scopes.set(captured, applications = new WeakMap());
+    let declarations = applications.get(application);
+    if (!declarations) applications.set(application, declarations = new WeakMap());
+    let match = declarations.get(reading.declaration);
+    if (match === undefined) {
+      const outer = copyTypeParameterFrame(captured.TypeParameterFrame ?? new Map());
+      if (reading.application) ContractTypeParameters(reading.application.Declaration as ParseNode).forEach((parameter, i) => {
+        const argument = reading.application!.Arguments[i];
+        if (argument !== undefined && typeof argument !== 'number') bindTypeParameter(outer, parameter.BindingIdentifier.name, argument, parameter);
+      });
+      const result = Q(yield* InCapturedTypeContext(captured, () => MatchInheritedCallableList(reading.declaration, inputs), outer));
+      match = result ?? false;
+      declarations.set(reading.declaration, match);
+    }
+    if (match !== false) {
+      reading.selectorBindings = match;
+      active.push(origin);
+    }
+  }
+  return active;
 }
 
 // Applications and method objects own their proof facts weakly. Rechecking a
@@ -6478,10 +6540,14 @@ const contractActivations = new WeakMap<EnvironmentRecord, ContractActivation>()
 
 /** Keep only activations that must supply an inherited contract. In
  * particular, async completion and iterator completion carry no argument list. */
-export function RetainContractActivation(fn: object, declaration: ParseNode, environment: EnvironmentRecord, args: readonly (Value | undefined)[]): void {
+export function* RetainContractActivation(fn: object, declaration: ParseNode, environment: EnvironmentRecord, args: readonly (Value | undefined)[]): PlainEvaluator<void> {
   if ((methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length) && environment instanceof DeclarativeEnvironmentRecord) {
-    const entries = readOrigins(fn, 'entries', true);
-    const results = distinctResults(readOrigins(fn, 'results', true));
+    const entryOrigins = readOrigins(fn, 'entries', true);
+    const resultOrigins = readOrigins(fn, 'results', true);
+    const inputs = contractInputs(fn, entryOrigins, resultOrigins);
+    const entries = Q(yield* applyContractSelectors(fn, entryOrigins, inputs));
+    const matched = Q(yield* applyContractSelectors(fn, resultOrigins, inputs));
+    const results = distinctResults(matched);
     if (!results.length && !entries.some((item) => item.clauses.length)) return;
     const formals = ContractFormals(declaration);
     const rests = formals.filter((p) => p.type === 'BindingRestElement');
@@ -6567,18 +6633,28 @@ function contractTypeScope(fn: object, reading: ContractReading, outer: Environm
     (node as { TypeParameters?: ParseNode.TypeParameters } | undefined)?.TypeParameters?.TypeParameterList ?? [];
   const ownerParameters = parametersOf(owner);
   const sourceParameters = parametersOf(reading.declaration);
+  const captures = (reading.declaration as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters?.Captures ?? [];
   const frame = new Map(reading.captured?.TypeParameterFrame ?? []);
   ownerParameters.forEach((parameter, i) => {
     const argument = reading.application?.Arguments[i];
     if (argument !== undefined && typeof argument !== 'number') bindTypeParameter(frame, parameter.BindingIdentifier.name, argument, parameter);
   });
+  if (reading.selectorBindings) {
+    const parameters = [...sourceParameters, ...captures];
+    for (const parameter of parameters) {
+      const name = parameter.BindingIdentifier.name;
+      const value = reading.selectorBindings.get(name);
+      if (value) bindTypeParameter(frame, name, value, parameter);
+    }
+    return { environment: NewTypeParameterEnvironment(outer, [...ownerParameters, ...parameters], frame), frame };
+  }
   const actual = functionTypeParameters(fn);
   sourceParameters.forEach((parameter, i) => {
     const counterpart = actual?.[i];
     const argument = counterpart && actualFrame?.get(counterpart.BindingIdentifier.name);
     if (argument) bindTypeParameter(frame, parameter.BindingIdentifier.name, argument, parameter);
   });
-  const parameters = [...ownerParameters, ...sourceParameters];
+  const parameters = [...ownerParameters, ...sourceParameters, ...captures];
   return { environment: parameters.length ? NewTypeParameterEnvironment(outer, parameters, frame) : outer, frame };
 }
 
@@ -6596,10 +6672,12 @@ function inheritedVerificationKey(fn: object, clause: ParseNode, reading: Contra
 /** Check only the part of each call alternative that can be decided without
  * entering a call. A runtime subject is decided after argument initialization.
  * All clauses of one alternative share its stating scope and applied types. */
-export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRecord>): PlainEvaluator<boolean> {
+export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRecord>, argumentFrame = frame): PlainEvaluator<boolean> {
   const declaration = (fn as MethodSource).ECMAScriptCode?.parent;
   const inherited = declaration && (methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length) ? readOrigins(fn, 'entries', false) : [];
-  const alternatives = inherited.length ? inherited : [{ reading: undefined, clauses: functionWhereClauses(fn) }];
+  const active = Q(yield* applyContractSelectors(fn, inherited, contractInputs(fn, inherited, [], argumentFrame)));
+  if (inherited.length && !active.length) return true;
+  const alternatives = active.length ? active : [{ reading: undefined, clauses: functionWhereClauses(fn) }];
   const context = surroundingAgent.runningExecutionContext;
   const outer = context.LexicalEnvironment;
   const savedPrivate = context.PrivateEnvironment;

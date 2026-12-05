@@ -30,7 +30,7 @@ import { firstUnreadableControl, readClassControls, readFieldControls, layoutCon
 import { FirstEvaluabilityViolation, FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
 import { isRangeObject, endpointOf, type RangeObject } from '../intrinsics/Range.mts';
 import type { EnvironmentRecord } from '../execution-context/Environment.mts';
-import { ContractFormals, ContractFormalName, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
+import { ContractFormals, ContractFormalName, ContractReadsCall, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
 import { instantiateClassBodySelf, MethodContractDeclaration } from './records.mts';
 import { exactOfLiteralText } from './exact-real.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
@@ -27619,6 +27619,47 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           candidate.Bindings.map((b) => ({ Capture: { Name: b.Name }, Value: b.Value })), receiverForFilter());
         if (verdict === false) admitted = false;
         else if (verdict === true) filtersDecided.add(candidate.Declaration as object);
+      }
+      if (admitted && candidate.Inputs && !ContractPartsOf(candidate.Declaration).entries.length) {
+        // A concrete, fully known inherited alternative can rule out a case
+        // during selection. A call-dependent check or unresolved source
+        // component stays at its ordinary phase.
+        let refused = false, possible = false;
+        for (const source of InheritedWhereDeclarationsOf(candidate.Declaration)) {
+          const list = (source as D).TypeParameters;
+          if (!list || list.ListKind !== 'specialization' || DeclarationGroup(source).some((member) =>
+            (member as D).TypeParameters?.ListKind === 'parameters')) { possible = true; break; }
+          const names = new Set((list.Captures ?? []).map((capture) => capture.BindingIdentifier.name));
+          const fixed = SpecializationPatternsOf(list).flatMap((part) => FixedTypeSubtrees(part, names))
+            .concat((list.Captures ?? []).flatMap((p) => [p.TypeParameterDomain, p.TypeParameterConstraint].filter(Boolean) as ParseNode[]));
+          // An imported alias or a computed selector needs its own declaring
+          // resolver. An unknown source never proves the last alternative false.
+          const stable = fixed.every((part) => {
+            const name = part.type === 'TypeReference' && !part.TypeArguments ? part.TypeName : part.type === 'TypeName' ? part : undefined;
+            return part.type === 'LiteralType' || !!name && !name.MemberNames.length
+              && !!builtinTypeRecord(name.IdentifierReference.name) && !ResolveBindingDeclaration(name.IdentifierReference, name.IdentifierReference.name);
+          });
+          if (!stable || candidate.Inputs.some((arg) => !arg || mentionsTypeParameter(arg))) { possible = true; break; }
+          const match = MatchStandaloneCase(list, candidate.Inputs, (part) => describe(part as ParseNode.Type),
+            (a, b) => IsSubtype(a, b, []), displayType);
+          if (match.Kind !== 'match') continue;
+          const clauses = ContractPartsOf(source).entries.filter((clause) => !ContractReadsCall(clause));
+          // This folder treats integer literal records as numbers. A singleton
+          // type with that payload still denotes a Type Object in a type slot.
+          const numeric = new Set((list.Captures ?? []).filter((p) => {
+            const domain = p.TypeParameterDomain;
+            return !p.IsVariadic && domain?.type === 'TypeReference' && !domain.TypeArguments
+              && domain.TypeName.IdentifierReference.name === 'number' && !domain.TypeName.MemberNames.length;
+          }).map((p) => p.BindingIdentifier.name));
+          if (clauses.some((clause) => LexicalFreeReferences(clause.RefinementPredicate).some((ref) => !numeric.has(ref.name)))) {
+            possible = true; break;
+          }
+          const verdict = staticFilterVerdict({ WhereClauses: clauses } as unknown as ParseNode,
+            match.Bindings.map((b) => ({ Capture: { Name: b.Name }, Value: b.Value })), null);
+          if (verdict !== false) { possible = true; break; }
+          refused = true;
+        }
+        if (refused && !possible) admitted = false;
       }
       step = advance(admitted);
     }

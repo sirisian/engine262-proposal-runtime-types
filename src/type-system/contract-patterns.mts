@@ -3,6 +3,8 @@ import { BoundNames } from '../static-semantics/BoundNames.mts';
 import { TV } from '../static-semantics/TemplateStrings.mts';
 import { PropName } from '../static-semantics/PropName.mts';
 import { LexicalFreeReferences, ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { builtinTypeRecord } from './records.mts';
+import { SpecializationPatternsOf } from './specialization-patterns.mts';
 import { ContractFormalName, ContractFormals } from './contract-parameters.mts';
 
 /** Fixed property occurrences and iterator ordinals are distinct steps in a binding path. */
@@ -257,9 +259,75 @@ function subjectReference(ref: ParseNode.IdentifierReference): ContractPatternSu
   return property;
 }
 
+// A capture is identified by the input it projects. For proofs, keep only
+// paths and domains whose interpretation is fixed in both declarations.
+const selectorPaths = new WeakMap<ParseNode.TypeParameters, Map<string, string | undefined>>();
+
+function selectorPathsOf(list: ParseNode.TypeParameters) {
+  const known = selectorPaths.get(list);
+  if (known) return known;
+  const paths = new Map<string, string | undefined>((list.Captures ?? []).map((p) => [p.BindingIdentifier.name, undefined]));
+  const intrinsic = (node: ParseNode.TypeName) => {
+    const ref = node.IdentifierReference;
+    return !node.MemberNames.length && !ResolveBindingDeclaration(ref, ref.name) ? ref.name : undefined;
+  };
+  function visit(node: ParseNode, path: string, nested: boolean) {
+    if (node.type === 'CaptureBinding') {
+      const domain = node.TypeParameterDomain;
+      const name = domain?.type === 'TypeReference' && !domain.TypeArguments ? intrinsic(domain.TypeName) : undefined;
+      // A top-level capture without its own domain receives its owner's.
+      if ((!domain && nested) || (name && builtinTypeRecord(name))) {
+        paths.set(node.BindingIdentifier.name, JSON.stringify([path, name ?? null, node.Arity]));
+      }
+    } else if (node.type === 'ArrayType') {
+      if (node.ArrayExtent) visit(node.ArrayExtent, path + '/extent', true);
+      node.TypeArguments?.TypeArgumentList.forEach((item, i) => visit(item, path + '/element' + i, true));
+    } else if (node.type === 'TypeReference' && node.TypeArguments) {
+      const name = intrinsic(node.TypeName);
+      if (!name || !['Map', 'Set', 'vector', 'int', 'uint', 'complex'].includes(name)) return;
+      const items = node.TypeArguments.TypeArgumentList;
+      // Named placement needs the constructor's declared parameter order.
+      // A lone positional path never assumes an unknown label's position.
+      if (items.some((p) => (p as { ArgumentName?: string, IsSpread?: boolean }).ArgumentName || (p as { IsSpread?: boolean }).IsSpread)) return;
+      items.forEach((item, i) => visit(item, path + '/' + name + '/' + i, true));
+    } else if (node.type === 'TupleType' && !node.TupleElementList.some((e) => e.Rest)) {
+      node.TupleElementList.forEach((e, i) => visit(e.Type, path + '/tuple' + i, true));
+    }
+  }
+  const patterns = SpecializationPatternsOf(list);
+  let argument = 0, parameter = 0;
+  const entries = (list.EntryKinds ?? patterns.map(() => 'argument')).map((kind) =>
+    kind === 'argument' ? patterns[argument++] : list.TypeParameterList[parameter++]);
+  const spread = entries.findIndex((e) => (e as { IsSpread?: boolean, IsVariadic?: boolean }).IsSpread || (e as { IsVariadic?: boolean }).IsVariadic);
+  entries.forEach((item, i) => {
+    const address = i === spread ? 'run' + i + '/' + (entries.length - 1 - i)
+      : spread >= 0 && i > spread ? 'back' + (entries.length - i) : 'front' + i;
+    visit(item, address, false);
+  });
+  selectorPaths.set(list, paths);
+  return paths;
+}
+
+function selectorSubject(ref: ParseNode.IdentifierReference) {
+  const binding = ResolveBindingDeclaration(ref, ref.name);
+  if (binding?.kind !== 'type-parameter') return;
+  const list = (binding.node as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters;
+  if (!list?.Captures?.length) return;
+  let clause = ref.parent;
+  while (clause && clause.type !== 'WhereClause') clause = clause.parent;
+  if (clause?.parent !== binding.node) return;
+  const paths = selectorPathsOf(list);
+  if (paths.has(ref.name)) return { path: paths.get(ref.name) };
+  return undefined;
+}
+
 export function SameContractSubject(a: ParseNode.IdentifierReference, b: ParseNode.IdentifierReference): boolean | undefined {
   const left = subjectReference(a), right = subjectReference(b);
-  if (!left && !right) return undefined;
+  if (!left && !right) {
+    const x = selectorSubject(a), y = selectorSubject(b);
+    if (x || y) return x?.path !== undefined && x.path === y?.path;
+    return undefined;
+  }
   return !!left && !!right && left.position === right.position && left.path === right.path
     && !left.fallbackName && !right.fallbackName && Object.is(left.fallback, right.fallback);
 }

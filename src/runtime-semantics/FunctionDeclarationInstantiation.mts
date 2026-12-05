@@ -183,7 +183,7 @@ export function* FunctionDeclarationInstantiation(func: ECMAScriptFunctionObject
   }
   // 24. Let iteratorRecord be CreateListIteratorRecord(argumentsList as Value[]).
   const iteratorRecord = CreateListIteratorRecord(argumentsList as Value[]);
-  if (surroundingAgent.feature('runtime-types') && code.parent) RetainContractActivation(func, code.parent as ParseNode, env, argumentsList);
+  if (surroundingAgent.feature('runtime-types') && code.parent) Q(yield* RetainContractActivation(func, code.parent as ParseNode, env, argumentsList));
   let usedEnv;
   // 25. If hasDuplicates is true, then
   if (hasDuplicates) {
