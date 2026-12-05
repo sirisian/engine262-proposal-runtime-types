@@ -1,8 +1,9 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { BoundNames } from '../static-semantics/BoundNames.mts';
+import { TV } from '../static-semantics/TemplateStrings.mts';
 import { PropName } from '../static-semantics/PropName.mts';
 import { LexicalFreeReferences, ResolveBindingDeclaration } from './compile-time-evaluability.mts';
-import { ContractFormals } from './contract-parameters.mts';
+import { ContractFormalName, ContractFormals } from './contract-parameters.mts';
 
 /** Fixed property occurrences and iterator ordinals are distinct steps in a binding path. */
 export interface ContractPatternSubject {
@@ -16,6 +17,10 @@ export interface ContractPatternSubject {
   iteratorRoot?: ContractPatternSubject | null;
   element: ParseNode.BindingElementLike;
   name?: string;
+  fallback?: string | number | bigint | boolean | null;
+  fallbackName?: ParseNode.IdentifierReference;
+  earlierBinding?: ContractPatternSubject;
+  beforeInitialization?: boolean;
 }
 
 type Layout = {
@@ -31,6 +36,41 @@ export function ContractPropertySegment(element: ParseNode.BindingElementLike): 
   return propertySegments.get(element);
 }
 
+const nonliteral = Symbol('nonliteral default');
+
+// A binding can compare these unannotated primitive defaults without a name
+// lookup, a guest object allocation or a user call. The identifier undefined
+// can be shadowed. The value of void applied to a literal is always undefined.
+function literalFallback(node: ParseNode): ContractPatternSubject['fallback'] | typeof nonliteral {
+  while (node.type === 'ParenthesizedExpression') node = node.Expression;
+  switch (node.type) {
+    case 'NullLiteral': return null;
+    case 'BooleanLiteral':
+    case 'StringLiteral': return node.value;
+    case 'NumericLiteral': return node.Imaginary ? nonliteral : node.value;
+    case 'TemplateLiteral':
+      return node.ExpressionList.length === 0 ? TV(node.TemplateSpanList[0]) ?? nonliteral : nonliteral;
+    case 'UnaryExpression': {
+      if (node.operator !== 'void' && node.operator !== '-' && node.operator !== '+') return nonliteral;
+      const value = literalFallback(node.UnaryExpression);
+      if (value === nonliteral) return nonliteral;
+      if (node.operator === 'void') return undefined;
+      if (typeof value !== 'number' && typeof value !== 'bigint') return nonliteral;
+      if (node.operator === '-') return -value;
+      // Unary plus on a BigInt throws.
+      return typeof value === 'number' ? value : nonliteral;
+    }
+    default: return nonliteral;
+  }
+}
+
+/** A matching local has the same behavior on absence as well as presence.
+ * SameValue distinguishes the signs of zero and the numeric domains. */
+export function CorrespondingContractName(actual: ContractPatternSubject | undefined, subject: ContractPatternSubject) {
+  return actual && !actual.fallbackName && !subject.fallbackName && Object.is(actual.fallback, subject.fallback)
+    ? actual.name : undefined;
+}
+
 export function ContractPatternLayout(declaration: ParseNode): Layout {
   const known = layouts.get(declaration);
   if (known) return known;
@@ -43,14 +83,23 @@ export function ContractPatternLayout(declaration: ParseNode): Layout {
     function add(subject: ContractPatternSubject, plainParent: boolean) {
       paths.set(subject.path, subject);
       const { element } = subject;
-      const plain = plainParent && !element.Initializer && !element.Ref && !element.TypeAnnotation;
+      const byValue = plainParent && !element.Ref && !element.TypeAnnotation;
       if (element.type === 'SingleNameBinding') {
-        if (plain && !element.TypedInitializer) {
-          subject.name = element.BindingIdentifier.name;
-          layout.names.set(subject.name, subject);
+        if (!byValue || element.TypedInitializer) return;
+        if (element.Initializer) {
+          const fallback = literalFallback(element.Initializer);
+          if (fallback === nonliteral) {
+            let source: ParseNode = element.Initializer;
+            while (source.type === 'ParenthesizedExpression') source = source.Expression;
+            // An executable lookup beneath an iterator can depend on its close.
+            if (source.type !== 'IdentifierReference' || subject.iteratorRoot !== undefined) return;
+            subject.fallbackName = source;
+          } else subject.fallback = fallback;
         }
+        subject.name = element.BindingIdentifier.name;
+        layout.names.set(subject.name, subject);
       } else {
-        visit(element.BindingPattern, subject, plain);
+        visit(element.BindingPattern, subject, byValue && !element.Initializer);
       }
     }
     function visit(pattern: ParseNode.BindingPattern, parent?: ContractPatternSubject, plain = true) {
@@ -84,6 +133,36 @@ export function ContractPatternLayout(declaration: ParseNode): Layout {
     }
     visit(formal.BindingPattern);
   });
+  if ([...layout.names.values()].some((subject) => subject.fallbackName)) {
+    const order = new Map<string, number>();
+    const namedFormals = new Set<string>();
+    for (const formal of ContractFormals(declaration)) {
+      const name = ContractFormalName(formal);
+      if (name) {
+        namedFormals.add(name);
+        order.set(name, order.size);
+      } else if ('BindingPattern' in formal && formal.BindingPattern) {
+        for (const bound of BoundNames(formal.BindingPattern)) order.set(bound.stringValue(), order.size);
+      }
+    }
+    for (const [name, subject] of layout.names) {
+      const reference = subject.fallbackName;
+      if (!reference) continue;
+      const binding = ResolveBindingDeclaration(reference, reference.name);
+      if (binding?.kind !== 'parameter' || binding.node !== declaration) continue;
+      if (order.get(reference.name)! >= order.get(name)!) subject.beforeInitialization = true;
+      else if (!namedFormals.has(reference.name)) {
+        const earlier = layout.names.get(reference.name);
+        if (earlier) subject.earlierBinding = earlier;
+        else {
+          // The declaring expression needs a binding whose pattern has no
+          // inherited projection. Keep the whole dependent operand opaque.
+          layout.names.delete(name);
+          subject.name = undefined;
+        }
+      }
+    }
+  }
   layouts.set(declaration, layout);
   return layout;
 }
@@ -104,6 +183,25 @@ export function ContractSubjectsOf(clause: ParseNode.WhereClause): readonly Cont
   return found;
 }
 
+// A selected traversal might have to retain an earlier input before it is
+// known whether a later default will read it. An unopened input stays lazy.
+const possibleObservations = new WeakMap<ParseNode.WhereClause, readonly ContractPatternSubject[]>();
+export function PotentialContractSubjects(clause: ParseNode.WhereClause): readonly ContractPatternSubject[] {
+  const direct = ContractSubjectsOf(clause);
+  if (!direct.some((subject) => subject.earlierBinding)) return direct;
+  const known = possibleObservations.get(clause);
+  if (known) return known;
+  const subjects = new Set<ContractPatternSubject>();
+  for (const subject of direct) {
+    for (let part: ContractPatternSubject | undefined = subject; part && !subjects.has(part); part = part.earlierBinding) {
+      subjects.add(part);
+    }
+  }
+  const result = [...subjects];
+  possibleObservations.set(clause, result);
+  return result;
+}
+
 // Determine which reads of the selected pattern can supply this inherited
 // clause. Planning depends only on syntax. Unrelated getter results need no
 // extra reference in a suspended invocation.
@@ -118,7 +216,7 @@ export function ObservedContractElements(implementation: ParseNode, clause: Pars
   if (layout.formals.size) {
     const formals = ContractFormals(implementation);
     const variadic = formals.some((formal) => formal.type === 'BindingRestElement');
-    for (const subject of ContractSubjectsOf(clause)) {
+    for (const subject of PotentialContractSubjects(clause)) {
       // Iterator values come from the traversal, including positions the
       // selected method elides or collects into its rest array.
       const leading = subject.iteratorRoot === undefined ? subject : subject.iteratorRoot;
@@ -162,5 +260,6 @@ function subjectReference(ref: ParseNode.IdentifierReference): ContractPatternSu
 export function SameContractSubject(a: ParseNode.IdentifierReference, b: ParseNode.IdentifierReference): boolean | undefined {
   const left = subjectReference(a), right = subjectReference(b);
   if (!left && !right) return undefined;
-  return !!left && !!right && left.position === right.position && left.path === right.path;
+  return !!left && !!right && left.position === right.position && left.path === right.path
+    && !left.fallbackName && !right.fallbackName && Object.is(left.fallback, right.fallback);
 }

@@ -1,6 +1,6 @@
 import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
-import { ContractSubjectsOf, ContractPatternLayout, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
+import { ContractSubjectsOf, ContractPatternLayout, CorrespondingContractName, PotentialContractSubjects, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
 import { ResultPredicateBindings, SameResultPredicate } from '../type-system/entry-predicate-contracts.mts';
 import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
@@ -6222,7 +6222,7 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
     let refusal: ThrowCompletion | undefined;
     for (const entry of invocation.entries) {
       const { clauses, reading } = entry;
-      if (scope(reading)) Q(yield* PrepareContractSubjects(invocation, clauses, reading.declaration));
+      if (scope(reading)) Q(yield* PrepareContractSubjects(fn, invocation, clauses, reading));
       const attempt = EnsureCompletion(yield* VerifyContractClauses(fn, clauses, result, args, 'entry', scope(reading)));
       invocation.projection?.iteratorSubjects?.delete(entry);
       if (attempt.Type !== 'throw') { refusal = undefined; break; }
@@ -6236,7 +6236,7 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
     // A projected result operand is a parameter binding. Capture it on entry,
     // even when fulfillment or final iterator completion is much later.
     for (const { clauses, reading } of invocation.results) {
-      if (scope(reading)) Q(yield* PrepareContractSubjects(invocation, clauses, reading.declaration));
+      if (scope(reading)) Q(yield* PrepareContractSubjects(fn, invocation, clauses, reading));
     }
     if (invocation.projection?.iteratorSubjects) {
       invocation.projection.iteratorSubjects = undefined;
@@ -6305,6 +6305,13 @@ export function InheritMethodContracts(method: object, parent: object): void {
   } else methodContracts.delete(method);
 }
 
+function sameReading(prior: ReadContract, method: object, reading: ContractReading): boolean {
+  const other = prior.reading;
+  return other.declaration === reading.declaration && other.home === reading.home
+    && (method === prior.method || (!!reading.application && other.captured === reading.captured))
+    && (other.application === reading.application || (!!other.application && !!reading.application && SameType(other.application, reading.application)));
+}
+
 function readOrigins(fn: object, phase: 'entries' | 'results', atCall: boolean): ReadContract[] {
   const declaration = (fn as MethodSource).ECMAScriptCode?.parent;
   if (!declaration) return [];
@@ -6312,9 +6319,7 @@ function readOrigins(fn: object, phase: 'entries' | 'results', atCall: boolean):
   const readings: ReadContract[] = [];
   for (const { declaration: source, method } of origins) {
     for (const reading of ContractApplications(method, source, atCall)) {
-      if (readings.some(({ method: otherMethod, reading: other }) => other.declaration === source && other.home === reading.home
-        && (method === otherMethod || (reading.application && other.captured === reading.captured))
-        && (other.application === reading.application || (other.application && reading.application && SameType(other.application, reading.application))))) continue;
+      if (readings.some((prior) => sameReading(prior, method, reading))) continue;
       readings.push({ method, reading, clauses: ContractPartsOf(source)[phase] });
     }
   }
@@ -6445,7 +6450,7 @@ type ObservedSlot = {
   position: number;
   actual?: ReadonlyMap<string, ContractPatternSubject>;
   raw: Map<string, Value>;
-  locals: Map<string, ContractLocal>;
+  copies: Map<string, Value>;
 };
 type ContractProjection = {
   implementation: ReturnType<typeof ContractPatternLayout>,
@@ -6453,7 +6458,7 @@ type ContractProjection = {
   iterators?: Map<ParseNode | number, Map<string, ContractIteratorPlan>>,
   diverted?: Set<ParseNode>,
   slots: Map<ParseNode | number, ObservedSlot>,
-  names: Map<ParseNode, Map<string, ContractLocal>>,
+  names: Map<ContractReading, Map<string, ContractLocal>>,
 };
 
 type ContractActivation = {
@@ -6488,7 +6493,7 @@ export function RetainContractActivation(fn: object, declaration: ParseNode, env
       const { reading, clauses } = source;
       if (reading.captured === fn && reading.declaration === declaration) continue;
       for (const clause of clauses) {
-        const subjects = ContractSubjectsOf(clause);
+        const subjects = PotentialContractSubjects(clause);
         if (!subjects.length) continue;
         projection ??= { implementation: ContractPatternLayout(declaration), slots: new Map(), names: new Map() };
         for (const subject of subjects) {
@@ -6499,6 +6504,14 @@ export function RetainContractActivation(fn: object, declaration: ParseNode, env
           required.add(subject);
         }
         for (const element of ObservedContractElements(declaration, clause)) patterns.set(element, undefined);
+      }
+    }
+    if (projection) {
+      // A reached entry and a retained result from the same origin share one
+      // initialized fallback. Two factory evaluations of one AST do not.
+      for (const result of results) {
+        const entry = entries.find((item) => sameReading(item, result.method, result.reading));
+        if (entry) result.reading = entry.reading;
       }
     }
     const runs = fixedView ? new Map<ParseNode, readonly Value[]>(rests.map((p) => [p, []])) : undefined;
@@ -6664,7 +6677,7 @@ function beginContractIterator(activation: ContractActivation, id: ParseNode | n
     const slots = contractSlots(activation, ContractFormals(source.reading.declaration), initialized);
     for (const subject of subjects) {
       if (contractSlotId(slots[subject.position], subject.position) !== id
-          || (subject.iteratorRoot?.path ?? '') !== rootPath || actual?.get(subject.path)?.name) continue;
+          || (subject.iteratorRoot?.path ?? '') !== rootPath || CorrespondingContractName(actual?.get(subject.path), subject)) continue;
       plan ??= new ContractIteratorPlan(rootPath);
       plan.require(subject).capture = true;
     }
@@ -6720,48 +6733,103 @@ function* readContractProperty(activation: ContractActivation, slot: ObservedSlo
 
 /** Actual parameter bindings stay live. A missing by-value leaf takes one
  * parameter copy, while intermediate objects keep their ordinary identity. */
-function* PrepareContractSubjects(activation: ContractActivation, clauses: readonly ParseNode.WhereClause[], declaration: ParseNode): ValueEvaluator {
+function* PrepareContractSubjects(fn: object, activation: ContractActivation, clauses: readonly ParseNode.WhereClause[], reading: ContractReading): ValueEvaluator {
   const projection = activation.projection;
   if (!projection || !clauses.length) return Value.undefined;
-  const slots = contractSlots(activation, ContractFormals(declaration));
+  const slots = contractSlots(activation, ContractFormals(reading.declaration));
+  let names = projection.names.get(reading);
+  if (!names) projection.names.set(reading, names = new Map());
   for (const clause of clauses) {
     for (const property of ContractSubjectsOf(clause)) {
-      let names = projection.names.get(declaration);
-      if (!names) projection.names.set(declaration, names = new Map());
-      if (names.has(property.name!)) continue;
-      const position = property.position;
-      const formal = slots[position];
-      // A fixed view of a rest parameter distinguishes occurrences even when
-      // two arguments refer to the same object.
-      const id = contractSlotId(formal, position);
-      let slot = projection.slots.get(id);
-      if (!slot) {
-        const actual = typeof id === 'number' ? undefined : projection.implementation.formals.get(id);
-        slot = { formal, position, actual, raw: new Map(), locals: new Map() };
-        projection.slots.set(id, slot);
-      }
-      let local = slot.locals.get(property.path);
-      if (!local) {
-        const name = slot.actual?.get(property.path)?.name;
-        const binding = name && activation.environment.bindings.get(Value(name));
-        if (binding) local = binding;
-        else if (property.iteratorRoot !== undefined) {
-          const rootPath = property.iteratorRoot?.path ?? '';
-          let plan = projection.iterators?.get(id)?.get(rootPath);
-          if (!plan) {
-            plan = beginContractIterator(activation, id, rootPath, true);
-            Assert(plan !== undefined);
-            const input = Q(yield* readContractProperty(activation, slot, property.iteratorRoot ?? undefined));
-            Q(yield* ObserveContractIterator(input, plan.root));
-          }
-          local = plan.positions.get(property.path)?.value ?? Value.undefined;
-        } else local = Q(yield* CopyValueClassInstance(Q(yield* readContractProperty(activation, slot, property))));
-        slot.locals.set(property.path, local);
-      }
-      names.set(property.name!, local);
+      Q(yield* prepareContractSubject(fn, activation, reading, slots, names, property));
     }
   }
   return Value.undefined;
+}
+
+function* prepareContractSubject(fn: object, activation: ContractActivation, reading: ContractReading, slots: readonly ContractSlot[],
+  names: Map<string, ContractLocal>, property: ContractPatternSubject): ValueEvaluator {
+  if (names.has(property.name!)) return Value.undefined;
+  const projection = activation.projection!;
+  const position = property.position;
+  const formal = slots[position];
+  // A fixed view of a rest parameter distinguishes occurrences even when
+  // two arguments refer to the same object.
+  const id = contractSlotId(formal, position);
+  let slot = projection.slots.get(id);
+  if (!slot) {
+    const actual = typeof id === 'number' ? undefined : projection.implementation.formals.get(id);
+    slot = { formal, position, actual, raw: new Map(), copies: new Map() };
+    projection.slots.set(id, slot);
+  }
+  const name = CorrespondingContractName(slot.actual?.get(property.path), property);
+  const binding = name && activation.environment.bindings.get(Value(name));
+  if (binding) {
+    names.set(property.name!, binding);
+    return Value.undefined;
+  }
+  // Share the observed input across declaring defaults. The choice made
+  // for one missing operand must never supply another origin's fallback.
+  let value = slot.copies.get(property.path);
+  if (value === undefined) {
+    if (property.iteratorRoot !== undefined) {
+      const rootPath = property.iteratorRoot?.path ?? '';
+      let plan = projection.iterators?.get(id)?.get(rootPath);
+      if (!plan) {
+        plan = beginContractIterator(activation, id, rootPath, true);
+        Assert(plan !== undefined);
+        const input = Q(yield* readContractProperty(activation, slot, property.iteratorRoot ?? undefined));
+        Q(yield* ObserveContractIterator(input, plan.root));
+      }
+      value = plan.positions.get(property.path)?.value ?? Value.undefined;
+    } else {
+      const raw = Q(yield* readContractProperty(activation, slot, property));
+      value = Q(yield* CopyValueClassInstance(raw));
+    }
+    slot.copies.set(property.path, value);
+  }
+  if (value === Value.undefined) {
+    if (property.fallbackName) {
+      let earlier: ContractLocal | undefined;
+      if (property.earlierBinding) {
+        Q(yield* prepareContractSubject(fn, activation, reading, slots, names, property.earlierBinding));
+        earlier = names.get(property.earlierBinding.name!);
+      }
+      // A captured by-value operand already is the result of reading that
+      // binding. Live aliases and free names still need ordinary resolution.
+      if (earlier instanceof Value) value = earlier;
+      else value = Q(yield* readContractDefaultName(fn, reading, property.fallbackName, property.beforeInitialization));
+      value = Q(yield* CopyValueClassInstance(value));
+    } else if (property.fallback !== undefined) value = Value(property.fallback);
+  }
+  names.set(property.name!, value);
+  return Value.undefined;
+}
+
+function* readContractDefaultName(fn: object, reading: ContractReading, reference: ParseNode.IdentifierReference, beforeInitialization = false): ValueEvaluator {
+  const context = surroundingAgent.runningExecutionContext;
+  const prior = context.LexicalEnvironment;
+  const inherited = inheritContractScope(fn, reading, prior);
+  const privateEnvironment = context.PrivateEnvironment;
+  const realm = context.Realm;
+  const script = context.ScriptOrModule;
+  context.LexicalEnvironment = inherited.environment;
+  if (reading.captured) {
+    context.PrivateEnvironment = reading.captured.PrivateEnvironment;
+    context.Realm = reading.captured.Realm ?? realm;
+    context.ScriptOrModule = reading.captured.ScriptOrModule ?? script;
+  }
+  pushTypeParameterFrame(inherited.frame);
+  try {
+    if (beforeInitialization) return Throw.ReferenceError('$1 cannot be used before initialization', Value(reference.name));
+    return Q(yield* GetValue(Q(yield* Evaluate(reference))));
+  } finally {
+    popTypeParameterFrame();
+    context.LexicalEnvironment = prior;
+    context.PrivateEnvironment = privateEnvironment;
+    context.Realm = realm;
+    context.ScriptOrModule = script;
+  }
 }
 
 function inheritContractScope(fn: object, reading: ContractReading, prior: EnvironmentRecord) {
@@ -6796,7 +6864,7 @@ function inheritContractScope(fn: object, reading: ContractReading, prior: Envir
         X(scope.InitializeBinding(Value(name), activation.patterns.get(counterpart) ?? activation.args[i] ?? Value.undefined));
       }
     });
-    const projected = activation.projection?.names.get(reading.declaration);
+    const projected = activation.projection?.names.get(reading);
     for (const name of ContractPatternLayout(reading.declaration).boundNames) {
       const key = Value(name), local = projected?.get(name);
       if (local && !(local instanceof Value)) scope.bindings.set(key, local);
