@@ -1,6 +1,8 @@
+import { RecordContractInput, type ContractIteratorPosition } from '../abstract-ops/contract-iterator.mts';
+import { ContractPropertySegment } from '../type-system/contract-patterns.mts';
 import { EnforceInferredBinding } from '../type-system/inferred-binding.mts';
 import { Value, ObjectValue, ReferenceRecord } from '../value.mts';
-import { EnforceAnnotation, IsOfTypeNode, RetainContractPattern } from '../abstract-ops/runtime-types.mts';
+import { EnforceAnnotation, IsOfTypeNode, RetainContractPattern, RetainContractDefault } from '../abstract-ops/runtime-types.mts';
 import { CreateRefBinding, RefBindingHolder } from '../execution-context/Environment.mts';
 import { Throw } from '../host-defined/error-messages.mts';
 import { NormalCompletion } from '../completion.mts';
@@ -27,11 +29,13 @@ import type {
 } from '#self';
 
 /** https://tc39.es/ecma262/#sec-runtime-semantics-keyedbindinginitialization */
-export function* KeyedBindingInitialization(node: ParseNode.BindingElement | ParseNode.SingleNameBinding, value: Value, environment: EnvironmentRecord | UndefinedValue, propertyName: PropertyKeyValue, sourceResult?: object) {
+export function* KeyedBindingInitialization(node: ParseNode.BindingElement | ParseNode.SingleNameBinding, value: Value, environment: EnvironmentRecord | UndefinedValue, propertyName: PropertyKeyValue, sourceResult?: object, parent?: ContractIteratorPosition) {
+  const position = parent?.properties?.get(ContractPropertySegment(node) ?? '');
   if (node.type === 'BindingElement') {
     // 1. Let v be ? GetV(value, propertyName).
     let valueResult = EnsureCompletion(yield* GetV(value, propertyName));
     if (valueResult.Type !== 'normal') return valueResult;
+    if (position) Q(yield* RecordContractInput(position, valueResult.Value));
     RetainContractPattern(environment, node, valueResult.Value);
     ProjectResultDependency(sourceResult, propertyName, valueResult);
     let v = valueResult.Value;
@@ -41,9 +45,10 @@ export function* KeyedBindingInitialization(node: ParseNode.BindingElement | Par
       valueResult = EnsureCompletion(yield* EvaluateResultValue(node.Initializer));
       if (valueResult.Type !== 'normal') return valueResult;
       v = valueResult.Value;
+      if (v !== Value.undefined) RetainContractDefault(environment, node);
     }
     // 2. Return the result of performing BindingInitialization for BindingPattern passing v and environment as arguments.
-    return yield* BindingInitialization(node.BindingPattern, v, environment, valueResult);
+    return yield* BindingInitialization(node.BindingPattern, v, environment, valueResult, position);
   } else {
     // 1. Let bindingId be StringValue of BindingIdentifier.
     const bindingId = StringValue(node.BindingIdentifier);
@@ -52,6 +57,7 @@ export function* KeyedBindingInitialization(node: ParseNode.BindingElement | Par
     // 3. Let v be ? GetV(value, propertyName).
     let valueResult = EnsureCompletion(yield* GetV(value, propertyName));
     if (valueResult.Type !== 'normal') return valueResult;
+    if (position) Q(yield* RecordContractInput(position, valueResult.Value));
     RetainContractPattern(environment, node, valueResult.Value);
     ProjectResultDependency(sourceResult, propertyName, valueResult);
     let v = valueResult.Value;

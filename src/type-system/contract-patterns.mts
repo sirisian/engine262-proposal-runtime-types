@@ -4,14 +4,16 @@ import { PropName } from '../static-semantics/PropName.mts';
 import { LexicalFreeReferences, ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { ContractFormals } from './contract-parameters.mts';
 
-/** A positional subject is an object property path or an iterator element.
- * Numeric iterator positions and string property keys have disjoint paths. */
+/** Fixed property occurrences and iterator ordinals are distinct steps in a binding path. */
 export interface ContractPatternSubject {
   position: number;
   key: string | number;
   path: string;
   parent?: ContractPatternSubject;
   previous?: ContractPatternSubject;
+  // The container of the first iterator, null for an iterator at the formal,
+  // and absent for a path consisting solely of fixed properties.
+  iteratorRoot?: ContractPatternSubject | null;
   element: ParseNode.BindingElementLike;
   name?: string;
 }
@@ -20,38 +22,49 @@ type Layout = {
   boundNames: string[];
   names: Map<string, ContractPatternSubject>;
   formals: Map<ParseNode, Map<string, ContractPatternSubject>>;
+  leadingArrays: Map<ParseNode.ArrayBindingPattern, { formal: ParseNode, container?: ContractPatternSubject }>;
 };
 
 const layouts = new WeakMap<ParseNode, Layout>();
+const propertySegments = new WeakMap<ParseNode.BindingElementLike, string>();
+export function ContractPropertySegment(element: ParseNode.BindingElementLike): string | undefined {
+  return propertySegments.get(element);
+}
+
 export function ContractPatternLayout(declaration: ParseNode): Layout {
   const known = layouts.get(declaration);
   if (known) return known;
-  const layout: Layout = { boundNames: [], names: new Map(), formals: new Map() };
+  const layout: Layout = { boundNames: [], names: new Map(), formals: new Map(), leadingArrays: new Map() };
   ContractFormals(declaration).forEach((formal, position) => {
     if (!('BindingPattern' in formal) || !formal.BindingPattern) return;
     for (const bound of BoundNames(formal.BindingPattern)) layout.boundNames.push(bound.stringValue());
     const paths = new Map<string, ContractPatternSubject>();
     layout.formals.set(formal, paths);
-    if (formal.BindingPattern.type === 'ArrayBindingPattern') {
-      const visit = (pattern: ParseNode.ArrayBindingPattern, parent?: ContractPatternSubject): void => {
+    function add(subject: ContractPatternSubject, plainParent: boolean) {
+      paths.set(subject.path, subject);
+      const { element } = subject;
+      const plain = plainParent && !element.Initializer && !element.Ref && !element.TypeAnnotation;
+      if (element.type === 'SingleNameBinding') {
+        if (plain && !element.TypedInitializer) {
+          subject.name = element.BindingIdentifier.name;
+          layout.names.set(subject.name, subject);
+        }
+      } else {
+        visit(element.BindingPattern, subject, plain);
+      }
+    }
+    function visit(pattern: ParseNode.BindingPattern, parent?: ContractPatternSubject, plain = true) {
+      const prefix = parent?.path ?? '';
+      if (pattern.type === 'ArrayBindingPattern') {
+        if (parent?.iteratorRoot === undefined) layout.leadingArrays.set(pattern, { formal, container: parent });
+        const iteratorRoot = parent?.iteratorRoot === undefined ? parent ?? null : parent.iteratorRoot;
         pattern.BindingElementList.forEach((element, index) => {
-          if (element.type === 'Elision' || element.Initializer || element.Ref || element.TypeAnnotation) return;
-          const path = (parent?.path ?? '') + '[' + index + ']';
-          const subject: ContractPatternSubject = { position, key: index, path, parent, element };
-          if (element.type === 'SingleNameBinding') {
-            if (element.TypedInitializer) return;
-            subject.name = element.BindingIdentifier.name;
-            paths.set(path, subject);
-            layout.names.set(subject.name, subject);
-          } else if (element.BindingPattern.type === 'ArrayBindingPattern') {
-            visit(element.BindingPattern, subject);
+          if (element.type !== 'Elision') {
+            add({ position, key: index, path: prefix + '[' + index + ']', parent, iteratorRoot, element }, plain);
           }
         });
-      };
-      visit(formal.BindingPattern);
-      return;
-    }
-    const visit = (pattern: ParseNode.ObjectBindingPattern, parent?: ContractPatternSubject): void => {
+        return;
+      }
       const seen = new Map<string, { property: ContractPatternSubject, count: number }>();
       for (const item of pattern.BindingPropertyList) {
         const element = item.type === 'BindingProperty' ? item.BindingElement : item;
@@ -60,23 +73,15 @@ export function ContractPatternLayout(declaration: ParseNode): Layout {
         if (key === undefined) continue;
         const prior = seen.get(key);
         const count = (prior?.count ?? 0) + 1;
-        // Length-prefixing the key keeps delimiters in quoted property names unambiguous.
-        const path = (parent?.path ?? '') + '/' + key.length + ':' + key + '#' + count;
-        const property: ContractPatternSubject = { position, key, path, parent, previous: prior?.property, element };
+        // Length-prefix the key so punctuation in quoted keys remains unambiguous.
+        const segment = '/' + key.length + ':' + key + '#' + count;
+        propertySegments.set(element, segment);
+        const property = { position, key, path: prefix + segment, parent, iteratorRoot: parent?.iteratorRoot,
+          previous: prior?.property, element };
         seen.set(key, { property, count });
-        paths.set(path, property);
-        // A default, conversion or borrow can produce a different local from
-        // the observed property value. The raw observation still has this path.
-        if (element.Initializer || element.Ref || element.TypeAnnotation) continue;
-        if (element.type === 'SingleNameBinding') {
-          if (element.TypedInitializer) continue;
-          property.name = element.BindingIdentifier.name;
-          layout.names.set(property.name, property);
-        } else if (element.BindingPattern.type === 'ObjectBindingPattern') {
-          visit(element.BindingPattern, property);
-        }
+        add(property, plain);
       }
-    };
+    }
     visit(formal.BindingPattern);
   });
   layouts.set(declaration, layout);
@@ -116,13 +121,14 @@ export function ObservedContractElements(implementation: ParseNode, clause: Pars
     for (const subject of ContractSubjectsOf(clause)) {
       // Iterator values come from the traversal, including positions the
       // selected method elides or collects into its rest array.
-      if (typeof subject.key === 'number') continue;
+      const leading = subject.iteratorRoot === undefined ? subject : subject.iteratorRoot;
+      if (!leading) continue;
       // Rest partitioning can move a trailing parameter to a different
       // argument position. The actual occurrence is selected during the call.
       const possible = variadic ? layout.formals.values() : [layout.formals.get(formals[subject.position])];
       for (const paths of possible) {
         if (!paths) continue;
-        for (let part: ContractPatternSubject | undefined = subject; part; part = part.parent) {
+        for (let part: ContractPatternSubject | undefined = leading; part; part = part.parent) {
           for (let occurrence: ContractPatternSubject | undefined = part; occurrence; occurrence = occurrence.previous) {
             const recorded = paths.get(occurrence.path);
             if (recorded) elements.add(recorded.element);

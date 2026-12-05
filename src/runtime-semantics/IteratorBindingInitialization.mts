@@ -1,4 +1,4 @@
-import { BindingStepValue, SkipBindingElement, FinishContractPosition, FinishContractIterator, TakeNestedContractIterator, type ContractIteratorPosition, type ContractIteratorPrefix } from '../abstract-ops/contract-iterator.mts';
+import { BindingStepValue, SkipBindingElement, FinishContractPosition, FinishContractIterator, type ContractIteratorPosition, type ContractIteratorPrefix } from '../abstract-ops/contract-iterator.mts';
 import { ObjectValue } from '../value.mts';
 import { RetainArgumentResult, CopyArgumentResults, RetainParameterConstruction,
   BeginConstructionSelections, EndConstructionSelections, CompleteConstructionSelections,
@@ -556,8 +556,7 @@ function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingEl
     v = Q(yield* EnforceAnnotation(TypeAnnotation, X(v)));
   }
   RetainContractPattern(environment, node, X(v));
-  const nested = BindingPattern.type === 'ArrayBindingPattern' ? TakeNestedContractIterator(position, X(v)) : undefined;
-  return yield* BindingInitialization(BindingPattern, X(v), environment, undefined, nested);
+  return yield* BindingInitialization(BindingPattern, X(v), environment, undefined, position);
 }
 
 function* IteratorDestructuringAssignmentEvaluation(node: ParseNode.Elision, iteratorRecord: IteratorRecord, position?: ContractIteratorPosition): PlainEvaluator {

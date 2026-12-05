@@ -6450,7 +6450,8 @@ type ObservedSlot = {
 type ContractProjection = {
   implementation: ReturnType<typeof ContractPatternLayout>,
   iteratorSubjects?: Map<ReadContract, Set<ContractPatternSubject>>,
-  iterators?: Map<ParseNode | number, ContractIteratorPlan>,
+  iterators?: Map<ParseNode | number, Map<string, ContractIteratorPlan>>,
+  diverted?: Set<ParseNode>,
   slots: Map<ParseNode | number, ObservedSlot>,
   names: Map<ParseNode, Map<string, ContractLocal>>,
 };
@@ -6491,7 +6492,7 @@ export function RetainContractActivation(fn: object, declaration: ParseNode, env
         if (!subjects.length) continue;
         projection ??= { implementation: ContractPatternLayout(declaration), slots: new Map(), names: new Map() };
         for (const subject of subjects) {
-          if (typeof subject.key !== 'number') continue;
+          if (subject.iteratorRoot === undefined) continue;
           const sources = projection.iteratorSubjects ??= new Map();
           let required = sources.get(source);
           if (!required) sources.set(source, required = new Set());
@@ -6508,6 +6509,24 @@ export function RetainContractActivation(fn: object, declaration: ParseNode, env
 export function RetainContractPattern(environment: EnvironmentRecord | UndefinedValue, pattern: ParseNode, value: Value): void {
   const patterns = environment instanceof DeclarativeEnvironmentRecord && contractActivations.get(environment)?.patterns;
   if (patterns && patterns.has(pattern)) patterns.set(pattern, value);
+}
+
+// A selected nested property default can destructure a replacement while the
+// inherited contract still needs the original property at this occurrence.
+export function RetainContractDefault(environment: EnvironmentRecord | UndefinedValue, element: ParseNode): void {
+  const activation = environment instanceof DeclarativeEnvironmentRecord && contractActivations.get(environment);
+  if (activation && activation.projection && activation.patterns.has(element)) {
+    (activation.projection.diverted ??= new Set()).add(element);
+  }
+}
+
+function divertedContractPath(projection: ContractProjection, part?: ContractPatternSubject): boolean {
+  if (projection.diverted) {
+    for (let step = part; step; step = step.parent) {
+      if (projection.diverted.has(step.element)) return true;
+    }
+  }
+  return false;
 }
 
 export function RetainContractRest(environment: EnvironmentRecord | UndefinedValue, formal: ParseNode, values: readonly Value[] | ObjectValue, count: number): void {
@@ -6636,7 +6655,7 @@ function contractSlotId(formal: ContractSlot | undefined, position: number): Par
 /** Compute the finite demand at the moment this occurrence begins iteration.
  * A fixed source can address a trailing implementation formal after a rest
  * run. Only preceding runs have to be initialized to locate that formal. */
-function beginContractIterator(activation: ContractActivation, id: ParseNode | number, initialized: boolean): ContractIteratorPlan | undefined {
+function beginContractIterator(activation: ContractActivation, id: ParseNode | number, rootPath: string, initialized: boolean): ContractIteratorPlan | undefined {
   const projection = activation.projection;
   if (!projection?.iteratorSubjects?.size) return undefined;
   const actual = typeof id === 'number' ? undefined : projection.implementation.formals.get(id);
@@ -6645,20 +6664,26 @@ function beginContractIterator(activation: ContractActivation, id: ParseNode | n
     const slots = contractSlots(activation, ContractFormals(source.reading.declaration), initialized);
     for (const subject of subjects) {
       if (contractSlotId(slots[subject.position], subject.position) !== id
-          || typeof subject.key !== 'number' || actual?.get(subject.path)?.name) continue;
-      plan ??= new ContractIteratorPlan();
+          || (subject.iteratorRoot?.path ?? '') !== rootPath || actual?.get(subject.path)?.name) continue;
+      plan ??= new ContractIteratorPlan(rootPath);
       plan.require(subject).capture = true;
     }
   }
-  if (plan) (projection.iterators ??= new Map()).set(id, plan);
+  if (plan) {
+    const bySlot = projection.iterators ??= new Map();
+    let roots = bySlot.get(id);
+    if (!roots) bySlot.set(id, roots = new Map());
+    roots.set(rootPath, plan);
+  }
   return plan;
 }
 
 export function SelectedContractIterator(environment: EnvironmentRecord | UndefinedValue, pattern: ParseNode.ArrayBindingPattern) {
   const activation = environment instanceof DeclarativeEnvironmentRecord && contractActivations.get(environment);
-  const formal = pattern.parent;
-  if (!activation || !activation.projection?.iteratorSubjects || !formal || !activation.formals.includes(formal)) return undefined;
-  return beginContractIterator(activation, formal, false)?.root;
+  if (!activation || !activation.projection?.iteratorSubjects) return undefined;
+  const leading = activation.projection.implementation.leadingArrays.get(pattern);
+  if (!leading || divertedContractPath(activation.projection, leading.container)) return undefined;
+  return beginContractIterator(activation, leading.formal, leading.container?.path ?? '', false)?.root;
 }
 
 // The empty path is the admitted whole parameter. Keeping that observation
@@ -6669,8 +6694,9 @@ function* readContractProperty(activation: ContractActivation, slot: ObservedSlo
   if (cached !== undefined) return cached;
   let value: Value;
   if (part) {
-    const element = slot.actual?.get(path)?.element;
-    const actual = element && activation.patterns.get(element);
+    const step = slot.actual?.get(path);
+    const actual = step && !divertedContractPath(activation.projection!, step.parent)
+      ? activation.patterns.get(step.element) : undefined;
     if (actual !== undefined) value = actual;
     else {
       const object = Q(yield* readContractProperty(activation, slot, part.parent));
@@ -6719,13 +6745,14 @@ function* PrepareContractSubjects(activation: ContractActivation, clauses: reado
         const name = slot.actual?.get(property.path)?.name;
         const binding = name && activation.environment.bindings.get(Value(name));
         if (binding) local = binding;
-        else if (typeof property.key === 'number') {
-          let plan = projection.iterators?.get(id);
+        else if (property.iteratorRoot !== undefined) {
+          const rootPath = property.iteratorRoot?.path ?? '';
+          let plan = projection.iterators?.get(id)?.get(rootPath);
           if (!plan) {
-            plan = beginContractIterator(activation, id, true);
+            plan = beginContractIterator(activation, id, rootPath, true);
             Assert(plan !== undefined);
-            const whole = Q(yield* readContractProperty(activation, slot));
-            Q(yield* ObserveContractIterator(whole, plan.root));
+            const input = Q(yield* readContractProperty(activation, slot, property.iteratorRoot ?? undefined));
+            Q(yield* ObserveContractIterator(input, plan.root));
           }
           local = plan.positions.get(property.path)?.value ?? Value.undefined;
         } else local = Q(yield* CopyValueClassInstance(Q(yield* readContractProperty(activation, slot, property))));

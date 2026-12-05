@@ -3,17 +3,27 @@ import type { PlainEvaluator } from '../evaluator.mts';
 import { ObjectValue, Value, ReferenceRunValue } from '../value.mts';
 import { Throw } from '../host-defined/error-messages.mts';
 import type { ContractPatternSubject } from '../type-system/contract-patterns.mts';
+import { GetV } from './object-operations.mts';
 import { Assert } from './notational-conventions.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { CopyValueClassInstance, SameValue } from './testing-comparison.mts';
 import { IteratorClose, IteratorStep, IteratorStepValue, type IteratorRecord } from './iterator-operations.mts';
 import { GetIteratorForDestructuring } from './runtime-types.mts';
 
+type PendingObservation =
+  | { from: ContractIteratorPosition, key: string, into: ContractIteratorPosition }
+  | { from: ContractIteratorPosition };
+
 export type ContractIteratorPosition = {
   capture?: boolean;
   value?: Value;
   input?: Value;
   nested?: ContractIteratorPrefix;
+  properties?: Map<string, ContractIteratorPosition>;
+  // A property's outstanding actions run before its nearest iterator element
+  // is released. Registering actions separately preserves interleaved demands.
+  owner?: ContractIteratorPosition;
+  pending?: PendingObservation[];
 };
 
 export class ContractIteratorPrefix {
@@ -32,21 +42,42 @@ export class ContractIteratorPlan {
   readonly root = new ContractIteratorPrefix();
   readonly positions = new Map<string, ContractIteratorPosition>();
 
+  constructor(private readonly rootPath: string) {}
+
   require(subject: ContractPatternSubject): ContractIteratorPosition {
     const known = this.positions.get(subject.path);
     if (known) return known;
-    let prefix = this.root;
-    if (subject.parent) {
-      const parent = this.require(subject.parent);
-      prefix = parent.nested ??= new ContractIteratorPrefix();
-    }
-    Assert(typeof subject.key === 'number');
+    const parent = subject.parent && subject.parent.path !== this.rootPath ? this.require(subject.parent) : undefined;
     const position: ContractIteratorPosition = {};
+    if (typeof subject.key === 'number') {
+      let prefix = this.root;
+      if (parent) {
+        if (!parent.nested) {
+          parent.nested = new ContractIteratorPrefix();
+          const owner = parent.owner ?? parent;
+          (owner.pending ??= []).push({ from: parent });
+        }
+        prefix = parent.nested;
+      }
+      prefix.positions.set(subject.key, position);
+      prefix.last = Math.max(prefix.last, subject.key);
+    } else {
+      Assert(parent !== undefined && subject.parent !== undefined);
+      if (subject.previous) this.require(subject.previous);
+      const segment = subject.path.slice(subject.parent.path.length);
+      (parent.properties ??= new Map()).set(segment, position);
+      position.owner = parent.owner ?? parent;
+      (position.owner.pending ??= []).push({ from: parent, key: subject.key, into: position });
+    }
     this.positions.set(subject.path, position);
-    prefix.positions.set(subject.key, position);
-    prefix.last = Math.max(prefix.last, subject.key);
     return position;
   }
+}
+
+export function* RecordContractInput(position: ContractIteratorPosition, value: Value): PlainEvaluator {
+  position.input = value;
+  if (position.capture) position.value = Q(yield* CopyValueClassInstance(value));
+  return NormalCompletion(undefined);
 }
 
 export function BindingStepValue(record: IteratorRecord, position?: ContractIteratorPosition) {
@@ -60,21 +91,20 @@ function* captureBindingValue(record: IteratorRecord, position: ContractIterator
     return Throw.TypeError('$1', Value('a ref rest binds no array: forward it with `...`, or index it with a constant'));
   }
   const value = Q(yield* DecayReferenceValue(result.Value));
-  position.input = value;
-  if (position.capture) position.value = Q(yield* CopyValueClassInstance(value));
+  Q(yield* RecordContractInput(position, value));
   // Keep the original completion and its argument/construction evidence for
   // the selected element's own default, conversion or reference binding.
   return result;
 }
 
-/** A selected nested array can supply observations only from the same input.
- * Taking the prefix here leaves no second traversal for the enclosing step. */
+// A converted object may compare equal by value and still own a different
+// iterator or getter. Only the same input supplies a selected observation.
+export function SameContractInput(raw: Value, input: Value): boolean {
+  return raw === input || (!(raw instanceof ObjectValue) && !(input instanceof ObjectValue) && SameValue(raw, input));
+}
+
 export function TakeNestedContractIterator(position: ContractIteratorPosition | undefined, input: Value) {
-  if (!position?.nested) return undefined;
-  const raw = position.input ?? Value.undefined;
-  // Two converted objects can compare equal by value while providing
-  // different iterator methods or distinct resources.
-  if (raw !== input && (raw instanceof ObjectValue || input instanceof ObjectValue || !SameValue(raw, input))) return undefined;
+  if (!position?.nested || !SameContractInput(position.input ?? Value.undefined, input)) return undefined;
   const nested = position.nested;
   position.nested = undefined;
   return nested;
@@ -85,9 +115,22 @@ export function SkipBindingElement(record: IteratorRecord, position?: ContractIt
 }
 
 export function* FinishContractPosition(position: ContractIteratorPosition): PlainEvaluator {
-  if (position.nested) {
-    Q(yield* ObserveContractIterator(position.input ?? Value.undefined, position.nested));
-    position.nested = undefined;
+  if (position.pending) {
+    for (const action of position.pending) {
+      if ('key' in action) {
+        if (action.into.input === undefined) {
+          const raw = Q(yield* GetV(action.from.input ?? Value.undefined, Value(action.key)));
+          Q(yield* RecordContractInput(action.into, raw));
+        }
+      } else if (action.from.nested) {
+        Q(yield* ObserveContractIterator(action.from.input ?? Value.undefined, action.from.nested));
+        action.from.nested = undefined;
+      }
+    }
+    for (const action of position.pending) {
+      if ('key' in action) action.into.input = undefined;
+    }
+    position.pending = undefined;
   }
   position.input = undefined;
   return NormalCompletion(undefined);
@@ -100,9 +143,9 @@ export function* FinishContractIterator(record: IteratorRecord, prefix: Contract
     if (position) Q(yield* FinishContractPosition(position));
   }
   // Exhaustion supplies undefined to a leaf. Destructuring a missing branch
-  // still attempts to obtain its iterator. Gaps need no further steps.
+  // still attempts its first property or iterator operation. Gaps need no steps.
   if (record.Done === Value.true && prefix.next <= prefix.last) {
-    const missing = [...prefix.positions].filter(([index, position]) => index >= prefix.next && position.nested);
+    const missing = [...prefix.positions].filter(([index, position]) => index >= prefix.next && position.pending?.length);
     missing.sort(([left], [right]) => left - right);
     for (const [, position] of missing) {
       Q(yield* FinishContractPosition(position));

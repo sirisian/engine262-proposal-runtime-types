@@ -1,4 +1,4 @@
-import type { ContractIteratorPrefix } from '../abstract-ops/contract-iterator.mts';
+import { SameContractInput, TakeNestedContractIterator, type ContractIteratorPosition } from '../abstract-ops/contract-iterator.mts';
 import { SelectedContractIterator } from '../abstract-ops/runtime-types.mts';
 import { JSStringValue, Value } from '../value.mts';
 import {
@@ -46,9 +46,9 @@ export function* InitializeBoundName(name: JSStringValue, value: Value, environm
 //   `{` BindingPropertyList `}`
 //   `{` BindingRestProperty `}`
 //   `{` BindingPropertyList `,` BindingRestProperty `}`
-function* BindingInitialization_ObjectBindingPattern({ BindingPropertyList, BindingRestProperty }: ParseNode.ObjectBindingPattern, value: Value, environment: EnvironmentRecord | UndefinedValue, sourceResult?: object): PlainEvaluator {
+function* BindingInitialization_ObjectBindingPattern({ BindingPropertyList, BindingRestProperty }: ParseNode.ObjectBindingPattern, value: Value, environment: EnvironmentRecord | UndefinedValue, sourceResult?: object, position?: ContractIteratorPosition): PlainEvaluator {
   // 1. Perform ? PropertyBindingInitialization for BindingPropertyList using value and environment as the arguments.
-  const excludedNames = Q(yield* PropertyBindingInitialization(BindingPropertyList, value, environment, sourceResult));
+  const excludedNames = Q(yield* PropertyBindingInitialization(BindingPropertyList, value, environment, sourceResult, position));
   if (BindingRestProperty) {
     Q(yield* RestBindingInitialization(BindingRestProperty, value, environment, excludedNames, sourceResult));
   }
@@ -56,7 +56,7 @@ function* BindingInitialization_ObjectBindingPattern({ BindingPropertyList, Bind
   return NormalCompletion(undefined);
 }
 
-export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.ForDeclaration | ParseNode.BindingIdentifier | ParseNode.ObjectBindingPattern | ParseNode.ArrayBindingPattern | ParseNode.BindingPattern, value: Value, environment: EnvironmentRecord | UndefinedValue, sourceResult?: object, nestedIterator?: ContractIteratorPrefix): PlainEvaluator {
+export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.ForDeclaration | ParseNode.BindingIdentifier | ParseNode.ObjectBindingPattern | ParseNode.ArrayBindingPattern | ParseNode.BindingPattern, value: Value, environment: EnvironmentRecord | UndefinedValue, sourceResult?: object, position?: ContractIteratorPosition): PlainEvaluator {
   switch (node.type) {
     case 'ForBinding':
       if (node.BindingIdentifier) {
@@ -75,14 +75,15 @@ export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.Fo
       // 1. Perform ? RequireObjectCoercible(value).
       Q(RequireObjectCoercible(value));
       // 2. Return the result of performing BindingInitialization for ObjectBindingPattern using value and environment as arguments.
-      return yield* BindingInitialization_ObjectBindingPattern(node, value, environment, sourceResult);
+      const observed = position && SameContractInput(position.input ?? Value.undefined, value) ? position : undefined;
+      return yield* BindingInitialization_ObjectBindingPattern(node, value, environment, sourceResult, observed);
     }
     case 'ArrayBindingPattern': {
       // Preserve the captured iterator method across the tuple-conversion
       // fallback; acquiring it twice could repeat a getter or change targets.
       const iteratorRecord = Q(yield* GetIteratorForDestructuring(value));
       // 2. Let result be IteratorBindingInitialization of ArrayBindingPattern with arguments iteratorRecord and environment.
-      const prefix = nestedIterator ?? SelectedContractIterator(environment, node);
+      const prefix = TakeNestedContractIterator(position, value) ?? SelectedContractIterator(environment, node);
       const result = EnsureCompletion(yield* IteratorBindingInitialization_ArrayBindingPattern(node, iteratorRecord, environment, prefix));
       // 3. If iteratorRecord.[[Done]] is false, return ? IteratorClose(iteratorRecord, result).
       if (iteratorRecord.Done === Value.false) {
