@@ -35,7 +35,9 @@ test('distinct inherited declarations supply alternatives at entry and cumulativ
 
 test('a renamed method generic is bound at specialization and a stored value predicate waits for invocation', () => {
   const source = 'interface I{m<N:uint8>(x:uint8):string where N>10 where x>N;}'
-    + 'class C implements I{m<M:uint8>(y:uint8):string{return "body";}}const c=new C();';
+    + 'class C implements I{m<M:uint8>(y:uint8):string{return "body";}}const c:any=new C();';
+  expect(observeScript(source.replace('c:any', 'c') + 'function unused(){c.m.<1>;}'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
   expect(evaluated(source + 'let r;try{r=typeof(c.m.<1>);}catch(e){r=e.name;}r;')).toBe('TypeError');
   expect(evaluated(source + 'const f=c.m.<20>;const a:any=21;f.call(c,a);')).toBe('body');
   expect(evaluated(source + 'const f=c.m.<20>;const a:any=19;let r;try{r=f.call(c,a);}catch(e){r=e.name;}r;')).toBe('TypeError');

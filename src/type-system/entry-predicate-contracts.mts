@@ -6,10 +6,10 @@ import { LexicalTypeParameterArgument, RuntimeTypeOf, TypeParameterBindingsFor }
 import { SameType } from './relations.mts';
 import { BigIntValue, NumberValue, TypedNumberValue, Value } from '../value.mts';
 import { LexicalFreeReferences, ResolveBindingDeclaration } from './compile-time-evaluability.mts';
-import { ContractClauses, ContractTypeParameters, DescribePredicates, PredicatesImplied, type PredicateView } from './predicate-implication.mts';
+import { ContractPartsOf, ContractTypeParameters, DescribePredicates, PredicatesImplied, type PredicateView } from './predicate-implication.mts';
 import { foldIntegerConstant } from './check.mts';
 import { mentionsTypeParameter, numericArgumentValue, type SignatureRecord, type TypeRecord } from './records.mts';
-import { ContractFormalName, ContractFormals, PredicateNamesReturn } from './contract-parameters.mts';
+import { ContractFormalName, ContractFormals, SameContractPredicate } from './contract-parameters.mts';
 
 export interface PredicateContext {
   Environment?: EnvironmentRecord;
@@ -19,11 +19,12 @@ export interface PredicateContext {
 }
 
 interface Capture { identity?: object; name?: string; primitiveType?: string; value?: bigint | number; domain?: TypeRecord }
-export interface EntryPredicate extends PredicateView {
+interface PredicateBindings {
+  names: readonly string[];
   captures: ReadonlyMap<string, Capture>;
   contexts: ReadonlyMap<ParseNode, object>;
-  provisional: boolean;
 }
+export interface EntryPredicate extends PredicateView, PredicateBindings { provisional: boolean }
 
 // A published base retains its descendants' admission obligations even if a
 // constructor is collected. Neither a binding token nor a home token retains
@@ -73,10 +74,9 @@ function capture(reference: ParseNode.IdentifierReference, context: PredicateCon
 
 const unrestricted: EntryPredicate = { names: [], conditions: [], captures: new Map(), contexts: new Map(), provisional: false };
 
-export function DescribeEntryContract(source: ParseNode, signature: SignatureRecord, context: PredicateContext, provisional = false): EntryPredicate {
-  const clauses = ContractClauses(source).filter((clause) => !PredicateNamesReturn(clause.RefinementPredicate));
-  if (!clauses.length) return unrestricted;
-  const locals = new Set([...ContractFormals(source).map(ContractFormalName), ...ContractTypeParameters(source).map((p) => p.BindingIdentifier.name)]);
+function predicateBindings(source: ParseNode, clauses: readonly ParseNode.WhereClause[], context: PredicateContext): PredicateBindings {
+  const names = [...ContractTypeParameters(source).map((p) => p.BindingIdentifier.name), ...ContractFormals(source).map((p) => ContractFormalName(p) ?? '')];
+  const locals = new Set(names);
   const captures = new Map<string, Capture>();
   const contexts = new Map<ParseNode, object>();
   const contextual = (node: ParseNode): void => {
@@ -97,10 +97,35 @@ export function DescribeEntryContract(source: ParseNode, signature: SignatureRec
   };
   for (const clause of clauses) {
     for (const ref of LexicalFreeReferences(clause.RefinementPredicate)) {
-      if (ref.type === 'IdentifierReference' && !locals.has(ref.name) && !captures.has(ref.name)) captures.set(ref.name, capture(ref, context));
+      if (ref.type !== 'IdentifierReference' || locals.has(ref.name) || captures.has(ref.name)) continue;
+      // A binding introduced inside a formal pattern cannot be proved equal
+      // using a same-named cell in the closure surrounding the method.
+      const binding = ResolveBindingDeclaration(ref, ref.name);
+      if (binding?.kind !== 'parameter' || binding.node !== source) captures.set(ref.name, capture(ref, context));
     }
     contextual(clause.RefinementPredicate);
   }
+  return { names, captures, contexts };
+}
+
+/** Repetition compares syntax and the actual subjects. An interval implication
+ * cannot remove an observable result check. Unresolved captures stay distinct. */
+export function ResultPredicateBindings(source: ParseNode, context: PredicateContext): PredicateBindings {
+  return predicateBindings(source, ContractPartsOf(source).results, context);
+}
+
+export function SameResultPredicate(left: ParseNode.WhereClause, a: PredicateBindings, right: ParseNode.WhereClause, b: PredicateBindings): boolean {
+  return SameContractPredicate(left.RefinementPredicate, right.RefinementPredicate, a.names, b.names, (x, y) => {
+    if (x.name === 'arguments' && y.name === 'arguments') return true;
+    const from = a.captures.get(x.name), to = b.captures.get(y.name);
+    return !!from?.identity && from.identity === to?.identity && from.name === to.name;
+  }, (x, y) => a.contexts.has(x) && a.contexts.get(x) === b.contexts.get(y));
+}
+
+export function DescribeEntryContract(source: ParseNode, signature: SignatureRecord, context: PredicateContext, provisional = false): EntryPredicate {
+  const clauses = ContractPartsOf(source).entries;
+  if (!clauses.length) return unrestricted;
+  const { captures, contexts } = predicateBindings(source, clauses, context);
   const typeCount = ContractTypeParameters(source).length;
   const domainOf = (i: number) => i < typeCount ? signature.TypeParameters?.[i]?.Constraint : signature.Parameters[i - typeCount]?.Type;
   const view = DescribePredicates(source, clauses, (expression, position) => {

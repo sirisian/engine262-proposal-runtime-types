@@ -2,7 +2,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { ObjectValue, Value, type SymbolValue } from '../value.mts';
 import { ContractApplications, EnableInheritedMethod, InheritMethodContracts } from '../abstract-ops/runtime-types.mts';
 import { DirectWhereDeclarationsOf, InheritedWhereDeclarationsOf } from './check.mts';
-import { ContractClauses, ContractTypeParameters } from './predicate-implication.mts';
+import { ContractTypeParameters } from './predicate-implication.mts';
 import { DescribeEntryContract, EntryContractImplied, type EntryPredicate, type PredicateContext } from './entry-predicate-contracts.mts';
 import { ordinaryTypedMethod, type MemberContract } from './member-contracts.mts';
 import { MethodContractDeclaration, type SignatureRecord, type TypeRecord } from './records.mts';
@@ -167,7 +167,7 @@ function entryArms(signatures: Arms, group?: Value, context?: PredicateContext, 
     const source = signature[MethodContractDeclaration];
     if (!source) continue;
     const own = DescribeEntryContract(source, signature, (method as PredicateContext | undefined) ?? context ?? {}, provisional);
-    const stated = ContractClauses(source).length ? own : undefined;
+    const stated = own.conditions.length ? own : undefined;
     const describe = (parent: ParseNode) => {
       if (!method) return [DescribeEntryContract(parent, signature, context ?? {}, provisional)];
       return ContractApplications(method, parent, false).map((reading) => {

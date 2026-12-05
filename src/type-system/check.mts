@@ -1,4 +1,4 @@
-import { ContractClauses, ContractTypeParameters, DescribePredicates, PredicatesImplied } from './predicate-implication.mts';
+import { ContractClauses, ContractPartsOf, ContractTypeParameters, DescribePredicates, PredicatesImplied } from './predicate-implication.mts';
 import { ModuleRequestsKeyEqual } from '../static-semantics/ModuleRequests.mts';
 import { decodeFloat16, encodeFloat16 } from '../host-defined/ieee754.mts';
 import type { Formattable } from '../host-defined/error-messages.mts';
@@ -1517,16 +1517,17 @@ interface WhereParents {
   direct: ParseNode[];
   revision: number;
   resolved: ParseNode[];
+  results: ParseNode[];
   stating?: ParseNode;
 }
 const whereParents = new WeakMap<object, WhereParents>();
 let whereRevision = 0;
 
 function inheritWhereClauses(base: ParseNode, override: ParseNode): void {
-  if (base === override || writtenWhere(override).length) return;
+  if (base === override) return;
   const known = whereParents.get(override);
   if (known?.direct.includes(base)) return;
-  const parents: WhereParents = known ?? { direct: [], revision: -1, resolved: [] };
+  const parents: WhereParents = known ?? { direct: [], revision: -1, resolved: [], results: [] };
   parents.direct.push(base);
   whereParents.set(override, parents);
   whereRevision += 1;
@@ -1543,18 +1544,33 @@ function effectiveWhereParents(declaration: object): WhereParents | undefined {
   const visit = (level: WhereParents): void => {
     for (const source of level.direct) {
       const inherited = whereParents.get(source);
-      if (!inherited) origins.add(source);
+      if (!inherited || ContractPartsOf(source).entries.length) origins.add(source);
       else if (!seen.has(source)) {
         seen.add(source);
         visit(inherited);
       }
     }
   };
-  visit(parents);
+  if (!ContractPartsOf(declaration as ParseNode).entries.length) visit(parents);
+  // Results accumulate past a nearer declaration that writes its own clauses.
+  // A shared declaration in a diamond contributes once per reached application.
+  const results = new Set<ParseNode>();
+  const visited = new Set<object>([declaration]);
+  const collect = (source: ParseNode): void => {
+    if (visited.has(source)) return;
+    visited.add(source);
+    if (ContractPartsOf(source).results.length) results.add(source);
+    whereParents.get(source)?.direct.forEach(collect);
+  };
+  parents.direct.forEach(collect);
+  parents.results = [...results];
   parents.resolved = [...origins];
-  parents.stating = parents.resolved.find((source) => writtenWhere(source).length > 0);
+  parents.stating = parents.resolved.find((source) => ContractPartsOf(source).entries.length > 0);
   parents.revision = whereRevision;
   return parents;
+}
+export function InheritedResultDeclarationsOf(declaration: ParseNode): readonly ParseNode[] {
+  return effectiveWhereParents(declaration)?.results ?? [];
 }
 /** Direct interface obligations remain independent of the actual superclass method. */
 export function DirectWhereDeclarationsOf(declaration: object): readonly ParseNode[] {
@@ -5018,7 +5034,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * parameter of the implementing declaration that is passed for it: for
    * `class T<M: uint8> implements Sized.<M>`, the signature's `N` is `M`.
    */
-  const clausesImplied = (base: ParseNode, override: ParseNode, constants: ReadonlyMap<string, bigint> = new Map(), renames: ReadonlyMap<string, string> = new Map(), entryOnly = false): boolean => {
+  const clausesImplied = (base: ParseNode, override: ParseNode, constants: ReadonlyMap<string, bigint> = new Map(), renames: ReadonlyMap<string, string> = new Map()): boolean => {
     const describe = (source: ParseNode, ownerValues: ReadonlyMap<string, bigint>) => {
       const generics = ContractTypeParameters(source);
       const formals = ContractFormals(source);
@@ -5041,7 +5057,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const type = declaredDomain(ref), subject = domainOf(i);
         return !!type && !!subject && SameType(type, subject);
       };
-      return DescribePredicates(source, ContractClauses(source).filter((c) => !entryOnly || !PredicateNamesReturn(c.RefinementPredicate)), (expression, i) => {
+      return DescribePredicates(source, ContractPartsOf(source).entries, (expression, i) => {
         if (expression.type !== 'IdentifierReference') return foldIntegerConstant(expression);
         const binding = ResolveBindingDeclaration(expression, expression.name);
         if (binding?.kind === 'type-parameter') return ownerValues.get(expression.name) ?? null;
@@ -5059,11 +5075,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const checkOverrideWhere = (parent: ParseNode, child: ParseNode, receiver: Known, at: ParseNode, key: string | SymbolValue): void => {
     if (parent === child) return;
     inheritWhereClauses(parent, child);
-    if (!writtenWhere(child).length) return;
+    if (!ContractPartsOf(child).entries.length) return;
     const inherited = InheritedWhereDeclarationsOf(parent);
     const origins = inherited.length ? inherited : [parent];
     if (origins.some((source) => !clausesImplied(source, child, statedConstants(source, receiver)))) {
-      reportType('rt-inherited-contract', at, '$1 states a where clause the member it overrides does not imply; an override may only repeat or weaken the inherited contract',
+      reportType('rt-inherited-contract', at, '$1 has an entry condition that the overridden member does not imply',
         typeof key === 'string' ? Value(key) : key);
     }
   };
@@ -5105,6 +5121,34 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return found;
   };
 
+  const resultSources = (owner: ParseNode): readonly ParseNode[] => {
+    const own = ContractPartsOf(owner).results.length ? [owner] : [];
+    const inherited = InheritedResultDeclarationsOf(owner);
+    if (!inherited.length || (owner.type !== 'MethodDefinition' && owner.type !== 'AsyncMethod'
+      && owner.type !== 'GeneratorMethod' && owner.type !== 'AsyncGeneratorMethod')) return own;
+    // A result contract attached to one overload is checked when that arm
+    // wins. Its failing literal cannot invalidate a different selected body.
+    let at = owner.parent;
+    while (at && at.type !== 'ClassTail') at = at.parent;
+    const key = classElementKey(owner.ClassElementName);
+    if (key === undefined || !at || at.ClassBody?.some((member) => member !== owner && 'ClassElementName' in member
+      && !!member.static === !!owner.static && (classElementKey(member.ClassElementName) ?? key) === key)) return own;
+    return [...own, ...inherited];
+  };
+  const recordResultValue = (site: ParseNode, owner: ParseNode, value: TypeRecord, expression?: ParseNode | null): void => {
+    const checks = whereChecks.get(site) ?? [];
+    for (const source of resultSources(owner)) {
+      const clauses = ContractPartsOf(source).results.filter((clause) =>
+        LexicalFreeReferences(clause.RefinementPredicate).every((ref) => ResolveBindingDeclaration(ref, ref.name)?.kind !== 'parameter'));
+      if (!clauses.length || checks.some((check) => check.declaration === source && check.returnValue)) continue;
+      checks.push({ declaration: source as GenericWhereCheck['declaration'], clauses, bindings: new Map(), returnValue: value,
+        ...((value as { EvaluatedSource?: boolean }).EvaluatedSource && expression ? { returnSource: expression } : {}),
+        sourceModule: importedDeclarationSourceModule(source) });
+    }
+    if (checks.length) whereChecks.set(site, checks);
+  };
+
+
   /**
    * #sec-generic-where: a method takes its clauses as a function declaration
    * does, so a clause over its formal parameters is decided at a call whose
@@ -5113,7 +5157,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * other checks.
    */
   const recordMethodArgumentWhereCheck = (call: ParseNode.CallExpression, declaration: ParseNode, callView?: SignatureRecord): void => {
-    const stating = writtenWhere(declaration).length ? declaration : InheritedWhereDeclarationOf(declaration);
+    const stating = ContractPartsOf(declaration).entries.length ? declaration : InheritedWhereDeclarationOf(declaration);
     if (!stating) return;
     const clauses = writtenWhere(stating);
     const formals = ContractFormals(declaration);
@@ -5227,8 +5271,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     if (!declaration || (declaration as { TypeParameters?: unknown }).TypeParameters) return;
-    if (!(declaration as { WhereClauses?: readonly unknown[] | null }).WhereClauses?.length) {
-      // A member that states no clause keeps the contract it inherits. One
+    if (!ContractPartsOf(declaration as ParseNode).entries.length) {
+      // A member without a written entry keeps the entry it inherits. One
       // that inherits several is admitted by any of them, which the call decides.
       if (InheritedWhereDeclarationsOf(declaration).length <= 1
         && (InheritedWhereDeclarationOf(declaration) as { WhereClauses?: readonly unknown[] | null } | undefined)?.WhereClauses?.length) {
@@ -5406,7 +5450,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     outer?: { declaration: ParseNode, parameters: readonly ParseNode.TypeParameter[], bindings: ReadonlyMap<string, TypeRecord> } | null): void => {
     appliedGenericDeclarations.add(declaration as object);
     const ownClauses = (declaration as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses;
-    const clauses = (ownClauses && ownClauses.length > 0 ? ownClauses : undefined)
+    const clauses = (ownClauses?.length && ContractPartsOf(declaration as ParseNode).entries.length ? ownClauses : undefined)
       ?? (declaration as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } }).ClassTail?.WhereClauses
       ?? (InheritedWhereDeclarationOf(declaration as object) as { WhereClauses?: readonly ParseNode.WhereClause[] | null } | undefined)?.WhereClauses
       ?? ownClauses;
@@ -5424,6 +5468,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const resolved = fallback ? resolveType(fallback) : null;
       if (!resolved || mentionsTypeParameter(resolved)) return;
       bindings.set(name, resolved);
+    }
+    const inherited = InheritedWhereDeclarationsOf(declaration);
+    if (inherited.length > 1) return; // Alternative entries are decided together at the actual application.
+    if (inherited.length && inherited[0] !== declaration) {
+      const source = inherited[0];
+      if (!ContractPartsOf(source).entries.length) return;
+      const own = ContractTypeParameters(declaration);
+      const inputs = new Map<string, TypeRecord>();
+      ContractTypeParameters(source).forEach((parameter, i) => {
+        const bound = own[i] && bindings.get(own[i].BindingIdentifier.name);
+        if (bound) inputs.set(parameter.BindingIdentifier.name, bound);
+      });
+      // The source owns its generic names. An unrelated class parameter that
+      // happens to have the same spelling supplies no value for the check.
+      const sourceOwner = signatureOwners.get(source);
+      recordWhereCheck(application, source as GenericWhereCheck['declaration'], inputs,
+        sourceOwner && sourceOwner === outer?.declaration ? outer : undefined);
+      return;
     }
     judgeRetainedObligations(application, declaration, clauses, bindings);
     const checks = whereChecks.get(application) ?? [];
@@ -11285,10 +11347,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (!structure || structure.Kind !== 'object') return;
             for (const member of structure.Properties ?? []) {
               if (ownKeys.has(member.key) && typeof member.key === 'string' && isInterface) {
-                const replacing = interfaceMethodSignature(node, member.key);
-                const replaced = interfaceMethodSignatures(declaration!, member.key);
-                if (replacing && replaced.some((signature) => !clausesImplied(signature, replacing, statedConstants(signature, part)))) {
-                  report(replacing, `\`${member.key}\` of \`${name}\` states a where clause the member it replaces in ${label} does not imply; a replacing member may only repeat or weaken the contract`);
+                const own = Properties.find((property) => property.key === member.key);
+                if (own?.type?.Kind === 'function' && member.type?.Kind === 'function') {
+                  for (const view of member.type.Signatures) for (const body of own.type.Signatures) {
+                    if (!ImplementsMethodSignature(body, view)) continue;
+                    const baseSources = interfaceMethodSignatures(declaration!, member.key);
+                    const base = view[MethodContractDeclaration] ?? signatureDeclarations.get(view)
+                      ?? (member.type.Signatures.length === 1 ? baseSources[0] : undefined);
+                    const replacing = body[MethodContractDeclaration] ?? signatureDeclarations.get(body)
+                      ?? (own.type.Signatures.length === 1 ? interfaceMethodSignature(node, member.key) : undefined);
+                    if (!base || !replacing) continue;
+                    signatureOwners.set(replacing, node);
+                    inheritWhereClauses(base, replacing);
+                    if (!clausesImplied(base, replacing, statedConstants(base, part))) {
+                      report(replacing, `\`${member.key}\` of \`${name}\` strengthens the inherited entry condition from ${label}`);
+                    }
+                  }
                 }
               }
               if (ownKeys.has(member.key)) {
@@ -12819,8 +12893,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         && !primary.ClassTail.ClassHeritage && !primary.ClassTail.ImplementsClause?.length;
       if ((origins.length || ContractClauses(parent).length || closedRoot) && (origins.length ? origins : [parent]).some((source) =>
         (!ContractClauses(source).some((c) => !PredicateNamesReturn(c.RefinementPredicate)) || (namedInputsOnly(child) && namedInputsOnly(source)))
-        && !clausesImplied(source, child, statedConstants(source, bareBase), new Map(), true))) {
-        diagnose('rt-inherited-contract', at, '$1 states a where clause the member it overrides does not imply; an override may only repeat or weaken the inherited contract', Value(String(key)));
+        && !clausesImplied(source, child, statedConstants(source, bareBase)))) {
+        diagnose('rt-inherited-contract', at, '$1 has an entry condition that the overridden member does not imply', Value(String(key)));
       }
     }
     if (changesReferenceContract(sig, base)) {
@@ -14770,7 +14844,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                     && (view?.Kind !== 'function' || !ImplementsMethodSignature(body, view.Signatures[0])))) continue;
                   inheritWhereClauses(contract, ownDeclaration);
                   if (!clausesImplied(contract, ownDeclaration, constants, renames)) {
-                    reportType('rt-implements-contract', n, '$1 states a where clause the signature it implements does not imply; an implementation may only repeat or weaken the contract', typeof own.key === 'string' ? Value(own.key) : own.key);
+                    reportType('rt-implements-contract', n, '$1 has an entry condition that the implemented signature does not imply', typeof own.key === 'string' ? Value(own.key) : own.key);
                   }
                 }
               }
@@ -14847,7 +14921,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 for (const contract of contracts) {
                   inheritWhereClauses(contract, ownDeclaration);
                   if (!clausesImplied(contract, ownDeclaration, statedConstants(contract, it))) {
-                    reportType('rt-implements-contract', n, '$1 states a where clause the signature it implements does not imply; an implementation may only repeat or weaken the contract', Value(String(p.key)));
+                    reportType('rt-implements-contract', n, '$1 has an entry condition that the implemented signature does not imply', Value(String(p.key)));
                   }
                 }
               }
@@ -28712,9 +28786,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           while (genericOwner && !(genericOwner as { TypeParameters?: unknown }).TypeParameters) genericOwner = genericOwner.parent;
           const declaration = signatureDeclarations.get(signature) ?? genericOwner;
           if (declaration) checkSpecializedDeclaration(declaration, bindings);
-          // A member stating no clause keeps the one it overrides (Q21).
+          // A member without its own entry retains the inherited entry.
           const ownClauses = (declaration as { WhereClauses?: readonly ParseNode.WhereClause[] } | undefined)?.WhereClauses;
-          const clauses = ownClauses?.length ? ownClauses
+          const clauses = ownClauses?.length && declaration && ContractPartsOf(declaration).entries.length ? ownClauses
             : (declaration ? (InheritedWhereDeclarationOf(declaration as object) as { WhereClauses?: readonly ParseNode.WhereClause[] } | undefined)?.WhereClauses : undefined) ?? ownClauses;
           // A method's specialization predicate is judged as a function's is
           // (round 5, Gap 10); the clause environment at pre-evaluation binds
@@ -37520,6 +37594,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     errors.splice(mark);
   };
   const walkDeclarationClauses = (declaration: ParseNode, clauses: readonly ParseNode.WhereClause[], subjects: ClauseSubjects): void => {
+    // An inheritable result can be checked on an input admitted by a wider
+    // override. Only earlier results establish facts for its guarded branches.
+    const parts = ContractPartsOf(declaration);
+    const publicMethod = declaration.type === 'MethodSignature' || declaration.type === 'AbstractMethodDefinition'
+      || (declaration.parent?.type === 'ClassTail' && 'ClassElementName' in declaration && declaration.ClassElementName?.type !== 'PrivateIdentifier');
+    if (publicMethod && parts.entries.length && parts.results.length && clauses.length === parts.entries.length + parts.results.length) {
+      const start = captureFlow();
+      walkDeclarationClauses(declaration, parts.entries, subjects);
+      const afterEntry = captureFlow();
+      restoreFlow(start);
+      try { walkDeclarationClauses(declaration, parts.results, subjects); }
+      finally { restoreFlow(afterEntry); }
+      return;
+    }
     for (const clause of clauses) {
       const predicate = clause.RefinementPredicate as ParseNode;
       const references = LexicalFreeReferences(predicate);
@@ -45600,19 +45688,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // #sec-checked-contracts: a reachable implicit exit returns `undefined`,
     // and that constant decides a result contract as a written one does.
     const completing = (body as { parent?: ParseNode } | null)?.parent;
-    const resultClauses = completing && /^(FunctionDeclaration|FunctionExpression|MethodDefinition)$/.test(completing.type) && !bodylessOwner
-      ? ((completing as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? []).filter((clause) => whereClauseNamesReturn(clause.RefinementPredicate)
-        && LexicalFreeReferences(clause.RefinementPredicate).every((reference) => ResolveBindingDeclaration(reference, reference.name)?.kind !== 'parameter'))
-      : [];
-    if (resultClauses.length > 0 && body && canCompleteNormally(body as ParseNode, switchCoversDiscriminant, nonReturningEvaluation)) {
-      const checks = whereChecks.get(body as ParseNode) ?? [];
-      if (!checks.some((check) => check.returnValue)) {
-        checks.push({
-          declaration: completing as ParseNode.FunctionDeclaration, clauses: resultClauses, bindings: new Map(),
-          returnValue: { Kind: 'literal', Value: undefined, Base: makePrimitive('undefined') } as unknown as TypeRecord, sourceModule: importedDeclarationSourceModule(completing!),
-        });
-        whereChecks.set(body as ParseNode, checks);
-      }
+    if (completing && !bodylessOwner && functionBoundary(completing)
+      && body && resultSources(completing).length && canCompleteNormally(body as ParseNode, switchCoversDiscriminant, nonReturningEvaluation)) {
+      recordResultValue(body as ParseNode, completing, { Kind: 'literal', Value: Value.undefined, Base: makePrimitive('undefined') });
     }
     returnTypes.pop();
     returnContextIsContextual.pop();
@@ -52655,35 +52733,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // is at its application; it used to be checked at run time only.
         {
           let owner: ParseNode | undefined = n.parent;
-          while (owner && !/^(FunctionDeclaration|MethodDefinition|FunctionExpression|ArrowFunction|AsyncFunctionDeclaration|GeneratorDeclaration|AsyncGeneratorDeclaration|AsyncArrowFunction|GeneratorExpression|AsyncFunctionExpression|AsyncGeneratorExpression)$/.test(owner.type)) owner = owner.parent;
-          const clauses = owner && /^(FunctionDeclaration|GeneratorDeclaration|AsyncFunctionDeclaration|AsyncGeneratorDeclaration|FunctionExpression|GeneratorExpression|AsyncFunctionExpression|AsyncGeneratorExpression|MethodDefinition)$/.test(owner.type)
-            ? (owner as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses : null;
+          while (owner && !functionBoundary(owner)) owner = owner.parent;
+          const hasResults = owner && resultSources(owner).length > 0;
           // #sec-checked-contracts: a result that is a constant decides the
           // contract, `null`, `undefined` and an enumerator among them, and a
           // bare `return` returns `undefined`.
-          const typed = clauses?.length && expr ? staticType(expr) : null;
+          const typed = hasResults && expr ? staticType(expr) : null;
           const reached = flowLive && !followsNonCompleting(n);
-          const literal = !clauses?.length || !reached ? null : typed?.Kind === 'literal' ? typed
-            : expr ? constantOfExpression(expr) : { Kind: 'literal', Value: undefined, Base: makePrimitive('undefined') } as unknown as TypeRecord;
+          const literal = !hasResults || !reached ? null : typed?.Kind === 'literal' ? typed
+            : expr ? constantOfExpression(expr) : { Kind: 'literal' as const, Value: Value.undefined, Base: makePrimitive('undefined') };
           // #sec-check-insertion: a constant returned into a refined return type decides the refinement.
           const declaredResult = (owner as { TypeAnnotation?: ParseNode.TypeAnnotation | null } | undefined)?.TypeAnnotation;
           if (expr && reached && declaredResult && owner && /^(FunctionDeclaration|FunctionExpression|MethodDefinition|ArrowFunction)$/.test(owner.type)) {
             recordRefinementCheck(n, declaredResult, expr);
             recordAggregateArgument(n, declaredResult, expr);
           }
-          if (literal?.Kind === 'literal') {
-            const decided = clauses!.filter((clause) => whereClauseNamesReturn(clause.RefinementPredicate)
-              && LexicalFreeReferences(clause.RefinementPredicate).every((reference) => ResolveBindingDeclaration(reference, reference.name)?.kind !== 'parameter'));
-            if (decided.length) {
-              const checks = whereChecks.get(n) ?? [];
-              checks.push({
-                declaration: owner as ParseNode.FunctionDeclaration, clauses: decided, bindings: new Map(), returnValue: literal,
-                ...((literal as { EvaluatedSource?: boolean }).EvaluatedSource && expr ? { returnSource: expr } : {}),
-                sourceModule: importedDeclarationSourceModule(owner!),
-              });
-              whereChecks.set(n, checks);
-            }
-          }
+          if (owner && literal?.Kind === 'literal') recordResultValue(n, owner, literal, expr);
         }
         if (asyncReturns.at(-1)) checkAwaitAssimilation(expr);
         const context = returnTypes[returnTypes.length - 1] ?? null;

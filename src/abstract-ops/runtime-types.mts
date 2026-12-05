@@ -1,3 +1,5 @@
+import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
+import { ResultPredicateBindings, SameResultPredicate } from '../type-system/entry-predicate-contracts.mts';
 import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
 import { ContractFormalName, ContractFormals, ContractReadsCall, PredicateNamesReturn } from '../type-system/contract-parameters.mts';
 import { ClassFamilyIdentityOf, ClassTypeContextOf, InterfaceTypeContextOf, LexicalClassFamily } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
@@ -34,7 +36,7 @@ import { isBitLaneType, vectorShape } from '../type-system/vector-ops.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, DirectWhereDeclarationsOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
+import { IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, DirectWhereDeclarationsOf, InheritedResultDeclarationsOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
 import { AbstractMethodDeclaration, generatorDeclaredType, generatorParameters, anyType, displayType, makePrimitive, builtinTypeRecord, UnderlyingOf, type TypeRecord, type TypeParameterRecord, type SignatureRecord, type ParameterRecord, substituteFreeTypeParameters, type MetadataRecord, propertyKeyValue, mentionsTypeParameter, typeParameterRecordsOf } from '../type-system/records.mts';
 import { IsAssignable, IsSubtype, SameMetadata, SameType, SameTypeStructural, TuplePositionsAre, COLLECTION_LIBRARY_NAMES, InterfaceApplicationsOf } from '../type-system/relations.mts';
 import { IsReferenceClass, IsValueTypeClass, LayoutOf, SubclassAddsStorageOver, IsValueType, ValueFieldsOf } from '../type-system/layout.mts';
@@ -5627,7 +5629,9 @@ export function functionWhereClauses(fn: AnnotatedFunction): readonly ParseNode[
   // overrides or implements (round 5 follow-up, Q21), so a call that reaches it
   // through `any` is held to them as a typed call is.
   const inherited = code?.parent ? (InheritedWhereDeclarationOf(code.parent) as { WhereClauses?: readonly ParseNode[] | null } | undefined)?.WhereClauses : undefined;
-  return inherited && inherited.length > 0 ? inherited : null;
+  if (inherited?.length) return inherited;
+  const result = code?.parent && InheritedResultDeclarationsOf(code.parent as ParseNode)[0];
+  return result ? ContractPartsOf(result).results : null;
 }
 
 /**
@@ -6204,31 +6208,25 @@ function* EvaluateContractPredicate(predicate: ParseNode): ValueEvaluator {
 export function* VerifyContracts(fn: object, result: Value, args: readonly Value[] = [], phase: 'entry' | 'result' | 'all' = 'all'): ValueEvaluator {
   const implementation = (fn as { ECMAScriptCode?: { parent?: ParseNode } }).ECMAScriptCode?.parent;
   const invocation = contractActivation(surroundingAgent.runningExecutionContext.LexicalEnvironment);
-  const alternatives = invocation?.readings ?? [];
-  if (!alternatives.length) {
+  if (!invocation) {
     const clauses = (implementation as { WhereClauses?: readonly ParseNode[] } | undefined)?.WhereClauses ?? null;
     return yield* VerifyContractClauses(fn, clauses, result, args, phase);
   }
-  if (alternatives.length === 1) {
-    const [{ clauses, reading }] = alternatives;
-    return yield* VerifyContractClauses(fn, clauses, result, args, phase, reading);
-  }
+  // A clause written on this body reads the ordinary activation, including
+  // locals introduced by destructuring. Other readings use positional bindings.
+  const scope = (reading: ContractReading) => reading.captured === fn && reading.declaration === implementation ? undefined : reading;
   if (phase !== 'result') {
     let refusal: ThrowCompletion | undefined;
-    let admitted = false;
-    for (const alternative of alternatives) {
-      const attempt = EnsureCompletion(yield* VerifyContractClauses(fn, alternative.clauses, result, args, 'entry', alternative.reading));
-      if (attempt.Type !== 'throw') {
-        admitted = true;
-        break;
-      }
+    for (const { clauses, reading } of invocation.entries) {
+      const attempt = EnsureCompletion(yield* VerifyContractClauses(fn, clauses, result, args, 'entry', scope(reading)));
+      if (attempt.Type !== 'throw') { refusal = undefined; break; }
       refusal ??= attempt as ThrowCompletion;
     }
-    if (!admitted && refusal) return refusal;
+    if (refusal) return refusal;
   }
   if (phase !== 'entry') {
-    for (const alternative of alternatives) {
-      Q(yield* VerifyContractClauses(fn, alternative.clauses, result, args, 'result', alternative.reading));
+    for (const { clauses, reading } of invocation.results) {
+      Q(yield* VerifyContractClauses(fn, clauses, result, args, 'result', scope(reading)));
     }
   }
   return Value.undefined;
@@ -6242,8 +6240,8 @@ type ContractReading = {
 };
 type MethodSource = CapturedTypeContext & { HomeObject?: Value, ECMAScriptCode?: { parent?: ParseNode } };
 type ContractOrigin = { declaration: ParseNode, method: object };
-type ReadContract = { reading: ContractReading, clauses: readonly ParseNode[] };
-type MethodContracts = { origins: readonly ContractOrigin[], stating: readonly ParseNode[] | null, revision: symbol };
+type ReadContract = { method: object, reading: ContractReading, clauses: readonly ParseNode.WhereClause[] };
+type MethodContracts = { entries: readonly ContractOrigin[], results: readonly ContractOrigin[], stating: readonly ParseNode[] | null, revision: symbol };
 const methodContracts = new WeakMap<object, MethodContracts>();
 
 /** A cached specialization can keep its identity across compatible publications. */
@@ -6251,49 +6249,119 @@ export function MethodContractRevision(fn: object): symbol | undefined {
   return methodContracts.get(fn)?.revision;
 }
 
-function writtenClauses(declaration: ParseNode): readonly ParseNode[] {
-  return (declaration as { WhereClauses?: readonly ParseNode[] }).WhereClauses ?? [];
+function originsOf(method: object, declaration: ParseNode, phase: 'entries' | 'results'): ContractOrigin[] {
+  if (phase === 'results') {
+    const sources = InheritedResultDeclarationsOf(declaration);
+    return [...(ContractPartsOf(declaration).results.length ? [declaration] : []), ...sources].map((source) => ({ declaration: source, method }));
+  }
+  const inherited = InheritedWhereDeclarationsOf(declaration);
+  return (inherited.length ? inherited : [declaration]).map((source) => ({ declaration: source, method }));
 }
 
-function checkedOrigins(method: object): ContractOrigin[] {
-  const declaration = (method as MethodSource).ECMAScriptCode?.parent;
-  return declaration ? InheritedWhereDeclarationsOf(declaration).map((source) => ({ declaration: source, method })) : [];
+function sameOrigins(a: readonly ContractOrigin[], b: readonly ContractOrigin[]): boolean {
+  return a.length === b.length && a.every((origin, i) => origin.method === b[i].method && origin.declaration === b[i].declaration);
 }
 
-/** Install an immutable set of origins on the actual overriding function. A
- * later publication replaces the set. Calls already admitted retain theirs. */
+/** Publication installs separate immutable entry alternatives and result
+ * obligations. An invocation snapshots both before formal initialization. */
 export function InheritMethodContracts(method: object, parent: object): void {
   const declaration = (method as MethodSource).ECMAScriptCode?.parent;
   const base = (parent as MethodSource).ECMAScriptCode?.parent;
-  if (!declaration || !base || writtenClauses(declaration).length) return;
-  const prior = methodContracts.get(parent)?.origins ?? checkedOrigins(parent);
-  const origins: ContractOrigin[] = prior.length ? [...prior] : [{ declaration: base, method: parent }];
+  if (!declaration || !base) return;
+  const own = ContractPartsOf(declaration);
+  const actual = methodContracts.get(parent);
+  const entries = own.entries.length ? [{ declaration, method }] : [...(actual?.entries ?? originsOf(parent, base, 'entries'))];
+  const results = [...(own.results.length ? [{ declaration, method }] : []), ...(actual?.results ?? originsOf(parent, base, 'results'))];
   for (const source of DirectWhereDeclarationsOf(declaration)) {
     if (enclosingContractOwner(source)?.type !== 'InterfaceDeclaration') continue;
-    const inherited = InheritedWhereDeclarationsOf(source);
-    for (const signature of inherited.length ? inherited : [source]) origins.push({ declaration: signature, method });
+    if (!own.entries.length) entries.push(...originsOf(method, source, 'entries'));
+    results.push(...originsOf(method, source, 'results'));
   }
-  const stating = origins.map((origin) => writtenClauses(origin.declaration)).find((list) => list.length) ?? null;
   const previous = methodContracts.get(method);
-  if (previous && origins.length === previous.origins.length && origins.every((source, i) =>
-    source.method === previous.origins[i].method && source.declaration === previous.origins[i].declaration)) return;
-  if (stating || InheritedWhereDeclarationOf(declaration)) methodContracts.set(method, { origins, stating, revision: Symbol() });
-  else methodContracts.delete(method);
+  if (previous && sameOrigins(entries, previous.entries) && sameOrigins(results, previous.results)) return;
+  const stating = entries.map((origin) => ContractPartsOf(origin.declaration).entries).find((list) => list.length)
+    ?? (results.length ? ContractPartsOf(results[0].declaration).results : null);
+  if (stating || InheritedWhereDeclarationOf(declaration) || InheritedResultDeclarationsOf(declaration).length) {
+    methodContracts.set(method, { entries, results, stating, revision: Symbol() });
+  } else methodContracts.delete(method);
 }
 
-function inheritedReadings(fn: object, atCall: boolean): ReadContract[] {
-  const origins = methodContracts.get(fn)?.origins ?? checkedOrigins(fn);
-  if (!origins.some(({ declaration }) => writtenClauses(declaration).length)) return [];
-  const alternatives: ReadContract[] = [];
-  for (const { declaration, method } of origins) {
-    for (const reading of ContractApplications(method, declaration, atCall)) {
-      if (alternatives.some(({ reading: other }) => other.declaration === declaration && other.home === reading.home
-        && other.captured?.Environment === reading.captured?.Environment && other.captured?.PrivateEnvironment === reading.captured?.PrivateEnvironment
+function readOrigins(fn: object, phase: 'entries' | 'results', atCall: boolean): ReadContract[] {
+  const declaration = (fn as MethodSource).ECMAScriptCode?.parent;
+  if (!declaration) return [];
+  const origins = methodContracts.get(fn)?.[phase] ?? originsOf(fn, declaration, phase);
+  const readings: ReadContract[] = [];
+  for (const { declaration: source, method } of origins) {
+    for (const reading of ContractApplications(method, source, atCall)) {
+      if (readings.some(({ method: otherMethod, reading: other }) => other.declaration === source && other.home === reading.home
+        && (method === otherMethod || (reading.application && other.captured === reading.captured))
         && (other.application === reading.application || (other.application && reading.application && SameType(other.application, reading.application))))) continue;
-      alternatives.push({ reading, clauses: writtenClauses(declaration) });
+      readings.push({ method, reading, clauses: ContractPartsOf(source)[phase] });
     }
   }
-  return alternatives;
+  return readings;
+}
+
+// Applications and method objects own their proof facts weakly. Rechecking a
+// saved function cannot retain a previous class or a borrowed receiver.
+type ResultBindings = ReturnType<typeof ResultPredicateBindings>;
+const resultBindings = new WeakMap<object, WeakMap<object, WeakMap<ParseNode, ResultBindings>>>();
+function bindingsOf(origin: ReadContract): ResultBindings {
+  const { method, reading } = origin;
+  let byApplication = resultBindings.get(method);
+  if (!byApplication) resultBindings.set(method, byApplication = new WeakMap());
+  const application = reading.application ?? method;
+  let byDeclaration = byApplication.get(application);
+  if (!byDeclaration) byApplication.set(application, byDeclaration = new WeakMap());
+  let bindings = byDeclaration.get(reading.declaration);
+  if (!bindings) {
+    const frame = new Map(reading.captured?.TypeParameterFrame);
+    if (reading.application) ContractTypeParameters(reading.application.Declaration as ParseNode).forEach((parameter, i) => {
+      const value = reading.application!.Arguments[i];
+      if (value && typeof value !== 'number') bindTypeParameter(frame, parameter.BindingIdentifier.name, value, parameter);
+    });
+    bindings = ResultPredicateBindings(reading.declaration, { ...reading.captured, TypeParameterFrame: frame, HomeObject: reading.home });
+    byDeclaration.set(reading.declaration, bindings);
+  }
+  return bindings;
+}
+
+// A pair of views has a fixed syntax and environment. Hot calls reuse its
+// comparisons without retaining a previous receiver application or method.
+const resultComparisons = new WeakMap<ResultBindings, WeakMap<ResultBindings, Map<ParseNode, Map<ParseNode, boolean>>>>();
+function repeatedResult(left: ReadContract, clause: ParseNode.WhereClause, right: ReadContract, other: ParseNode.WhereClause): boolean {
+  if (left.reading.captured?.Realm !== right.reading.captured?.Realm) return false;
+  const a = bindingsOf(left), b = bindingsOf(right);
+  let pairs = resultComparisons.get(a);
+  if (!pairs) resultComparisons.set(a, pairs = new WeakMap());
+  let clauses = pairs.get(b);
+  if (!clauses) pairs.set(b, clauses = new Map());
+  let matches = clauses.get(clause);
+  if (!matches) clauses.set(clause, matches = new Map());
+  let same = matches.get(other);
+  if (same === undefined) {
+    same = SameResultPredicate(clause, a, other, b);
+    matches.set(other, same);
+  }
+  return same;
+}
+
+/** Keep the first occurrence of an obligation across origins. Matching is
+ * one-to-one, preserving explicit duplicate clauses within a declaration. */
+function distinctResults(origins: ReadContract[]): ReadContract[] {
+  if (origins.length < 2) return origins;
+  const results: ReadContract[] = [];
+  for (const origin of origins) {
+    const earlier = results.flatMap((prior) => prior.clauses.map((clause) => ({ prior, clause })));
+    const clauses = origin.clauses.filter((clause) => {
+      const i = earlier.findIndex((item) => repeatedResult(origin, clause, item.prior, item.clause));
+      if (i < 0) return true;
+      earlier.splice(i, 1);
+      return false;
+    });
+    if (clauses.length) results.push({ ...origin, clauses });
+  }
+  return results;
 }
 
 function enclosingContractOwner(declaration: ParseNode): ParseNode | undefined {
@@ -6352,7 +6420,8 @@ export function ContractApplications(fn: object, declaration: ParseNode, atCall:
 }
 
 type ContractActivation = {
-  readings: readonly ReadContract[],
+  entries: readonly ReadContract[],
+  results: readonly ReadContract[],
   environment: DeclarativeEnvironmentRecord,
   args: readonly (Value | undefined)[],
   patterns: Map<ParseNode, Value>,
@@ -6366,16 +6435,17 @@ const contractActivations = new WeakMap<EnvironmentRecord, ContractActivation>()
 /** Keep only activations that must supply an inherited contract. In
  * particular, async completion and iterator completion carry no argument list. */
 export function RetainContractActivation(fn: object, declaration: ParseNode, environment: EnvironmentRecord, args: readonly (Value | undefined)[]): void {
-  if ((methodContracts.has(fn) || InheritedWhereDeclarationOf(declaration)) && environment instanceof DeclarativeEnvironmentRecord) {
-    const readings = inheritedReadings(fn, true);
-    if (!readings.length) return;
+  if ((methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length) && environment instanceof DeclarativeEnvironmentRecord) {
+    const entries = readOrigins(fn, 'entries', true);
+    const results = distinctResults(readOrigins(fn, 'results', true));
+    if (!results.length && !entries.some((item) => item.clauses.length)) return;
     const formals = ContractFormals(declaration);
     const rests = formals.filter((p) => p.type === 'BindingRestElement');
-    const fixedView = rests.length > 0 && readings.some(({ reading }) =>
+    const fixedView = rests.length > 0 && [...entries, ...results].some(({ reading }) =>
       ContractFormals(reading.declaration).every((p) => p.type !== 'BindingRestElement' && !(p.type === 'FunctionTypeParameter' && p.Rest)));
     const patterns = new Map(formals.filter((p) => 'BindingPattern' in p && p.BindingPattern).map((p) => [p, Value.undefined as Value]));
     const runs = fixedView ? new Map<ParseNode, readonly Value[]>(rests.map((p) => [p, []])) : undefined;
-    contractActivations.set(environment, { environment, args, patterns, runs, readings });
+    contractActivations.set(environment, { environment, args, patterns, runs, entries, results });
   }
 }
 
@@ -6439,15 +6509,16 @@ function inheritedVerificationKey(fn: object, clause: ParseNode, reading: Contra
  * entering a call. A runtime subject is decided after argument initialization.
  * All clauses of one alternative share its stating scope and applied types. */
 export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRecord>): PlainEvaluator<boolean> {
-  const inherited = inheritedReadings(fn, false);
-  const alternatives = inherited.length ? inherited.map(({ reading }) => reading) : [undefined];
+  const declaration = (fn as MethodSource).ECMAScriptCode?.parent;
+  const inherited = declaration && (methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length) ? readOrigins(fn, 'entries', false) : [];
+  const alternatives = inherited.length ? inherited : [{ reading: undefined, clauses: functionWhereClauses(fn) }];
   const context = surroundingAgent.runningExecutionContext;
   const outer = context.LexicalEnvironment;
   const savedPrivate = context.PrivateEnvironment;
   const savedRealm = context.Realm;
   const savedScript = context.ScriptOrModule;
-  for (const reading of alternatives) {
-    const clauses = reading ? (reading.declaration as { WhereClauses?: readonly ParseNode[] }).WhereClauses : functionWhereClauses(fn);
+  for (const { reading: origin, clauses } of alternatives) {
+    const reading = origin?.captured === fn && origin?.declaration === declaration ? undefined : origin;
     if (!clauses?.length) return true;
     const scope = reading && contractTypeScope(fn, reading, reading.captured?.Environment ?? (fn as MethodSource).Environment, frame);
     if (scope) {

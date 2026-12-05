@@ -1,5 +1,5 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { ContractFormalName, ContractFormals, SameContractPredicate, type ContractCaptureComparison } from './contract-parameters.mts';
+import { ContractFormalName, ContractFormals, PredicateNamesReturn, SameContractPredicate, type ContractCaptureComparison } from './contract-parameters.mts';
 import { BinaryFloatWidthOf } from './arithmetic.mts';
 import { decimalWidthOf } from './literal-fit.mts';
 import { binaryFloatHoldsExactly } from './check.mts';
@@ -8,6 +8,23 @@ import type { TypeRecord } from './records.mts';
 
 export function ContractClauses(source: ParseNode): readonly ParseNode.WhereClause[] {
   return (source as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
+}
+
+type ContractParts = { entries: readonly ParseNode.WhereClause[], results: readonly ParseNode.WhereClause[] };
+const emptyParts: ContractParts = { entries: [], results: [] };
+const partsByDeclaration = new WeakMap<ParseNode, ContractParts>();
+export function ContractPartsOf(source: ParseNode): ContractParts {
+  const known = partsByDeclaration.get(source);
+  if (known) return known;
+  const clauses = ContractClauses(source);
+  if (!clauses.length) return emptyParts;
+  const entries: ParseNode.WhereClause[] = [], results: ParseNode.WhereClause[] = [];
+  for (const clause of clauses) {
+    (PredicateNamesReturn(clause.RefinementPredicate) ? results : entries).push(clause);
+  }
+  const parts = { entries, results };
+  partsByDeclaration.set(source, parts);
+  return parts;
 }
 
 export function ContractTypeParameters(source: ParseNode): readonly ParseNode.TypeParameter[] {
@@ -121,7 +138,12 @@ function contains(derived: Bound, base: Bound, sameCapture: ContractCaptureCompa
  * or repeat a predicate with the same bindings and receiver/home semantics. */
 export function PredicatesImplied(base: PredicateView, derived: PredicateView, sameCapture: ContractCaptureComparison,
   sameContext?: (left: ParseNode, right: ParseNode) => boolean): boolean {
-  return derived.conditions.every((own) => base.conditions.some((parent) =>
-    SameContractPredicate(parent.predicate, own.predicate, base.names, derived.names, sameCapture, sameContext)
-    || (!!own.bound && !!parent.bound && contains(own.bound, parent.bound, sameCapture))));
+  return derived.conditions.every((own) => {
+    let test = own.predicate;
+    while (test.type === 'ParenthesizedExpression') test = test.Expression;
+    if (test.type === 'BooleanLiteral' && test.value === true) return true;
+    return base.conditions.some((parent) =>
+      SameContractPredicate(parent.predicate, own.predicate, base.names, derived.names, sameCapture, sameContext)
+      || (!!own.bound && !!parent.bound && contains(own.bound, parent.bound, sameCapture)));
+  });
 }
