@@ -1,6 +1,6 @@
 import { EnforceInferredBinding } from '../type-system/inferred-binding.mts';
 import { Value, ObjectValue, ReferenceRecord } from '../value.mts';
-import { EnforceAnnotation, IsOfTypeNode } from '../abstract-ops/runtime-types.mts';
+import { EnforceAnnotation, IsOfTypeNode, RetainContractPattern } from '../abstract-ops/runtime-types.mts';
 import { CreateRefBinding, RefBindingHolder } from '../execution-context/Environment.mts';
 import { Throw } from '../host-defined/error-messages.mts';
 import { NormalCompletion } from '../completion.mts';
@@ -32,6 +32,7 @@ export function* KeyedBindingInitialization(node: ParseNode.BindingElement | Par
     // 1. Let v be ? GetV(value, propertyName).
     let valueResult = EnsureCompletion(yield* GetV(value, propertyName));
     if (valueResult.Type !== 'normal') return valueResult;
+    RetainContractPattern(environment, node, valueResult.Value);
     ProjectResultDependency(sourceResult, propertyName, valueResult);
     let v = valueResult.Value;
     // 2. If Initializer is present and v is undefined, then
@@ -51,6 +52,7 @@ export function* KeyedBindingInitialization(node: ParseNode.BindingElement | Par
     // 3. Let v be ? GetV(value, propertyName).
     let valueResult = EnsureCompletion(yield* GetV(value, propertyName));
     if (valueResult.Type !== 'normal') return valueResult;
+    RetainContractPattern(environment, node, valueResult.Value);
     ProjectResultDependency(sourceResult, propertyName, valueResult);
     let v = valueResult.Value;
     const usedDefault = !!node.Initializer && v === Value.undefined;

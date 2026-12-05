@@ -1,3 +1,4 @@
+import { SameContractProperty } from './contract-patterns.mts';
 import { ContractClauses, ContractPartsOf, ContractTypeParameters, DescribePredicates, PredicatesImplied } from './predicate-implication.mts';
 import { ModuleRequestsKeyEqual } from '../static-semantics/ModuleRequests.mts';
 import { decodeFloat16, encodeFloat16 } from '../host-defined/ieee754.mts';
@@ -5069,7 +5070,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return foldIntegerConstant(binding.initializer);
       }, domainOf, numericCapture);
     };
-    return PredicatesImplied(describe(base, constants), describe(override, new Map()), (a, b) => SameContractCapture(a, b, renames));
+    return PredicatesImplied(describe(base, constants), describe(override, new Map()), (a, b) => SameContractProperty(a, b) ?? SameContractCapture(a, b, renames));
   };
 
   const checkOverrideWhere = (parent: ParseNode, child: ParseNode, receiver: Known, at: ParseNode, key: string | SymbolValue): void => {

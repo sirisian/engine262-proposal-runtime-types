@@ -1,12 +1,11 @@
 import { Value, type Arguments } from '../value.mts';
 import {
   Completion,
-  AbruptCompletion,
   Q, X,
   EnsureCompletion,
   ReturnCompletion,
 } from '../completion.mts';
-import { Evaluate, type StatementEvaluator } from '../evaluator.mts';
+import { Evaluate, type StatementEvaluator, type ValueEvaluator } from '../evaluator.mts';
 import { IsAnonymousFunctionDefinition, type FunctionDeclaration } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { Mutable } from '../utils/language.mts';
@@ -230,18 +229,20 @@ export function* EvaluateBody_ConciseBody({ ExpressionBody }: ParseNode.ConciseB
   return yield* Evaluate(ExpressionBody);
 }
 
+// An async function has allocated its promise before preparing the call.
+// The first failure in binding, type admission, or entry checking rejects it.
+function* InitializeAsyncParameters(functionObject: ECMAScriptFunctionObject, argumentsList: Arguments): ValueEvaluator {
+  Q(yield* FunctionDeclarationInstantiation(functionObject, argumentsList));
+  Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment));
+  return yield* VerifyContracts(functionObject, Value.undefined, argumentsList as readonly Value[], 'entry');
+}
+
 /** https://tc39.es/ecma262/#sec-async-arrow-function-definitions-EvaluateBody */
 // AsyncConciseBody : ExpressionBody
 function* EvaluateBody_AsyncConciseBody({ ExpressionBody }: ParseNode.AsyncConciseBody, functionObject: ECMAScriptFunctionObject, argumentsList: Arguments): StatementEvaluator {
   // 1. Let promiseCapability be ! NewPromiseCapability(%Promise%).
   const promiseCapability = X(NewPromiseCapability(surroundingAgent.intrinsic('%Promise%')));
-  // 2. Let declResult be FunctionDeclarationInstantiation(functionObject, argumentsList).
-  const declResult = EnsureCompletion(yield* FunctionDeclarationInstantiation(functionObject, argumentsList));
-  Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment));
-  // #sec-generic-where: a clause over the call's own values is checked
-  // before the body, while each parameter still holds what was passed.
-  Q(yield* VerifyContracts(functionObject as unknown as object, Value.undefined, argumentsList as readonly Value[], 'entry'));
-  // 3. If declResult is not an abrupt completion, then
+  const declResult = EnsureCompletion(yield* InitializeAsyncParameters(functionObject, argumentsList));
   if (declResult.Type === 'normal') {
     // a. Perform ! AsyncFunctionStart(promiseCapability, ExpressionBody).
     X(yield* AsyncFunctionStart(promiseCapability, ExpressionBody));
@@ -322,14 +323,8 @@ export function* EvaluateBody_AsyncGeneratorBody(FunctionBody: ParseNode.AsyncGe
 export function* EvaluateBody_AsyncFunctionBody(FunctionBody: ParseNode.AsyncBody, functionObject: ECMAScriptFunctionObject, argumentsList: Arguments): StatementEvaluator {
   // 1. Let promiseCapability be ! NewPromiseCapability(%Promise%).
   const promiseCapability = X(NewPromiseCapability(surroundingAgent.intrinsic('%Promise%')));
-  // 2. Let declResult be FunctionDeclarationInstantiation(functionObject, argumentsList).
-  const declResult = yield* FunctionDeclarationInstantiation(functionObject, argumentsList);
-  Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment));
-  // #sec-generic-where: a clause over the call's own values is checked
-  // before the body, while each parameter still holds what was passed.
-  Q(yield* VerifyContracts(functionObject as unknown as object, Value.undefined, argumentsList as readonly Value[], 'entry'));
-  // 3. If declResult is not an abrupt completion, then
-  if (!(declResult instanceof AbruptCompletion)) {
+  const declResult = EnsureCompletion(yield* InitializeAsyncParameters(functionObject, argumentsList));
+  if (declResult.Type === 'normal') {
     // a. Perform ! AsyncFunctionStart(promiseCapability, FunctionBody).
     X(yield* AsyncFunctionStart(promiseCapability, FunctionBody));
   } else { // 4. Else,

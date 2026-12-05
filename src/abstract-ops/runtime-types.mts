@@ -1,3 +1,5 @@
+import { DecayReferenceValue } from './reference-operations.mts';
+import { ContractPropertiesOf, ContractPropertyLayout, ObservedContractElements, type ContractProperty } from '../type-system/contract-patterns.mts';
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
 import { ResultPredicateBindings, SameResultPredicate } from '../type-system/entry-predicate-contracts.mts';
 import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
@@ -78,7 +80,7 @@ import {
   SetArrayAdmission, OrdinaryGetOwnProperty, ValidateAndApplyPropertyDescriptor, IsDataDescriptor, Assert, type OrdinaryObject,
   GetIterator, GetIteratorFromMethod, GetMethod, type IteratorRecord,
   Call, R, Throw, WithoutMetadata, ToNumber, ToString, ToBoolean, CreateBuiltinFunction, ExecutionContext, surroundingAgent, Get, HasProperty, Set as SetProperty, IsArray, ArrayCreate, CreateDataPropertyOrThrow, OrdinaryObjectCreate, RegExpCreate, GetValue, Evaluate,
-  IsComposite, CompositeFromShape, GetThisEnvironment, DefinePropertyOrThrow } from '#self';
+  IsComposite, CompositeFromShape, GetThisEnvironment, GetV, DefinePropertyOrThrow } from '#self';
 import { AcquireInheritedStorage, CheckInheritedDefinitions, CheckInheritedArrayAcquisition } from '#self';
 import { AcquireNominalPrototype, RefreshNominalRestDependencies } from '#self';
 
@@ -6218,11 +6220,17 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
   if (phase !== 'result') {
     let refusal: ThrowCompletion | undefined;
     for (const { clauses, reading } of invocation.entries) {
+      if (scope(reading)) Q(yield* PrepareContractProperties(invocation, clauses, reading.declaration));
       const attempt = EnsureCompletion(yield* VerifyContractClauses(fn, clauses, result, args, 'entry', scope(reading)));
       if (attempt.Type !== 'throw') { refusal = undefined; break; }
       refusal ??= attempt as ThrowCompletion;
     }
     if (refusal) return refusal;
+    // A projected result operand is a parameter binding. Capture it on entry,
+    // even when fulfillment or final iterator completion is much later.
+    for (const { clauses, reading } of invocation.results) {
+      if (scope(reading)) Q(yield* PrepareContractProperties(invocation, clauses, reading.declaration));
+    }
   }
   if (phase !== 'entry') {
     for (const { clauses, reading } of invocation.results) {
@@ -6419,12 +6427,29 @@ export function ContractApplications(fn: object, declaration: ParseNode, atCall:
   return reached.length ? reached.map(reading) : [reading()];
 }
 
+type ContractLocal = Value | NonNullable<ReturnType<DeclarativeEnvironmentRecord['bindings']['get']>>;
+type ContractSlot = ParseNode | Value;
+type ObservedSlot = {
+  formal?: ContractSlot;
+  position: number;
+  actual?: ReadonlyMap<string, ContractProperty>;
+  raw: Map<string, Value>;
+  locals: Map<string, ContractLocal>;
+};
+type ContractProjection = {
+  implementation: ReturnType<typeof ContractPropertyLayout>,
+  slots: Map<ParseNode | number, ObservedSlot>,
+  names: Map<ParseNode, Map<string, ContractLocal>>,
+};
+
 type ContractActivation = {
   entries: readonly ReadContract[],
   results: readonly ReadContract[],
   environment: DeclarativeEnvironmentRecord,
   args: readonly (Value | undefined)[],
-  patterns: Map<ParseNode, Value>,
+  formals: readonly ParseNode[],
+  patterns: Map<ParseNode, Value | undefined>,
+  projection?: ContractProjection,
   // A fixed inherited signature can be implemented by a variadic body.
   // Retain the admitted occurrences for this case before that body can edit its array.
   runs?: Map<ParseNode, readonly Value[]>,
@@ -6443,9 +6468,18 @@ export function RetainContractActivation(fn: object, declaration: ParseNode, env
     const rests = formals.filter((p) => p.type === 'BindingRestElement');
     const fixedView = rests.length > 0 && [...entries, ...results].some(({ reading }) =>
       ContractFormals(reading.declaration).every((p) => p.type !== 'BindingRestElement' && !(p.type === 'FunctionTypeParameter' && p.Rest)));
-    const patterns = new Map(formals.filter((p) => 'BindingPattern' in p && p.BindingPattern).map((p) => [p, Value.undefined as Value]));
+    const patterns = new Map<ParseNode, Value | undefined>(formals.filter((p) => 'BindingPattern' in p && p.BindingPattern).map((p) => [p, undefined]));
+    let projection: ContractProjection | undefined;
+    for (const { reading, clauses } of [...entries, ...results]) {
+      if (reading.captured === fn && reading.declaration === declaration) continue;
+      for (const clause of clauses) {
+        if (!ContractPropertiesOf(clause).length) continue;
+        projection ??= { implementation: ContractPropertyLayout(declaration), slots: new Map(), names: new Map() };
+        for (const element of ObservedContractElements(declaration, clause)) patterns.set(element, undefined);
+      }
+    }
     const runs = fixedView ? new Map<ParseNode, readonly Value[]>(rests.map((p) => [p, []])) : undefined;
-    contractActivations.set(environment, { environment, args, patterns, runs, entries, results });
+    contractActivations.set(environment, { environment, formals, args, patterns, projection, runs, entries, results });
   }
 }
 
@@ -6562,6 +6596,79 @@ export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRec
   return false;
 }
 
+function contractSlots(activation: ContractActivation, sourceFormals: readonly ParseNode[]): readonly ContractSlot[] {
+  if (!activation.runs || sourceFormals.some((p) => p.type === 'BindingRestElement' || (p.type === 'FunctionTypeParameter' && p.Rest))) {
+    return activation.formals;
+  }
+  return activation.fixed ??= activation.formals.flatMap<ContractSlot>((p) => activation.runs!.get(p) ?? [p]);
+}
+
+// The empty path is the admitted whole parameter. Keeping that observation
+// also prevents two leaves from dereferencing a borrowed argument twice.
+function* readContractProperty(activation: ContractActivation, slot: ObservedSlot, part?: ContractProperty): ValueEvaluator {
+  const path = part?.path ?? '';
+  const cached = slot.raw.get(path);
+  if (cached !== undefined) return cached;
+  let value: Value;
+  if (part) {
+    const element = slot.actual?.get(path)?.element;
+    const actual = element && activation.patterns.get(element);
+    if (actual !== undefined) value = actual;
+    else {
+      const object = Q(yield* readContractProperty(activation, slot, part.parent));
+      if (part.previous) Q(yield* readContractProperty(activation, slot, part.previous));
+      value = Q(yield* GetV(object, Value(part.key)));
+    }
+  } else {
+    const formal = slot.formal;
+    if (formal instanceof ReferenceValue) value = Q(yield* DecayReferenceValue(formal));
+    else if (formal instanceof Value) value = formal;
+    else {
+      const name = ContractFormalName(formal);
+      if (name) value = Q(yield* activation.environment.GetBindingValue(Value(name), Value.true));
+      else value = (formal && activation.patterns.get(formal)) ?? activation.args[slot.position] ?? Value.undefined;
+    }
+  }
+  slot.raw.set(path, value);
+  return value;
+}
+
+/** Actual parameter bindings stay live. A missing by-value leaf takes one
+ * parameter copy, while intermediate objects keep their ordinary identity. */
+function* PrepareContractProperties(activation: ContractActivation, clauses: readonly ParseNode.WhereClause[], declaration: ParseNode): ValueEvaluator {
+  const projection = activation.projection;
+  if (!projection || !clauses.length) return Value.undefined;
+  const slots = contractSlots(activation, ContractFormals(declaration));
+  for (const clause of clauses) {
+    for (const property of ContractPropertiesOf(clause)) {
+      let names = projection.names.get(declaration);
+      if (!names) projection.names.set(declaration, names = new Map());
+      if (names.has(property.name!)) continue;
+      const position = property.position;
+      const formal = slots[position];
+      // A fixed view of a rest parameter distinguishes occurrences even when
+      // two arguments refer to the same object.
+      const id = !formal || formal instanceof Value ? position : formal;
+      let slot = projection.slots.get(id);
+      if (!slot) {
+        const actual = typeof id === 'number' ? undefined : projection.implementation.formals.get(id);
+        slot = { formal, position, actual, raw: new Map(), locals: new Map() };
+        projection.slots.set(id, slot);
+      }
+      let local = slot.locals.get(property.path);
+      if (!local) {
+        const name = slot.actual?.get(property.path)?.name;
+        const binding = name && activation.environment.bindings.get(Value(name));
+        if (binding) local = binding;
+        else local = Q(yield* CopyValueClassInstance(Q(yield* readContractProperty(activation, slot, property))));
+        slot.locals.set(property.path, local);
+      }
+      names.set(property.name!, local);
+    }
+  }
+  return Value.undefined;
+}
+
 function inheritContractScope(fn: object, reading: ContractReading, prior: EnvironmentRecord) {
   const call = GetThisEnvironment();
   const source = reading.captured?.Environment ?? (fn as MethodSource).Environment;
@@ -6571,13 +6678,8 @@ function inheritContractScope(fn: object, reading: ContractReading, prior: Envir
   const activation = contractActivation(prior);
   const impl = (fn as MethodSource).ECMAScriptCode?.parent;
   if (activation && impl) {
-    const actual = ContractFormals(impl);
     const sourceFormals = ContractFormals(reading.declaration);
-    let slots: readonly (ParseNode | Value)[] = actual;
-    if (activation.runs && sourceFormals.every((p) => p.type !== 'BindingRestElement' && !(p.type === 'FunctionTypeParameter' && p.Rest))) {
-      activation.fixed ??= actual.flatMap<ParseNode | Value>((p) => activation.runs!.get(p) ?? [p]);
-      slots = activation.fixed;
-    }
+    const slots = contractSlots(activation, sourceFormals);
     sourceFormals.forEach((formal, i) => {
       const name = ContractFormalName(formal);
       if (!name) return;
@@ -6599,6 +6701,16 @@ function inheritContractScope(fn: object, reading: ContractReading, prior: Envir
         X(scope.InitializeBinding(Value(name), activation.patterns.get(counterpart) ?? activation.args[i] ?? Value.undefined));
       }
     });
+    const projected = activation.projection?.names.get(reading.declaration);
+    for (const name of ContractPropertyLayout(reading.declaration).boundNames) {
+      const key = Value(name), local = projected?.get(name);
+      if (local && !(local instanceof Value)) scope.bindings.set(key, local);
+      else {
+        // Even an unavailable pattern local shadows names in the outer scope.
+        scope.CreateImmutableBinding(key, Value.true);
+        if (local) X(scope.InitializeBinding(key, local));
+      }
+    }
     const argsBinding = activation.environment.bindings.get(Value('arguments'));
     if (argsBinding && !scope.bindings.has(Value('arguments'))) scope.bindings.set(Value('arguments'), argsBinding);
   }
