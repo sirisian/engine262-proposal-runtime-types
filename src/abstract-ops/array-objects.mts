@@ -452,7 +452,7 @@ type ArrayBacking = OrdinaryObject & {
   TypedElement?: Parameters<typeof DefaultValueOf>[0], TypedTuple?: TupleStorageShape, TypedExtent?: number,
 };
 
-function HasTypedArrayBacking(array: ObjectValue): boolean {
+export function HasTypedArrayBacking(array: ObjectValue): boolean {
   const backing = array as ArrayBacking;
   return backing.TypedElement !== undefined || backing.TypedTuple !== undefined;
 }

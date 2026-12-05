@@ -28,15 +28,15 @@ const families = new WeakMap<object, Family>();
 let partialEpoch: object | undefined;
 
 /** Case groups, accessors and plain JavaScript replacements end this lookup. */
-export function ordinaryTypedMethod(declaration: ParseNode | undefined): boolean {
+export function ordinaryTypedMethod(declaration: ParseNode | undefined, evaluatedPartial = false): boolean {
   const source = declaration as (ParseNode.MethodDefinition & { BodylessOwner?: boolean }) | undefined;
-  if (!source || source.BodylessOwner || source.TypeParameters || source.WhereClauses?.length || source.Decorators?.length) return false;
+  if (!source || source.BodylessOwner || source.TypeParameters || source.WhereClauses?.length || (!evaluatedPartial && source.Decorators?.length)) return false;
   const formals = source.UniqueFormalParameters ?? (source as { FormalParameters?: readonly ParseNode[] }).FormalParameters;
   return !!source.TypeAnnotation || !!formals?.some((p) => !!(p as { TypeAnnotation?: unknown }).TypeAnnotation);
 }
 
-function ordinaryMethodArms(member: MemberContract): Arms | null {
-  return member.kind === 'method' && !member.abstract && member.type?.Kind === 'function' && ordinaryTypedMethod(member.Declaration)
+function ordinaryMethodArms(member: MemberContract, evaluatedPartial = false): Arms | null {
+  return member.kind === 'method' && !member.abstract && member.type?.Kind === 'function' && ordinaryTypedMethod(member.Declaration, evaluatedPartial)
     ? member.type.Signatures : null;
 }
 
@@ -187,6 +187,18 @@ export function CheckPartialFamilyMethod(ctor: object, method: FamilyMethod) {
   return above(family, side, method.key, method.arms, true) ?? below(family[side].get(method.key), method.key, method.arms);
 }
 
+/** The evaluated key and signature also cover a decorated partial method. Its
+ * declaration decorator has already run and cannot replace the method body. */
+export function CheckEvaluatedPartialMethods(ctor: Value, members: readonly MemberContract[]) {
+  for (const member of members) {
+    const arms = ordinaryMethodArms(member, true);
+    if (!arms || !HasPartialFamilyComparison(ctor, member.key, member.static)) continue;
+    const failed = CheckPartialFamilyMethod(ctor, { key: member.key, static: member.static, arms });
+    if (failed) return failed;
+  }
+  return undefined;
+}
+
 export function PublishPartialFamilyMethods(ctor: object, node: ParseNode.ClassDeclaration, members: readonly MemberContract[]): void {
   const family = families.get(ctor);
   if (!family) return;
@@ -201,7 +213,7 @@ export function PublishPartialFamilyMethods(ctor: object, node: ParseNode.ClassD
       slot = {};
       slots.set(member.key, slot);
     }
-    slot.own = ordinaryMethodArms(member);
+    slot.own = ordinaryMethodArms(member, true);
     slot.partial = true;
     partialEpoch = {};
     if (!existed && slot.own && family.published) connect(family, side, member.key, slot);

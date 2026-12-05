@@ -1,4 +1,4 @@
-import { PrepareClassMethodFamily } from '../type-system/partial-method-families.mts';
+import { CheckEvaluatedPartialMethods, PrepareClassMethodFamily } from '../type-system/partial-method-families.mts';
 import { operatorTableKey } from '../type-system/overloads.mts';
 import { OwnOrdinaryConversions, type OrdinaryConversionDeclaration } from '../type-system/ordinary-conversions.mts';
 import type { OverloadSignature } from '../type-system/overloads.mts';
@@ -19,7 +19,7 @@ import { Descriptor } from '../value.mts';
 import {
   Value, NullValue, ObjectValue, PrivateName,
   BooleanValue,
-  JSStringValue,
+  JSStringValue, NumberValue,
   type Arguments,
   type FunctionCallContext,
   UndefinedValue,
@@ -63,11 +63,12 @@ import {
 import { ArgumentListEvaluation } from './ArgumentListEvaluation.mts';
 import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment, LexicalClassFamily } from './RuntimeTypesDeclarations.mts';
 import { Evaluate_PropertyName } from './PropertyName.mts';
-import { TakeEvaluatedMethodKey, BeginPartialMemberAddition } from './MethodDefinitionEvaluation.mts';
+import { TakeEvaluatedMethodKey, StagePartialMethod } from './MethodDefinitionEvaluation.mts';
 import {
   surroundingAgent,
   OrdinaryFunctionCreate,
-  RegisterClassOperator, AddClassOperator, BeginPartialOperatorAddition, RegisterOrdinaryConversion, RegisterOrdinaryConstructors,
+  RegisterClassOperator, AddClassOperator, OwnClassOperators, ForgetObjectPropertyContribution, RegisterOrdinaryConversion, RegisterOrdinaryConstructors,
+  CheckArrayDefinition, ScalarRestDefinitionAllowed, ScalarRestOwner, CheckInheritedDefinitions, HasTypedArrayBacking, isArrayIndex, isArrayExoticObject,
   DeclarativeEnvironmentRecord, ModuleEnvironmentRecord,
   PrivateEnvironmentRecord,
 
@@ -1945,151 +1946,145 @@ export function InstallClassConversion({ owner, key, fn, entry }: PreparedClassC
   if (entry) RegisterOrdinaryConversion(owner, entry);
 }
 
-/**
- * proposal-runtime-types (README "Class Extension"): merge the members of a
- * `partial class` body into an existing class rather than creating a new one. The
- * existing constructor F and its prototype receive the new methods and operators:
- * an instance member is defined on the prototype, a static member on the
- * constructor, and a named operator registers in the class operator table on the
- * same object a fresh declaration would use. Fields, private members, and a
- * constructor are not re-opened here; a partial class adds behaviour, not state or
- * a second constructor. The class's own environment for member evaluation is the
- * running execution context's, since a partial declaration is evaluated where it
- * is written.
- */
-export function* PartialClassMergeEvaluation(F: FunctionObject, ClassTail: ParseNode.ClassTail, conversions: PartialClassConversion[]): PlainEvaluator<void> {
-  const ClassBody = ClassTail.ClassBody;
-  if (!ClassBody) {
+interface PartialHome {
+  home: ObjectValue;
+  holder: ObjectValue;
+  fields?: readonly { Name: PropertyKeyValue }[];
+  frozen: boolean;
+}
+interface PartialApplicationChanges {
+  ctor: FunctionObject;
+  homes: readonly PartialHome[];
+  contracts: MemberContract[];
+  declarations: (() => void)[];
+}
+
+/** A single declaration can contribute to several already formed applications. */
+export class PartialClassPublication {
+  readonly applications: PartialApplicationChanges[] = [];
+  readonly conversions: PartialClassConversion[] = [];
+
+  *validate(): PlainEvaluator<void> {
+    for (const change of this.applications) {
+      for (const side of change.homes) {
+        for (const [key, desc] of side.holder.properties) {
+          Q(yield* checkPartialKey(side, key));
+          Q(CheckArrayDefinition(side.home, key));
+          if (!ScalarRestDefinitionAllowed(side.home, key, desc)) return Throw.TypeError('a property definition violates an ordered scalar rest guard');
+          // The intrinsic Array.prototype is itself an Array. An index can
+          // require a length write even when the index is a fresh property.
+          if (isArrayExoticObject(side.home) && isArrayIndex(key)) {
+            if (HasTypedArrayBacking(side.home) || ScalarRestOwner(side.home).ScalarRestGuards?.length) {
+              return Throw.TypeError('a partial class cannot add an indexed member to typed array storage');
+            }
+            const length = side.home.properties.get(Value('length'));
+            if (length?.Writable === Value.false && Number((key as JSStringValue).stringValue()) >= (length.Value as NumberValue).value) {
+              return Throw.TypeError('cannot extend an array with a non-writable length');
+            }
+          }
+        }
+        Q(CheckInheritedDefinitions(side.home, [...side.holder.properties].map(([key, desc]) => ({ key, desc }))));
+        for (const key of OwnClassOperators(side.holder)?.keys() ?? []) {
+          if (OwnClassOperators(side.home)?.has(key)) return Throw.TypeError('$1 is already declared on this class', Value('operator ' + key));
+        }
+      }
+      Q(CheckEvaluatedPartialMethods(change.ctor, change.contracts));
+    }
+    return ValidatePartialClassConversions(this.conversions);
+  }
+
+  *install(): PlainEvaluator<void> {
+    for (const change of this.applications) {
+      for (const side of change.homes) {
+        const target = side.home as ObjectValue & { Extensible: BooleanValue };
+        // A typed prototype is frozen to program code. Add only the new
+        // declarations, already frozen, without thawing any existing property.
+        if (side.frozen) target.Extensible = Value.true;
+        try {
+          for (const [key, desc] of side.holder.properties) {
+            const property = side.frozen ? Descriptor({ ...desc, Configurable: Value.false,
+              ...(desc.Value === undefined ? {} : { Writable: Value.false }) }) : desc;
+            Q(yield* DefinePropertyOrThrow(target, key, property));
+            ForgetObjectPropertyContribution(target, key);
+          }
+        } finally {
+          if (side.frozen) target.Extensible = Value.false;
+        }
+      }
+    }
+    for (const change of this.applications) {
+      for (const side of change.homes) for (const [key, fn] of OwnClassOperators(side.holder) ?? []) RegisterClassOperator(side.home, key, fn);
+      for (const publish of change.declarations) publish();
+    }
     return undefined;
   }
-  const proto = Q(yield* Get(F, Value('prototype')));
-  // #sec-partial-classes: a `partial` declaration "adds behaviour and no cases:
-  // it introduces no subclass and no instance state, so it does not enlarge the
-  // closed set of a sealed hierarchy and DOES NOT CHANGE A CLASS'S LAYOUT". It
-  // is therefore permitted over a typed class, whose prototype
-  // #sec-typed-storage freezes - and the two are only in tension at the
-  // implementation, where a frozen prototype refuses the DefineOwnProperty a
-  // merge is made of.
-  //
-  // The freeze is against a PROGRAM mutating the prototype after the fact. A
-  // partial declaration is not that: it is part of how the class is declared,
-  // spread across modules, and refusing it would make the two specified
-  // features contradict each other. So the merge lifts the freeze for its own
-  // duration and restores it on both normal and abrupt completion.
-  if (!(proto instanceof ObjectValue)) {
-    return Throw.TypeError('$1 cannot be extended by a partial class', F);
+}
+
+function* checkPartialKey(side: PartialHome, key: PropertyKeyValue): PlainEvaluator<void> {
+  const backing = (side.home as { TypedProperties?: ReadonlyMap<string | SymbolValue, unknown> }).TypedProperties;
+  if (side.fields?.some((field) => field.Name === key) || backing?.has(key instanceof JSStringValue ? key.stringValue() : key)
+      || Q(yield* side.home.GetOwnProperty(key)) !== Value.undefined) {
+    return Throw.TypeError('$1 is already declared on this class', key);
   }
-  const finishInstance = BeginPartialMemberAddition(proto, ((F as { Fields?: readonly { Name: PropertyKeyValue }[] }).Fields ?? []).map((field) => field.Name));
-  const finishStatic = BeginPartialMemberAddition(F);
-  const finishInstanceOperators = BeginPartialOperatorAddition(proto);
-  const finishStaticOperators = BeginPartialOperatorAddition(F);
-  const wasFrozen = proto instanceof ObjectValue && (F as { SealInstances?: boolean }).SealInstances === true
-    && Q(yield* TestIntegrityLevel(proto, 'frozen'));
-  try {
-  if (wasFrozen) {
-    (proto as unknown as { Extensible: unknown }).Extensible = Value.true;
-    for (const key of Q(yield* (proto as ObjectValue).OwnPropertyKeys())) {
-      const desc = Q(yield* (proto as ObjectValue).GetOwnProperty(key));
-      if (desc instanceof Descriptor && desc.Configurable === Value.false) {
-        Q(yield* (proto as ObjectValue).DefineOwnProperty(key, Descriptor({ Configurable: Value.true })));
-      }
-    }
-  }
-  if (!(proto instanceof ObjectValue)) {
-    return Throw.TypeError('$1 cannot be extended by a partial class', F);
-  }
-  const group = {};
-  const elements = NonConstructorElements(ClassBody);
-  for (const e of elements) {
-    if (e.type === 'OperatorDefinition' || e.type === 'AbstractMethodDefinition') {
-      if (e.type === 'OperatorDefinition' && e.OperatorName && e.FunctionBody && e.FormalParameters) {
-        const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
-        const privEnv = surroundingAgent.runningExecutionContext.PrivateEnvironment;
-        const opFn = OrdinaryFunctionCreate(surroundingAgent.intrinsic('%Function.prototype%'), 'operator', e.FormalParameters, e.FunctionBody, 'non-lexical-this', env, privEnv);
-        Q(yield* AddClassOperator(e.static ? F : proto, operatorTableKey(e), opFn));
-      }
-      if (e.type === 'OperatorDefinition' && !e.OperatorName && e.Type && e.FunctionBody) {
-        conversions.push({ ...Q(yield* PrepareClassConversion(e, e.static ? F : proto)), group });
-      }
-      // An AbstractMethodDefinition is
-      // intercepted here and never reaches ClassElementEvaluation, which is
-      // where every other member is recorded - so `abstract` in a
-      // MemberDeclaration was a field that could never be true, and the
-      // registry had no idea which members were contracts.
-      //
-      // #sec-abstract-classes needs it: "a type error if a class not declared
-      // `abstract` leaves an inherited abstract method unimplemented" is a
-      // question about the chain, and AllMemberDeclarationsOf is what walks it.
-      //
-      // The kind is the one the member's SHAPE implies, so the kind-filtered
-      // walk finds an abstract accessor under the same kind as a concrete one -
-      // a check written for methods alone would silently pass every accessor.
-      if (surroundingAgent.feature('runtime-types') && e.type === 'AbstractMethodDefinition') {
-        const abstractKind = e.Accessor === 'get'
-          ? 'ClassGetter'
-          : e.Accessor === 'set' ? 'ClassSetter' : 'ClassMethod';
-        Q(yield* RecordMemberDeclarationFor(e as never, abstractKind, Q(yield* Evaluate_PropertyName(e.ClassElementName)), (e.static ? F : proto) as ObjectValue));
-      }
-      if (surroundingAgent.feature('runtime-types') && e.type === 'OperatorDefinition') {
-        Q(yield* ApplySubTargetDecorators(e as never, 'ClassOperator', Value(operatorTableKey(e)), (e.static ? F : proto) as Value));
-      }
-      continue;
-    }
-    // A PARTIAL BODY'S MEMBERS ARE DECORATED, which they were not: its methods
-    // go through MethodDefinitionEvaluation directly and so never reached the
-    // arm that applies a member's decorators. decorators.md gives no exception
-    // for a partial body, and a `partial class` is where a program adds
-    // behaviour to a class it does not own - which is where a decorator earns
-    // its keep.
-    const decorateMember = function* decorateMember(method: Value): PlainEvaluator<void> {
-      if (!surroundingAgent.feature('runtime-types')) {
-        return undefined;
-      }
-      const home = (e as { static?: boolean }).static === true ? F : proto;
-      Q(yield* ApplySubTargetDecorators(e, memberContextKind(e as never), MemberKeyOf(e, method), home as Value));
-      if ((e as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators?.length) {
-        Q(yield* ApplyDecorators((e as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators, Q(yield* ClassMemberDecoratorContext(
-          memberContextKind(e as never),
-          MemberKeyOf(e, method),
-          (e as { static?: boolean }).static === true,
-          Q(yield* Get(F, Value('name'))),
-          home as Value,
-        ))));
-      }
-      return undefined;
-    };
+  if (!side.frozen && Q(yield* side.home.IsExtensible()) === Value.false) return Throw.TypeError('cannot add $1 to a non-extensible class', key);
+  return undefined;
+}
+
+/** Evaluate one matching body in its real environment. Only successful
+ * registration makes its descriptors, overloads and declarations visible. */
+export function* PartialClassMergeEvaluation(F: FunctionObject, ClassTail: ParseNode.ClassTail, publication: PartialClassPublication): PlainEvaluator<void> {
+  if (!ClassTail.ClassBody) return undefined;
+  const proto = F.properties.get(Value('prototype'))?.Value;
+  // Class prototypes use ordinary property definition. The intrinsic Array
+  // and String prototypes have their own definition rules for indexed keys.
+  if (!(proto instanceof ObjectValue) || (proto.DefineOwnProperty !== ObjectValue.prototype.DefineOwnProperty
+      && !isArrayExoticObject(proto) && !('StringData' in proto))) return Throw.TypeError('$1 cannot be extended by a partial class', F);
+  const instance: PartialHome = { home: proto, holder: OrdinaryObjectCreate(Value.null),
+    fields: (F as { Fields?: readonly { Name: PropertyKeyValue }[] }).Fields,
+    frozen: (F as { SealInstances?: boolean }).SealInstances === true && Q(yield* TestIntegrityLevel(proto, 'frozen')) === Value.true };
+  const statics: PartialHome = { home: F, holder: OrdinaryObjectCreate(Value.null), frozen: false };
+  const change: PartialApplicationChanges = { ctor: F, homes: [instance, statics], contracts: [], declarations: [] };
+  publication.applications.push(change);
+  for (const e of NonConstructorElements(ClassTail.ClassBody)) {
     if (e.type === 'FieldDefinition' || e.type === 'ClassStaticBlock') {
-      // A partial class adds behaviour, not state (#sec-partial-classes: it
-      // "does not re-open the constructor or add fields"). This used to
-      // `continue`, dropping the member silently, so a field written in a
-      // partial body left the instance without it and said nothing. Refused
-      // instead: the checker reports it early where it sees the declaration,
-      // and this is the deferred half.
       return Throw.TypeError('a partial class adds methods and operators only; it cannot declare $1', Value(e.type === 'FieldDefinition' ? 'a field' : 'a static block'));
     }
-    const constructorKey = (e as { ClassElementName?: { type?: string, name?: string } }).ClassElementName;
-    if (e.type === 'MethodDefinition' && constructorKey?.type === 'IdentifierName' && constructorKey.name === 'constructor') {
+    const side = e.static ? statics : instance;
+    if (e.type === 'OperatorDefinition') {
+      const key = operatorTableKey(e);
+      if (e.OperatorName && e.FunctionBody && e.FormalParameters) {
+        if (OwnClassOperators(side.home)?.has(key)) return Throw.TypeError('$1 is already declared on this class', Value('operator ' + key));
+        const env = surroundingAgent.runningExecutionContext;
+        const fn = OrdinaryFunctionCreate(surroundingAgent.intrinsic('%Function.prototype%'), 'operator', e.FormalParameters,
+          e.FunctionBody, 'non-lexical-this', env.LexicalEnvironment, env.PrivateEnvironment);
+        Q(yield* AddClassOperator(side.holder, key, fn));
+      } else if (!e.OperatorName && e.Type && e.FunctionBody) {
+        publication.conversions.push({ ...Q(yield* PrepareClassConversion(e, side.home)), group: change });
+      }
+      Q(yield* ApplySubTargetDecorators(e, 'ClassOperator', Value(key), side.home));
+      continue;
+    }
+    if (e.type === 'AbstractMethodDefinition') {
+      const kind = e.Accessor === 'get' ? 'ClassGetter' : e.Accessor === 'set' ? 'ClassSetter' : 'ClassMethod';
+      Q(yield* RecordMemberDeclarationFor(e, kind, Q(yield* Evaluate_PropertyName(e.ClassElementName)), side.home, undefined, true, change));
+      continue;
+    }
+    if (e.type === 'MethodDefinition' && e.ClassElementName.type === 'IdentifierName' && e.ClassElementName.name === 'constructor') {
       return Throw.TypeError('a partial class adds methods and operators only; it cannot declare $1', Value('a constructor'));
     }
-    const target = IsStatic(e) ? (F as ObjectValue) : proto;
-    const merged = Q(yield* MethodDefinitionEvaluation(e, target, Value.false));
-    if (surroundingAgent.feature('runtime-types')) {
-      const evaluatedKey = TakeEvaluatedMethodKey(e);
-      const key = (evaluatedKey ?? MemberKeyOf(e, merged)) as Value;
-      Q(yield* RecordMemberDeclarationFor(e, memberContextKind(e as never), key, target));
-    }
-    Q(yield* decorateMember(merged as unknown as Value));
+    const member = Q(yield* MethodDefinitionEvaluation(e, side.home));
+    TakeEvaluatedMethodKey(e);
+    if (member.Key instanceof PrivateName) return Throw.TypeError('a partial class cannot add a private member');
+    Q(yield* checkPartialKey(side, member.Key));
+    Q(yield* StagePartialMethod(side.holder, member));
+    const kind = memberContextKind(e);
+    Q(yield* RecordMemberDeclarationFor(e, kind, member.Key, side.home, undefined, true, change));
+    Q(yield* ApplySubTargetDecorators(e, kind, member.Key, side.home));
+    const decorators = (e as { Decorators?: readonly ParseNode.Decorator[] }).Decorators;
+    if (decorators?.length) Q(yield* ApplyDecorators(decorators, Q(yield* ClassMemberDecoratorContext(kind, member.Key, !!e.static,
+      Q(yield* Get(F, Value('name'))), side.home))));
   }
   return undefined;
-  } finally {
-    finishInstance();
-    finishStatic();
-    finishInstanceOperators();
-    finishStaticOperators();
-    if (wasFrozen) {
-      Q(yield* SetIntegrityLevel(proto, 'frozen'));
-    }
-  }
 }
 
 /** https://arai-a.github.io/ecma262-compare/snapshot.html?pr=2417#sec-decoratorevaluation */
@@ -2974,7 +2969,7 @@ export function* ClassDecoratorContext(className: Value, classCtor: Value): Valu
  * object, and for an instance member that is the prototype.
  */
 function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value | PrivateName, home: ObjectValue,
-  field?: ClassFieldDefinitionRecord, evaluateDefaults = true): PlainEvaluator<void> {
+  field?: ClassFieldDefinitionRecord, evaluateDefaults = true, pending?: PartialApplicationChanges): PlainEvaluator<void> {
   if (!surroundingAgent.feature('runtime-types') || (!(key instanceof JSStringValue) && !(key instanceof SymbolValue))) {
     return undefined;
   }
@@ -2984,7 +2979,8 @@ function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value |
   // node rather than by probing the object.
   const n0 = node as { static?: boolean };
   let owner: Value = home;
-  if (n0.static !== true) {
+  if (pending) owner = pending.ctor;
+  else if (n0.static !== true) {
     const back = Q(yield* Get(home, Value('constructor')));
     if (back instanceof ObjectValue) {
       owner = back;
@@ -3014,13 +3010,22 @@ function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value |
   }
   if (evaluated && signature && declaredType?.Kind === 'function') declaredType = { ...declaredType, Signatures: [{ ...signature, Parameters: evaluated }] };
   const contractKind = memberKind(node);
-  if (contractKind) {
+  const fieldType = field?.TypeObject;
+  const contract: MemberContract | undefined = contractKind ? { key: key instanceof JSStringValue ? key.stringValue() : key,
+    Declaration: node, static: n.static === true, kind: contractKind, abstract: node.type === 'AbstractMethodDefinition',
+    type: isTypeObject(fieldType) ? fieldType.TypeRecord : declaredType ?? null, ...(field ? { readonly: !!field.Readonly } : {}) } : undefined;
+  const declaration: MemberDeclaration = { parameters, type: declaredType, kind, static: n.static === true,
+    private: n.ClassElementName?.type === 'PrivateIdentifier', protected: n.protected === true, abstract: node.type === 'AbstractMethodDefinition' };
+  if (pending && contract) addMemberContract(pending.contracts, contract);
+  if (pending) pending.declarations.push(() => publishMemberDeclaration(owner, home, key, contract, declaration));
+  else publishMemberDeclaration(owner, home, key, contract, declaration);
+  return undefined;
+}
+
+function publishMemberDeclaration(owner: Value, home: ObjectValue, key: JSStringValue | SymbolValue,
+  contract: MemberContract | undefined, declaration: MemberDeclaration): void {
+  if (contract) {
     const contracts = memberContracts.get(owner) ?? [];
-    const fieldType = field?.TypeObject;
-    const contract: MemberContract = { key: key instanceof JSStringValue ? key.stringValue() : key,
-      Declaration: node, static: n.static === true, kind: contractKind, abstract: node.type === 'AbstractMethodDefinition',
-      type: isTypeObject(fieldType) ? fieldType.TypeRecord : declaredType ?? null,
-      ...(field ? { readonly: !!field.Readonly } : {}) };
     addMemberContract(contracts, contract);
     if (!contract.static) {
       const declarations = instanceDeclarations.get(owner) ?? new Map<string | SymbolValue, MemberContract[]>();
@@ -3047,26 +3052,13 @@ function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value |
   // for - `previous?.kind === kind`. Now that the key carries the kind, the
   // lookup asks for it rather than finding whatever shared the name and then
   // discarding it.
-  const previous = OwnMemberDeclarationOf(owner, key.stringValue(), n.static === true, kind);
-  const previousType = previous?.type as { Kind?: string, Signatures?: readonly unknown[] } | undefined;
-  const nextType = declaredType as { Kind?: string, Signatures?: readonly unknown[] } | undefined;
-  if (previousType?.Kind === 'function' && nextType?.Kind === 'function'
-      && previous?.kind === kind && previous.static === (n.static === true)) {
-    declaredType = {
-      ...nextType,
-      Signatures: [...(previousType.Signatures ?? []), ...(nextType.Signatures ?? [])],
-    } as never;
+  const previous = OwnMemberDeclarationOf(owner, key.stringValue(), !!declaration.static, declaration.kind);
+  const prior = previous?.type;
+  const next = declaration.type;
+  if (prior?.Kind === 'function' && next?.Kind === 'function') {
+    declaration = { ...declaration, type: { ...next, Signatures: [...prior.Signatures, ...next.Signatures] } };
   }
-  RecordMemberDeclaration(owner, key.stringValue(), {
-    parameters,
-    type: declaredType,
-    kind,
-    static: n.static === true,
-    private: n.ClassElementName?.type === 'PrivateIdentifier',
-    protected: n.protected === true,
-    abstract: node.type === 'AbstractMethodDefinition',
-  });
-  return undefined;
+  RecordMemberDeclaration(owner, key.stringValue(), declaration);
 }
 
 /**

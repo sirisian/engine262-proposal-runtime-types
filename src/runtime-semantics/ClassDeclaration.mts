@@ -1,3 +1,5 @@
+import { isBoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
+import { isProxyExoticObject } from '../intrinsics/Proxy.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { IsPartialDeclaration } from '../type-system/partial-types.mts';
 import { Value, ObjectValue } from '../value.mts';
@@ -55,7 +57,10 @@ function* BindingClassDeclarationEvaluationImpl(ClassDeclaration: ParseNode.Clas
     const ordinaryNonClass = existing instanceof ObjectValue
       && 'ECMAScriptCode' in existing
       && (existing as { IsClassConstructor?: Value }).IsClassConstructor !== Value.true;
-    if (!(existing instanceof ObjectValue) || !IsConstructor(existing) || ordinaryNonClass) {
+    // A forwarding constructor is a different object from the class. Its
+    // traps or an assigned prototype do not establish a class family.
+    if (!(existing instanceof ObjectValue) || !IsConstructor(existing) || ordinaryNonClass
+        || isProxyExoticObject(existing) || isBoundFunctionObject(existing)) {
       return Throw.TypeError('$1 is not a class and cannot be extended by a partial class', partialName);
     }
     Q(yield* RegisterPartialClass(existing, ClassDeclaration));
