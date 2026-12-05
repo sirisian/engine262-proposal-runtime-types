@@ -1,4 +1,4 @@
-import { BindingStepValue, SkipBindingElement, FinishContractIterator, type ContractIteratorPrefix } from '../abstract-ops/contract-iterator.mts';
+import { BindingStepValue, SkipBindingElement, FinishContractPosition, FinishContractIterator, TakeNestedContractIterator, type ContractIteratorPosition, type ContractIteratorPrefix } from '../abstract-ops/contract-iterator.mts';
 import { ObjectValue } from '../value.mts';
 import { RetainArgumentResult, CopyArgumentResults, RetainParameterConstruction,
   BeginConstructionSelections, EndConstructionSelections, CompleteConstructionSelections,
@@ -166,11 +166,11 @@ function IteratorBindingInitialization_FunctionRestParameter(FunctionRestParamet
 // BindingElement :
 //   SingleNameBinding
 //   BindingPattern
-function IteratorBindingInitialization_BindingElement(BindingElement: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix) {
+function IteratorBindingInitialization_BindingElement(BindingElement: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, position?: ContractIteratorPosition) {
   if ('BindingPattern' in BindingElement) {
-    return IteratorBindingInitialization_BindingPattern(BindingElement, iteratorRecord, environment, prefix);
+    return IteratorBindingInitialization_BindingPattern(BindingElement, iteratorRecord, environment, position);
   }
-  return IteratorBindingInitialization_SingleNameBinding(BindingElement, iteratorRecord, environment, prefix);
+  return IteratorBindingInitialization_SingleNameBinding(BindingElement, iteratorRecord, environment, position);
 }
 
 /**
@@ -208,7 +208,7 @@ function* annotationIsWindow(annotation: ParseNode.TypeAnnotation): PlainEvaluat
   return record.Kind === 'nominal' && (record.LibraryName === 'Span' || record.LibraryName === 'ReadonlySpan');
 }
 
-function* IteratorBindingInitialization_SingleNameBinding(node: ParseNode.SingleNameBinding, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix): PlainEvaluator {
+function* IteratorBindingInitialization_SingleNameBinding(node: ParseNode.SingleNameBinding, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, position?: ContractIteratorPosition): PlainEvaluator {
   const { BindingIdentifier, Initializer } = node;
   // 1. Let bindingId be StringValue of BindingIdentifier.
   const bindingId = StringValue(BindingIdentifier);
@@ -219,7 +219,7 @@ function* IteratorBindingInitialization_SingleNameBinding(node: ParseNode.Single
   // 3. If iteratorRecord.[[Done]] is false, then
   if (iteratorRecord.Done === Value.false) {
     // a. Let next be ? IteratorStepValue(iteratorRecord).
-    const nextResult = EnsureCompletion(yield* BindingStepValue(iteratorRecord, prefix));
+    const nextResult = EnsureCompletion(yield* BindingStepValue(iteratorRecord, position));
     if (nextResult.Type !== 'normal') return nextResult;
     const next = nextResult.Value;
     // d. If next is not DONE,
@@ -309,7 +309,11 @@ function* IteratorBindingInitialization_SingleNameBinding(node: ParseNode.Single
     return Throw.TypeError('$1', Value('a ref rest binds no array: forward it with `...`, or index it with a constant'));
   }
   if (v instanceof ReferenceValue && !annotatedRef) {
-    v = Q(yield* DecayReferenceValue(v));
+    if (!usedDefault && position?.input !== undefined) {
+      v = position.input;
+    } else {
+      v = Q(yield* DecayReferenceValue(v));
+    }
   }
   // proposal-runtime-types #table-check-sites: a binding with a |TypeAnnotation|
   // is a boundary, and an element of a PATTERN is no exception. The design
@@ -369,7 +373,8 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
     const locations: ReferenceRecord[] = [];
     const borrowed: ReferenceValue[] = [];
     while (true) {
-      const next = Q(yield* BindingStepValue(iteratorRecord, prefix));
+      const position = prefix?.positions.get(prefix.next);
+      const next = Q(yield* BindingStepValue(iteratorRecord, position));
       if (next === 'done') {
         break;
       }
@@ -378,6 +383,8 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
       }
       locations.push(next.Location);
       borrowed.push(next);
+      if (prefix) prefix.next++;
+      if (position) Q(yield* FinishContractPosition(position));
     }
     // A trailing ref rest reaches this boundary without prior distribution.
     // Check its complete sequence before publishing the run, and read again
@@ -413,12 +420,13 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
     let n = 0;
     // 4. Repeat,
     while (true) {
+      const position = prefix?.positions.get(prefix.next);
       let next: 'done' | Value = 'done';
       let nextResult;
       // a. If iteratorRecord.[[Done]] is false, then
       if (iteratorRecord.Done === Value.false) {
         // i. Let next be ? IteratorStepValue(iteratorRecord).
-        nextResult = EnsureCompletion(yield* BindingStepValue(iteratorRecord, prefix));
+        nextResult = EnsureCompletion(yield* BindingStepValue(iteratorRecord, position));
         if (nextResult.Type !== 'normal') return nextResult;
         next = nextResult.Value;
       }
@@ -493,7 +501,8 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
       // proposal-runtime-types (references extension): a rest parameter is an
       // array, a store a reference cannot survive, so a ref argument gathered
       // by a rest decays to its referent's value as it is collected.
-      const value = Q(yield* DecayReferenceValue(next));
+      let value = position?.input;
+      if (value === undefined) value = Q(yield* DecayReferenceValue(next));
       const key = X(ToString(F(n)));
       X(CreateDataPropertyOrThrow(array, key, value));
       // Only this invocation's unchanged argument occurrence can contribute a
@@ -501,24 +510,30 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
       if (nextResult && value === next) RetainPropertyResult(array, key, nextResult);
       // g. Set n to n + 1.
       n += 1;
+      if (prefix) prefix.next++;
+      if (position) Q(yield* FinishContractPosition(position));
     }
   } finally {
     EndConstructionSelections(array);
   }
 }
 
-function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix) {
+function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, position?: ContractIteratorPosition) {
   const { BindingPattern, Initializer, TypeAnnotation } = node;
   let v: Value = Value.undefined;
   // 1. If iteratorRecord.[[Done]] is false, then
   if (iteratorRecord.Done === Value.false) {
     // a. Let next be ? IteratorStepValue(iteratorRecord).
-    const next = Q(yield* BindingStepValue(iteratorRecord, prefix));
+    const next = Q(yield* BindingStepValue(iteratorRecord, position));
     if (next !== 'done') {
       // proposal-runtime-types (references extension): a parameter that is a
       // destructuring pattern consumes its argument as a value, so a ref
       // argument decays to the referent before the pattern takes it apart.
-      v = Q(yield* DecayReferenceValue(next));
+      if (position?.input !== undefined) {
+        v = position.input;
+      } else {
+        v = Q(yield* DecayReferenceValue(next));
+      }
     }
   }
   // 3. If Initializer is present and v is undefined, then
@@ -541,15 +556,16 @@ function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingEl
     v = Q(yield* EnforceAnnotation(TypeAnnotation, X(v)));
   }
   RetainContractPattern(environment, node, X(v));
-  return yield* BindingInitialization(BindingPattern, X(v), environment);
+  const nested = BindingPattern.type === 'ArrayBindingPattern' ? TakeNestedContractIterator(position, X(v)) : undefined;
+  return yield* BindingInitialization(BindingPattern, X(v), environment, undefined, nested);
 }
 
-function* IteratorDestructuringAssignmentEvaluation(node: ParseNode.Elision, iteratorRecord: IteratorRecord, prefix?: ContractIteratorPrefix): PlainEvaluator {
+function* IteratorDestructuringAssignmentEvaluation(node: ParseNode.Elision, iteratorRecord: IteratorRecord, position?: ContractIteratorPosition): PlainEvaluator {
   Assert(node.type === 'Elision');
   // 1. If iteratorRecord.[[Done]] is false, then
   if (iteratorRecord.Done === Value.false) {
     // a. Perform ? IteratorStep(iteratorRecord).
-    Q(yield* SkipBindingElement(iteratorRecord, prefix));
+    Q(yield* SkipBindingElement(iteratorRecord, position));
   }
   // 2. Return NormalCompletion(empty).
   return NormalCompletion(undefined);
@@ -557,18 +573,20 @@ function* IteratorDestructuringAssignmentEvaluation(node: ParseNode.Elision, ite
 
 export function* IteratorBindingInitialization_ArrayBindingPattern({ BindingElementList, BindingRestElement }: ParseNode.ArrayBindingPattern, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix): PlainEvaluator {
   for (const BindingElement of BindingElementList) {
+    const position = prefix?.takePosition();
     if (BindingElement.type === 'Elision') {
-      Q(yield* IteratorDestructuringAssignmentEvaluation(BindingElement, iteratorRecord, prefix));
+      Q(yield* IteratorDestructuringAssignmentEvaluation(BindingElement, iteratorRecord, position));
     } else {
       // TODO
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      Q(yield* IteratorBindingInitialization_BindingElement(BindingElement as any, iteratorRecord, environment, prefix));
+      Q(yield* IteratorBindingInitialization_BindingElement(BindingElement as any, iteratorRecord, environment, position));
     }
+    if (position) Q(yield* FinishContractPosition(position));
   }
 
-  if (BindingRestElement) {
-    return Q(yield* IteratorBindingInitialization_BindingRestElement(BindingRestElement, iteratorRecord, environment, prefix));
-  }
-  if (prefix) return yield* FinishContractIterator(iteratorRecord, prefix);
-  return NormalCompletion(undefined);
+  const result = BindingRestElement
+    ? EnsureCompletion(yield* IteratorBindingInitialization_BindingRestElement(BindingRestElement, iteratorRecord, environment, prefix))
+    : NormalCompletion(undefined);
+  if (result.Type === 'normal' && prefix) Q(yield* FinishContractIterator(iteratorRecord, prefix));
+  return result;
 }

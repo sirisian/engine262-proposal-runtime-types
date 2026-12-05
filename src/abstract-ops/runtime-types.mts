@@ -1,4 +1,4 @@
-import { FinishContractIterator, type ContractIteratorPrefix } from './contract-iterator.mts';
+import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { ContractSubjectsOf, ContractPatternLayout, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
@@ -79,7 +79,7 @@ import {
   PlanOrdinaryNominalConversion, OrdinaryRestsOf, ScalarRestsAccept, ScalarRestShape, ScalarRestValues, type ScalarRestStorage, type ScalarRestPattern, type ScalarRestType, ConvertScalarRestItems,
   wellKnownSymbols, InstantiateReturnDependency, RetainCheckedResult, InstantiateCheckedBindings, NormalizeInferredClassArguments,
   SetArrayAdmission, OrdinaryGetOwnProperty, ValidateAndApplyPropertyDescriptor, IsDataDescriptor, Assert, type OrdinaryObject,
-  GetIterator, GetIteratorFromMethod, GetMethod, IteratorClose, type IteratorRecord,
+  GetIterator, GetIteratorFromMethod, GetMethod, type IteratorRecord,
   Call, R, Throw, WithoutMetadata, ToNumber, ToString, ToBoolean, CreateBuiltinFunction, ExecutionContext, surroundingAgent, Get, HasProperty, Set as SetProperty, IsArray, ArrayCreate, CreateDataPropertyOrThrow, OrdinaryObjectCreate, RegExpCreate, GetValue, Evaluate,
   IsComposite, CompositeFromShape, GetThisEnvironment, GetV, DefinePropertyOrThrow } from '#self';
 import { AcquireInheritedStorage, CheckInheritedDefinitions, CheckInheritedArrayAcquisition } from '#self';
@@ -6450,7 +6450,7 @@ type ObservedSlot = {
 type ContractProjection = {
   implementation: ReturnType<typeof ContractPatternLayout>,
   iteratorSubjects?: Map<ReadContract, Set<ContractPatternSubject>>,
-  iterators?: Map<ParseNode | number, ContractIteratorPrefix>,
+  iterators?: Map<ParseNode | number, ContractIteratorPlan>,
   slots: Map<ParseNode | number, ObservedSlot>,
   names: Map<ParseNode, Map<string, ContractLocal>>,
 };
@@ -6636,32 +6636,29 @@ function contractSlotId(formal: ContractSlot | undefined, position: number): Par
 /** Compute the finite demand at the moment this occurrence begins iteration.
  * A fixed source can address a trailing implementation formal after a rest
  * run. Only preceding runs have to be initialized to locate that formal. */
-function beginContractIterator(activation: ContractActivation, id: ParseNode | number, initialized: boolean): ContractIteratorPrefix | undefined {
+function beginContractIterator(activation: ContractActivation, id: ParseNode | number, initialized: boolean): ContractIteratorPlan | undefined {
   const projection = activation.projection;
   if (!projection?.iteratorSubjects?.size) return undefined;
   const actual = typeof id === 'number' ? undefined : projection.implementation.formals.get(id);
-  const needed = new Set<number>();
-  let last = -1;
+  let plan: ContractIteratorPlan | undefined;
   for (const [source, subjects] of projection.iteratorSubjects) {
     const slots = contractSlots(activation, ContractFormals(source.reading.declaration), initialized);
     for (const subject of subjects) {
       if (contractSlotId(slots[subject.position], subject.position) !== id
           || typeof subject.key !== 'number' || actual?.get(subject.path)?.name) continue;
-      needed.add(subject.key);
-      last = Math.max(last, subject.key);
+      plan ??= new ContractIteratorPlan();
+      plan.require(subject).capture = true;
     }
   }
-  if (!needed.size) return undefined;
-  const prefix: ContractIteratorPrefix = { next: 0, last, needed, values: new Map() };
-  (projection.iterators ??= new Map()).set(id, prefix);
-  return prefix;
+  if (plan) (projection.iterators ??= new Map()).set(id, plan);
+  return plan;
 }
 
 export function SelectedContractIterator(environment: EnvironmentRecord | UndefinedValue, pattern: ParseNode.ArrayBindingPattern) {
   const activation = environment instanceof DeclarativeEnvironmentRecord && contractActivations.get(environment);
   const formal = pattern.parent;
   if (!activation || !activation.projection?.iteratorSubjects || !formal || !activation.formals.includes(formal)) return undefined;
-  return beginContractIterator(activation, formal, false);
+  return beginContractIterator(activation, formal, false)?.root;
 }
 
 // The empty path is the admitted whole parameter. Keeping that observation
@@ -6723,17 +6720,14 @@ function* PrepareContractSubjects(activation: ContractActivation, clauses: reado
         const binding = name && activation.environment.bindings.get(Value(name));
         if (binding) local = binding;
         else if (typeof property.key === 'number') {
-          let prefix = projection.iterators?.get(id);
-          if (!prefix) {
-            prefix = beginContractIterator(activation, id, true);
-            Assert(prefix !== undefined);
+          let plan = projection.iterators?.get(id);
+          if (!plan) {
+            plan = beginContractIterator(activation, id, true);
+            Assert(plan !== undefined);
             const whole = Q(yield* readContractProperty(activation, slot));
-            const record = Q(yield* GetIteratorForDestructuring(whole));
-            const result = EnsureCompletion(yield* FinishContractIterator(record, prefix));
-            if (record.Done === Value.false) Q(yield* IteratorClose(record, result));
-            else Q(result);
+            Q(yield* ObserveContractIterator(whole, plan.root));
           }
-          local = prefix.values.get(property.key) ?? Value.undefined;
+          local = plan.positions.get(property.path)?.value ?? Value.undefined;
         } else local = Q(yield* CopyValueClassInstance(Q(yield* readContractProperty(activation, slot, property))));
         slot.locals.set(property.path, local);
       }

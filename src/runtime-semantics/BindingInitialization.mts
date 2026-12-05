@@ -1,3 +1,4 @@
+import type { ContractIteratorPrefix } from '../abstract-ops/contract-iterator.mts';
 import { SelectedContractIterator } from '../abstract-ops/runtime-types.mts';
 import { JSStringValue, Value } from '../value.mts';
 import {
@@ -55,7 +56,7 @@ function* BindingInitialization_ObjectBindingPattern({ BindingPropertyList, Bind
   return NormalCompletion(undefined);
 }
 
-export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.ForDeclaration | ParseNode.BindingIdentifier | ParseNode.ObjectBindingPattern | ParseNode.ArrayBindingPattern | ParseNode.BindingPattern, value: Value, environment: EnvironmentRecord | UndefinedValue, sourceResult?: object): PlainEvaluator {
+export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.ForDeclaration | ParseNode.BindingIdentifier | ParseNode.ObjectBindingPattern | ParseNode.ArrayBindingPattern | ParseNode.BindingPattern, value: Value, environment: EnvironmentRecord | UndefinedValue, sourceResult?: object, nestedIterator?: ContractIteratorPrefix): PlainEvaluator {
   switch (node.type) {
     case 'ForBinding':
       if (node.BindingIdentifier) {
@@ -81,7 +82,7 @@ export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.Fo
       // fallback; acquiring it twice could repeat a getter or change targets.
       const iteratorRecord = Q(yield* GetIteratorForDestructuring(value));
       // 2. Let result be IteratorBindingInitialization of ArrayBindingPattern with arguments iteratorRecord and environment.
-      const prefix = SelectedContractIterator(environment, node);
+      const prefix = nestedIterator ?? SelectedContractIterator(environment, node);
       const result = EnsureCompletion(yield* IteratorBindingInitialization_ArrayBindingPattern(node, iteratorRecord, environment, prefix));
       // 3. If iteratorRecord.[[Done]] is false, return ? IteratorClose(iteratorRecord, result).
       if (iteratorRecord.Done === Value.false) {

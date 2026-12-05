@@ -33,15 +33,22 @@ export function ContractPatternLayout(declaration: ParseNode): Layout {
     const paths = new Map<string, ContractPatternSubject>();
     layout.formals.set(formal, paths);
     if (formal.BindingPattern.type === 'ArrayBindingPattern') {
-      formal.BindingPattern.BindingElementList.forEach((element, index) => {
-        if (element.type !== 'SingleNameBinding' || element.Initializer || element.TypedInitializer
-            || element.Ref || element.TypeAnnotation) return;
-        const name = element.BindingIdentifier.name;
-        const path = '[' + index + ']';
-        const subject = { position, key: index, path, element, name };
-        paths.set(path, subject);
-        layout.names.set(name, subject);
-      });
+      const visit = (pattern: ParseNode.ArrayBindingPattern, parent?: ContractPatternSubject): void => {
+        pattern.BindingElementList.forEach((element, index) => {
+          if (element.type === 'Elision' || element.Initializer || element.Ref || element.TypeAnnotation) return;
+          const path = (parent?.path ?? '') + '[' + index + ']';
+          const subject: ContractPatternSubject = { position, key: index, path, parent, element };
+          if (element.type === 'SingleNameBinding') {
+            if (element.TypedInitializer) return;
+            subject.name = element.BindingIdentifier.name;
+            paths.set(path, subject);
+            layout.names.set(subject.name, subject);
+          } else if (element.BindingPattern.type === 'ArrayBindingPattern') {
+            visit(element.BindingPattern, subject);
+          }
+        });
+      };
+      visit(formal.BindingPattern);
       return;
     }
     const visit = (pattern: ParseNode.ObjectBindingPattern, parent?: ContractPatternSubject): void => {
