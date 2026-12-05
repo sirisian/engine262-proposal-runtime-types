@@ -1,3 +1,4 @@
+import { ContractClauses, ContractTypeParameters, DescribePredicates, PredicatesImplied } from './predicate-implication.mts';
 import { ModuleRequestsKeyEqual } from '../static-semantics/ModuleRequests.mts';
 import { decodeFloat16, encodeFloat16 } from '../host-defined/ieee754.mts';
 import type { Formattable } from '../host-defined/error-messages.mts';
@@ -28,7 +29,7 @@ import { firstUnreadableControl, readClassControls, readFieldControls, layoutCon
 import { FirstEvaluabilityViolation, FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
 import { isRangeObject, endpointOf, type RangeObject } from '../intrinsics/Range.mts';
 import type { EnvironmentRecord } from '../execution-context/Environment.mts';
-import { ContractFormals, ContractFormalName, SameContractCapture, SameContractPredicate } from './contract-parameters.mts';
+import { ContractFormals, ContractFormalName, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
 import { instantiateClassBodySelf, MethodContractDeclaration } from './records.mts';
 import { exactOfLiteralText } from './exact-real.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
@@ -2878,7 +2879,7 @@ function isIntegerValueType(t: TypeRecord | null | undefined): boolean {
  */
 export type ConstantBits = { readonly width: number, readonly signed: boolean, refusedDistance?: bigint } | 'unbounded';
 
-function foldIntegerConstant(node: ParseNode, resolveConst?: (name: string) => bigint | null, bits?: ConstantBits): bigint | null {
+export function foldIntegerConstant(node: ParseNode, resolveConst?: (name: string) => bigint | null, bits?: ConstantBits): bigint | null {
   const fold = (n: ParseNode) => foldIntegerConstant(n, resolveConst, bits);
   const sized = bits !== undefined && bits !== 'unbounded' ? bits : undefined;
   const width = sized ? BigInt(sized.width) : 0n;
@@ -3098,7 +3099,7 @@ function integerPowerOverflowsFloat(node: ParseNode.ExponentiationExpression, wi
  * Whether the binary float of _width_ bits has the value _num_/_den_ exactly,
  * subnormals included.
  */
-function binaryFloatHoldsExactly(num: bigint, den: bigint, width: 16 | 32 | 64 | 128): boolean {
+export function binaryFloatHoldsExactly(num: bigint, den: bigint, width: 16 | 32 | 64 | 128): boolean {
   if (num === 0n) return true;
   if (den <= 0n || (den & (den - 1n)) !== 0n) return false;
   const [precision, emin, emax] = binaryFloatFormats[width];
@@ -4991,10 +4992,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * repeat or weaken it but not strengthen it, as Eiffel lets a redefinition
    * only weaken a precondition. An override with no clause is implied; one
    * whose base has none states a new precondition and is not. A clause is
-   * implied when its text matches a base clause, or when it is one ordered
-   * comparison of a parameter against a constant whose region contains the
-   * interval the base's comparisons of the same parameter (by position) allow;
-   * anything else is refused, conservatively.
+   * implied when it repeats an inherited predicate under the same bindings
+   * or its numeric region contains the base region on that positional input.
    */
   /**
    * The integer each type parameter of the declaration that states `signature`
@@ -5019,77 +5018,42 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * parameter of the implementing declaration that is passed for it: for
    * `class T<M: uint8> implements Sized.<M>`, the signature's `N` is `M`.
    */
-  const clausesImplied = (base: ParseNode, override: ParseNode, constants: ReadonlyMap<string, bigint> = new Map(), renames: ReadonlyMap<string, string> = new Map()): boolean => {
-    const own = (override as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
-    if (own.length === 0) return true;
-    const inherited = (base as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
-    if (inherited.length === 0) return false;
-    // A bound that is a parameter rather than a constant: `i < M`.
-    const symbolic = (clause: ParseNode.WhereClause, names: readonly string[]): { index: number, op: string, reference: ParseNode.IdentifierReference } | null => {
-      let t = clause.RefinementPredicate as ParseNode;
-      while (t.type === 'ParenthesizedExpression') t = (t as { Expression: ParseNode }).Expression;
-      if (t.type !== 'RelationalExpression') return null;
-      const rel = t as unknown as { operator: string, RelationalExpression: ParseNode, ShiftExpression: ParseNode };
-      if (!['<', '<=', '>', '>='].includes(rel.operator) || rel.RelationalExpression.type !== 'IdentifierReference' || rel.ShiftExpression.type !== 'IdentifierReference') return null;
-      const index = names.indexOf((rel.RelationalExpression as ParseNode.IdentifierReference).name);
-      const written = (rel.ShiftExpression as ParseNode.IdentifierReference).name;
-      if (index < 0 || names.includes(written)) return null;
-      return { index, op: rel.operator, reference: rel.ShiftExpression };
+  const clausesImplied = (base: ParseNode, override: ParseNode, constants: ReadonlyMap<string, bigint> = new Map(), renames: ReadonlyMap<string, string> = new Map(), entryOnly = false): boolean => {
+    const describe = (source: ParseNode, ownerValues: ReadonlyMap<string, bigint>) => {
+      const generics = ContractTypeParameters(source);
+      const formals = ContractFormals(source);
+      const domainOf = (i: number) => {
+        const annotation = i < generics.length ? generics[i].TypeParameterConstraint : (formals[i - generics.length] as { TypeAnnotation?: ParseNode.TypeAnnotation })?.TypeAnnotation?.Type;
+        return annotation ? resolveType(annotation) as TypeRecord | null : null;
+      };
+      const declaredDomain = (ref: ParseNode.IdentifierReference) => {
+        const binding = ResolveBindingDeclaration(ref, ref.name);
+        if (!binding) return null;
+        if (binding.kind === 'type-parameter') {
+          const parameter = ContractTypeParameters(binding.node).find((p) => p.BindingIdentifier.name === ref.name);
+          return parameter?.IsValueParameter && parameter.TypeParameterConstraint ? resolveType(parameter.TypeParameterConstraint) as TypeRecord | null : null;
+        }
+        const declaration = binding.kind === 'parameter' ? ContractFormals(binding.node).find((p) => ContractFormalName(p) === ref.name) : binding.node;
+        const annotation = (declaration as { TypeAnnotation?: ParseNode.TypeAnnotation } | undefined)?.TypeAnnotation?.Type;
+        return annotation ? resolveType(annotation) as TypeRecord | null : null;
+      };
+      const numericCapture = (ref: ParseNode.IdentifierReference, i: number) => {
+        const type = declaredDomain(ref), subject = domainOf(i);
+        return !!type && !!subject && SameType(type, subject);
+      };
+      return DescribePredicates(source, ContractClauses(source).filter((c) => !entryOnly || !PredicateNamesReturn(c.RefinementPredicate)), (expression, i) => {
+        if (expression.type !== 'IdentifierReference') return foldIntegerConstant(expression);
+        const binding = ResolveBindingDeclaration(expression, expression.name);
+        if (binding?.kind === 'type-parameter') return ownerValues.get(expression.name) ?? null;
+        if (binding?.kind !== 'const' || !binding.initializer) return null;
+        const declared = declaredDomain(expression), subject = domainOf(i);
+        if ((binding.node as { TypeAnnotation?: ParseNode }).TypeAnnotation && !(declared && subject && SameType(declared, subject))) return null;
+        if (binding.initializer.type === 'NumericLiteral' && typeof binding.initializer.value === 'number'
+          && (!declared || (declared.Kind === 'primitive' && declared.Name === 'number'))) return binding.initializer.value;
+        return foldIntegerConstant(binding.initializer);
+      }, domainOf, numericCapture);
     };
-    // Type parameters, then formal parameters, by position: a signature's
-    // formals are its FunctionTypeParameterList.
-    const parameterNames = (declaration: ParseNode): string[] => {
-      return [
-        ...((declaration as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters?.TypeParameterList ?? []).map((p) => p.BindingIdentifier.name),
-        ...ContractFormals(declaration).map((p) => ContractFormalName(p) ?? '?'),
-      ];
-    };
-    const ownNames = parameterNames(override);
-    const baseNames = parameterNames(base);
-    const comparison = (clause: ParseNode.WhereClause, names: readonly string[]): { index: number, op: string, bound: bigint } | null => {
-      let t = clause.RefinementPredicate as ParseNode;
-      while (t.type === 'ParenthesizedExpression') t = (t as { Expression: ParseNode }).Expression;
-      if (t.type !== 'RelationalExpression') return null;
-      const rel = t as unknown as { operator: string, RelationalExpression: ParseNode, ShiftExpression: ParseNode };
-      if (!['<', '<=', '>', '>='].includes(rel.operator)) return null;
-      const subject = rel.RelationalExpression;
-      if (subject.type !== 'IdentifierReference') return null;
-      const index = names.indexOf((subject as ParseNode.IdentifierReference).name);
-      // A bound may be a type parameter of the stating declaration, read as
-      // the constant the implementing declaration binds it to.
-      const named = rel.ShiftExpression.type === 'IdentifierReference' ? constants.get((rel.ShiftExpression as ParseNode.IdentifierReference).name) : undefined;
-      const bound = named ?? foldConstant(rel.ShiftExpression);
-      return index >= 0 && bound !== null ? { index, op: rel.operator, bound } : null;
-    };
-    const region = (c: { op: string, bound: bigint }): [bigint | null, bigint | null] => (
-      c.op === '<' ? [null, c.bound - 1n] : c.op === '<=' ? [null, c.bound] : c.op === '>' ? [c.bound + 1n, null] : [c.bound, null]);
-    return own.every((clause) => {
-      if (inherited.some((candidate) => SameContractPredicate(candidate.RefinementPredicate, clause.RefinementPredicate, baseNames, ownNames, renames))) return true;
-      // Against the same parameter as a bound, the operators decide: what is
-      // below `M` is at most `M`, and what is above it is at least it.
-      const bounded = symbolic(clause, ownNames);
-      if (bounded) {
-        return inherited.some((candidate) => {
-          const theirs = symbolic(candidate, baseNames);
-          return !!theirs && theirs.index === bounded.index && SameContractCapture(theirs.reference, bounded.reference, renames)
-            && (theirs.op === bounded.op || (theirs.op === '<' && bounded.op === '<=') || (theirs.op === '>' && bounded.op === '>='));
-        });
-      }
-      const mine = comparison(clause, ownNames);
-      if (!mine) return false;
-      let lo: bigint | null = null;
-      let hi: bigint | null = null;
-      for (const candidate of inherited) {
-        const theirs = comparison(candidate, baseNames);
-        if (!theirs || theirs.index !== mine.index) continue;
-        const [l, h] = region(theirs);
-        if (l !== null && (lo === null || l > lo)) lo = l;
-        if (h !== null && (hi === null || h < hi)) hi = h;
-      }
-      if (lo === null && hi === null) return false;
-      const [ml, mh] = region(mine);
-      return (ml === null || (lo !== null && lo >= ml)) && (mh === null || (hi !== null && hi <= mh));
-    });
+    return PredicatesImplied(describe(base, constants), describe(override, new Map()), (a, b) => SameContractCapture(a, b, renames));
   };
 
   const checkOverrideWhere = (parent: ParseNode, child: ParseNode, receiver: Known, at: ParseNode, key: string | SymbolValue): void => {
@@ -12835,6 +12799,30 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const checkExactOverride = (n: ParseNode, key: string | SymbolValue, sig: SignatureRecord, base: SignatureRecord, bareBase: Known, at: ParseNode, diagnose = reportType): void => {
+    // Source-ordered partial contributions can establish an entry error here.
+    // An unknown class application or capture has its own admission boundary.
+    const child = sig[MethodContractDeclaration];
+    const parent = base[MethodContractDeclaration];
+    if (child && parent && ContractClauses(child).some((c) => !PredicateNamesReturn(c.RefinementPredicate))) {
+      const namedInputsOnly = (source: ParseNode): boolean => {
+        const names = new Set([...ContractTypeParameters(source).map((p) => p.BindingIdentifier.name), ...ContractFormals(source).map(ContractFormalName)]);
+        return ContractClauses(source).every((c) => PredicateNamesReturn(c.RefinementPredicate)
+          || LexicalFreeReferences(c.RefinementPredicate).every((ref) => names.has(ref.name)));
+      };
+      // A clause-free member of a class with unknown heritage may already
+      // forward a predicate. Only an established origin can witness failure.
+      const origins = InheritedWhereDeclarationsOf(parent);
+      let owner = parent.parent;
+      while (owner && owner.type !== 'ClassDeclaration' && owner.type !== 'ClassExpression') owner = owner.parent;
+      const primary = owner && IsPartialDeclaration(owner) ? partialPrimaryOf(owner) : owner;
+      const closedRoot = primary && (primary.type === 'ClassDeclaration' || primary.type === 'ClassExpression')
+        && !primary.ClassTail.ClassHeritage && !primary.ClassTail.ImplementsClause?.length;
+      if ((origins.length || ContractClauses(parent).length || closedRoot) && (origins.length ? origins : [parent]).some((source) =>
+        (!ContractClauses(source).some((c) => !PredicateNamesReturn(c.RefinementPredicate)) || (namedInputsOnly(child) && namedInputsOnly(source)))
+        && !clausesImplied(source, child, statedConstants(source, bareBase), new Map(), true))) {
+        diagnose('rt-inherited-contract', at, '$1 states a where clause the member it overrides does not imply; an override may only repeat or weaken the inherited contract', Value(String(key)));
+      }
+    }
     if (changesReferenceContract(sig, base)) {
       diagnose('rt-inherited-contract', at, '$1 changes an inherited reference or narrowing contract', Value(String(key)));
     }

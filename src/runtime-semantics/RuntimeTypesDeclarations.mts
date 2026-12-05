@@ -2224,7 +2224,7 @@ function* RegisterPartialInterface(node: ParseNode.InterfaceDeclaration): PlainE
 // declarations on successful publication. Instantiation here never evaluates a
 // property name, runs an annotation, or materializes a class application.
 function checkPartialApplicationMethods(ctor: Value, node: ParseNode.ClassDeclaration, application: TypeRecord,
-  bindings: ReadonlyMap<string, TypeRecord>, environment: EnvironmentRecord): PlainCompletion<void> {
+  bindings: ReadonlyMap<string, TypeRecord>, environment: EnvironmentRecord, privateEnvironment?: PrivateEnvironmentRecord | null): PlainCompletion<void> {
   if (application.Kind !== 'nominal') return undefined;
   const elements: readonly ParseNode[] = node.ClassTail.ClassBody ?? [];
   for (const isStatic of [false, true]) {
@@ -2244,7 +2244,9 @@ function checkPartialApplicationMethods(ctor: Value, node: ParseNode.ClassDeclar
       const checked = InstantiateCheckedBindings(new Map([['method', bound]]), environment, application).get('method');
       if (checked?.Kind !== 'object') continue;
       const member = checked.Properties[0];
-      if (member.type?.Kind === 'function') Q(CheckPartialFamilyMethod(ctor, { key: member.key, static: isStatic, arms: member.type.Signatures }));
+      if (member.type?.Kind === 'function') Q(CheckPartialFamilyMethod(ctor, { key: member.key, static: isStatic, arms: member.type.Signatures,
+        context: { Environment: environment, PrivateEnvironment: privateEnvironment, TypeParameterFrame: bindings,
+          HomeObject: isStatic ? ctor : ctor instanceof ObjectValue ? ctor.properties.get(Value('prototype'))?.Value : undefined }, provisional: true }));
     }
   }
   return undefined;
@@ -2278,7 +2280,7 @@ function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode
       Arguments: args, Constructor: ctor, Base: RuntimeClassBaseOf(ctor),
     };
     BindPartialClassSelf(frame, extension.node, application);
-    Q(checkPartialApplicationMethods(ctor, extension.node, application, frame, extension.environment));
+    Q(checkPartialApplicationMethods(ctor, extension.node, application, frame, extension.environment, partPrivate));
     // Each application retains its own lexical value-parameter bindings. The
     // transient type frame alone cannot resolve later reads from method bodies.
     context.LexicalEnvironment = NewTypeParameterEnvironment(extension.environment,

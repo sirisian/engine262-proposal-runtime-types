@@ -1988,7 +1988,7 @@ export class PartialClassPublication {
           if (OwnClassOperators(side.home)?.has(key)) return Throw.TypeError('$1 is already declared on this class', Value('operator ' + key));
         }
       }
-      Q(CheckEvaluatedPartialMethods(change.ctor, change.contracts));
+      Q(CheckEvaluatedPartialMethods(change.ctor, change.contracts, change.homes));
     }
     return ValidatePartialClassConversions(this.conversions);
   }

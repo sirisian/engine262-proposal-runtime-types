@@ -1,5 +1,5 @@
 import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
-import { ContractFormalName, ContractFormals, ContractReadsCall } from '../type-system/contract-parameters.mts';
+import { ContractFormalName, ContractFormals, ContractReadsCall, PredicateNamesReturn } from '../type-system/contract-parameters.mts';
 import { ClassFamilyIdentityOf, ClassTypeContextOf, InterfaceTypeContextOf, LexicalClassFamily } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { GeneratorTypeOfProtocol } from '../type-system/iteration-types.mts';
 import { AdmitWherePredicate, EvaluateWherePredicate } from '../type-system/where-predicates.mts';
@@ -6195,31 +6195,6 @@ function* EvaluateContractPredicate(predicate: ParseNode): ValueEvaluator {
   return Q(yield* GetValue(Q(yield* Evaluate(predicate as never))));
 }
 
-/** Whether a clause's predicate names `return`, so that it can be judged only once a result exists. */
-const predicatesNamingReturn = new WeakMap<object, boolean>();
-function predicateNamesReturn(predicate: object): boolean {
-  const known = predicatesNamingReturn.get(predicate);
-  if (known !== undefined) return known;
-  let found = false;
-  const visit = (value: unknown): void => {
-    if (found || !value || typeof value !== 'object') return;
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
-    }
-    const node = value as { type?: unknown };
-    if (typeof node.type !== 'string') return;
-    if (node.type === 'ContractReturn') {
-      found = true;
-      return;
-    }
-    for (const [key, child] of Object.entries(node)) if (!['parent', 'location', 'sourceText', 'strict'].includes(key)) visit(child);
-  };
-  visit(predicate);
-  predicatesNamingReturn.set(predicate, found);
-  return found;
-}
-
 /**
  * #sec-generic-where, #sec-checked-contracts: a clause over a call's own
  * values is checked before the body, where the parameters still hold what
@@ -6311,7 +6286,7 @@ function inheritedReadings(fn: object, atCall: boolean): ReadContract[] {
   if (!origins.some(({ declaration }) => writtenClauses(declaration).length)) return [];
   const alternatives: ReadContract[] = [];
   for (const { declaration, method } of origins) {
-    for (const reading of contractApplications(method, declaration, atCall)) {
+    for (const reading of ContractApplications(method, declaration, atCall)) {
       if (alternatives.some(({ reading: other }) => other.declaration === declaration && other.home === reading.home
         && other.captured?.Environment === reading.captured?.Environment && other.captured?.PrivateEnvironment === reading.captured?.PrivateEnvironment
         && (other.application === reading.application || (other.application && reading.application && SameType(other.application, reading.application))))) continue;
@@ -6332,7 +6307,7 @@ function enclosingContractOwner(declaration: ParseNode): ParseNode | undefined {
 
 /** Each reading retains its own declaring activation, including when several
  * concrete receiver applications reach a single interface declaration. */
-function contractApplications(fn: object, declaration: ParseNode, atCall: boolean): ContractReading[] {
+export function ContractApplications(fn: object, declaration: ParseNode, atCall: boolean): ContractReading[] {
   const method = fn as MethodSource;
   if (method.ECMAScriptCode?.parent === declaration) {
     // A partial method can close over bindings entirely outside the primary
@@ -6570,7 +6545,7 @@ function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null
     if (!predicate) {
       continue;
     }
-    if (phase !== 'all' && predicateNamesReturn(predicate) !== (phase === 'result')) continue;
+    if (phase !== 'all' && PredicateNamesReturn(predicate) !== (phase === 'result')) continue;
     // EVERY clause, with `return` bound for every one. #sec-checked-contracts:
     // "at every concrete evaluation of the builder ... each clause is evaluated
     // with `return` bound to it, and a clause that is falsy is a type error".

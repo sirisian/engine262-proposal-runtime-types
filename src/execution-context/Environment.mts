@@ -233,6 +233,13 @@ export function RefBindingHolder(base: EnvironmentRecord, N: JSStringValue): Dec
  */
 export function ResolveInitializedBinding(environment: EnvironmentRecord | null | undefined, name: string):
   DeclarativeEnvironmentBinding | undefined {
+  return resolveDeclarativeBinding(environment, name, true);
+}
+
+// An admission proof may identify an uninitialized cell without reading it.
+// Follow an imported live binding all the way to its producer in either case.
+function resolveDeclarativeBinding(environment: EnvironmentRecord | null | undefined, name: string, initializedOnly: boolean):
+  DeclarativeEnvironmentBinding | undefined {
   let at = environment;
   let key = Value(name);
   let imported = false;
@@ -241,7 +248,7 @@ export function ResolveInitializedBinding(environment: EnvironmentRecord | null 
     if (!(at instanceof DeclarativeEnvironmentRecord) && !(at instanceof GlobalEnvironmentRecord)) return undefined;
     const binding = RefBindingHolder(at, key)?.bindings.get(key);
     if (binding) {
-      if (!binding.initialized || binding.refLocation || seen.has(binding)) return undefined;
+      if (seen.has(binding) || (initializedOnly && (!binding.initialized || binding.refLocation))) return undefined;
       seen.add(binding);
       if (binding.indirect) {
         const [module, target] = (binding as ModuleEnvironmentBinding).target;
@@ -270,6 +277,12 @@ function bindingIdentity(binding: DeclarativeEnvironmentBinding): object {
     bindingIdentities.set(binding, identity);
   }
   return identity;
+}
+
+export function CapturedBindingEvidence(environment: EnvironmentRecord | null | undefined, name: string): { identity: object, value?: Value, declaredType?: unknown } | undefined {
+  const binding = resolveDeclarativeBinding(environment, name, false);
+  return binding && { identity: bindingIdentity(binding), declaredType: binding.declaredType,
+    value: binding.initialized && !binding.mutable && !binding.refLocation ? binding.value : undefined };
 }
 
 /** Identity of the direct declarative binding, not a same-named outer binding. */

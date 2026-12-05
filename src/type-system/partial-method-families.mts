@@ -1,6 +1,9 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ObjectValue, Value, type SymbolValue } from '../value.mts';
-import { EnableInheritedMethod, InheritMethodContracts } from '../abstract-ops/runtime-types.mts';
+import { ContractApplications, EnableInheritedMethod, InheritMethodContracts } from '../abstract-ops/runtime-types.mts';
+import { DirectWhereDeclarationsOf, InheritedWhereDeclarationsOf } from './check.mts';
+import { ContractClauses, ContractTypeParameters } from './predicate-implication.mts';
+import { DescribeEntryContract, EntryContractImplied, type EntryPredicate, type PredicateContext } from './entry-predicate-contracts.mts';
 import { ordinaryTypedMethod, type MemberContract } from './member-contracts.mts';
 import { MethodContractDeclaration, type SignatureRecord, type TypeRecord } from './records.mts';
 import { RegisteredNominalConversion } from './ordinary-conversions.mts';
@@ -14,11 +17,19 @@ type Key = string | SymbolValue;
 type Side = 'instance' | 'static';
 type Arms = readonly SignatureRecord[];
 // null is a declaration that ends ordinary overload inheritance for this key.
-interface FamilyMethod { key: Key; static: boolean; arms: Arms | null }
+interface FamilyMethod { key: Key; static: boolean; arms: Arms | null; context?: PredicateContext; group?: Value; provisional?: boolean }
+interface EntryArm {
+  signature: SignatureRecord;
+  stated?: EntryPredicate;
+  initial: readonly EntryPredicate[];
+  independent: readonly EntryPredicate[];
+  effective: readonly EntryPredicate[];
+}
 interface Slot {
   own?: Arms | null;
   partial?: boolean;
   method?: WeakRef<ObjectValue>;
+  entries?: EntryArm[];
   children?: Set<Slot>;
 }
 interface Family {
@@ -137,14 +148,88 @@ function enable(slot: Slot, key: Key): void {
 
 type MethodArm = { signature: SignatureRecord, method?: Value };
 
-function methodArms(slot: Slot): MethodArm[] {
-  const group = slot.method?.deref();
+function methodArmsFrom(signatures: Arms, group?: Value): MethodArm[] {
   const functions = (group as { OverloadFunctions?: readonly Value[] } | undefined)?.OverloadFunctions ?? (group ? [group] : []);
-  return (slot.own ?? []).map((signature) => {
+  return signatures.map((signature) => {
     const source = signature[MethodContractDeclaration];
     const method = source && functions.find((fn) => (fn as { ECMAScriptCode?: { parent?: ParseNode } }).ECMAScriptCode?.parent === source);
     return { signature, method };
   });
+}
+
+function methodArms(slot: Slot): MethodArm[] {
+  return methodArmsFrom(slot.own ?? [], slot.method?.deref());
+}
+
+function entryArms(signatures: Arms, group?: Value, context?: PredicateContext, provisional = false): EntryArm[] {
+  const result: EntryArm[] = [];
+  for (const { signature, method } of methodArmsFrom(signatures, group)) {
+    const source = signature[MethodContractDeclaration];
+    if (!source) continue;
+    const own = DescribeEntryContract(source, signature, (method as PredicateContext | undefined) ?? context ?? {}, provisional);
+    const stated = ContractClauses(source).length ? own : undefined;
+    const describe = (parent: ParseNode) => {
+      if (!method) return [DescribeEntryContract(parent, signature, context ?? {}, provisional)];
+      return ContractApplications(method, parent, false).map((reading) => {
+        const frame = new Map(reading.captured?.TypeParameterFrame);
+        if (reading.application) ContractTypeParameters(reading.application.Declaration as ParseNode).forEach((p, i) => {
+          const arg = reading.application!.Arguments[i];
+          if (arg && typeof arg !== 'number') frame.set(p.BindingIdentifier.name, arg);
+        });
+        return DescribeEntryContract(parent, signature, { ...reading.captured, TypeParameterFrame: frame, HomeObject: reading.home }, provisional);
+      });
+    };
+    const fallback = stated ? [] : InheritedWhereDeclarationsOf(source).flatMap(describe);
+    const independent = stated ? [] : DirectWhereDeclarationsOf(source).filter((p) => p.type === 'MethodSignature').flatMap((p) => {
+      const parents = InheritedWhereDeclarationsOf(p);
+      return (parents.length ? parents : [p]).flatMap(describe);
+    });
+    const initial = fallback.length ? fallback : [own];
+    result.push({ signature, stated, initial, independent, effective: initial });
+  }
+  return result;
+}
+
+interface EntryView { signature: SignatureRecord; effective: readonly EntryPredicate[] }
+
+// Project a publication through this key without changing the installed family.
+// Reverse slots retain the proof even when the descendant function is collected.
+function checkEntryChange(family: Family, side: Side, key: Key, own: EntryArm[], branch: Slot | undefined,
+  joiningBranch = false, install = false): boolean {
+  const inherited: EntryView[] = [];
+  for (const slot of ancestorSlots(family, side, key)) for (const arm of slot.entries ?? []) {
+    if (!inherited.some((near) => sameParameterTypes(near.signature, arm.signature))) inherited.push(arm);
+  }
+  const project = (arm: EntryArm, parent?: EntryView): EntryView | undefined => {
+    if (arm.stated?.conditions.length && parent?.effective.some((base) => !EntryContractImplied(base, arm.stated!))) return undefined;
+    const effective = arm.stated || !parent ? arm.initial
+      : arm.independent.length ? [...new Set([...parent.effective, ...arm.independent])] : parent.effective;
+    if (install) arm.effective = effective;
+    return { signature: arm.signature, effective };
+  };
+  const next: EntryView[] = [];
+  for (const arm of own) {
+    const view = project(arm, inherited.find((base) => sameParameterTypes(arm.signature, base.signature)));
+    if (!view) return false;
+    next.push(view);
+  }
+  if (joiningBranch) next.push(...inherited.filter((base) => !own.some((arm) => sameParameterTypes(arm.signature, base.signature))));
+  const pending = [...branch?.children ?? []].map((slot) => ({ slot, incoming: next }));
+  while (pending.length) {
+    const { slot, incoming } = pending.pop()!;
+    if (slot.own === null) continue;
+    const passing: EntryView[] = [];
+    for (const parent of incoming) {
+      const arm = slot.entries?.find((a) => sameParameterTypes(a.signature, parent.signature));
+      if (!arm) { passing.push(parent); continue; }
+      const view = project(arm, parent);
+      if (!view) return false;
+      // A stated contract is already the one this arm's descendants saw.
+      if (!arm.stated) passing.push(view);
+    }
+    if (passing.length) for (const child of slot.children ?? []) pending.push({ slot: child, incoming: passing });
+  }
+  return true;
 }
 
 function* ancestorSlots(family: Family, side: Side, key: Key): Generator<Slot> {
@@ -217,7 +302,11 @@ export function PrepareClassMethodFamily(ctor: Value, parent: Value, declaration
     }
     const slot: Slot = { own: arms, method: arms ? declaredMethod(family, ctor, member.key, member.static) : undefined };
     slots.set(member.key, slot);
-    if (family.parent && arms) inheritFromAbove(family, side, member.key, slot);
+    if (arms) {
+      slot.entries = entryArms(arms, slot.method?.deref());
+      if (!checkEntryChange(family, side, member.key, slot.entries, undefined, false, true)) return error(member.key, 'contract');
+      if (family.parent) inheritFromAbove(family, side, member.key, slot);
+    }
   }
   families.set(ctor, family);
   const failed = checkFormation(family);
@@ -244,7 +333,7 @@ export function PublishClassMethodFamily(ctor: object) {
   if (failed) return failed;
   // A static initializer can form a descendant before registering a partial
   // above this class. Its branch only becomes reachable when this class commits.
-  const updates: { key: Key, slot: Slot, inherited: MethodArm[] }[] = [];
+  const updates: { key: Key, side: Side, slot: Slot, inherited: MethodArm[] }[] = [];
   if (interveningPartial) for (const side of ['instance', 'static'] as const) for (const [key, slot] of family[side]) {
     if (slot.own === null) continue;
     const parents = [...ancestorSlots(family, side, key)];
@@ -262,11 +351,13 @@ export function PublishClassMethodFamily(ctor: object) {
       const rejected = below(slot, key, remaining(added, slot.own ?? []));
       if (rejected) return rejected;
     }
-    updates.push({ key, slot, inherited });
+    if (!checkEntryChange(family, side, key, slot.entries ?? [], slot, true)) return error(key, 'contract');
+    updates.push({ key, side, slot, inherited });
   }
   family.checkedEpoch = partialEpoch;
   family.published = true;
-  for (const { key, slot, inherited } of updates) {
+  for (const { key, side, slot, inherited } of updates) {
+    checkEntryChange(family, side, key, slot.entries ?? [], slot, true, true);
     const next = forwardContracts(slot, inherited);
     enable(slot, key);
     enableDescendants(slot, key, next);
@@ -293,16 +384,22 @@ export function CheckPartialFamilyMethod(ctor: object, method: FamilyMethod) {
   const family = families.get(ctor);
   if (!family || !method.arms) return undefined;
   const side = method.static ? 'static' : 'instance';
-  return above(family, side, method.key, method.arms, true) ?? below(family[side].get(method.key), method.key, method.arms);
+  const slot = family[side].get(method.key);
+  const conflict = above(family, side, method.key, method.arms, true) ?? below(slot, method.key, method.arms);
+  if (conflict) return conflict;
+  const entries = entryArms(method.arms, method.group, method.context, method.provisional);
+  return checkEntryChange(family, side, method.key, entries, slot) ? undefined : error(method.key, 'contract');
 }
 
 /** The evaluated key and signature also cover a decorated partial method. Its
  * declaration decorator has already run and cannot replace the method body. */
-export function CheckEvaluatedPartialMethods(ctor: Value, members: readonly MemberContract[]) {
+export function CheckEvaluatedPartialMethods(ctor: Value, members: readonly MemberContract[], homes: readonly { home: ObjectValue, holder: ObjectValue }[]) {
   for (const member of members) {
     const arms = ordinaryMethodArms(member, true);
     if (!arms || !HasPartialFamilyComparison(ctor, member.key, member.static)) continue;
-    const failed = CheckPartialFamilyMethod(ctor, { key: member.key, static: member.static, arms });
+    const holder = homes.find((side) => (side.home === ctor) === !!member.static)?.holder;
+    const key = typeof member.key === 'string' ? Value(member.key) : member.key;
+    const failed = CheckPartialFamilyMethod(ctor, { key: member.key, static: member.static, arms, group: holder?.properties.get(key)?.Value });
     if (failed) return failed;
   }
   return undefined;
@@ -326,6 +423,8 @@ export function PublishPartialFamilyMethods(ctor: object, node: ParseNode.ClassD
     slot.partial = true;
     if (slot.own) {
       slot.method = declaredMethod(family, ctor, member.key, member.static);
+      slot.entries = entryArms(slot.own, slot.method?.deref());
+      checkEntryChange(family, side, member.key, slot.entries, slot, false, true);
       inheritFromAbove(family, side, member.key, slot);
       enable(slot, member.key);
       enableDescendants(slot, member.key);
