@@ -77,7 +77,7 @@ function TypedClassConversionTarget(func: ObjectValue): TypeRecord | undefined {
   return applied || GenericClassDeclarationOf(ctor) === undefined ? record : undefined;
 }
 
-export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: ParseNode.TemplateLiteral | ParseNode.Arguments, tailPosition: boolean, callExpression?: ParseNode.CallExpression | ParseNode.OptionalExpression, evaluatedArguments?: readonly Value[]) {
+export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: ParseNode.TemplateLiteral | ParseNode.Arguments, tailPosition: boolean, callExpression?: ParseNode.CallExpression | ParseNode.OptionalExpression, evaluatedArguments?: readonly Value[], invoke = Call) {
   // The call expression's own position, read before its arguments push theirs.
   const callContext = surroundingAgent.feature('runtime-types') ? contextualTypeFor(callExpression) : undefined;
   // 1. If Type(ref) is Reference, then
@@ -284,12 +284,12 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     }
     SetPendingCalleeContext(callContext);
     try {
-      result = yield* Call(func, thisValue, argList);
+      result = yield* invoke(func, thisValue, argList);
     } finally {
       SetPendingCalleeContext(undefined);
     }
   } else {
-    result = yield* Call(func, thisValue, argList);
+    result = yield* invoke(func, thisValue, argList);
   }
   // 8. Assert: If tailPosition is true, the above call will not return here but instead
   //    evaluation will continue as if the following return has already occurred.

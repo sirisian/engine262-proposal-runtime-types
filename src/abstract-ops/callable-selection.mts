@@ -22,6 +22,7 @@ import { InCapturedTypeContext, type CapturedTypeContext, NewTypeParameterEnviro
 import { resolveOverloadChecked, resolveOverloadByTypes, describeParameters, assignArguments, type OverloadSignature } from '../type-system/overloads.mts';
 import { displayType, builtinTypeRecord, makePrimitive, anyType, restElementType, type ParameterRecord, type TypeRecord } from '../type-system/records.mts';
 import { IsSubtype } from '../type-system/relations.mts';
+import { substituteFreeTypeParameters } from '../type-system/records.mts';
 import { MatchSpecializationListWithDefaults, SpecializationPatternsOf, type PatternSlotParameter, type CaptureBindingRecord } from '../type-system/specialization-patterns.mts';
 import { GroupCallableDeclarations, SelectSpecialization, SelectApplicableSpecialization, OwnerClausesRejected } from '../type-system/specialization-selection.mts';
 import { CallableGroupHostFor, FixedTypeSubtrees, MatchStandaloneCase } from '../type-system/component-patterns.mts';
@@ -30,8 +31,8 @@ import { ReferenceValue } from '../value.mts';
 import { assignTypeArguments } from '../type-system/type-argument-order.mts';
 import { Evaluate } from '../evaluator.mts';
 import { IsFamilyConstraintEvaluationFailure } from '../type-system/runtime.mts';
-import { SignaturesOf, InferGenericCallBindings, functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject, CheckedConvertValue } from './runtime-types.mts';
-import { NamedCallItemsOf, CheckedNumberViewOf, SelectedNamedArguments } from './named-call.mts';
+import { DispatchSignaturesOf, classFrameOfMethod, SignaturesOf, InferGenericCallBindings, functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject, CheckedConvertValue } from './runtime-types.mts';
+import { NamedCallArguments, NamedCallItemsOf, CheckedNumberViewOf, SelectedNamedArguments } from './named-call.mts';
 import {
   Throw, Value, Q, Call, CreateBuiltinFunction, EnsureCompletion, GetValue, ExecutionContext, surroundingAgent, type PlainEvaluator, type ValueEvaluator,
 } from '#self';
@@ -763,21 +764,10 @@ function bodylessOwnerMethodOf(declaration: unknown): Declaration | undefined {
   }) as Declaration | undefined;
 }
 
-export function* SelectExplicitCase(
-  members: readonly { fn: Value, declaration: Declaration }[],
-  typeArguments: readonly ParseNode[],
-  name: string,
-  evaluateArguments?: () => PlainEvaluator<readonly ArgumentItem<Value>[]>,
-  classFrame: Map<string, TypeRecord> | null = null,
-  preparedTypes?: readonly TypeRecord[],
-): PlainEvaluator<CaseChoice> {
-  // A named argument's label, ordered per candidate by SelectCase.
-  // The arguments, and every written type the group's lists name, resolved now.
-  // A spread argument - `f.<...Rest>()` from a case that captured `...const
-  // Rest` - contributes the elements of the tuple it is bound to, each
-  // positional: the pack a `...` capture binds is that tuple.
+function* explicitTypeList(typeArguments: readonly ParseNode[], name: string, preparedTypes?: readonly TypeRecord[]):
+PlainEvaluator<{ names: (string | undefined)[], args: TypeRecord[] }> {
   const names: (string | undefined)[] = preparedTypes?.map(() => undefined) ?? [];
-  const args: Argument[] = preparedTypes ? [...preparedTypes] : [];
+  const args: TypeRecord[] = preparedTypes ? [...preparedTypes] : [];
   for (const node of typeArguments) {
     const record = Q(yield* TypeNodeToTypeRecord(node as never)) as TypeRecord;
     if ((node as { IsSpread?: boolean }).IsSpread) {
@@ -794,6 +784,73 @@ export function* SelectExplicitCase(
     args.push(record);
     names.push((node as { ArgumentName?: string }).ArgumentName);
   }
+  return { names, args };
+}
+
+/** Explicit arguments constrain the owner. Only value arguments of surviving
+ * ordinary generic declarations compete under normal overload ranking. */
+export function* ExplicitOrdinaryMethod(group: Value, typeArgs: readonly ParseNode.Type[], name: string,
+  evaluateArguments?: () => PlainEvaluator<readonly ArgumentItem<Value>[]>, context?: TypeRecord): PlainEvaluator<CaseChoice> {
+  const owners = (Q(yield* DispatchSignaturesOf(group))).filter((arm) => functionTypeParameters(arm.Function as never)?.length);
+  if (!owners.length) return Throw.TypeError('$1 does not accept explicit type arguments', Value(name));
+  // Bind a sole owner's arguments through the ordinary single-declaration
+  // path. It also handles higher-kinded parameters and contextual defaults.
+  if (owners.length === 1) return { fn: owners[0].Function, frame: undefined, owner: true };
+  const { names, args } = Q(yield* explicitTypeList(typeArgs, name));
+  const candidates: OverloadSignature[] = [];
+  const frames = new Map<Value, Map<string, TypeRecord>>();
+  for (const arm of owners) {
+    const fn = arm.Function;
+    const params = functionTypeParameters(fn as never)!;
+    const frame = new Map<string, TypeRecord>();
+    const classFrame = classFrameOfMethod(fn);
+    const bound = EnsureCompletion(yield* InCallableDeclarationContext(fn, frame, classFrame, function* bind(): PlainEvaluator<TypeRecord[]> {
+      const bindings = Q(yield* BindTypeArgumentRecordsInto(params, args, names, frame, name));
+      for (const [index, parameter] of params.entries()) {
+        if (parameter.IsValueParameter) Q(yield* BindTypeParameterTyped(frame, parameter.BindingIdentifier.name, bindings[index]!, parameter));
+      }
+      return bindings;
+    }));
+    if (bound.Type !== 'normal') {
+      if (IsFamilyConstraintEvaluationFailure(bound.Value)) return bound;
+      continue;
+    }
+    if (!Q(yield* InCallableDeclarationContext(fn, frame, classFrame, () => SpecializationWhereHolds(fn, frame)))) continue;
+    const placed = arm.Parameters.map((p) => ({ ...p, Type: substituteFreeTypeParameters(p.Type, frame, params)! }));
+    const result = arm.ReturnType && substituteFreeTypeParameters(arm.ReturnType, frame, params);
+    candidates.push({ Function: fn, Parameters: placed, ReturnType: result ?? undefined });
+    frames.set(fn, frame);
+  }
+  if (!candidates.length) return Throw.TypeError('no overload of $1 accepts these type arguments', Value(name));
+  if (candidates.length === 1) {
+    const fn = candidates[0].Function;
+    return { fn, frame: frames.get(fn), owner: true };
+  }
+  if (!evaluateArguments) return Throw.TypeError('the specialization of $1 is ambiguous', Value(name));
+  const items = Q(yield* evaluateArguments());
+  const values = NamedCallArguments(items) as Value[];
+  const chosen = Q(yield* resolveOverloadChecked(candidates, values, context, items));
+  if (chosen.Kind !== 'resolved') return Throw.TypeError(chosen.Kind === 'ambiguous'
+    ? 'the call to $1 is ambiguous between overloads' : 'no overload of $1 matches these arguments', Value(name));
+  const fn = chosen.Signature.Function;
+  return { fn, frame: frames.get(fn), owner: true, arguments: chosen.Groups
+    ? SelectedNamedArguments(fn, chosen.Signature.Parameters, values, chosen.Groups) : values };
+}
+
+export function* SelectExplicitCase(
+  members: readonly { fn: Value, declaration: Declaration }[],
+  typeArguments: readonly ParseNode[],
+  name: string,
+  evaluateArguments?: () => PlainEvaluator<readonly ArgumentItem<Value>[]>,
+  classFrame: Map<string, TypeRecord> | null = null,
+  preparedTypes?: readonly TypeRecord[],
+): PlainEvaluator<CaseChoice> {
+  // A named argument's label, ordered per candidate by SelectCase.
+  // The arguments, and every written type the group's lists name, resolved now.
+  // A spread argument - `f.<...Rest>()` from a case that captured `...const
+  // Rest` - contributes the elements of the tuple it is bound to, each
+  // positional: the pack a `...` capture binds is that tuple.
+  const { names, args } = Q(yield* explicitTypeList(typeArguments, name, preparedTypes));
   const { analysis, host, resolve } = Q(yield* AnalyzeGroupAtRuntime(members, name, classFrame));
   const fnOf = (node: ParseNode) => members.find((m) => m.declaration === node)!.fn;
   const boundOwners = new Map<ParseNode, readonly TypeRecord[]>();

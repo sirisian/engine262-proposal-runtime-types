@@ -18,7 +18,8 @@ export interface MemberContract {
 /** Case groups, accessors and plain JavaScript replacements end this lookup. */
 export function ordinaryTypedMethod(declaration: ParseNode | undefined, evaluatedPartial = false): boolean {
   const source = declaration as (ParseNode.MethodDefinition & { BodylessOwner?: boolean }) | undefined;
-  if (!source || source.BodylessOwner || source.TypeParameters || source.WhereClauses?.length || (!evaluatedPartial && source.Decorators?.length)) return false;
+  if (!source || source.BodylessOwner || source.TypeParameters?.ListKind === 'specialization' || source.TypeParameters?.ListKind === 'mixed'
+      || (!evaluatedPartial && source.Decorators?.length)) return false;
   const formals = source.UniqueFormalParameters ?? (source as { FormalParameters?: readonly ParseNode[] }).FormalParameters;
   return !!source.TypeAnnotation || !!formals?.some((p) => !!(p as { TypeAnnotation?: unknown }).TypeAnnotation);
 }

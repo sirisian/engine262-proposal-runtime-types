@@ -7,7 +7,7 @@ import { currentTypeParameterFrame, RegisterDeclaredZero, pushTypeParameterFrame
 import { TypeNodeToTypeRecord, IsOfType } from '../type-system/runtime.mts';
 import { COLLECTION_LIBRARY_NAMES, SameType } from '../type-system/relations.mts';
 import { ClassParticipatesInTypes } from '../type-system/class-participation.mts';
-import { AbstractMethodDeclaration, displayType, typeParameterRecordsOf, parameterFromDeclaration, mentionsTypeParameter } from '../type-system/records.mts';
+import { MethodContractDeclaration, AbstractMethodDeclaration, displayType, typeParameterRecordsOf, parameterFromDeclaration, mentionsTypeParameter } from '../type-system/records.mts';
 import { CallDecorator, OpenDecorationContext, CloseDecorationContext, MergeInheritedOverloads } from '../abstract-ops/runtime-types.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
 import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
@@ -3200,7 +3200,7 @@ export function* MemberFunctionTypeRecord(node: ParseNode): PlainEvaluator<TypeR
   return normalizedMemberType(node, {
     Kind: 'function',
     Signatures: [{
-      Parameters,
+      [MethodContractDeclaration]: node, Parameters,
       Return,
       ...(methodTypeParameters && methodTypeParameters.length > 0
         ? { TypeParameters: typeParameterRecordsOf(methodTypeParameters).map((r) => ({ ...r, Parameter: methodFrame?.get(r.Name) })) }

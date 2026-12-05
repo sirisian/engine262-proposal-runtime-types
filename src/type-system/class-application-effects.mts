@@ -1,4 +1,5 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { ContractReadsCall } from './contract-parameters.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { assignTypeArguments, typeArgumentNameOf } from './type-argument-order.mts';
 
@@ -34,12 +35,13 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
         && !p.TypeName.MemberNames.length && (p.TypeName.IdentifierReference.name === '_' || !!intrinsic(p)));
   // A declaration can mention its primary's parameters and ordinary class
   // denotations without applying a type builder or calling user code.
-  const declarationType = (type: ParseNode.Type | null | undefined, primary: Class): boolean => {
+  const declarationType = (type: ParseNode.Type | null | undefined, primary: Class, local?: readonly ParseNode.TypeParameter[]): boolean => {
     if (simpleType(type)) return true;
-    if (type?.type === 'FunctionType') return !type.TypeParameters && declarationType(type.ReturnType, primary)
-      && type.FunctionTypeParameterList.every((p) => !p.Initializer && declarationType(p.TypeAnnotation?.Type ?? p.Type, primary));
+    if (type?.type === 'FunctionType') return !type.TypeParameters && declarationType(type.ReturnType, primary, local)
+      && type.FunctionTypeParameterList.every((p) => !p.Initializer && declarationType(p.TypeAnnotation?.Type ?? p.Type, primary, local));
     if (type?.type !== 'TypeReference' || type.TypeArguments || type.TypeName.MemberNames.length) return false;
     const id = type.TypeName.IdentifierReference;
+    if (local?.some((p) => p.BindingIdentifier.name === id.name)) return true;
     if (primary.TypeParameters?.TypeParameterList.some((p) => !p.IsValueParameter && p.BindingIdentifier.name === id.name)) return true;
     const binding = ResolveBindingDeclaration(id, id.name);
     return binding?.kind === 'class' && binding.node.type === 'ClassDeclaration' && !binding.node.TypeParameters;
@@ -49,15 +51,21 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
   // The name and signature belong to definition. A method body, parameter
   // default or instance initializer only runs when invoked or constructed.
   const simpleMembers = (cls: Class, phase: 'publish' | 'apply' | 'register', primary?: Class) => {
-    const safeType = (t?: ParseNode.Type) => primary ? declarationType(t, primary) : simpleType(t);
     if (cls.Decorators?.length || cls.ClassTail.ImplementsClause?.length || cls.ClassTail.WhereClauses?.length) return false;
     return (cls.ClassTail.ClassBody ?? []).every((m) => {
       if (m.type === 'ClassStaticBlock') return phase === 'publish';
       if (m.type !== 'MethodDefinition' && m.type !== 'FieldDefinition') return false;
+      const method = m.type === 'MethodDefinition' ? m : undefined;
+      const local = method?.TypeParameters?.TypeParameterList;
+      if (local && (phase !== 'register' || method?.TypeParameters?.ListKind !== 'parameters'
+          || local.some((p) => p.IsValueParameter || p.Arity || p.IsVariadic || p.TypeParameterConstraint || p.TypeParameterDefault))) return false;
+      const safeType = (type?: ParseNode.Type) => primary ? declarationType(type, primary, local) : simpleType(type);
       if (m.Decorators?.length || !safeType(m.TypeAnnotation?.Type)
         || phase !== 'register' && !inertKey(m.ClassElementName)) return false;
       if (m.type === 'FieldDefinition') return phase !== 'register' && !m.accessor && (!m.static || phase === 'publish');
-      return !m.TypeParameters && !m.WhereClauses?.length
+      // Only call contracts and direct method binders are inert here. A type
+      // builder in an annotation or a partial-class selector has its own phase.
+      return (!m.WhereClauses?.length || phase === 'register' && m.WhereClauses.every(ContractReadsCall))
         && (m.UniqueFormalParameters ?? m.PropertySetParameterList ?? []).every((p) =>
           p.type === 'SingleNameBinding' && safeType(p.TypeAnnotation?.Type));
     });

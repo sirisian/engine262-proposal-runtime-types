@@ -3,12 +3,12 @@ import { CarriedTypeRecordOf, DefaultValueOf, RuntimeTypeOf } from '../type-syst
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { ClassImplements, IsSubtype } from '../type-system/relations.mts';
 import { resolveOverload, resolveOverloadByTypes, type OverloadSignature } from '../type-system/overloads.mts';
-import { displayType, anyType, type TypeRecord } from '../type-system/records.mts';
+import { displayType, type TypeRecord } from '../type-system/records.mts';
 import { ObjectValue, ReferenceValue, Value, type Descriptor } from '../value.mts';
 import { Q, EnsureCompletion, type ThrowCompletion } from '../completion.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { RequireType, ConvertValue, ScalarRestConversionApplicable, LookupClassOperator } from './runtime-types.mts';
-import { SameValue, Throw, isDecimalObject, isRationalObject, isFloat128Object, OrdinaryConversionClass, OrdinaryConversionSource, OrdinaryNominalPath, IsValueTypeClass, ConstructSelectedOrdinaryConstructor, Call, IsCallable, IsConstructor, AcquireNominalPrototype, OrdinarySourceConversions, OrdinaryInboundConversions, OrdinaryConstructors } from '#self';
+import { SameValue, Throw, isDecimalObject, isRationalObject, isFloat128Object, OrdinaryConversionClass, OrdinaryConversionParameter, OrdinaryConversionSource, OrdinaryNominalPath, IsValueTypeClass, ConstructSelectedOrdinaryConstructor, Call, IsCallable, IsConstructor, AcquireNominalPrototype, OrdinarySourceConversions, OrdinaryInboundConversions, OrdinaryConstructors } from '#self';
 
 type Convert = (value: Value, type: TypeRecord) => ValueEvaluator;
 export type ScalarRestItem = { value?: Value, convert?: boolean };
@@ -28,25 +28,16 @@ function classParameterMember(value: ObjectValue, type: TypeRecord & { Kind: 'no
  * distinguished from a proved inapplicable parameter: they cannot justify
  * falling through to a lower-precedence conversion form. */
 function* ordinaryParameterAdmission(value: Value, source: TypeRecord | undefined, fn: Value, declared?: TypeRecord, allowOptional = false): PlainEvaluator<Admission> {
-  const formals = (fn as { FormalParameters?: readonly {
-    type: string, Initializer?: unknown, TypeAnnotation?: unknown, Ref?: boolean, Optional?: boolean,
-  }[] }).FormalParameters;
-  if (formals?.length !== 1) return undefined;
-  if (formals[0]!.Ref || formals[0]!.type === 'BindingRestElement') return undefined;
-  if (formals[0]!.type !== 'SingleNameBinding'
-      || (!allowOptional && (formals[0]!.Initializer || formals[0]!.Optional))) return { unsupported: true };
-  const parameter = declared?.Kind === 'function' && declared.Signatures.length === 1
-    ? declared.Signatures[0]!.Parameters[0] : undefined;
-  if (parameter?.Ref || parameter?.Rest) return undefined;
-  if ((!allowOptional && parameter?.Optional) || (formals[0]!.TypeAnnotation && !parameter)) return { unsupported: true };
-  const target = parameter?.Type ?? anyType;
+  const input = OrdinaryConversionParameter(fn, declared, allowOptional);
+  if (!input || 'unsupported' in input) return input;
+  const target = input.type;
   if (target.Kind !== 'any') {
     if (target.Kind !== 'primitive' && target.Kind !== 'nominal') return { unsupported: true };
     if (target.Kind === 'nominal' && IsValueTypeClass(target)) return { unsupported: true };
     // A supplied undefined selects ordinary optional/default binding. This
     // proof does not evaluate a default; its declaration-time validation and
     // selected parameter binding retain their ordinary rules.
-    if (allowOptional && value === Value.undefined && (parameter?.Optional || formals[0]!.Initializer || formals[0]!.Optional)) {
+    if (allowOptional && value === Value.undefined && input.optional) {
       return { parameter: target };
     }
     if (target.Kind === 'nominal' && value instanceof ObjectValue) {

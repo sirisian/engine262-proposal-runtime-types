@@ -8331,7 +8331,7 @@ function* evaluateComputedTypeBody(node: ParseNode.ComputedType): PlainEvaluator
   const args = choice.arguments ?? Q(yield* evaluateBuilderArguments(node));
   pushTypeParameterFrame(choice.frame);
   try {
-    const invoke = () => callBuilder(choice.fn, args);
+    const invoke = () => callBuilder(choice.fn, args, choice.invoke);
     return yield* (choice.selected ? WithSelectedInvocation(choice.fn, invoke) : invoke());
   } finally {
     popTypeParameterFrame();
@@ -8355,7 +8355,7 @@ function* evaluateBuilderArguments(node: ParseNode.ComputedType): PlainEvaluator
   return args;
 }
 
-function* callBuilder(callee: Value, args: readonly Value[]): ValueEvaluator {
+function* callBuilder(callee: Value, args: readonly Value[], invoke = Call): ValueEvaluator {
   // #sec-iscompiletimeevaluable puts
   // the discipline on what the code can NAME: a compile-time-evaluable function
   // "reads only its parameters, its own local bindings, immutable bindings whose
@@ -8388,7 +8388,7 @@ function* callBuilder(callee: Value, args: readonly Value[]): ValueEvaluator {
       }
     }
   }
-  return yield* Call(callee as never, Value.undefined, args);
+  return yield* invoke(callee as never, Value.undefined, args);
 }
 
 // CANONICALIZED, not merely substituted. A value argument arrives as the

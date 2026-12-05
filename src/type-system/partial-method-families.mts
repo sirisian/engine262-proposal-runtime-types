@@ -3,6 +3,8 @@ import { ObjectValue, Value, type SymbolValue } from '../value.mts';
 import { EnableInheritedMethod } from '../abstract-ops/runtime-types.mts';
 import { ordinaryTypedMethod, type MemberContract } from './member-contracts.mts';
 import type { SignatureRecord, TypeRecord } from './records.mts';
+import { RegisteredNominalConversion } from './ordinary-conversions.mts';
+import { resolveOverloadByTypes } from './overloads.mts';
 import { currentTypeParameterFrame } from './runtime.mts';
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
 import { changesReferenceContract, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
@@ -36,11 +38,15 @@ function ordinaryMethodArms(member: MemberContract, evaluatedPartial = false): A
 
 function conflict(own: Arms, inherited: Arms): 'contract' | 'ambiguous' | undefined {
   for (const mine of own) for (const parent of inherited) {
-    if (mine.Untyped || parent.Untyped || mine.TypeParameters?.length || parent.TypeParameters?.length) continue;
+    if (mine.Untyped || parent.Untyped) continue;
     if (sameParameterTypes(mine, parent)) {
       if (changesReferenceContract(mine, parent) || losesArgumentLists(mine, parent) || overrideReturnConflict(mine, parent)) return 'contract';
     } else {
-      const result = inheritedArmConflict(mine, parent);
+      const result = inheritedArmConflict(mine, parent, (choices, types, usableOnly) =>
+        resolveOverloadByTypes(choices, types, undefined, types, undefined, undefined, undefined, (index, target) => {
+          const conversion = RegisteredNominalConversion(types[index], target);
+          return usableOnly ? conversion === 'found' : conversion !== 'none';
+        }));
       if (result) return result.kind === 'ambiguous' ? 'ambiguous' : 'contract';
     }
   }

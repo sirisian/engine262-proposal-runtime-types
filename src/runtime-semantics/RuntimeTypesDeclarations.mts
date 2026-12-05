@@ -28,9 +28,9 @@ import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
 import { SelfThisTypeRecord, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
-import { SelectClassCase, CaseGroupMembers, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
+import { SelectClassCase, CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
 import { StampTypedArray } from '../abstract-ops/array-view.mts';
-import { CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
+import { IsOrdinaryMethodGroup, CallOverloadBody, CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
 import { CreateDecimalValue, decimalAdd, isDecimalObject, type DecimalObject, DecimalFromResult, CreateDecimalSpecial } from '../intrinsics/Decimal.mts';
 import { isFloat128Object, Float128ToBinary128, Binary128ToFloat128 } from '../intrinsics/Float128.mts';
 import { add as float128Add, finite as float128Finite } from '../intrinsics/Float128Arithmetic.mts';
@@ -3647,7 +3647,7 @@ export function* SpecializeGenericFunction(fn: ObjectValue, ref: unknown, node: 
     // method's clause may name its class's parameters) and this one.
     const whereClauses = functionWhereClauses(fn as never);
     if (whereClauses && whereClauses.length > 0) {
-      const classFrame = classTypeParameterFrame(ref);
+      const classFrame = classFrameOfMethod(fn) ?? classTypeParameterFrame(ref);
       if (classFrame) {
         pushTypeParameterFrame(classFrame);
       }
@@ -3666,7 +3666,7 @@ export function* SpecializeGenericFunction(fn: ObjectValue, ref: unknown, node: 
     const specialized = CreateBuiltinFunction(function* SpecializedCall(args: Arguments, context: { thisValue?: Value }): ValueEvaluator {
       pushTypeParameterFrame(frame);
       try {
-        return yield* Call(fn, context.thisValue ?? Value.undefined, Array.from(args, (a) => a ?? Value.undefined));
+        return yield* CallOverloadBody(fn, context.thisValue ?? Value.undefined, Array.from(args, (a) => a ?? Value.undefined));
       } finally {
         popTypeParameterFrame();
       }
@@ -3772,7 +3772,18 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
     // any generic function's specialization.
     // A call's callee passes through: the call path selects (steps 2 to 4),
     // for a group with no owner as for one with an owner.
-    if (asCallee && CaseGroupMembers(value)) return ref;
+    const bareCallable = () => {
+      if (typeof asCallee !== 'object') return ref;
+      asCallee.reference = inspected.Value as Value | ReferenceRecord;
+      return value;
+    };
+    if (IsOrdinaryMethodGroup(value)) {
+      if (asCallee) return bareCallable();
+      const choice = Q(yield* ExplicitOrdinaryMethod(value, node.TypeArguments.TypeArgumentList, 'this method'));
+      const params = functionTypeParameters(choice.fn as never)!;
+      return CompleteSpecializationResult(Q(yield* SpecializeGenericFunction(choice.fn as ObjectValue, inspected.Value, node, params, choice.frame)));
+    }
+    if (asCallee && CaseGroupMembers(value)) return bareCallable();
     const caseMembers = asCallee ? undefined : CaseGroupMembers(value);
     if (caseMembers) {
       const inner = (node as unknown as { Expression?: { type?: string, name?: string } }).Expression;
@@ -3801,11 +3812,11 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
       const specialized = Q(yield* SpecializeGenericFunction(value, inspected.Value, node, fnParams));
       return CompleteSpecializationResult(specialized);
     }
-    if (fnParams?.length && !LookupClassType(value as unknown as object)) return ref;
+    if (fnParams?.length && !LookupClassType(value as unknown as object)) return bareCallable();
     // MakeOverloadedFunction's dispatcher keeps the declarations in its slots;
     // its own ECMAScriptCode is absent. A generic member can bind at the call.
     const members = (value as { OverloadFunctions?: readonly Value[] }).OverloadFunctions;
-    if (asCallee && members?.some((member) => functionTypeParameters(member as never)?.length)) return ref;
+    if (asCallee && members?.some((member) => functionTypeParameters(member as never)?.length)) return bareCallable();
   }
   if (surroundingAgent.feature('runtime-types') && value instanceof ObjectValue) {
     const classType = LookupClassType(value as unknown as object);

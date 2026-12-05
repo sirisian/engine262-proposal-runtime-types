@@ -2,16 +2,16 @@ import { specializedVectorMethod } from '../type-system/vector-specialization.mt
 import { Value, ReferenceRecord, JSStringValue } from '../value.mts';
 import { IsInTailPosition } from '../static-semantics/all.mts';
 import { Q } from '../completion.mts';
-import { functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject } from '../abstract-ops/runtime-types.mts';
+import { IsOrdinaryMethodGroup, CallOverloadBody, classFrameOfMethod, functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject } from '../abstract-ops/runtime-types.mts';
 import { vectorConstantLane } from '../type-system/vector-ops.mts';
 import { VectorValue } from '../value.mts';
 import { Throw } from '../host-defined/error-messages.mts';
 import { Evaluate, type PlainEvaluator, type ValueEvaluator } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ObjectValue as ObjectValueClass } from '../value.mts';
-import { RuntimeTypeOf, BindTypeArgumentsInto, BindTypeParameterTyped } from '../type-system/runtime.mts';
+import { contextualTypeFor, RuntimeTypeOf, BindTypeArgumentsInto, BindTypeParameterTyped } from '../type-system/runtime.mts';
 import type { ArgumentItem } from '../type-system/named-arguments.mts';
-import { CaseGroupMembers, SelectExplicitCase, WithSelectedInvocation } from '../abstract-ops/callable-selection.mts';
+import { CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, WithSelectedInvocation } from '../abstract-ops/callable-selection.mts';
 import { DereferenceReferenceValue } from '../abstract-ops/reference-operations.mts';
 import { OverloadSignatureOf } from '../abstract-ops/runtime-types.mts';
 import { ClassFieldReflection, TypeStructureReflection } from '../intrinsics/Reflect.mts';
@@ -138,9 +138,15 @@ export function classTypeParameterFrame(ref: unknown): Map<string, TypeRecord> |
 
 /** Bind a direct explicit call in its caller and select using its actual value arguments. */
 export function* PrepareExplicitCall(func: Value, typeArgs: readonly ParseNode.Type[], name: string,
-  getClassFrame: () => Map<string, TypeRecord> | null, evaluateArguments: () => PlainEvaluator<readonly ArgumentItem<Value>[]>):
-  PlainEvaluator<{ fn: Value, frame?: Map<string, TypeRecord>, selected?: boolean, arguments?: readonly Value[] }> {
-  const members = CaseGroupMembers(func);
+  getClassFrame: () => Map<string, TypeRecord> | null, evaluateArguments: () => PlainEvaluator<readonly ArgumentItem<Value>[]>, context?: TypeRecord):
+  PlainEvaluator<{ fn: Value, frame?: Map<string, TypeRecord>, selected?: boolean, invoke?: typeof Call, arguments?: readonly Value[] }> {
+  const ordinaryGroup = IsOrdinaryMethodGroup(func);
+  if (ordinaryGroup) {
+    const choice = Q(yield* ExplicitOrdinaryMethod(func, typeArgs, name, evaluateArguments, context));
+    if (choice.frame) return { ...choice, invoke: CallOverloadBody };
+    func = choice.fn;
+  }
+  const members = ordinaryGroup ? undefined : CaseGroupMembers(func);
   if (members) {
     const choice = Q(yield* SelectExplicitCase(members, typeArgs, name, evaluateArguments, getClassFrame()));
     if (choice.frame) return { ...choice, selected: true };
@@ -160,7 +166,7 @@ export function* PrepareExplicitCall(func: Value, typeArgs: readonly ParseNode.T
     if (bound && parameter.IsValueParameter) Q(yield* BindTypeParameterTyped(frame, parameterName, bound, parameter));
   }
   if (functionWhereClauses(func as never)?.length) {
-    const classFrame = getClassFrame();
+    const classFrame = (ordinaryGroup && classFrameOfMethod(func)) || getClassFrame();
     if (classFrame) pushTypeParameterFrame(classFrame);
     pushTypeParameterFrame(frame);
     try {
@@ -171,7 +177,7 @@ export function* PrepareExplicitCall(func: Value, typeArgs: readonly ParseNode.T
       if (classFrame) popTypeParameterFrame();
     }
   }
-  return { fn: func, frame };
+  return { fn: func, frame, invoke: ordinaryGroup ? CallOverloadBody : undefined };
 }
 
 export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpression): ValueEvaluator {
@@ -1218,9 +1224,17 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
     const inner = memberExpr.Expression;
     const name = inner.type === 'IdentifierReference' ? inner.name : 'this function';
     const choice = Q(yield* PrepareExplicitCall(func, memberExpr.TypeArguments.TypeArgumentList, name,
-      () => classTypeParameterFrame(ref), () => ArgumentListEvaluationItems(args)));
+      () => classTypeParameterFrame(ref), () => ArgumentListEvaluationItems(args), contextualTypeFor(CallExpression)));
     func = choice.fn;
     explicitFrame = choice.frame;
+    if (choice.invoke && explicitFrame) {
+      pushTypeParameterFrame(explicitFrame);
+      try {
+        return yield* EvaluateCall(func, ref, args, tailCall, CallExpression, choice.arguments, choice.invoke);
+      } finally {
+        popTypeParameterFrame();
+      }
+    }
     if (choice.selected && explicitFrame) {
       pushTypeParameterFrame(explicitFrame);
       try {

@@ -1,9 +1,13 @@
 import { Value } from '../value.mts';
+import type { ParseNode } from '../parser/ParseNode.mts';
+import { directInferenceEvidence, directOverloadBindings } from './direct-overload-inference.mts';
+import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { ContractReadsCall } from './contract-parameters.mts';
 import { sameConstructParameter } from './callable-shapes.mts';
 import { admitsMissingValue } from './reference-rest.mts';
 import { resolveOverloadByTypes, type OverloadResolution, type OverloadSignature } from './overloads.mts';
 import { IsAssignable, IsSubtype, OverrideParametersSubtype, SameType, SignatureNarrowingsSubtype } from './relations.mts';
-import { AbstractMethodDeclaration, ImplementedAbstractMethods, mentionsTypeParameter, type Known, type ParameterRecord, type SignatureRecord, type TypeRecord } from './records.mts';
+import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, builtinTypeRecord, substituteFreeTypeParameters, mentionsTypeParameter, type Known, type ParameterRecord, type SignatureRecord, type TypeRecord } from './records.mts';
 
 /** #sec-typed-classes: one arm overrides another by its parameter types alone. */
 export const sameParameterTypes = (x: SignatureRecord, y: SignatureRecord): boolean => x.Parameters.length === y.Parameters.length
@@ -58,6 +62,63 @@ const membersOf = (t: TypeRecord): readonly TypeRecord[] => (t.Kind === 'union' 
 type Selection = (choices: readonly OverloadSignature[], types: readonly TypeRecord[], usableOnly?: boolean) => OverloadResolution;
 type Conflict = { kind: 'ambiguous' } | { kind: 'result', derivedWins: boolean, won: TypeRecord, lost: TypeRecord };
 
+/** A literal verdict or identity of two known Type Objects needs no call to
+ * the predicate. Anything else must establish its own applicability. */
+function admitsGenericWitness(arm: SignatureRecord, bindings: ReadonlyMap<string, TypeRecord>): boolean {
+  const source = arm[MethodContractDeclaration] as { WhereClauses?: readonly ParseNode.WhereClause[] } | undefined;
+  const unwrap = (node: ParseNode): ParseNode => {
+    while (node.type === 'ParenthesizedExpression') node = node.Expression;
+    return node;
+  };
+  const typeOf = (operand: ParseNode) => {
+    const node = unwrap(operand);
+    if (node.type !== 'IdentifierReference') return undefined;
+    const binding = ResolveBindingDeclaration(node, node.name);
+    if (binding) return binding.kind === 'type-parameter' ? bindings.get(node.name) : undefined;
+    const builtin = builtinTypeRecord(node.name);
+    return builtin?.Kind === 'primitive' && !builtin.Arguments.length ? builtin : undefined;
+  };
+  return (source?.WhereClauses ?? []).every((clause) => {
+    if (ContractReadsCall(clause)) return true;
+    const condition = unwrap(clause.RefinementPredicate as ParseNode);
+    if (condition.type === 'BooleanLiteral') return condition.value;
+    if (condition.type !== 'EqualityExpression' || (condition.operator !== '===' && condition.operator !== '!==')) return false;
+    const left = typeOf(condition.EqualityExpression), right = typeOf(condition.RelationalExpression);
+    return !!left && !!right && SameType(left, right) === (condition.operator === '===');
+  });
+}
+
+/** A concrete call domain of either independently callable arm can witness a
+ * change of winner. Close each generic from the same supplied types before
+ * comparing results. A specialization filter can exclude that binding. */
+function directGenericConflict(mine: SignatureRecord, theirs: SignatureRecord, select: Selection): Conflict | undefined {
+  const arms = [mine, theirs];
+  if (arms.some((arm) => arm.Untyped || arm.Narrows?.length
+      || arm.Parameters.some((p) => !p.Type || p.Optional || p.Rest || p.Ref || p.Initial !== undefined))) return undefined;
+  const choices = arms.map((arm) => ({ Parameters: arm.Parameters, TypeParameters: arm.TypeParameters, Function: Value.undefined }));
+  for (const source of arms) {
+    const witness = source.Parameters.map((p) => p.Type);
+    if (!witness.every(directInferenceEvidence)) continue;
+    const closed = arms.map((arm) => {
+      const result = arm.Return ?? arm.InferredReturn;
+      if (!result || result.Kind === 'any') return undefined;
+      if (!arm.TypeParameters?.length) return mentionsTypeParameter(result) ? undefined : result;
+      const bindings = directOverloadBindings(arm.TypeParameters, arm.Parameters.map((p) => p.Type), witness);
+      if (!bindings || !admitsGenericWitness(arm, bindings)) return undefined;
+      const type = substituteFreeTypeParameters(result, bindings, arm.TypeParameters.map((p) => p.Declaration));
+      return type && !mentionsTypeParameter(type) ? type : undefined;
+    });
+    if (!closed[0] || !closed[1] || choices.some((arm) => select([arm], witness, true).Kind !== 'resolved')) continue;
+    const winner = select(choices, witness);
+    if (winner.Kind === 'ambiguous') return { kind: 'ambiguous' };
+    if (winner.Kind !== 'resolved') continue;
+    const derivedWins = winner.Signature === choices[0];
+    const won = derivedWins ? closed[0] : closed[1], lost = derivedWins ? closed[1] : closed[0];
+    if (!IsSubtype(won, lost, [])) return { kind: 'result', derivedWins, won, lost };
+  }
+  return undefined;
+}
+
 /** Compare both winners using the language's ordinary overload ranking. */
 export function inheritedArmConflict(mine: SignatureRecord, theirs: SignatureRecord,
   select: Selection = (choices, types) => resolveOverloadByTypes(choices, types)): Conflict | undefined {
@@ -69,6 +130,7 @@ export function inheritedArmConflict(mine: SignatureRecord, theirs: SignatureRec
       && ambiguousOnOmittedTail(mine.Parameters, theirs.Parameters)) {
     return { kind: 'ambiguous' };
   }
+  if (mine.TypeParameters?.length || theirs.TypeParameters?.length) return directGenericConflict(mine, theirs, select);
   if (!plain(mine) || !plain(theirs)) return undefined;
   const a = mine.Parameters as readonly ParameterRecord[];
   const b = theirs.Parameters as readonly ParameterRecord[];

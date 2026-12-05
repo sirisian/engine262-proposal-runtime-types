@@ -7154,8 +7154,13 @@ function abstractCallImplementation(overloaded: Value, signatures: readonly Over
 
 /** Invoke the ranked declaration directly. Its function can also be the public
  * method, so calling its dispatcher again would rank the same arms twice. */
-function* CallOverloadBody(fn: Value, receiver: Value, args: Arguments): ValueEvaluator {
+export function* CallOverloadBody(fn: Value, receiver: Value, args: Arguments = []): ValueEvaluator {
   if (isECMAScriptFunctionObject(fn) && fn.Call === InheritedMethodCall) {
+    const items = NamedCallItemsOf(args);
+    if (items) {
+      const signature = Q(yield* LoneSignatureOf(fn));
+      args = Q(yield* BindCallArgumentItems(items, fn, signature));
+    }
     return yield* FunctionCallSlot.call(fn, receiver, args);
   }
   return yield* Call(fn, receiver, args);
@@ -7332,6 +7337,13 @@ function mergedSignatures(own: readonly OverloadSignature[], inherited: readonly
   return kept.length === 0 ? own : [...own, ...kept];
 }
 
+/** Ordinary method groups can acquire generic declarations anywhere in their
+ * effective lineage. A case group continues to use its own selector. */
+export function IsOrdinaryMethodGroup(method: Value): boolean {
+  const own = (method as OverloadSlots).OverloadFunctions;
+  return !!own?.length && (own[0] as { HomeObject?: Value }).HomeObject instanceof ObjectValue && !own.some(IsCaseArm);
+}
+
 function* ownMethodSignatures(method: Value): PlainEvaluator<readonly OverloadSignature[]> {
   if ((method as OverloadSlots).OverloadFunctions) return Q(yield* SignaturesOf(method));
   return [Q(yield* LoneSignatureOf(method))];
@@ -7345,7 +7357,9 @@ function* ownMethodSignatures(method: Value): PlainEvaluator<readonly OverloadSi
  * replaces one, as in JavaScript.
  */
 function IsCaseArm(fn: Value): boolean {
-  return SpecializedCaseDeferral(fn) !== undefined;
+  const source = (fn as { ECMAScriptCode?: { parent?: { BodylessOwner?: boolean, TypeParameters?: ParseNode.TypeParameters } } }).ECMAScriptCode?.parent;
+  const kind = source?.TypeParameters?.ListKind;
+  return !!source?.BodylessOwner || kind === 'specialization' || kind === 'mixed';
 }
 
 /**
