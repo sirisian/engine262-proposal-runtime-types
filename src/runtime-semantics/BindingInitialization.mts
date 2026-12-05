@@ -1,3 +1,4 @@
+import { SelectedContractIterator } from '../abstract-ops/runtime-types.mts';
 import { JSStringValue, Value } from '../value.mts';
 import {
   EnsureCompletion,
@@ -80,7 +81,8 @@ export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.Fo
       // fallback; acquiring it twice could repeat a getter or change targets.
       const iteratorRecord = Q(yield* GetIteratorForDestructuring(value));
       // 2. Let result be IteratorBindingInitialization of ArrayBindingPattern with arguments iteratorRecord and environment.
-      const result = EnsureCompletion(yield* IteratorBindingInitialization_ArrayBindingPattern(node, iteratorRecord, environment));
+      const prefix = SelectedContractIterator(environment, node);
+      const result = EnsureCompletion(yield* IteratorBindingInitialization_ArrayBindingPattern(node, iteratorRecord, environment, prefix));
       // 3. If iteratorRecord.[[Done]] is false, return ? IteratorClose(iteratorRecord, result).
       if (iteratorRecord.Done === Value.false) {
         return Q(yield* IteratorClose(iteratorRecord, result));

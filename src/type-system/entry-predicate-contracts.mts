@@ -1,4 +1,4 @@
-import { SameContractProperty } from './contract-patterns.mts';
+import { SameContractSubject } from './contract-patterns.mts';
 import { StringValue } from '../static-semantics/StringValue.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { CapturedBindingEvidence, DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, type EnvironmentRecord } from '../execution-context/Environment.mts';
@@ -117,7 +117,7 @@ export function ResultPredicateBindings(source: ParseNode, context: PredicateCon
 
 export function SameResultPredicate(left: ParseNode.WhereClause, a: PredicateBindings, right: ParseNode.WhereClause, b: PredicateBindings): boolean {
   return SameContractPredicate(left.RefinementPredicate, right.RefinementPredicate, a.names, b.names, (x, y) => {
-    const property = SameContractProperty(x, y);
+    const property = SameContractSubject(x, y);
     if (property !== undefined) return property;
     if (x.name === 'arguments' && y.name === 'arguments') return true;
     const from = a.captures.get(x.name), to = b.captures.get(y.name);
@@ -145,7 +145,7 @@ export function DescribeEntryContract(source: ParseNode, signature: SignatureRec
 export function EntryContractImplied(base: EntryPredicate, derived: EntryPredicate): boolean {
   const provisional = base.provisional || derived.provisional;
   return PredicatesImplied(base, derived, (left, right) => {
-    const property = SameContractProperty(left, right);
+    const property = SameContractSubject(left, right);
     if (property !== undefined) return property;
     if (left.name === 'arguments' && right.name === 'arguments') return true;
     const a = base.captures.get(left.name), b = derived.captures.get(right.name);

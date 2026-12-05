@@ -4,37 +4,48 @@ import { PropName } from '../static-semantics/PropName.mts';
 import { LexicalFreeReferences, ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { ContractFormals } from './contract-parameters.mts';
 
-/** A by-value object binding can name the same property observation in several
- * declarations. Keep its position, every key, and repeated uses of one key. */
-export interface ContractProperty {
+/** A positional subject is an object property path or an iterator element.
+ * Numeric iterator positions and string property keys have disjoint paths. */
+export interface ContractPatternSubject {
   position: number;
-  key: string;
+  key: string | number;
   path: string;
-  parent?: ContractProperty;
-  previous?: ContractProperty;
+  parent?: ContractPatternSubject;
+  previous?: ContractPatternSubject;
   element: ParseNode.BindingElementLike;
   name?: string;
 }
 
 type Layout = {
   boundNames: string[];
-  names: Map<string, ContractProperty>;
-  formals: Map<ParseNode, Map<string, ContractProperty>>;
+  names: Map<string, ContractPatternSubject>;
+  formals: Map<ParseNode, Map<string, ContractPatternSubject>>;
 };
 
 const layouts = new WeakMap<ParseNode, Layout>();
-export function ContractPropertyLayout(declaration: ParseNode): Layout {
+export function ContractPatternLayout(declaration: ParseNode): Layout {
   const known = layouts.get(declaration);
   if (known) return known;
   const layout: Layout = { boundNames: [], names: new Map(), formals: new Map() };
   ContractFormals(declaration).forEach((formal, position) => {
     if (!('BindingPattern' in formal) || !formal.BindingPattern) return;
     for (const bound of BoundNames(formal.BindingPattern)) layout.boundNames.push(bound.stringValue());
-    if (formal.BindingPattern.type !== 'ObjectBindingPattern') return;
-    const paths = new Map<string, ContractProperty>();
+    const paths = new Map<string, ContractPatternSubject>();
     layout.formals.set(formal, paths);
-    const visit = (pattern: ParseNode.ObjectBindingPattern, parent?: ContractProperty): void => {
-      const seen = new Map<string, { property: ContractProperty, count: number }>();
+    if (formal.BindingPattern.type === 'ArrayBindingPattern') {
+      formal.BindingPattern.BindingElementList.forEach((element, index) => {
+        if (element.type !== 'SingleNameBinding' || element.Initializer || element.TypedInitializer
+            || element.Ref || element.TypeAnnotation) return;
+        const name = element.BindingIdentifier.name;
+        const path = '[' + index + ']';
+        const subject = { position, key: index, path, element, name };
+        paths.set(path, subject);
+        layout.names.set(name, subject);
+      });
+      return;
+    }
+    const visit = (pattern: ParseNode.ObjectBindingPattern, parent?: ContractPatternSubject): void => {
+      const seen = new Map<string, { property: ContractPatternSubject, count: number }>();
       for (const item of pattern.BindingPropertyList) {
         const element = item.type === 'BindingProperty' ? item.BindingElement : item;
         const key = item.type === 'SingleNameBinding' ? item.BindingIdentifier.name
@@ -44,7 +55,7 @@ export function ContractPropertyLayout(declaration: ParseNode): Layout {
         const count = (prior?.count ?? 0) + 1;
         // Length-prefixing the key keeps delimiters in quoted property names unambiguous.
         const path = (parent?.path ?? '') + '/' + key.length + ':' + key + '#' + count;
-        const property: ContractProperty = { position, key, path, parent, previous: prior?.property, element };
+        const property: ContractPatternSubject = { position, key, path, parent, previous: prior?.property, element };
         seen.set(key, { property, count });
         paths.set(path, property);
         // A default, conversion or borrow can produce a different local from
@@ -65,19 +76,19 @@ export function ContractPropertyLayout(declaration: ParseNode): Layout {
   return layout;
 }
 
-const clauseProperties = new WeakMap<ParseNode.WhereClause, readonly ContractProperty[]>();
-export function ContractPropertiesOf(clause: ParseNode.WhereClause): readonly ContractProperty[] {
-  const known = clauseProperties.get(clause);
+const clauseSubjects = new WeakMap<ParseNode.WhereClause, readonly ContractPatternSubject[]>();
+export function ContractSubjectsOf(clause: ParseNode.WhereClause): readonly ContractPatternSubject[] {
+  const known = clauseSubjects.get(clause);
   if (known) return known;
   const owner = clause.parent as ParseNode;
-  const { names } = ContractPropertyLayout(owner);
-  let found: ContractProperty[] = [];
+  const { names } = ContractPatternLayout(owner);
+  let found: ContractPatternSubject[] = [];
   if (names.size) {
     const used = new Set(LexicalFreeReferences(clause.RefinementPredicate).filter((ref) =>
       names.has(ref.name) && ResolveBindingDeclaration(ref, ref.name)?.node === owner).map((ref) => ref.name));
     found = [...names.values()].filter((property) => used.has(property.name!));
   }
-  clauseProperties.set(clause, found);
+  clauseSubjects.set(clause, found);
   return found;
 }
 
@@ -90,19 +101,22 @@ export function ObservedContractElements(implementation: ParseNode, clause: Pars
   if (!clauses) observedElements.set(implementation, clauses = new WeakMap());
   const known = clauses.get(clause);
   if (known) return known;
-  const layout = ContractPropertyLayout(implementation);
+  const layout = ContractPatternLayout(implementation);
   const elements = new Set<ParseNode>();
   if (layout.formals.size) {
     const formals = ContractFormals(implementation);
     const variadic = formals.some((formal) => formal.type === 'BindingRestElement');
-    for (const subject of ContractPropertiesOf(clause)) {
+    for (const subject of ContractSubjectsOf(clause)) {
+      // Iterator values come from the traversal, including positions the
+      // selected method elides or collects into its rest array.
+      if (typeof subject.key === 'number') continue;
       // Rest partitioning can move a trailing parameter to a different
       // argument position. The actual occurrence is selected during the call.
       const possible = variadic ? layout.formals.values() : [layout.formals.get(formals[subject.position])];
       for (const paths of possible) {
         if (!paths) continue;
-        for (let part: ContractProperty | undefined = subject; part; part = part.parent) {
-          for (let occurrence: ContractProperty | undefined = part; occurrence; occurrence = occurrence.previous) {
+        for (let part: ContractPatternSubject | undefined = subject; part; part = part.parent) {
+          for (let occurrence: ContractPatternSubject | undefined = part; occurrence; occurrence = occurrence.previous) {
             const recorded = paths.get(occurrence.path);
             if (recorded) elements.add(recorded.element);
           }
@@ -115,25 +129,25 @@ export function ObservedContractElements(implementation: ParseNode, clause: Pars
   return result;
 }
 
-const propertyReferences = new WeakMap<ParseNode.IdentifierReference, ContractProperty | null>();
-function propertyReference(ref: ParseNode.IdentifierReference): ContractProperty | undefined {
-  const known = propertyReferences.get(ref);
+const subjectReferences = new WeakMap<ParseNode.IdentifierReference, ContractPatternSubject | null>();
+function subjectReference(ref: ParseNode.IdentifierReference): ContractPatternSubject | undefined {
+  const known = subjectReferences.get(ref);
   if (known !== undefined) return known ?? undefined;
   const binding = ResolveBindingDeclaration(ref, ref.name);
-  let property: ContractProperty | undefined;
+  let property: ContractPatternSubject | undefined;
   if (binding?.kind === 'parameter') {
     let clause = ref.parent;
     while (clause && clause.type !== 'WhereClause') clause = clause.parent;
     // A method factory can close over an outer method's pattern binding.
     // Only a formal of the declaration stating this clause is positional.
-    if (clause?.parent === binding.node) property = ContractPropertyLayout(binding.node).names.get(ref.name);
+    if (clause?.parent === binding.node) property = ContractPatternLayout(binding.node).names.get(ref.name);
   }
-  propertyReferences.set(ref, property ?? null);
+  subjectReferences.set(ref, property ?? null);
   return property;
 }
 
-export function SameContractProperty(a: ParseNode.IdentifierReference, b: ParseNode.IdentifierReference): boolean | undefined {
-  const left = propertyReference(a), right = propertyReference(b);
+export function SameContractSubject(a: ParseNode.IdentifierReference, b: ParseNode.IdentifierReference): boolean | undefined {
+  const left = subjectReference(a), right = subjectReference(b);
   if (!left && !right) return undefined;
   return !!left && !!right && left.position === right.position && left.path === right.path;
 }

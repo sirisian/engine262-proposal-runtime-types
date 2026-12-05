@@ -1,3 +1,4 @@
+import { BindingStepValue, SkipBindingElement, FinishContractIterator, type ContractIteratorPrefix } from '../abstract-ops/contract-iterator.mts';
 import { ObjectValue } from '../value.mts';
 import { RetainArgumentResult, CopyArgumentResults, RetainParameterConstruction,
   BeginConstructionSelections, EndConstructionSelections, CompleteConstructionSelections,
@@ -36,7 +37,6 @@ import {
   GetValue,
   InitializeReferencedBinding,
   CopyValueClassInstance,
-  IteratorStep,
   PutValue,
   ResolveBinding,
   ArrayCreate,
@@ -166,11 +166,11 @@ function IteratorBindingInitialization_FunctionRestParameter(FunctionRestParamet
 // BindingElement :
 //   SingleNameBinding
 //   BindingPattern
-function IteratorBindingInitialization_BindingElement(BindingElement: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue) {
+function IteratorBindingInitialization_BindingElement(BindingElement: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix) {
   if ('BindingPattern' in BindingElement) {
-    return IteratorBindingInitialization_BindingPattern(BindingElement, iteratorRecord, environment);
+    return IteratorBindingInitialization_BindingPattern(BindingElement, iteratorRecord, environment, prefix);
   }
-  return IteratorBindingInitialization_SingleNameBinding(BindingElement, iteratorRecord, environment);
+  return IteratorBindingInitialization_SingleNameBinding(BindingElement, iteratorRecord, environment, prefix);
 }
 
 /**
@@ -208,7 +208,7 @@ function* annotationIsWindow(annotation: ParseNode.TypeAnnotation): PlainEvaluat
   return record.Kind === 'nominal' && (record.LibraryName === 'Span' || record.LibraryName === 'ReadonlySpan');
 }
 
-function* IteratorBindingInitialization_SingleNameBinding(node: ParseNode.SingleNameBinding, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue): PlainEvaluator {
+function* IteratorBindingInitialization_SingleNameBinding(node: ParseNode.SingleNameBinding, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix): PlainEvaluator {
   const { BindingIdentifier, Initializer } = node;
   // 1. Let bindingId be StringValue of BindingIdentifier.
   const bindingId = StringValue(BindingIdentifier);
@@ -219,7 +219,7 @@ function* IteratorBindingInitialization_SingleNameBinding(node: ParseNode.Single
   // 3. If iteratorRecord.[[Done]] is false, then
   if (iteratorRecord.Done === Value.false) {
     // a. Let next be ? IteratorStepValue(iteratorRecord).
-    const nextResult = EnsureCompletion(yield* IteratorStepValue(iteratorRecord));
+    const nextResult = EnsureCompletion(yield* BindingStepValue(iteratorRecord, prefix));
     if (nextResult.Type !== 'normal') return nextResult;
     const next = nextResult.Value;
     // d. If next is not DONE,
@@ -357,7 +357,7 @@ function* IteratorBindingInitialization_SingleNameBinding(node: ParseNode.Single
 // BindingRestElement :
 //   `...` BindingIdentifier
 //   `...` BindingPattern
-function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.BindingRestElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue) {
+function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.BindingRestElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix) {
   const { BindingIdentifier, BindingPattern, TypeAnnotation } = restNode;
   // 1. Let lhs be ? ResolveBinding(StringValue of BindingIdentifier, environment).
   const lhs = BindingIdentifier ? Q(yield* ResolveBinding(StringValue(BindingIdentifier), environment, BindingIdentifier.strict)) : undefined;
@@ -369,7 +369,7 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
     const locations: ReferenceRecord[] = [];
     const borrowed: ReferenceValue[] = [];
     while (true) {
-      const next = Q(yield* IteratorStepValue(iteratorRecord));
+      const next = Q(yield* BindingStepValue(iteratorRecord, prefix));
       if (next === 'done') {
         break;
       }
@@ -418,7 +418,7 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
       // a. If iteratorRecord.[[Done]] is false, then
       if (iteratorRecord.Done === Value.false) {
         // i. Let next be ? IteratorStepValue(iteratorRecord).
-        nextResult = EnsureCompletion(yield* IteratorStepValue(iteratorRecord));
+        nextResult = EnsureCompletion(yield* BindingStepValue(iteratorRecord, prefix));
         if (nextResult.Type !== 'normal') return nextResult;
         next = nextResult.Value;
       }
@@ -507,13 +507,13 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
   }
 }
 
-function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue) {
+function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix) {
   const { BindingPattern, Initializer, TypeAnnotation } = node;
   let v: Value = Value.undefined;
   // 1. If iteratorRecord.[[Done]] is false, then
   if (iteratorRecord.Done === Value.false) {
     // a. Let next be ? IteratorStepValue(iteratorRecord).
-    const next = Q(yield* IteratorStepValue(iteratorRecord));
+    const next = Q(yield* BindingStepValue(iteratorRecord, prefix));
     if (next !== 'done') {
       // proposal-runtime-types (references extension): a parameter that is a
       // destructuring pattern consumes its argument as a value, so a ref
@@ -544,30 +544,31 @@ function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingEl
   return yield* BindingInitialization(BindingPattern, X(v), environment);
 }
 
-function* IteratorDestructuringAssignmentEvaluation(node: ParseNode.Elision, iteratorRecord: IteratorRecord): PlainEvaluator {
+function* IteratorDestructuringAssignmentEvaluation(node: ParseNode.Elision, iteratorRecord: IteratorRecord, prefix?: ContractIteratorPrefix): PlainEvaluator {
   Assert(node.type === 'Elision');
   // 1. If iteratorRecord.[[Done]] is false, then
   if (iteratorRecord.Done === Value.false) {
     // a. Perform ? IteratorStep(iteratorRecord).
-    Q(yield* IteratorStep(iteratorRecord));
+    Q(yield* SkipBindingElement(iteratorRecord, prefix));
   }
   // 2. Return NormalCompletion(empty).
   return NormalCompletion(undefined);
 }
 
-export function* IteratorBindingInitialization_ArrayBindingPattern({ BindingElementList, BindingRestElement }: ParseNode.ArrayBindingPattern, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue): PlainEvaluator {
+export function* IteratorBindingInitialization_ArrayBindingPattern({ BindingElementList, BindingRestElement }: ParseNode.ArrayBindingPattern, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, prefix?: ContractIteratorPrefix): PlainEvaluator {
   for (const BindingElement of BindingElementList) {
     if (BindingElement.type === 'Elision') {
-      Q(yield* IteratorDestructuringAssignmentEvaluation(BindingElement, iteratorRecord));
+      Q(yield* IteratorDestructuringAssignmentEvaluation(BindingElement, iteratorRecord, prefix));
     } else {
       // TODO
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      Q(yield* IteratorBindingInitialization_BindingElement(BindingElement as any, iteratorRecord, environment));
+      Q(yield* IteratorBindingInitialization_BindingElement(BindingElement as any, iteratorRecord, environment, prefix));
     }
   }
 
   if (BindingRestElement) {
-    return Q(yield* IteratorBindingInitialization_BindingRestElement(BindingRestElement, iteratorRecord, environment));
+    return Q(yield* IteratorBindingInitialization_BindingRestElement(BindingRestElement, iteratorRecord, environment, prefix));
   }
+  if (prefix) return yield* FinishContractIterator(iteratorRecord, prefix);
   return NormalCompletion(undefined);
 }
