@@ -192,7 +192,7 @@ test('an interface a class implements is checked against the set, by the checker
     .toMatchObject(rule('rt-duplicate-member'));
 });
 
-test('a partial installed before the subclass contributes instance and static overloads', () => {
+test('an installed partial contributes instance and static overloads in either order', () => {
   const part = 'partial class B { n(s: string): string { return "p"; } static n(s: string): string { return "P"; } } ';
   const derived = 'class D extends B { n(i: uint8): string { return "d"; } static n(i: uint8): string { return "D"; } via() { return super.n("s"); } } ';
   const declarations = 'class B {} ' + part + derived;
@@ -200,8 +200,9 @@ test('a partial installed before the subclass contributes instance and static ov
   expect(evaluated('function run() { ' + declarations + 'return new D().n("s"); } run();')).toBe('p');
   expectStaticTypeError(declarations + 'new D().n(true);');
   expectStaticTypeError(declarations + 'D.n(true);');
-  // A later, conditional, or shadowing partial cannot establish an installed arm.
-  for (const prefix of ['class B {} ' + derived + part, 'class B {} if (false) { ' + part + '} ' + derived,
+  expect(evaluated('class B {} ' + derived + part + 'new D().n("s") + D.n("s");')).toBe('pP');
+  expectStaticTypeError('class B {} ' + derived + 'new D().n("s");' + part);
+  for (const prefix of ['class B {} if (false) { ' + part + '} ' + derived,
     'class B {} { class B {} ' + part + '} ' + derived]) {
     expectStaticTypeError(prefix + 'new D().n("s");');
   }

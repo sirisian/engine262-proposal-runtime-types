@@ -1,6 +1,7 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { Value, type SymbolValue } from '../value.mts';
-import type { MemberContract } from './member-contracts.mts';
+import { ObjectValue, Value, type SymbolValue } from '../value.mts';
+import { EnableInheritedMethod } from '../abstract-ops/runtime-types.mts';
+import { ordinaryTypedMethod, type MemberContract } from './member-contracts.mts';
 import type { SignatureRecord, TypeRecord } from './records.mts';
 import { currentTypeParameterFrame } from './runtime.mts';
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
@@ -15,6 +16,7 @@ interface FamilyMethod { key: Key; static: boolean; arms: Arms | null }
 interface Slot {
   own?: Arms | null;
   partial?: boolean;
+  method?: WeakRef<ObjectValue>;
   children?: Set<Slot>;
 }
 interface Family {
@@ -27,16 +29,8 @@ interface Family {
 const families = new WeakMap<object, Family>();
 let partialEpoch: object | undefined;
 
-/** Case groups, accessors and plain JavaScript replacements end this lookup. */
-export function ordinaryTypedMethod(declaration: ParseNode | undefined, evaluatedPartial = false): boolean {
-  const source = declaration as (ParseNode.MethodDefinition & { BodylessOwner?: boolean }) | undefined;
-  if (!source || source.BodylessOwner || source.TypeParameters || source.WhereClauses?.length || (!evaluatedPartial && source.Decorators?.length)) return false;
-  const formals = source.UniqueFormalParameters ?? (source as { FormalParameters?: readonly ParseNode[] }).FormalParameters;
-  return !!source.TypeAnnotation || !!formals?.some((p) => !!(p as { TypeAnnotation?: unknown }).TypeAnnotation);
-}
-
 function ordinaryMethodArms(member: MemberContract, evaluatedPartial = false): Arms | null {
-  return member.kind === 'method' && !member.abstract && member.type?.Kind === 'function' && ordinaryTypedMethod(member.Declaration, evaluatedPartial)
+  return member.kind === 'method' && !member.abstract && member.type?.Kind === 'function' && !member.mixedMethodGroup && ordinaryTypedMethod(member.Declaration, evaluatedPartial)
     ? member.type.Signatures : null;
 }
 
@@ -113,6 +107,33 @@ function connect(family: Family, side: Side, key: Key, slot: Slot): void {
   }
 }
 
+// The proof outlives the constructor. A method that is still callable also
+// retains its home; publishing a partial never needs to retain the function.
+function declaredMethod(ctor: object, key: Key, isStatic: boolean): WeakRef<ObjectValue> | undefined {
+  if (!(ctor instanceof ObjectValue)) return undefined;
+  const home = isStatic ? ctor : ctor.properties.get(Value('prototype'))?.Value;
+  if (!(home instanceof ObjectValue)) return undefined;
+  const value = home.properties.get(typeof key === 'string' ? Value(key) : key)?.Value;
+  if (!(value instanceof ObjectValue)) return undefined;
+  const first = (value as { OverloadFunctions?: readonly Value[] }).OverloadFunctions?.[0] ?? value;
+  return (first as { HomeObject?: Value }).HomeObject === home ? new WeakRef(value) : undefined;
+}
+
+function enable(slot: Slot, key: Key): void {
+  const method = slot.method?.deref();
+  if (method) EnableInheritedMethod(method, typeof key === 'string' ? Value(key) : key);
+}
+
+function enableDescendants(slot: Slot, key: Key): void {
+  const pending = [...slot.children ?? []];
+  while (pending.length) {
+    const child = pending.pop()!;
+    if (child.own === null) continue;
+    enable(child, key);
+    for (const descendant of child.children ?? []) pending.push(descendant);
+  }
+}
+
 export function PrepareClassMethodFamily(ctor: Value, parent: Value, declaration: ParseNode.ClassDeclaration | ParseNode.ClassExpression,
   members: readonly MemberContract[]) {
   const family: Family = { parent: families.get(parent), instance: new Map(), static: new Map(), published: false };
@@ -138,7 +159,7 @@ export function PrepareClassMethodFamily(ctor: Value, parent: Value, declaration
       const actual = InstantiateCheckedBindings(new Map<string, TypeRecord>([['method', { Kind: 'function', Signatures: arms }]]), environment, self).get('method');
       if (actual?.Kind === 'function') arms = actual.Signatures;
     }
-    slots.set(member.key, { own: arms });
+    slots.set(member.key, { own: arms, method: arms && family.parent ? declaredMethod(ctor, member.key, member.static) : undefined });
   }
   families.set(ctor, family);
   return checkFormation(family);
@@ -159,10 +180,22 @@ function checkFormation(family: Family) {
 export function PublishClassMethodFamily(ctor: object) {
   const family = families.get(ctor);
   if (!family || family.published) return undefined;
+  const interveningPartial = family.checkedEpoch !== partialEpoch;
   const failed = checkFormation(family);
   if (failed) return failed;
   family.published = true;
   for (const side of ['instance', 'static'] as const) for (const [key, slot] of family[side]) {
+    if (interveningPartial && slot.own && slot.method) {
+      // A partial may have completed while a static initializer was running.
+      for (let parent = family.parent; parent; parent = parent.parent) {
+        const inherited = parent[side].get(key);
+        if (inherited?.own === null) break;
+        if (inherited?.partial) {
+          enable(slot, key);
+          break;
+        }
+      }
+    }
     if (slot.own || slot.children?.size) connect(family, side, key, slot);
   }
   return undefined;
@@ -215,6 +248,11 @@ export function PublishPartialFamilyMethods(ctor: object, node: ParseNode.ClassD
     }
     slot.own = ordinaryMethodArms(member, true);
     slot.partial = true;
+    if (slot.own) {
+      slot.method = declaredMethod(ctor, member.key, member.static);
+      enable(slot, member.key);
+      enableDescendants(slot, member.key);
+    }
     partialEpoch = {};
     if (!existed && slot.own && family.published) connect(family, side, member.key, slot);
   }

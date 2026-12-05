@@ -12,6 +12,15 @@ export interface MemberContract {
   readonly abstract: boolean;
   readonly type: Known;
   readonly readonly?: boolean;
+  readonly mixedMethodGroup?: boolean;
+}
+
+/** Case groups, accessors and plain JavaScript replacements end this lookup. */
+export function ordinaryTypedMethod(declaration: ParseNode | undefined, evaluatedPartial = false): boolean {
+  const source = declaration as (ParseNode.MethodDefinition & { BodylessOwner?: boolean }) | undefined;
+  if (!source || source.BodylessOwner || source.TypeParameters || source.WhereClauses?.length || (!evaluatedPartial && source.Decorators?.length)) return false;
+  const formals = source.UniqueFormalParameters ?? (source as { FormalParameters?: readonly ParseNode[] }).FormalParameters;
+  return !!source.TypeAnnotation || !!formals?.some((p) => !!(p as { TypeAnnotation?: unknown }).TypeAnnotation);
 }
 
 /** #sec-abstract-classes: placement, property identity and member kind matter. */
@@ -34,7 +43,8 @@ export function addMemberContract(members: MemberContract[], member: MemberContr
   const index = members.findIndex((prior) => prior.key === member.key && prior.static === member.static && prior.kind === member.kind);
   const prior = members[index];
   if (prior?.kind === 'method' && prior.type?.Kind === 'function' && member.type?.Kind === 'function') {
-    members[index] = { ...member, type: { Kind: 'function', Signatures: [...prior.type.Signatures, ...member.type.Signatures] } };
+    members[index] = { ...member, mixedMethodGroup: prior.mixedMethodGroup || !ordinaryTypedMethod(prior.Declaration, true)
+      || !ordinaryTypedMethod(member.Declaration, true), type: { Kind: 'function', Signatures: [...prior.type.Signatures, ...member.type.Signatures] } };
   } else if (index >= 0) members[index] = { ...prior, ...member };
   else members.push(member);
 }

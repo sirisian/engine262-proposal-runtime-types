@@ -195,6 +195,22 @@ export function RuntimePartialContributions(declaration: object): PartialStructu
   return parts;
 }
 
+// Only top-level class parts can supply source contracts to another module.
+// A module may throw after a successful registration or before reaching it.
+const executedModuleParts = new WeakMap<object, WeakSet<ParseNode>>();
+
+export function RememberExecutedModulePart(module: object | null, declaration: ParseNode.ClassDeclaration): void {
+  const container = declaration.parent?.type === 'ExportDeclaration' ? declaration.parent.parent : declaration.parent;
+  if (!module || container?.type !== 'ModuleBody') return;
+  let parts = executedModuleParts.get(module);
+  if (!parts) executedModuleParts.set(module, parts = new WeakSet());
+  parts.add(declaration);
+}
+
+export function DidExecuteModulePart(module: object, declaration: ParseNode): boolean {
+  return executedModuleParts.get(module)?.has(declaration) ?? false;
+}
+
 const publishedContributions = new WeakMap<object, Map<object, { instance: PartialStructureContribution[], static: PartialStructureContribution[] }>>();
 const modulePublications = new WeakMap<object, WeakMap<object, readonly ModulePartialContribution[]>>();
 
@@ -230,18 +246,20 @@ export function PublishModulePartialContributions(module: object, entries: reado
     const index = parts.findIndex((part) => part.Declaration === prior.Contribution.Declaration);
     if (index >= 0) parts.splice(index, 1);
   }
-  for (const entry of entries) PublishedPartialContributions(entry.Primary, entry.Static).push(entry.Contribution);
+  for (const entry of entries) PublishedPartialContributions(entry.Primary, entry.Static, true).push(entry.Contribution);
   publications.set(module, [...entries]);
 }
 
-export function PublishedPartialContributions(declaration: object, staticMembers = false): PartialStructureContribution[] {
+export function PublishedPartialContributions(declaration: object, staticMembers = false, create = false): PartialStructureContribution[] {
   let registry = publishedContributions.get(surroundingAgent);
   if (!registry) {
+    if (!create) return [];
     registry = new Map();
     publishedContributions.set(surroundingAgent, registry);
   }
   let parts = registry.get(declaration);
   if (!parts) {
+    if (!create) return [];
     parts = { instance: [], static: [] };
     registry.set(declaration, parts);
   }

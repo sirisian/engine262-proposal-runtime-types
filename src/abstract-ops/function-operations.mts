@@ -603,7 +603,7 @@ export function* InitializeFieldOrAccessor(receiver: ObjectValue, elementRecord:
 }
 
 /** https://tc39.es/ecma262/#sec-ecmascript-function-objects-call-thisargument-argumentslist */
-function* FunctionCallSlot(this: FunctionObject, thisArgument: Value, argumentsList: Arguments): ValueEvaluator {
+export function* FunctionCallSlot(this: FunctionObject, thisArgument: Value, argumentsList: Arguments): ValueEvaluator {
   const F = this;
 
   // 1. Assert: F is an ECMAScript function object.

@@ -1111,8 +1111,8 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       if (!unspecializedGeneric && (ClassTail.parent?.type === 'ClassDeclaration' || ClassTail.parent?.type === 'ClassExpression')) {
         Q(PrepareClassMethodFamily(F, constructorParent, ClassTail.parent, OwnClassMemberContractsOf(F)));
       }
-      Q(yield* MergeInheritedOverloads(proto));
-      Q(yield* MergeInheritedOverloads(F));
+      Q(yield* MergeInheritedOverloads(proto, F));
+      Q(yield* MergeInheritedOverloads(F, F));
     }
     F.Elements = instanceElements;
     F.Initializers = instanceMethodExtraInitializers;
@@ -1461,8 +1461,8 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       if (!unspecializedGeneric && (ClassTail.parent?.type === 'ClassDeclaration' || ClassTail.parent?.type === 'ClassExpression')) {
         Q(PrepareClassMethodFamily(F, constructorParent, ClassTail.parent, OwnClassMemberContractsOf(F)));
       }
-      Q(yield* MergeInheritedOverloads(proto));
-      Q(yield* MergeInheritedOverloads(F));
+      Q(yield* MergeInheritedOverloads(proto, F));
+      Q(yield* MergeInheritedOverloads(F, F));
     }
     // 26. Set the running execution context's LexicalEnvironment to env.
     surroundingAgent.runningExecutionContext.LexicalEnvironment = env;

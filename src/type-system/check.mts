@@ -1,3 +1,4 @@
+import { ModuleRequestsKeyEqual } from '../static-semantics/ModuleRequests.mts';
 import { decodeFloat16, encodeFloat16 } from '../host-defined/ieee754.mts';
 import type { Formattable } from '../host-defined/error-messages.mts';
 import { SelectCase, ValueArityAdmits, CaseParameters, CaseArgumentsAdmit, PlaceCaseArguments } from '../abstract-ops/callable-selection.mts';
@@ -8,7 +9,7 @@ import { skipDebugger, type Evaluator } from '../evaluator.mts';
 import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { MostSpecificPrimitiveOperator, OperandNamesCapture } from '../runtime-semantics/ApplyStringOrNumericBinaryOperator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import type { AbstractModuleRecord, ResolvedBindingRecord } from '../modules.mts';
+import { CyclicModuleRecord, type AbstractModuleRecord, type ResolvedBindingRecord } from '../modules.mts';
 import { setNodeParent } from '../parse.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
 import { type PrimitiveOperatorEntry, ContractFactsOf, NumericArmRank, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription } from '../abstract-ops/runtime-types.mts';
@@ -53,7 +54,7 @@ import { OriginalLibraryFunction, ProvenLibraryOperations } from './library-oper
 import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-arguments.mts';
 import { ProvenStaticLibraryOperations } from './static-library-origin.mts';
 import { ProvenArrayCapacityMembers } from './array-capacity-origin.mts';
-import { IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, ClassBodySelfOwner, MergePartialStructures, PartialBindings, BoundPartialStructure, BoundPartialConversionType, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
+import { DidExecuteModulePart, IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, ClassBodySelfOwner, MergePartialStructures, PartialBindings, BoundPartialStructure, BoundPartialConversionType, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
 import { VectorMaskMethodSignature } from './vector-signatures.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { CompletionPaths, CompletionValues } from './completion-values.mts';
@@ -144,7 +145,7 @@ import {
   awaitedElementType, numericFamilyOf, isRangeFamilyName, rangePropertyType, rangeArithmeticResultType, rangeIntersectionResultType, boundOrdinalOf, spanElementOfReceiver, isReadonlySpanReceiver, WINDOW_LIBRARY_NAMES, spanExtentOfReceiver, iteratorMethodSignature, collectionMethodSignature, promiseMethodSignature,
   libraryConstructParameters, iteratorHelperType,
 } from './std-signatures.mts';
-import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
+import { ordinaryTypedMethod, memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
 import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
@@ -12624,6 +12625,88 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       receiver = receiver.Base ?? null;
     }
     return null;
+  };
+
+  // A completed dependency must have run its unconditional top-level parts
+  // before this module can enter. Cyclic and independently linked modules
+  // supply this proof only through a registration that actually succeeded.
+  const eagerDependencies = new Map<AbstractModuleRecord, Set<AbstractModuleRecord>>();
+  const dependenciesOf = (module: AbstractModuleRecord): Set<AbstractModuleRecord> => {
+    const cached = eagerDependencies.get(module);
+    if (cached) return cached;
+    const reachable = new Set<AbstractModuleRecord>();
+    const pending = [module];
+    while (pending.length) {
+      const next = pending.pop()!;
+      if (!(next instanceof CyclicModuleRecord)) continue;
+      for (const request of next.RequestedModules) {
+        if (request.Phase !== 'evaluation') continue;
+        const child = next.LoadedModules.find((entry) => ModuleRequestsKeyEqual(entry, request))?.Module;
+        if (child && !reachable.has(child)) {
+          reachable.add(child);
+          pending.push(child);
+        }
+      }
+    }
+    eagerDependencies.set(module, reachable);
+    return reachable;
+  };
+  const externalMethodPart = (part: PartialStructureContribution): boolean => {
+    let source: ParseNode = part.Declaration;
+    while (source.parent) source = source.parent;
+    const current = moduleCheckInputs.get(root)?.sourceModule;
+    const producer = moduleCheckInputs.get(source)?.sourceModule;
+    if (!current || source === root || !producer) return false;
+    return DidExecuteModulePart(producer, part.Declaration)
+      || (dependenciesOf(current).has(producer) && !dependenciesOf(producer).has(current));
+  };
+  const participatingMethod = (cls: ParseNode, key: string | SymbolValue, isStatic: boolean): boolean | undefined => {
+    const declared = declaresMethod(cls, key, isStatic);
+    if (!declared) return declared;
+    return classBodyOf(cls).filter((e) => !!(e as { static?: boolean }).static === isStatic
+      && memberKind(e) === 'method' && classElementKey(nodeField<ParseNode.ClassElementName>(e, 'ClassElementName')) === key)
+      .every((e) => ordinaryTypedMethod(e, IsPartialDeclaration(cls)));
+  };
+  // A class summary records the arms present at formation. A later property
+  // read can also see a partial completed before that read in its own scope.
+  const currentMethodRead = (node: ParseNode.MemberExpression, receiver: Known, key: string | SymbolValue, original: Known): Known => {
+    if (original?.Kind !== 'function' || !original.Signatures.length || original.OpenMethod) return original;
+    const parts = precedingClassParts(node);
+    if (!parts.length && root.type !== 'Module') return original;
+    let target = receiver;
+    const isStatic = receiver?.Kind !== 'nominal';
+    if (isStatic) {
+      const origin = stableClassOrigin(node.MemberExpression);
+      if (!origin || origin.bounded) return original;
+      target = origin.arguments ? selectedConstructorInstance(origin) : instanceTypeOf(origin.declaration);
+    }
+    if (target?.Kind !== 'nominal' || (!isStatic && target.InstanceFieldKeys?.includes(key))) return original;
+    let arms = original.Signatures;
+    const seen = new Set<ParseNode>();
+    for (let at: Known = target; at?.Kind === 'nominal'; at = at.Base ?? null) {
+      const cls = at.Declaration;
+      if ((cls.type !== 'ClassDeclaration' && cls.type !== 'ClassExpression') || seen.has(cls)) break;
+      seen.add(cls);
+      const declared = participatingMethod(cls, key, isStatic);
+      if (declared === false) break;
+      if (declared) continue;
+      const local = parts.filter((part) => partialPrimaryOf(part) === cls).map((part) => partialContribution(part, isStatic));
+      const external = root.type === 'Module' ? PublishedPartialContributions(cls, isStatic).filter(externalMethodPart) : [];
+      for (const part of [...local, ...external]) {
+        if (part.Declaration.type !== 'ClassDeclaration' || part.Declaration.ClassTail.WhereClauses?.length) continue;
+        const eligible = participatingMethod(part.Declaration, key, isStatic);
+        if (eligible === undefined) continue;
+        const bindings = PartialBindings(at, part);
+        if (!bindings) continue;
+        if (!eligible) return arms === original.Signatures ? original : { ...original, Signatures: arms };
+        const shape = BoundPartialStructure(at, part, bindings);
+        const type = shape?.Kind === 'object' ? shape.Properties.find((p) => p.key === key)?.type : undefined;
+        if (type?.Kind !== 'function') continue;
+        const kept = keptInheritedArms(arms, type.Signatures);
+        if (kept.length) arms = [...arms, ...kept];
+      }
+    }
+    return arms === original.Signatures ? original : { ...original, Signatures: arms };
   };
 
   /**
@@ -29505,7 +29588,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const read = memberReadType(bound, key);
             if (read) return read;
           }
-          if (key instanceof SymbolValue) return memberReadType(base, key);
+          if (key instanceof SymbolValue) return currentMethodRead(node, base, key, memberReadType(base, key));
           if (typeof key === 'string') {
             const libraryMember = collectionMemberType(base, key) ?? VectorMaskMethodSignature(base, key);
             if (libraryMember) return libraryMember;
@@ -29859,7 +29942,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return accessed;
             }
           }
-          return memberReadType(receiver, m.IdentifierName.name);
+          return currentMethodRead(node, receiver, m.IdentifierName.name, memberReadType(receiver, m.IdentifierName.name));
         }
         // The index judgments below decide a READ. The operand of a `delete` is
         // not one: the engine's rule there is the opposite way round - deleting a
@@ -48620,6 +48703,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         view.origin = undefined;
       } else {
         const member = {
+          // The taken property read occurs at this source position, including
+          // for ordinary method overloads installed before the optional chain.
+          parent: chain, location: chain.location, sourceText: chain.sourceText,
           type: 'MemberExpression', MemberExpression: view.expression,
           IdentifierName: chain.IdentifierName, PrivateIdentifier: chain.PrivateIdentifier, Expression: chain.Expression,
         } as ParseNode.MemberExpression;

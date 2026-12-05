@@ -1,7 +1,7 @@
 import { isBoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
 import { isProxyExoticObject } from '../intrinsics/Proxy.mts';
 import type { TypeRecord } from '../type-system/records.mts';
-import { IsPartialDeclaration } from '../type-system/partial-types.mts';
+import { IsPartialDeclaration, RememberExecutedModulePart } from '../type-system/partial-types.mts';
 import { Value, ObjectValue } from '../value.mts';
 import { StringValue } from '../static-semantics/all.mts';
 import { Q, NormalCompletion, EnsureCompletion } from '../completion.mts';
@@ -64,6 +64,7 @@ function* BindingClassDeclarationEvaluationImpl(ClassDeclaration: ParseNode.Clas
       return Throw.TypeError('$1 is not a class and cannot be extended by a partial class', partialName);
     }
     Q(yield* RegisterPartialClass(existing, ClassDeclaration));
+    RememberExecutedModulePart(surroundingAgent.runningExecutionContext.ScriptOrModule, ClassDeclaration);
     return existing;
   }
   if (!BindingIdentifier) {

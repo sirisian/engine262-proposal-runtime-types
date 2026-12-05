@@ -1,4 +1,4 @@
-import { CheckPartialFamilyMethod, HasPartialFamilyComparison, ordinaryTypedMethod, PublishPartialFamilyMethods } from '../type-system/partial-method-families.mts';
+import { CheckPartialFamilyMethod, HasPartialFamilyComparison, PublishPartialFamilyMethods } from '../type-system/partial-method-families.mts';
 import { admitNumericPattern } from '../type-system/literal-fit.mts';
 import { SourceWhereType, lookupTypeParameter } from '../type-system/runtime.mts';
 import { RegisterFunctionTypeParameterScope, copyTypeParameterFrame, bindTypeParameter, implicitFalseDefaultMatches } from '../type-system/runtime.mts';
@@ -39,7 +39,7 @@ import type { Arguments, ReferenceRecord } from '../value.mts';
 import { ClaimEnumerator, MergesInheritedArms } from '../abstract-ops/runtime-types.mts';
 import { CreateArrayFromList } from '../abstract-ops/all.mts';
 import { CheckedPropertyKeyOf } from '../type-system/symbol-key-dependencies.mts';
-import { addMemberContract, type MemberContract } from '../type-system/member-contracts.mts';
+import { addMemberContract, ordinaryTypedMethod, type MemberContract } from '../type-system/member-contracts.mts';
 import { IsAssignable, IsSubtype, SameType } from '../type-system/relations.mts';
 import { TypedNumberValue } from '../value.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
