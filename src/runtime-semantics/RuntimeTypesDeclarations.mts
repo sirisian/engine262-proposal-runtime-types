@@ -30,7 +30,7 @@ import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { SelectClassCase, CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
 import { StampTypedArray } from '../abstract-ops/array-view.mts';
-import { IsOrdinaryMethodGroup, CallOverloadBody, CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
+import { IsOrdinaryMethodGroup, CallOverloadBody, CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, MethodContractRevision, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
 import { CreateDecimalValue, decimalAdd, isDecimalObject, type DecimalObject, DecimalFromResult, CreateDecimalSpecial } from '../intrinsics/Decimal.mts';
 import { isFloat128Object, Float128ToBinary128, Binary128ToFloat128 } from '../intrinsics/Float128.mts';
 import { add as float128Add, finite as float128Finite } from '../intrinsics/Float128Arithmetic.mts';
@@ -3590,7 +3590,8 @@ function* FamilyApplicationFor(node: ParseNode.TypeArgumentsExpression): PlainEv
 }
 
 /** One specialization per (function object, ordered bindings). */
-const genericFunctionSpecializations = new WeakMap<object, Map<string, Value>>();
+type FunctionSpecialization = { callable: Value, contractRevision?: symbol };
+const genericFunctionSpecializations = new WeakMap<object, Map<string, FunctionSpecialization>>();
 
 /**
  * Set by the call paths around evaluating a `TypeArgumentsExpression` CALLEE,
@@ -3636,15 +3637,14 @@ export function* SpecializeGenericFunction(fn: ObjectValue, ref: unknown, node: 
     const key = bound.map(specializationKeyOf).join('|');
     let table = genericFunctionSpecializations.get(fn as unknown as object);
     if (!table) {
-      table = new Map<string, Value>();
+      table = new Map<string, FunctionSpecialization>();
       genericFunctionSpecializations.set(fn as unknown as object, table);
     }
     const existing = table.get(key);
-    if (existing) {
-      return existing;
-    }
-    // #sec-generic-where: checked once, at creation, over the class's frame (a
-    // method's clause may name its class's parameters) and this one.
+    const revision = MethodContractRevision(fn);
+    if (existing && existing.contractRevision === revision) return existing.callable;
+    // A late partial may introduce a specialization predicate for a previously
+    // cached binding. A still-admitted binding keeps its callable identity.
     const whereClauses = functionWhereClauses(fn as never);
     if (whereClauses && whereClauses.length > 0) {
       const classFrame = classFrameOfMethod(fn) ?? classTypeParameterFrame(ref);
@@ -3662,6 +3662,12 @@ export function* SpecializeGenericFunction(fn: ObjectValue, ref: unknown, node: 
           popTypeParameterFrame();
         }
       }
+    }
+    if (existing) {
+      const unavailable = RequiredModuleInputFailure();
+      if (unavailable) return unavailable;
+      existing.contractRevision = revision;
+      return existing.callable;
     }
     const specialized = CreateBuiltinFunction(function* SpecializedCall(args: Arguments, context: { thisValue?: Value }): ValueEvaluator {
       pushTypeParameterFrame(frame);
@@ -3691,7 +3697,7 @@ export function* SpecializeGenericFunction(fn: ObjectValue, ref: unknown, node: 
     }
     const unavailable = RequiredModuleInputFailure();
     if (unavailable) return unavailable;
-    table.set(key, specialized);
+    table.set(key, { callable: specialized, contractRevision: revision });
     return specialized;
   });
 }

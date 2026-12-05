@@ -31,7 +31,7 @@ import {
   SameValue,
   type OrdinaryObject,
 } from './all.mts';
-import { AdmitGeneratorReturn, EnforceResumableReturn, IsAdmittedGeneratorReturn } from './runtime-types.mts';
+import { AdmitGeneratorReturn, EnforceResumableReturn, IsAdmittedGeneratorReturn, VerifyContracts } from './runtime-types.mts';
 import {
   RunSuspendedContext, Throw, type Realm, surroundingAgent,
   RunCallerContext,
@@ -92,7 +92,13 @@ export function AsyncGeneratorStart(generator: AsyncGeneratorObject, generatorBo
       && !IsAdmittedGeneratorReturn(acGenerator, result)) {
       const converted = EnsureCompletion(yield* EnforceResumableReturn(acGenContext.Function,
         result instanceof ReturnCompletion ? result.Value : Value.undefined, 'async-generator'));
-      result = converted.Type === 'throw' ? converted : ReturnCompletion(converted.Value);
+      if (converted.Type === 'throw') {
+        result = converted;
+      } else {
+        const contract = acGenContext.Function === Value.null ? undefined
+          : EnsureCompletion(yield* VerifyContracts(acGenContext.Function, converted.Value, [], 'result'));
+        result = contract?.Type === 'throw' ? contract : ReturnCompletion(converted.Value);
+      }
     }
     // c. Assert: If we return here, the async generator either threw an exception or performed either an implicit or explicit return.
     // d. Remove genContext from the execution context stack and restore the execution context

@@ -34,7 +34,7 @@ import { isBitLaneType, vectorShape } from '../type-system/vector-ops.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
+import { IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, DirectWhereDeclarationsOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
 import { AbstractMethodDeclaration, generatorDeclaredType, generatorParameters, anyType, displayType, makePrimitive, builtinTypeRecord, UnderlyingOf, type TypeRecord, type TypeParameterRecord, type SignatureRecord, type ParameterRecord, substituteFreeTypeParameters, type MetadataRecord, propertyKeyValue, mentionsTypeParameter, typeParameterRecordsOf } from '../type-system/records.mts';
 import { IsAssignable, IsSubtype, SameMetadata, SameType, SameTypeStructural, TuplePositionsAre, COLLECTION_LIBRARY_NAMES, InterfaceApplicationsOf } from '../type-system/relations.mts';
 import { IsReferenceClass, IsValueTypeClass, LayoutOf, SubclassAddsStorageOver, IsValueType, ValueFieldsOf } from '../type-system/layout.mts';
@@ -5621,6 +5621,8 @@ export function functionWhereClauses(fn: AnnotatedFunction): readonly ParseNode[
   const code = fn.ECMAScriptCode as { parent?: { WhereClauses?: readonly ParseNode[] | null } } | null | undefined;
   const list = code?.parent?.WhereClauses;
   if (list && list.length > 0) return list;
+  const actual = methodContracts.get(fn);
+  if (actual) return actual.stating;
   // A member that states no clause keeps the clauses of the member it
   // overrides or implements (round 5 follow-up, Q21), so a call that reaches it
   // through `any` is held to them as a typed call is.
@@ -6226,12 +6228,12 @@ function predicateNamesReturn(predicate: object): boolean {
  */
 export function* VerifyContracts(fn: object, result: Value, args: readonly Value[] = [], phase: 'entry' | 'result' | 'all' = 'all'): ValueEvaluator {
   const implementation = (fn as { ECMAScriptCode?: { parent?: ParseNode } }).ECMAScriptCode?.parent;
-  const inherited = implementation && InheritedWhereDeclarationsOf(implementation);
-  if (!inherited?.length) return yield* VerifyContractClauses(fn, functionWhereClauses(fn), result, args, phase);
-  const alternatives = inherited.flatMap((declaration) => {
-    const clauses = (declaration as { WhereClauses?: readonly ParseNode[] }).WhereClauses ?? [];
-    return contractApplications(fn, declaration, true).map((reading) => ({ clauses, reading }));
-  });
+  const invocation = contractActivation(surroundingAgent.runningExecutionContext.LexicalEnvironment);
+  const alternatives = invocation?.readings ?? [];
+  if (!alternatives.length) {
+    const clauses = (implementation as { WhereClauses?: readonly ParseNode[] } | undefined)?.WhereClauses ?? null;
+    return yield* VerifyContractClauses(fn, clauses, result, args, phase);
+  }
   if (alternatives.length === 1) {
     const [{ clauses, reading }] = alternatives;
     return yield* VerifyContractClauses(fn, clauses, result, args, phase, reading);
@@ -6263,7 +6265,61 @@ type ContractReading = {
   captured?: CapturedTypeContext,
   home?: ObjectValue,
 };
-type MethodSource = { Environment: EnvironmentRecord, HomeObject?: Value, ECMAScriptCode?: { parent?: ParseNode } };
+type MethodSource = CapturedTypeContext & { HomeObject?: Value, ECMAScriptCode?: { parent?: ParseNode } };
+type ContractOrigin = { declaration: ParseNode, method: object };
+type ReadContract = { reading: ContractReading, clauses: readonly ParseNode[] };
+type MethodContracts = { origins: readonly ContractOrigin[], stating: readonly ParseNode[] | null, revision: symbol };
+const methodContracts = new WeakMap<object, MethodContracts>();
+
+/** A cached specialization can keep its identity across compatible publications. */
+export function MethodContractRevision(fn: object): symbol | undefined {
+  return methodContracts.get(fn)?.revision;
+}
+
+function writtenClauses(declaration: ParseNode): readonly ParseNode[] {
+  return (declaration as { WhereClauses?: readonly ParseNode[] }).WhereClauses ?? [];
+}
+
+function checkedOrigins(method: object): ContractOrigin[] {
+  const declaration = (method as MethodSource).ECMAScriptCode?.parent;
+  return declaration ? InheritedWhereDeclarationsOf(declaration).map((source) => ({ declaration: source, method })) : [];
+}
+
+/** Install an immutable set of origins on the actual overriding function. A
+ * later publication replaces the set. Calls already admitted retain theirs. */
+export function InheritMethodContracts(method: object, parent: object): void {
+  const declaration = (method as MethodSource).ECMAScriptCode?.parent;
+  const base = (parent as MethodSource).ECMAScriptCode?.parent;
+  if (!declaration || !base || writtenClauses(declaration).length) return;
+  const prior = methodContracts.get(parent)?.origins ?? checkedOrigins(parent);
+  const origins: ContractOrigin[] = prior.length ? [...prior] : [{ declaration: base, method: parent }];
+  for (const source of DirectWhereDeclarationsOf(declaration)) {
+    if (enclosingContractOwner(source)?.type !== 'InterfaceDeclaration') continue;
+    const inherited = InheritedWhereDeclarationsOf(source);
+    for (const signature of inherited.length ? inherited : [source]) origins.push({ declaration: signature, method });
+  }
+  const stating = origins.map((origin) => writtenClauses(origin.declaration)).find((list) => list.length) ?? null;
+  const previous = methodContracts.get(method);
+  if (previous && origins.length === previous.origins.length && origins.every((source, i) =>
+    source.method === previous.origins[i].method && source.declaration === previous.origins[i].declaration)) return;
+  if (stating || InheritedWhereDeclarationOf(declaration)) methodContracts.set(method, { origins, stating, revision: Symbol() });
+  else methodContracts.delete(method);
+}
+
+function inheritedReadings(fn: object, atCall: boolean): ReadContract[] {
+  const origins = methodContracts.get(fn)?.origins ?? checkedOrigins(fn);
+  if (!origins.some(({ declaration }) => writtenClauses(declaration).length)) return [];
+  const alternatives: ReadContract[] = [];
+  for (const { declaration, method } of origins) {
+    for (const reading of contractApplications(method, declaration, atCall)) {
+      if (alternatives.some(({ reading: other }) => other.declaration === declaration && other.home === reading.home
+        && other.captured?.Environment === reading.captured?.Environment && other.captured?.PrivateEnvironment === reading.captured?.PrivateEnvironment
+        && (other.application === reading.application || (other.application && reading.application && SameType(other.application, reading.application))))) continue;
+      alternatives.push({ reading, clauses: writtenClauses(declaration) });
+    }
+  }
+  return alternatives;
+}
 
 function enclosingContractOwner(declaration: ParseNode): ParseNode | undefined {
   const known = InterfaceOfSignature(declaration);
@@ -6278,6 +6334,12 @@ function enclosingContractOwner(declaration: ParseNode): ParseNode | undefined {
  * concrete receiver applications reach a single interface declaration. */
 function contractApplications(fn: object, declaration: ParseNode, atCall: boolean): ContractReading[] {
   const method = fn as MethodSource;
+  if (method.ECMAScriptCode?.parent === declaration) {
+    // A partial method can close over bindings entirely outside the primary
+    // class. Its closure also carries the applied frame and private names.
+    const home = method.HomeObject;
+    return [{ declaration, captured: method, home: home instanceof ObjectValue ? home : undefined }];
+  }
   const owner = enclosingContractOwner(declaration);
   if (!owner) return [{ declaration }];
   const receiverEnvironment = atCall ? GetThisEnvironment() : undefined;
@@ -6315,6 +6377,7 @@ function contractApplications(fn: object, declaration: ParseNode, atCall: boolea
 }
 
 type ContractActivation = {
+  readings: readonly ReadContract[],
   environment: DeclarativeEnvironmentRecord,
   args: readonly (Value | undefined)[],
   patterns: Map<ParseNode, Value>,
@@ -6327,15 +6390,17 @@ const contractActivations = new WeakMap<EnvironmentRecord, ContractActivation>()
 
 /** Keep only activations that must supply an inherited contract. In
  * particular, async completion and iterator completion carry no argument list. */
-export function RetainContractActivation(declaration: ParseNode, environment: EnvironmentRecord, args: readonly (Value | undefined)[]): void {
-  if (InheritedWhereDeclarationOf(declaration) && environment instanceof DeclarativeEnvironmentRecord) {
+export function RetainContractActivation(fn: object, declaration: ParseNode, environment: EnvironmentRecord, args: readonly (Value | undefined)[]): void {
+  if ((methodContracts.has(fn) || InheritedWhereDeclarationOf(declaration)) && environment instanceof DeclarativeEnvironmentRecord) {
+    const readings = inheritedReadings(fn, true);
+    if (!readings.length) return;
     const formals = ContractFormals(declaration);
     const rests = formals.filter((p) => p.type === 'BindingRestElement');
-    const fixedView = rests.length > 0 && InheritedWhereDeclarationsOf(declaration).some((source) =>
-      ContractFormals(source).every((p) => p.type !== 'BindingRestElement' && !(p.type === 'FunctionTypeParameter' && p.Rest)));
+    const fixedView = rests.length > 0 && readings.some(({ reading }) =>
+      ContractFormals(reading.declaration).every((p) => p.type !== 'BindingRestElement' && !(p.type === 'FunctionTypeParameter' && p.Rest)));
     const patterns = new Map(formals.filter((p) => 'BindingPattern' in p && p.BindingPattern).map((p) => [p, Value.undefined as Value]));
     const runs = fixedView ? new Map<ParseNode, readonly Value[]>(rests.map((p) => [p, []])) : undefined;
-    contractActivations.set(environment, { environment, args, patterns, runs });
+    contractActivations.set(environment, { environment, args, patterns, runs, readings });
   }
 }
 
@@ -6399,19 +6464,24 @@ function inheritedVerificationKey(fn: object, clause: ParseNode, reading: Contra
  * entering a call. A runtime subject is decided after argument initialization.
  * All clauses of one alternative share its stating scope and applied types. */
 export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRecord>): PlainEvaluator<boolean> {
-  const impl = (fn as MethodSource).ECMAScriptCode?.parent;
-  const origins = impl && InheritedWhereDeclarationsOf(impl);
-  const alternatives = origins?.length ? origins.flatMap((source) => contractApplications(fn, source, false)) : [undefined];
+  const inherited = inheritedReadings(fn, false);
+  const alternatives = inherited.length ? inherited.map(({ reading }) => reading) : [undefined];
   const context = surroundingAgent.runningExecutionContext;
   const outer = context.LexicalEnvironment;
   const savedPrivate = context.PrivateEnvironment;
+  const savedRealm = context.Realm;
+  const savedScript = context.ScriptOrModule;
   for (const reading of alternatives) {
     const clauses = reading ? (reading.declaration as { WhereClauses?: readonly ParseNode[] }).WhereClauses : functionWhereClauses(fn);
     if (!clauses?.length) return true;
     const scope = reading && contractTypeScope(fn, reading, reading.captured?.Environment ?? (fn as MethodSource).Environment, frame);
     if (scope) {
       context.LexicalEnvironment = scope.environment;
-      if (reading?.captured) context.PrivateEnvironment = reading.captured.PrivateEnvironment;
+      if (reading?.captured) {
+        context.PrivateEnvironment = reading.captured.PrivateEnvironment;
+        context.Realm = reading.captured.Realm ?? savedRealm;
+        context.ScriptOrModule = reading.captured.ScriptOrModule ?? savedScript;
+      }
       pushTypeParameterFrame(scope.frame);
     }
     try {
@@ -6439,6 +6509,8 @@ export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRec
       if (scope) popTypeParameterFrame();
       context.LexicalEnvironment = outer;
       context.PrivateEnvironment = savedPrivate;
+      context.Realm = savedRealm;
+      context.ScriptOrModule = savedScript;
     }
   }
   return false;
@@ -6523,6 +6595,8 @@ function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null
     const contractParameters = functionTypeParameters(fn as never);
     const contractFrame = currentTypeParameterFrame();
     const savedPrivate = contractContext.PrivateEnvironment;
+    const savedRealm = contractContext.Realm;
+    const savedScript = contractContext.ScriptOrModule;
     if (reading) {
       const inherited = inheritContractScope(fn, reading, priorEnvironment);
       if (!ContractReadsCall(clause) && GenericWhereVerified(inheritedVerificationKey(fn, clause, reading), inherited.frame)) {
@@ -6530,7 +6604,11 @@ function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null
         continue;
       }
       contractContext.LexicalEnvironment = inherited.environment;
-      if (reading.captured) contractContext.PrivateEnvironment = reading.captured.PrivateEnvironment;
+      if (reading.captured) {
+        contractContext.PrivateEnvironment = reading.captured.PrivateEnvironment;
+        contractContext.Realm = reading.captured.Realm ?? savedRealm;
+        contractContext.ScriptOrModule = reading.captured.ScriptOrModule ?? savedScript;
+      }
       pushTypeParameterFrame(inherited.frame);
     } else if (contractParameters?.length && contractFrame) {
       contractContext.LexicalEnvironment = NewTypeParameterEnvironment(priorEnvironment, contractParameters, contractFrame);
@@ -6541,6 +6619,8 @@ function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null
       if (reading) popTypeParameterFrame();
       contractContext.LexicalEnvironment = priorEnvironment;
       contractContext.PrivateEnvironment = savedPrivate;
+      contractContext.Realm = savedRealm;
+      contractContext.ScriptOrModule = savedScript;
       PopContractReturn();
     }
     if (verdict === Value.false || verdict === Value.undefined || verdict === Value.null) {

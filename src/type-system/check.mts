@@ -1555,6 +1555,10 @@ function effectiveWhereParents(declaration: object): WhereParents | undefined {
   parents.revision = whereRevision;
   return parents;
 }
+/** Direct interface obligations remain independent of the actual superclass method. */
+export function DirectWhereDeclarationsOf(declaration: object): readonly ParseNode[] {
+  return whereParents.get(declaration)?.direct ?? [];
+}
 export function InheritedWhereDeclarationOf(declaration: object): ParseNode | undefined {
   return effectiveWhereParents(declaration)?.stating;
 }

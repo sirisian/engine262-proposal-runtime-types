@@ -39,3 +39,17 @@ test('satisfiable result contracts are unchanged', () => {
   expect(evaluated('function h(i: uint32): uint32 where return > i { return i + 1; } String(h(5));')).toBe('6');
   refused('function g(): void where return > 10 {}', 'rt-return-contract');
 });
+
+test('an open generic input defers only result predicates that read that input', () => {
+  const source = 'function score<N:uint8>():uint8 where return>N{return 4;}'
+    + 'function run(fn){let a,b;try{a=fn.<2>();}catch(e){a=e.name;}try{b=fn.<5>();}catch(e){b=e.name;}return [a,b].join("/");}';
+  expect(evaluated(source + 'run(score);')).toBe('4/TypeError');
+  refused('function score<N:uint8>():uint8 where return>2{return 1;}', 'rt-return-contract');
+});
+
+test('a known result still needs its receiver and a closed result still fails early', () => {
+  const source = 'let log="";class B{score():uint8 where return>this.floor{return 4;}}const f=B.prototype.score;'
+    + 'function run(n:uint8){const r:any={get floor():uint8{log+="g";return n;}};try{return f.call(r);}catch(e){return e.name;}}';
+  expect(evaluated(source + '[run(2),run(5),log].join("/");')).toBe('4/TypeError/gg');
+  refused('class B{score():uint8 where return>2{return 1;}}', 'rt-return-contract');
+});

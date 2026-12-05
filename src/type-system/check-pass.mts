@@ -820,9 +820,9 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
         // each name is bound once.
         const parameters = check.closed ? [] : [...new Map([...(check.outerParameters ?? []), ...(check.declaration.TypeParameters?.TypeParameterList ?? [])]
           .map((parameter) => [parameter.BindingIdentifier.name, parameter] as const)).values()]
-          // A specialization's list binds only the positions it fixes, and a
-          // default's check only the parameters that have one.
-          .filter((parameter) => (!check.unreachableSpecialization && !check.unreachableDefault) || check.bindings.has(parameter.BindingIdentifier.name));
+          // A constant argument or return can decide a clause without closing
+          // every method parameter. Bind only the inputs this check established.
+          .filter((parameter) => check.bindings.has(parameter.BindingIdentifier.name));
         const frame = new Map<string, TypeRecord>();
         for (const parameter of parameters) {
           const name = parameter.BindingIdentifier.name;
@@ -881,16 +881,19 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
             return true;
           }, check.sourceModule)) continue;
           // Runtime subjects and writes require their evaluation-time environment.
-          const hasRuntimeSubject = (node: ParseNode): boolean => {
-            if (['ThisExpression', 'ContractReturn', 'AssignmentExpression', 'UpdateExpression'].includes(node.type)
-              || (node.type === 'UnaryExpression' && node.operator === 'delete')) return true;
+          const missingRuntimeSubject = (node: ParseNode): boolean => {
+            if (node.type === 'SuperProperty') return true; // A receiver alone cannot supply the method's home.
+            if (node.type === 'ThisExpression') return !check.thisLiteral && !check.thisConstant;
+            if (node.type === 'ContractReturn') return !check.returnValue;
+            if ((node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' || (node.type === 'UnaryExpression' && node.operator === 'delete'))
+              && !check.returnValue && !check.thisLiteral && !check.thisConstant) return true;
             return Object.entries(node).some(([key, child]) => {
               if (['parent', 'location', 'sourceText'].includes(key)) return false;
-              return Array.isArray(child) ? child.some((part) => part && typeof part === 'object' && 'type' in part && hasRuntimeSubject(part))
-                : child && typeof child === 'object' && 'type' in child && hasRuntimeSubject(child as ParseNode);
+              return Array.isArray(child) ? child.some((part) => part && typeof part === 'object' && 'type' in part && missingRuntimeSubject(part))
+                : child && typeof child === 'object' && 'type' in child && missingRuntimeSubject(child as ParseNode);
             });
           };
-          if (hasRuntimeSubject(predicate) && !check.returnValue && !check.thisLiteral && !check.thisConstant) continue;
+          if (missingRuntimeSubject(predicate)) continue;
           const context = surroundingAgent.runningExecutionContext;
           const outer = context.LexicalEnvironment;
           const scope = new DeclarativeEnvironmentRecord(outer);
