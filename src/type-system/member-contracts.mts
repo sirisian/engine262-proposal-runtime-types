@@ -1,6 +1,7 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { SymbolValue } from '../value.mts';
 import { generatorDeclaredType, mentionsTypeParameter, type Known, type SignatureRecord, type TypeRecord } from './records.mts';
+import { MethodSelector } from './method-selectors.mts';
 import { IsSubtype, IsAssignable, SameType } from './relations.mts';
 
 export type MemberKind = 'method' | 'get' | 'set' | 'field';
@@ -17,8 +18,14 @@ export interface MemberContract {
 
 /** Case groups, accessors and plain JavaScript replacements end this lookup. */
 export function ordinaryTypedMethod(declaration: ParseNode | undefined, evaluatedPartial = false): boolean {
+  return !MethodSelector(declaration) && declaredFamilyMethod(declaration, evaluatedPartial);
+}
+
+/** A lone concrete selector can carry promises independently of executable
+ * overload inheritance. An owner/case group needs its own group selection. */
+export function declaredFamilyMethod(declaration: ParseNode | undefined, evaluatedPartial = false): boolean {
   const source = declaration as (ParseNode.MethodDefinition & { BodylessOwner?: boolean }) | undefined;
-  if (!source || source.BodylessOwner || source.TypeParameters?.ListKind === 'specialization' || source.TypeParameters?.ListKind === 'mixed'
+  if (!source || source.BodylessOwner || source.TypeParameters?.ListKind === 'mixed'
       || (!evaluatedPartial && source.Decorators?.length)) return false;
   const formals = source.UniqueFormalParameters ?? (source as { FormalParameters?: readonly ParseNode[] }).FormalParameters;
   return !!source.TypeAnnotation || !!formals?.some((p) => !!(p as { TypeAnnotation?: unknown }).TypeAnnotation);

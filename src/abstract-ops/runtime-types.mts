@@ -6259,8 +6259,10 @@ type ContractReading = {
   home?: ObjectValue,
 };
 type MethodSource = CapturedTypeContext & { HomeObject?: Value, ECMAScriptCode?: { parent?: ParseNode } };
-type ContractOrigin = { declaration: ParseNode, method: object };
-type ReadContract = { method: object, reading: ContractReading, clauses: readonly ParseNode.WhereClause[] };
+// Each intervening selector has to admit the same inputs before a more
+// distant declaration can supply a promise. Its method preserves its scope.
+type ContractOrigin = { declaration: ParseNode, method: object, through?: readonly MethodSource[] };
+type ReadContract = { method: object, through?: readonly MethodSource[], reading: ContractReading, clauses: readonly ParseNode.WhereClause[] };
 type MethodContracts = { entries: readonly ContractOrigin[], results: readonly ContractOrigin[], stating: readonly ParseNode[] | null, revision: symbol };
 const methodContracts = new WeakMap<object, MethodContracts>();
 
@@ -6278,20 +6280,32 @@ function originsOf(method: object, declaration: ParseNode, phase: 'entries' | 'r
   return (inherited.length ? inherited : [declaration]).map((source) => ({ declaration: source, method }));
 }
 
+function sameRoute(a: readonly MethodSource[] | undefined, b: readonly MethodSource[] | undefined): boolean {
+  return a === b || (!!a && !!b && a.length === b.length && a.every((method, i) => method === b[i]));
+}
+
 function sameOrigins(a: readonly ContractOrigin[], b: readonly ContractOrigin[]): boolean {
-  return a.length === b.length && a.every((origin, i) => origin.method === b[i].method && origin.declaration === b[i].declaration);
+  return a.length === b.length && a.every((origin, i) => origin.method === b[i].method && origin.declaration === b[i].declaration && sameRoute(origin.through, b[i].through));
 }
 
 /** Publication installs separate immutable entry alternatives and result
  * obligations. An invocation snapshots both before formal initialization. */
-export function InheritMethodContracts(method: object, parent: object): void {
+export function InheritMethodContracts(method: object, parent: object, intersects = true): void {
   const declaration = (method as MethodSource).ECMAScriptCode?.parent;
   const base = (parent as MethodSource).ECMAScriptCode?.parent;
   if (!declaration || !base) return;
   const own = ContractPartsOf(declaration);
   const actual = methodContracts.get(parent);
-  const entries = own.entries.length ? [{ declaration, method }] : [...(actual?.entries ?? originsOf(parent, base, 'entries'))];
-  const results = [...(own.results.length ? [{ declaration, method }] : []), ...(actual?.results ?? originsOf(parent, base, 'results'))];
+  const list = (base as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters;
+  const inherited = (phase: 'entries' | 'results'): readonly ContractOrigin[] => {
+    if (!intersects) return [];
+    const sources = actual?.[phase] ?? originsOf(parent, base, phase);
+    if (!list || list.ListKind === 'parameters') return sources;
+    return sources.map((origin) => origin.method === parent && origin.declaration === base ? origin
+      : { ...origin, through: [parent as MethodSource, ...origin.through ?? []] });
+  };
+  const entries = own.entries.length ? [{ declaration, method }] : [...inherited('entries')];
+  const results = [...(own.results.length ? [{ declaration, method }] : []), ...inherited('results')];
   for (const source of DirectWhereDeclarationsOf(declaration)) {
     if (enclosingContractOwner(source)?.type !== 'InterfaceDeclaration') continue;
     if (!own.entries.length) entries.push(...originsOf(method, source, 'entries'));
@@ -6318,10 +6332,10 @@ function readOrigins(fn: object, phase: 'entries' | 'results', atCall: boolean):
   if (!declaration) return [];
   const origins = methodContracts.get(fn)?.[phase] ?? originsOf(fn, declaration, phase);
   const readings: ReadContract[] = [];
-  for (const { declaration: source, method } of origins) {
+  for (const { declaration: source, method, through } of origins) {
     for (const reading of ContractApplications(method, source, atCall)) {
-      if (readings.some((prior) => sameReading(prior, method, reading))) continue;
-      readings.push({ method, reading, clauses: ContractPartsOf(source)[phase] });
+      if (readings.some((prior) => sameRoute(prior.through, through) && sameReading(prior, method, reading))) continue;
+      readings.push({ method, through, reading, clauses: ContractPartsOf(source)[phase] });
     }
   }
   return readings;
@@ -6339,7 +6353,7 @@ function contractInputs(fn: object, origins: readonly ReadContract[], additional
   if (selected && selected.ListKind !== 'parameters') return CallableCaseInputs(fn);
   const isSelector = (origin: ReadContract) => {
     const list = (origin.reading.declaration as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters;
-    return list && list.ListKind !== 'parameters';
+    return origin.through?.length || list && list.ListKind !== 'parameters';
   };
   if (!origins.some(isSelector) && !additional.some(isSelector)) return undefined;
   const parameters = functionTypeParameters(fn);
@@ -6348,12 +6362,41 @@ function contractInputs(fn: object, origins: readonly ReadContract[], additional
   return OrderedCallableInputs(parameters, parameters.map((p) => own.get(p.BindingIdentifier.name)!));
 }
 
+function* matchContractSelector(fn: object, reading: ContractReading, inputs: readonly TypeRecord[]): PlainEvaluator<SelectorBindings> {
+  const captured = reading.captured ?? fn as MethodSource;
+  const application = reading.application ?? captured;
+  let scopes = selectorMatches.get(inputs);
+  if (!scopes) selectorMatches.set(inputs, scopes = new WeakMap());
+  let applications = scopes.get(captured);
+  if (!applications) scopes.set(captured, applications = new WeakMap());
+  let declarations = applications.get(application);
+  if (!declarations) applications.set(application, declarations = new WeakMap());
+  let match = declarations.get(reading.declaration);
+  if (match === undefined) {
+    const outer = copyTypeParameterFrame(captured.TypeParameterFrame ?? new Map());
+    if (reading.application) ContractTypeParameters(reading.application.Declaration as ParseNode).forEach((parameter, i) => {
+      const argument = reading.application!.Arguments[i];
+      if (argument !== undefined && typeof argument !== 'number') bindTypeParameter(outer, parameter.BindingIdentifier.name, argument, parameter);
+    });
+    const result = Q(yield* InCapturedTypeContext(captured, () => MatchInheritedCallableList(reading.declaration, inputs), outer));
+    match = result ?? false;
+    declarations.set(reading.declaration, match);
+  }
+  return match;
+}
+
 function* applyContractSelectors(fn: object, origins: ReadContract[], inputs: readonly TypeRecord[] | undefined): PlainEvaluator<ReadContract[]> {
   if (!inputs) return origins;
   const implementation = (fn as MethodSource).ECMAScriptCode?.parent;
   const selected = (implementation as { TypeParameters?: ParseNode.TypeParameters } | undefined)?.TypeParameters;
   const active: ReadContract[] = [];
   for (const origin of origins) {
+    let reachable = true;
+    for (const method of origin.through ?? []) {
+      const gate = { declaration: method.ECMAScriptCode!.parent!, captured: method };
+      if (Q(yield* matchContractSelector(fn, gate, inputs)) === false) { reachable = false; break; }
+    }
+    if (!reachable) continue;
     const { reading } = origin;
     const list = (reading.declaration as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters;
     if (!list || reading.captured === fn && reading.declaration === implementation
@@ -6361,25 +6404,7 @@ function* applyContractSelectors(fn: object, origins: ReadContract[], inputs: re
       active.push(origin);
       continue;
     }
-    const captured = reading.captured ?? fn as MethodSource;
-    const application = reading.application ?? captured;
-    let scopes = selectorMatches.get(inputs);
-    if (!scopes) selectorMatches.set(inputs, scopes = new WeakMap());
-    let applications = scopes.get(captured);
-    if (!applications) scopes.set(captured, applications = new WeakMap());
-    let declarations = applications.get(application);
-    if (!declarations) applications.set(application, declarations = new WeakMap());
-    let match = declarations.get(reading.declaration);
-    if (match === undefined) {
-      const outer = copyTypeParameterFrame(captured.TypeParameterFrame ?? new Map());
-      if (reading.application) ContractTypeParameters(reading.application.Declaration as ParseNode).forEach((parameter, i) => {
-        const argument = reading.application!.Arguments[i];
-        if (argument !== undefined && typeof argument !== 'number') bindTypeParameter(outer, parameter.BindingIdentifier.name, argument, parameter);
-      });
-      const result = Q(yield* InCapturedTypeContext(captured, () => MatchInheritedCallableList(reading.declaration, inputs), outer));
-      match = result ?? false;
-      declarations.set(reading.declaration, match);
-    }
+    const match = Q(yield* matchContractSelector(fn, reading, inputs));
     if (match !== false) {
       reading.selectorBindings = match;
       active.push(origin);
@@ -7689,7 +7714,9 @@ export function EnableInheritedMethod(method: Value, key: import('../value.mts')
   if (slots.InheritedFrom) return;
   const first = slots.OverloadFunctions?.[0] ?? method;
   const home = (first as { HomeObject?: Value }).HomeObject;
-  if (!(home instanceof ObjectValue) || !InheritedMethodOf(home, key)) return;
+  if (!(home instanceof ObjectValue) || MethodArmsOf(method).some(IsCaseArm)) return;
+  const parent = InheritedMethodOf(home, key);
+  if (!parent || MethodArmsOf(parent).some(IsCaseArm)) return;
   slots.InheritedFrom = { Home: home, Key: key };
   delete slots.SignatureTypeRecord;
   if (isECMAScriptFunctionObject(method)) {

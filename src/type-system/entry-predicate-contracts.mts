@@ -73,7 +73,7 @@ function capture(reference: ParseNode.IdentifierReference, context: PredicateCon
   return { value, domain };
 }
 
-const unrestricted: EntryPredicate = { names: [], conditions: [], captures: new Map(), contexts: new Map(), provisional: false };
+export const UnrestrictedMethodEntry: EntryPredicate = { names: [], conditions: [], captures: new Map(), contexts: new Map(), provisional: false };
 
 function predicateBindings(source: ParseNode, clauses: readonly ParseNode.WhereClause[], context: PredicateContext): PredicateBindings {
   const names = [...ContractTypeParameters(source).map((p) => p.BindingIdentifier.name), ...ContractFormals(source).map((p) => ContractFormalName(p) ?? '')];
@@ -127,7 +127,7 @@ export function SameResultPredicate(left: ParseNode.WhereClause, a: PredicateBin
 
 export function DescribeEntryContract(source: ParseNode, signature: SignatureRecord, context: PredicateContext, provisional = false): EntryPredicate {
   const clauses = ContractPartsOf(source).entries;
-  if (!clauses.length) return unrestricted;
+  if (!clauses.length) return UnrestrictedMethodEntry;
   const { captures, contexts } = predicateBindings(source, clauses, context);
   const typeCount = ContractTypeParameters(source).length;
   const domainOf = (i: number) => i < typeCount ? signature.TypeParameters?.[i]?.Constraint : signature.Parameters[i - typeCount]?.Type;

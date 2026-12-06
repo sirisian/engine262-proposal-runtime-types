@@ -30,6 +30,7 @@ import { firstUnreadableControl, readClassControls, readFieldControls, layoutCon
 import { FirstEvaluabilityViolation, FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
 import { isRangeObject, endpointOf, type RangeObject } from '../intrinsics/Range.mts';
 import type { EnvironmentRecord } from '../execution-context/Environment.mts';
+import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ContractFormals, ContractFormalName, ContractReadsCall, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
 import { instantiateClassBodySelf, MethodContractDeclaration } from './records.mts';
 import { exactOfLiteralText } from './exact-real.mts';
@@ -147,7 +148,7 @@ import {
   awaitedElementType, numericFamilyOf, isRangeFamilyName, rangePropertyType, rangeArithmeticResultType, rangeIntersectionResultType, boundOrdinalOf, spanElementOfReceiver, isReadonlySpanReceiver, WINDOW_LIBRARY_NAMES, spanExtentOfReceiver, iteratorMethodSignature, collectionMethodSignature, promiseMethodSignature,
   libraryConstructParameters, iteratorHelperType,
 } from './std-signatures.mts';
-import { ordinaryTypedMethod, memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
+import { ordinaryTypedMethod, declaredFamilyMethod, memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
 import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
@@ -5073,13 +5074,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return PredicatesImplied(describe(base, constants), describe(override, new Map()), (a, b) => SameContractSubject(a, b) ?? SameContractCapture(a, b, renames));
   };
 
+  const disjointSelectors = (a: ParseNode | undefined, b: ParseNode | undefined): boolean => {
+    const x = MethodSelector(a), y = MethodSelector(b);
+    if ((!x && !y) || (x && DeclarationGroup(a!).length > 1) || (y && DeclarationGroup(b!).length > 1)) return false;
+    if (x && y) return DisjointMethodSelectors(x, y);
+    return !!x && !HasMethodTypeInputs(b) || !!y && !HasMethodTypeInputs(a);
+  };
+
+  // A forwarding method has an unrestricted entry on inputs outside its
+  // source selector. Only report a determinate hole on a single superclass path.
+  const uncoveredSelectorEntry = (parent: ParseNode, child: ParseNode): boolean => {
+    if (!MethodSelector(child) || !MethodSelector(parent)) return false;
+    const seen = new Set<ParseNode>();
+    for (let at = parent; !seen.has(at) && !ContractPartsOf(at).entries.length;) {
+      seen.add(at);
+      const direct = DirectWhereDeclarationsOf(at);
+      if (direct.length !== 1 || !MethodSelector(direct[0])) break;
+      at = direct[0];
+      if (disjointSelectors(at, child)) return true;
+    }
+    return false;
+  };
+
   const checkOverrideWhere = (parent: ParseNode, child: ParseNode, receiver: Known, at: ParseNode, key: string | SymbolValue): void => {
-    if (parent === child) return;
+    if (parent === child || disjointSelectors(parent, child)) return;
     inheritWhereClauses(parent, child);
     if (!ContractPartsOf(child).entries.length) return;
     const inherited = InheritedWhereDeclarationsOf(parent);
     const origins = inherited.length ? inherited : [parent];
-    if (origins.some((source) => !clausesImplied(source, child, statedConstants(source, receiver)))) {
+    if (origins.some((source) => !clausesImplied(source, child, statedConstants(source, receiver)))
+        || uncoveredSelectorEntry(parent, child) && !clausesImplied(parent, child, new Map())) {
       reportType('rt-inherited-contract', at, '$1 has an entry condition that the overridden member does not imply',
         typeof key === 'string' ? Value(key) : key);
     }
@@ -12821,6 +12845,32 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const withInheritedArms = <P extends { key: string | SymbolValue, type: TypeRecord }>(cls: ParseNode, properties: readonly P[], methodKeys: ReadonlySet<string | SymbolValue>,
     inherited: readonly { key: unknown, type?: TypeRecord | null, openMethod?: 'instance' | 'static' }[] | null, base: ParseNode | undefined, isStatic: boolean,
     parts: readonly ParseNode[], receiver: Known, exact?: (key: string | SymbolValue, own: SignatureRecord, inherited: SignatureRecord) => void): P[] => {
+    // A lone selector replaces the executable group. A completed, earlier
+    // partial can nevertheless impose an equal-call-signature obligation.
+    if (base && receiver?.Kind === 'nominal' && receiver.Declaration === base && parts.length) {
+      const ownCase = properties.some(({ type }) => type.Kind === 'function' && type.Signatures.length === 1
+        && MethodSelector(type.Signatures[0][MethodContractDeclaration]));
+      for (const part of parts) {
+        if ((!ownCase && !classBodyOf(part).some(MethodSelector)) || partialPrimaryOf(part) !== base) continue;
+        const contribution = partialContribution(part, isStatic);
+        const bindings = PartialBindings(receiver, contribution);
+        if (!bindings) continue;
+        const shape = BoundPartialStructure(receiver, contribution, bindings);
+        if (shape?.Kind !== 'object') continue;
+        for (const { key, type } of properties) {
+          if (type.Kind !== 'function' || type.Signatures.length !== 1) continue;
+          const other = shape.Properties.find((p) => p.key === key)?.type;
+          if (other?.Kind !== 'function' || other.Signatures.length !== 1) continue;
+          const mine = type.Signatures[0], theirs = other.Signatures[0];
+          const ownSource = mine[MethodContractDeclaration], baseSource = theirs[MethodContractDeclaration];
+          if (!ownSource || !baseSource || !classBodyOf(cls).includes(ownSource) || !classBodyOf(part).includes(baseSource)
+              || !declaredFamilyMethod(ownSource) || !declaredFamilyMethod(baseSource)
+              || (!MethodSelector(ownSource) && !MethodSelector(baseSource)) || !sameParameterTypes(mine, theirs)) continue;
+          if (exact) exact(key, mine, theirs);
+          else checkExactOverride(cls, key, mine, theirs, receiver, cls);
+        }
+      }
+    }
     rememberMethodGroups(cls, properties, methodKeys, isStatic);
     const open = methodKeys.size > 0 && openMethodHeritage(cls);
     if (!open && (!base || (!inherited && !parts.length))) return [...properties];
@@ -12878,6 +12928,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // An unknown class application or capture has its own admission boundary.
     const child = sig[MethodContractDeclaration];
     const parent = base[MethodContractDeclaration];
+    if (disjointSelectors(child, parent)) return;
     if (child && parent && ContractClauses(child).some((c) => !PredicateNamesReturn(c.RefinementPredicate))) {
       const namedInputsOnly = (source: ParseNode): boolean => {
         const names = new Set([...ContractTypeParameters(source).map((p) => p.BindingIdentifier.name), ...ContractFormals(source).map(ContractFormalName)]);
@@ -15190,6 +15241,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const parentInstance = base ?? boundedBase;
         for (const sig of own.type.Signatures) {
           for (const base of inherited.type.Signatures) {
+            if (disjointSelectors(sig[MethodContractDeclaration], base[MethodContractDeclaration])) continue;
             const a = sig.Parameters, b = base.Parameters;
             const overrides = sameParameterTypes(sig, base);
             if (!base[AbstractMethodDeclaration] && (overrides || (sig as DeclaredOverload).Untyped)) {

@@ -3,8 +3,9 @@ import { ObjectValue, Value, type SymbolValue } from '../value.mts';
 import { ContractApplications, EnableInheritedMethod, InheritMethodContracts } from '../abstract-ops/runtime-types.mts';
 import { DirectWhereDeclarationsOf, InheritedWhereDeclarationsOf } from './check.mts';
 import { ContractTypeParameters } from './predicate-implication.mts';
-import { DescribeEntryContract, EntryContractImplied, type EntryPredicate, type PredicateContext } from './entry-predicate-contracts.mts';
-import { ordinaryTypedMethod, type MemberContract } from './member-contracts.mts';
+import { DescribeEntryContract, EntryContractImplied, UnrestrictedMethodEntry, type EntryPredicate, type PredicateContext } from './entry-predicate-contracts.mts';
+import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector, MethodSelectorCovers } from './method-selectors.mts';
+import { declaredFamilyMethod, type MemberContract } from './member-contracts.mts';
 import { MethodContractDeclaration, type SignatureRecord, type TypeRecord } from './records.mts';
 import { RegisteredNominalConversion } from './ordinary-conversions.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
@@ -24,6 +25,7 @@ interface EntryArm {
   initial: readonly EntryPredicate[];
   independent: readonly EntryPredicate[];
   effective: readonly EntryPredicate[];
+  coverage?: readonly ParseNode.TypeParameters[];
 }
 interface Slot {
   own?: Arms | null;
@@ -45,17 +47,29 @@ interface Family {
 const families = new WeakMap<object, Family>();
 let partialEpoch: object | undefined;
 
-function ordinaryMethodArms(member: MemberContract, evaluatedPartial = false): Arms | null {
-  return member.kind === 'method' && !member.abstract && member.type?.Kind === 'function' && !member.mixedMethodGroup && ordinaryTypedMethod(member.Declaration, evaluatedPartial)
+function familyMethodArms(member: MemberContract, evaluatedPartial = false): Arms | null {
+  return member.kind === 'method' && !member.abstract && member.type?.Kind === 'function' && !member.mixedMethodGroup && declaredFamilyMethod(member.Declaration, evaluatedPartial)
     ? member.type.Signatures : null;
+}
+
+function selector(arm: SignatureRecord) { return MethodSelector(arm[MethodContractDeclaration]); }
+
+function disjoint(a: SignatureRecord, b: SignatureRecord): boolean {
+  const x = selector(a), y = selector(b);
+  if (x && y) return DisjointMethodSelectors(x, y);
+  return !!x && !HasMethodTypeInputs(b[MethodContractDeclaration]) || !!y && !HasMethodTypeInputs(a[MethodContractDeclaration]);
+}
+
+function replacesGroup(own: Arms, inherited: Arms): boolean {
+  return own.length > 0 && inherited.length > 0 && (own.some(selector) || inherited.some(selector));
 }
 
 function conflict(own: Arms, inherited: Arms): 'contract' | 'ambiguous' | undefined {
   for (const mine of own) for (const parent of inherited) {
-    if (mine.Untyped || parent.Untyped) continue;
+    if (mine.Untyped || parent.Untyped || disjoint(mine, parent)) continue;
     if (sameParameterTypes(mine, parent)) {
       if (changesReferenceContract(mine, parent) || losesArgumentLists(mine, parent) || overrideReturnConflict(mine, parent)) return 'contract';
-    } else {
+    } else if (!selector(mine) && !selector(parent)) {
       const result = inheritedArmConflict(mine, parent, (choices, types, usableOnly) =>
         resolveOverloadByTypes(choices, types, undefined, types, undefined, undefined, undefined, (index, target) => {
           const conversion = RegisteredNominalConversion(types[index], target);
@@ -68,6 +82,7 @@ function conflict(own: Arms, inherited: Arms): 'contract' | 'ambiguous' | undefi
 }
 
 function remaining(inherited: Arms, own: Arms): Arms {
+  if (replacesGroup(own, inherited)) return [];
   return inherited.filter((parent) => !own.some((mine) => sameParameterTypes(mine, parent)));
 }
 
@@ -190,7 +205,7 @@ function entryArms(signatures: Arms, group?: Value, context?: PredicateContext, 
   return result;
 }
 
-interface EntryView { signature: SignatureRecord; effective: readonly EntryPredicate[] }
+interface EntryView { signature: SignatureRecord; effective: readonly EntryPredicate[]; coverage?: readonly ParseNode.TypeParameters[] }
 
 // Project a publication through this key without changing the installed family.
 // Reverse slots retain the proof even when the descendant function is collected.
@@ -201,11 +216,22 @@ function checkEntryChange(family: Family, side: Side, key: Key, own: EntryArm[],
     if (!inherited.some((near) => sameParameterTypes(near.signature, arm.signature))) inherited.push(arm);
   }
   const project = (arm: EntryArm, parent?: EntryView): EntryView | undefined => {
-    if (arm.stated?.conditions.length && parent?.effective.some((base) => !EntryContractImplied(base, arm.stated!))) return undefined;
+    if (parent && disjoint(arm.signature, parent.signature)) parent = undefined;
+    if (arm.stated?.conditions.length && parent) {
+      if (parent.effective.some((base) => !EntryContractImplied(base, arm.stated!))) return undefined;
+      // A forwarding intermediate admits its own inputs outside an earlier
+      // selector. A grandchild cannot narrow those by citing that selector.
+      const gap = parent.coverage?.some((domain) => !MethodSelectorCovers(domain, selector(arm.signature))
+        && !MethodSelectorCovers(domain, selector(parent.signature)));
+      if (gap && !EntryContractImplied(UnrestrictedMethodEntry, arm.stated)) return undefined;
+    }
     const effective = arm.stated || !parent ? arm.initial
       : arm.independent.length ? [...new Set([...parent.effective, ...arm.independent])] : parent.effective;
-    if (install) arm.effective = effective;
-    return { signature: arm.signature, effective };
+    let coverage = arm.stated ? undefined : parent?.coverage;
+    const domain = parent && !arm.stated && selector(parent.signature);
+    if (domain && !MethodSelectorCovers(domain, selector(arm.signature))) coverage = [domain, ...coverage ?? []];
+    if (install) { arm.effective = effective; arm.coverage = coverage; }
+    return { signature: arm.signature, effective, coverage };
   };
   const next: EntryView[] = [];
   for (const arm of own) {
@@ -236,7 +262,10 @@ function* ancestorSlots(family: Family, side: Side, key: Key): Generator<Slot> {
   for (let parent = family.parent; parent; parent = parent.parent) {
     const slot = parent[side].get(key);
     if (slot?.own === null) break;
-    if (slot?.own) yield slot;
+    if (slot?.own) {
+      yield slot;
+      if (slot.own.some(selector)) break;
+    }
   }
 }
 
@@ -246,21 +275,21 @@ function inheritFromAbove(family: Family, side: Side, key: Key, slot: Slot): voi
     const candidates = methodArms(above);
     pending = pending.filter((own) => {
       const base = candidates.find((candidate) => sameParameterTypes(own.signature, candidate.signature));
-      if (base?.method && own.method) InheritMethodContracts(own.method, base.method);
+      if (base?.method && own.method) InheritMethodContracts(own.method, base.method, !disjoint(own.signature, base.signature));
       return !base;
     });
-    if (!pending.length) break;
+    if (!pending.length || replacesGroup(slot.own ?? [], above.own!)) break;
   }
 }
 
 // Each nearer equal arm becomes the contract source for the next descendant.
 function forwardContracts(slot: Slot, incoming: readonly MethodArm[]): MethodArm[] {
   const arms = methodArms(slot);
-  return incoming.map((base) => {
+  return incoming.flatMap((base): MethodArm[] => {
     const own = arms.find((arm) => sameParameterTypes(arm.signature, base.signature));
-    if (!own) return base;
-    if (own.method && base.method) InheritMethodContracts(own.method, base.method);
-    return own;
+    if (!own) return replacesGroup(slot.own ?? [], [base.signature]) ? [] : [base];
+    if (own.method && base.method) InheritMethodContracts(own.method, base.method, !disjoint(own.signature, base.signature));
+    return [own];
   });
 }
 
@@ -286,7 +315,7 @@ export function PrepareClassMethodFamily(ctor: Value, parent: Value, declaration
     const slots = family[side];
     // A field or an accessor with this key masks a prototype declaration.
     if (slots.get(member.key)?.own === null) continue;
-    let arms = ordinaryMethodArms(member);
+    let arms = familyMethodArms(member);
     if (arms && environment && isTypeObject(base)) {
       // A return naming this class can already have its lexical identity and
       // still lack heritage while the constructor is under construction.
@@ -382,8 +411,22 @@ export function HasPartialFamilyComparison(ctor: object, key: Key, isStatic: boo
 
 export function CheckPartialFamilyMethod(ctor: object, method: FamilyMethod) {
   const family = families.get(ctor);
-  if (!family || !method.arms) return undefined;
+  if (!family) return undefined;
   const side = method.static ? 'static' : 'instance';
+  // An already published target can expose a selector inherited from above.
+  // A new own descriptor replaces that group. It cannot remove an application
+  // that was callable on this target before the partial was evaluated.
+  const visible = ancestorSlots(family, side, method.key).next().value?.own;
+  for (const previous of visible ?? []) {
+    const domain = selector(previous);
+    if (!domain) continue;
+    const covered = method.arms?.some((arm) => {
+      const next = selector(arm);
+      return next && sameParameterTypes(arm, previous) && MethodSelectorCovers(next, domain);
+    });
+    if (!covered) return error(method.key, 'contract');
+  }
+  if (!method.arms) return undefined;
   const slot = family[side].get(method.key);
   const conflict = above(family, side, method.key, method.arms, true) ?? below(slot, method.key, method.arms);
   if (conflict) return conflict;
@@ -395,8 +438,8 @@ export function CheckPartialFamilyMethod(ctor: object, method: FamilyMethod) {
  * declaration decorator has already run and cannot replace the method body. */
 export function CheckEvaluatedPartialMethods(ctor: Value, members: readonly MemberContract[], homes: readonly { home: ObjectValue, holder: ObjectValue }[]) {
   for (const member of members) {
-    const arms = ordinaryMethodArms(member, true);
-    if (!arms || !HasPartialFamilyComparison(ctor, member.key, member.static)) continue;
+    const arms = familyMethodArms(member, true);
+    if (!HasPartialFamilyComparison(ctor, member.key, member.static)) continue;
     const holder = homes.find((side) => (side.home === ctor) === !!member.static)?.holder;
     const key = typeof member.key === 'string' ? Value(member.key) : member.key;
     const failed = CheckPartialFamilyMethod(ctor, { key: member.key, static: member.static, arms, group: holder?.properties.get(key)?.Value });
@@ -419,7 +462,7 @@ export function PublishPartialFamilyMethods(ctor: object, node: ParseNode.ClassD
       slot = {};
       slots.set(member.key, slot);
     }
-    slot.own = ordinaryMethodArms(member, true);
+    slot.own = familyMethodArms(member, true);
     slot.partial = true;
     if (slot.own) {
       slot.method = declaredMethod(family, ctor, member.key, member.static);
