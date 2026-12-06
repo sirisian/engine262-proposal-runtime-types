@@ -5600,7 +5600,7 @@ export function functionHasAnnotations(fn: AnnotatedFunction): boolean {
   // fast path and its return was never checked - which is the difference
   // between publishing a type and publishing a claim.
   const code = fn.ECMAScriptCode as { parent?: object } | null | undefined;
-  if (code?.parent && PublishedReturnTypeOf(code.parent)) {
+  if (code?.parent && (PublishedReturnTypeOf(code.parent) || verifiedMethodViews.has(code.parent as ParseNode))) {
     return true;
   }
   // A `where` clause is a contract on the function's parameters or result
@@ -6278,6 +6278,45 @@ type ContractOrigin = { declaration: ParseNode, method: object, through?: readon
 type ReadContract = { method: object, through?: readonly MethodSource[], reading: ContractReading, clauses: readonly ParseNode.WhereClause[] };
 type MethodContracts = { entries: readonly ContractOrigin[], results: readonly ContractOrigin[], stating: readonly ParseNode[] | null, revision: symbol };
 const methodContracts = new WeakMap<object, MethodContracts>();
+
+// A class can first establish which method fulfils an interface when its
+// superclass expression has run. A shared base must not retain its descendants
+// or acquire the promises of a subclass on calls with another receiver.
+export type InterfaceMethodClaim = { body: ParseNode, view: ParseNode, application: Extract<TypeRecord, { Kind: 'nominal' }> };
+const verifiedMethodViews = new WeakMap<ParseNode, WeakMap<object, InterfaceMethodClaim[]>>();
+const verifiedMethodResults = new WeakSet<ParseNode>();
+const inheritedEntryMethods = new WeakSet<ParseNode>();
+export function HasInheritedMethodEntry(source: ParseNode): boolean {
+  return inheritedEntryMethods.has(source) || InheritedWhereDeclarationsOf(source).some((entry) => ContractPartsOf(entry).entries.length > 0);
+}
+export function PublishInterfaceMethodClaims(ctor: Value, claims: readonly InterfaceMethodClaim[]): void {
+  for (const claim of claims) {
+    let receivers = verifiedMethodViews.get(claim.body);
+    if (!receivers) verifiedMethodViews.set(claim.body, receivers = new WeakMap());
+    const views = receivers.get(ctor) ?? [];
+    if (views.some((v) => v.view === claim.view && SameType(v.application, claim.application))) continue;
+    receivers.set(ctor, [...views, claim]);
+    if (ContractPartsOf(claim.view).entries.length || InheritedWhereDeclarationsOf(claim.view).some((source) => ContractPartsOf(source).entries.length)) inheritedEntryMethods.add(claim.body);
+    if (ContractPartsOf(claim.view).results.length || InheritedResultDeclarationsOf(claim.view).length) verifiedMethodResults.add(claim.body);
+  }
+}
+
+function interfaceViewsForReceiver(method: object): InterfaceMethodClaim[] {
+  const body = (method as MethodSource).ECMAScriptCode?.parent;
+  const claims = body && verifiedMethodViews.get(body);
+  if (!claims) return [];
+  const environment = GetThisEnvironment();
+  const receiver = environment && EnsureCompletion(environment.GetThisBinding());
+  if (!receiver || receiver.Type === 'throw') return [];
+  const views: InterfaceMethodClaim[] = [];
+  const seen = new Set<object>();
+  for (let type: TypeRecord | undefined = RuntimeTypeOf(receiver.Value); type?.Kind === 'nominal' && !seen.has(type); type = type.Base) {
+    seen.add(type);
+    if (type.Constructor) views.push(...claims.get(type.Constructor) ?? []);
+  }
+  return views;
+}
+
 const inheritedCaseGroups = new WeakMap<object, readonly Value[]>();
 export function HasInheritedCaseGroup(method: Value): boolean { return inheritedCaseGroups.has(method); }
 export function SetInheritedCaseGroup(method: Value, group: readonly Value[]): void {
@@ -6330,11 +6369,20 @@ export function InheritMethodContracts(method: object, parent: object, intersect
     if (!own.entries.length) entries.push(...originsOf(method, source, 'entries'));
     results.push(...originsOf(method, source, 'results'));
   }
+  // Retain a path to a receiver-specific promise even when the base method
+  // itself states no result clause. Its applicability is decided on invocation.
+  if (intersects && verifiedMethodViews.has(base) && !results.some((origin) => origin.method === parent)) {
+    results.push({ declaration: base, method: parent });
+  }
+  if (entries.some((origin) => ContractPartsOf(origin.declaration).entries.length || inheritedEntryMethods.has(origin.declaration))) {
+    inheritedEntryMethods.add(declaration);
+  }
   const previous = methodContracts.get(method);
   if (previous && sameOrigins(entries, previous.entries) && sameOrigins(results, previous.results)) return;
   const stating = entries.map((origin) => ContractPartsOf(origin.declaration).entries).find((list) => list.length)
     ?? (results.length ? ContractPartsOf(results[0].declaration).results : null);
-  if (stating || InheritedWhereDeclarationOf(declaration) || InheritedResultDeclarationsOf(declaration).length) {
+  if (stating || results.some((origin) => verifiedMethodViews.has(origin.declaration))
+      || InheritedWhereDeclarationOf(declaration) || InheritedResultDeclarationsOf(declaration).length) {
     methodContracts.set(method, { entries, results, stating, revision: Symbol() });
   } else methodContracts.delete(method);
 }
@@ -6355,6 +6403,32 @@ function readOrigins(fn: object, phase: 'entries' | 'results', atCall: boolean):
     for (const reading of ContractApplications(method, source, atCall)) {
       if (readings.some((prior) => sameRoute(prior.through, through) && sameReading(prior, method, reading))) continue;
       readings.push({ method, through, reading, clauses: ContractPartsOf(source)[phase] });
+    }
+  }
+  if (atCall && (verifiedMethodViews.has(declaration) || origins.some((origin) =>
+    verifiedMethodViews.has((origin.method as MethodSource).ECMAScriptCode!.parent!)))) {
+    const routes: { method: object, through?: readonly MethodSource[] }[] = [{ method: fn }];
+    for (const origin of origins) if (!routes.some((r) => r.method === origin.method && sameRoute(r.through, origin.through))) routes.push(origin);
+    for (const { method, through } of routes) {
+      const implementation = (method as MethodSource).ECMAScriptCode?.parent;
+      if (!implementation || phase === 'entries' && ContractPartsOf(declaration).entries.length) continue;
+      const claims = interfaceViewsForReceiver(method);
+      for (const { view, application } of claims) {
+        const sources = originsOf(method, view, phase);
+        for (const source of sources) for (const reading of ContractApplications(method, source.declaration, true)) {
+          const owner = enclosingContractOwner(source.declaration);
+          if (!reading.application || !owner || !InterfaceApplicationsOf(application, owner).some((item) => SameType(item, reading.application!))) continue;
+          // A clause-free body's implicit default is replaced by its actual
+          // interface alternatives. Independent declarations keep their choices.
+          if (phase === 'entries') {
+            const implicit = readings.findIndex((prior) => prior.method === method && sameRoute(prior.through, through) && prior.reading.declaration === implementation && !prior.clauses.length);
+            if (implicit >= 0) readings.splice(implicit, 1);
+          }
+          if (!readings.some((prior) => sameRoute(prior.through, through) && sameReading(prior, method, reading))) {
+            readings.push({ method, through, reading, clauses: ContractPartsOf(source.declaration)[phase] });
+          }
+        }
+      }
     }
   }
   return readings;
@@ -6671,7 +6745,7 @@ export function* RetainContractActivation(fn: object, declaration: ParseNode, en
   const displaced = displacedResults.get(args);
   const sources = displaced?.target === fn ? displaced.sources : undefined;
   if (sources) displacedResults.delete(args);
-  if ((sources || inheritedCaseGroups.has(fn) || methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length)
+  if ((sources || inheritedCaseGroups.has(fn) || methodContracts.has(fn) || verifiedMethodViews.has(declaration) || DirectWhereDeclarationsOf(declaration).length)
       && environment instanceof DeclarativeEnvironmentRecord) {
     const groupInputs = inheritedCaseGroups.has(fn) && (CallableCaseInputs(fn) ?? methodTypeInputs(fn));
     const selected = groupInputs ? Q(yield* caseContractOrigins(fn, groupInputs, args)) : undefined;
@@ -8156,7 +8230,7 @@ const formingMethodGroups = new WeakMap<object, OverloadSlots[]>();
 function resultDeclaration(fn: Value): ParseNode | undefined {
   const declaration = (fn as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent;
   return declaration && (methodContracts.get(fn)?.results.length || ContractPartsOf(declaration).results.length
-    || InheritedResultDeclarationsOf(declaration).length) ? declaration : undefined;
+    || verifiedMethodResults.has(declaration) || InheritedResultDeclarationsOf(declaration).length) ? declaration : undefined;
 }
 
 function hasDisplacedClassResult(signature: OverloadSignature): boolean {

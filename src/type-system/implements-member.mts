@@ -12,6 +12,7 @@ const method = (type: TypeRecord): boolean => type.Kind === 'function'
 
 /** Method implementation uses the signature relation; storage keeps invariance. */
 export function DeclaredMemberImplements(actual: Property, wanted: Property): boolean {
+  if (actual.protected && !wanted.protected) return false;
   if (method(actual.type) && method(wanted.type)) {
     return IsAssignable(shape({ ...actual, type: anyType }), shape({ ...wanted, type: anyType }))
       && IsAssignable(actual.type, wanted.type);

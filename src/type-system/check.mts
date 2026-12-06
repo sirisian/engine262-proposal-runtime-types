@@ -1728,6 +1728,7 @@ export function ConditionalPartialConflictsOf(part: ParseNode): readonly Conditi
 
 /** Declaration evidence, before interface members augment the lookup shape. */
 export interface DeclaredClassContract {
+  UnresolvedInterfaceBase?: boolean;
   Structure: Extract<TypeRecord, { Kind: 'object' }>;
   Fields: readonly (string | SymbolValue)[];
   Call: TypeRecord | 'noncallable' | null;
@@ -12851,7 +12852,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // Follow declaration identities, including a known intermediate class whose
   // own base was computed. A library class supplies no source overload arms.
-  const openMethodHeritage = (cls: ParseNode): boolean => {
+  const hasUnresolvedHeritage = (cls: ParseNode): boolean => {
     const seen = new Set<ParseNode>();
     for (let at: ParseNode | undefined = cls; at && !seen.has(at);) {
       seen.add(at);
@@ -12909,7 +12910,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     rememberMethodGroups(cls, properties, methodKeys, isStatic);
-    const open = methodKeys.size > 0 && openMethodHeritage(cls);
+    const open = methodKeys.size > 0 && hasUnresolvedHeritage(cls);
     if (!open && (!base || (!inherited && !parts.length))) return [...properties];
     return properties.map((property) => {
       if (!methodKeys.has(property.key) || property.type?.Kind !== 'function') return property;
@@ -13328,8 +13329,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   // A computed public key can supply a missing named interface member or
-  // replace a prototype descriptor. Only defer a mismatch it could affect.
-  const interfaceMemberKeyMayVary = (cls: ParseNode, key: string | SymbolValue, readOnly = false): boolean => {
+  // replace a prototype descriptor. An unresolved superclass can also supply
+  // an inherited arm or a declared instance field ahead of the prototype.
+  const interfaceMemberKeyMayVary = (cls: ParseNode, key: string | SymbolValue, unresolvedBase: boolean, readOnly = false): boolean => {
     const seen = new Set<ParseNode>();
     let prototypeMayVary: boolean | undefined;
     for (let at: ParseNode | undefined = cls; at && !seen.has(at); at = heritageClassOf(at)) {
@@ -13372,7 +13374,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (dataMayVary !== undefined) return dataMayVary;
       if (hasPrototype) prototypeMayVary ??= readMayVary || (!readOnly && writeMayVary);
     }
-    return !!prototypeMayVary;
+    return !!prototypeMayVary || unresolvedBase;
   };
 
   const classMemberWalk = (n: ParseNode, want: 'instance' | 'static', privateNames = false) => {
@@ -14899,7 +14901,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (signature) operators.set(key, signature);
     }
     const lookupOnlyKeys = inheritedLookupOnlyKeys.filter((key) => !effectiveDeclaredProperties.some((property) => property.key === key));
+    const unresolvedInterfaceBase = implemented.length > 0 && hasUnresolvedHeritage(n);
     declaredClassContracts.set(n, {
+      UnresolvedInterfaceBase: unresolvedInterfaceBase || undefined,
       Structure: { Kind: 'object', Properties: declaredProperties.map((property) => ({ ...property, readonly: !!property.readonly })), IndexSignatures: [] },
       Fields: [...acc.fieldProperties.keys()],
       Call: implemented.length ? classCallCapability(n) : null,
@@ -15035,7 +15039,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               ? baseStructure.Properties.find((o) => o.key === p.key && !inheritedLookupOnlyKeys.includes(o.key))
               : undefined);
           if (!own) {
-            if (!p.optional && !pendingApplication && !interfaceMemberKeyMayVary(n, p.key)) {
+            if (!p.optional && !pendingApplication && !interfaceMemberKeyMayVary(n, p.key, unresolvedInterfaceBase)) {
               // #sec-type-diagnostic-identity (round 5 follow-up, Q12): every member the implements target lists and the class fails is the implements contract's failure, in the wording it had.
               const completion = CreateTypeDiagnostic('rt-implements-contract', n, diagnosticPhase, '$1 is not assignable to $2', Value(`${className}, which declares no member ${displayPropertyKey(p.key as never)},`), Value(displayType(it))) as ThrowCompletion;
               errors.push(completion.Value as ObjectValue);
@@ -15066,7 +15070,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           if (own.type && p.type && !DeclaredMemberImplements(own, p)) {
             const readFails = !DeclaredMemberImplements(own, { ...p, readonly: true });
-            if (!interfaceMemberKeyMayVary(n, p.key, readFails)) report(own.type, p.type, root, 'rt-implements-contract');
+            if (!interfaceMemberKeyMayVary(n, p.key, unresolvedInterfaceBase, readFails)) {
+              if (own.protected) {
+                reportType('rt-implements-contract', n, 'protected member $1 cannot supply the public contract of $2',
+                  typeof p.key === 'string' ? Value(p.key) : p.key, Value(nm));
+              } else report(own.type, p.type, root, 'rt-implements-contract');
+            }
           }
         }
         // Index signatures govern own enumerable instance storage, including
@@ -15087,7 +15096,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // The inherited method already satisfies this lookup. Projecting the
             // interface signature here would discard its declaring method.
             if (inherited && inherited.classMethod) continue;
-            Properties.push(p);
+            // A promised method contributes a callable view through the interface.
+            // On the class, the actual inherited family can admit further calls.
+            const openView = unresolvedInterfaceBase && (!inherited || inheritedLookupOnlyKeys.includes(p.key))
+              && p.type.Kind === 'function' && p.type.Signatures.some((arm) => arm[MethodContractDeclaration]?.type === 'MethodSignature');
+            const property = openView ? { ...p, openMethod: 'instance' as const } : p;
+            Properties.push(property);
             if (!inherited) lookupOnlyKeys.push(p.key);
           }
         }

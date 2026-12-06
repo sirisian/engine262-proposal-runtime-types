@@ -25,7 +25,7 @@ import { IsGenericBuiltin } from '../type-system/generic-builtins.mts';
 import { BigIntValue, NumberValue, ObjectValue, SymbolValue, Value, isTypedNumber, wellKnownSymbols, Descriptor } from '../value.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
 import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
-import { SelfThisTypeRecord, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
+import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { SelectClassCase, CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
@@ -36,11 +36,13 @@ import { isFloat128Object, Float128ToBinary128, Binary128ToFloat128 } from '../i
 import { add as float128Add, finite as float128Finite } from '../intrinsics/Float128Arithmetic.mts';
 import { JSStringValue, TypedString, TypedBigInt } from '../value.mts';
 import type { Arguments, ReferenceRecord } from '../value.mts';
-import { ClaimEnumerator, MergesInheritedArms } from '../abstract-ops/runtime-types.mts';
+import { ClaimEnumerator, MergesInheritedArms, PublishInterfaceMethodClaims, HasInheritedMethodEntry, type InterfaceMethodClaim } from '../abstract-ops/runtime-types.mts';
 import { CreateArrayFromList } from '../abstract-ops/all.mts';
 import { CheckedPropertyKeyOf } from '../type-system/symbol-key-dependencies.mts';
-import { instanceMemberParts, addMemberContract, declaredFamilyMethod, ordinaryTypedMethod, type MemberContract } from '../type-system/member-contracts.mts';
-import { IsAssignable, IsSubtype, SameType } from '../type-system/relations.mts';
+import { instanceMemberParts, addMemberContract, ImplementsMethodSignature, declaredFamilyMethod, ordinaryTypedMethod, type MemberContract } from '../type-system/member-contracts.mts';
+import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
+import { DescribeEntryContract, EntryContractImplied } from '../type-system/entry-predicate-contracts.mts';
+import { InterfaceApplicationsOf, IsAssignable, IsSubtype, SameType } from '../type-system/relations.mts';
 import { TypedNumberValue } from '../value.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
 import { EnsureCompletion, NormalCompletion, Q, X, type PlainCompletion } from '../completion.mts';
@@ -754,7 +756,7 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
         }
         const built = Q(attempt);
         resolved = built.Kind === 'function'
-          ? { Kind: 'function', Signatures: built.Signatures.map((sig) => ({ ...sig, ThisType: SelfThisTypeRecord })) }
+          ? { Kind: 'function', Signatures: built.Signatures.map((sig) => ({ ...sig, ThisType: SelfThisTypeRecord, [MethodContractDeclaration]: method })) }
           : built;
       }
       // The DECLARED DEFAULT travels with the member: a typed composite
@@ -2802,7 +2804,9 @@ export function ClassTypeEnvironmentOf(ctor: Value): EnvironmentRecord | undefin
 
 /** The evaluated superclass retains its actual interface binding instances. */
 export function RuntimeClassBaseOf(ctor: Value): TypeRecord | undefined {
-  const parent = (ctor as { Prototype?: Value }).Prototype;
+  // Constructor relinking changes a later super() lookup. The instance
+  // declarations and nominal base still come from the evaluated heritage.
+  const parent = classTypeContexts.get(ctor)?.definitionParent ?? (ctor as { Prototype?: Value }).Prototype;
   if (!(parent instanceof ObjectValue)) return undefined;
   const type = LookupClassType(parent);
   return isTypeObject(type) ? type.TypeRecord : undefined;
@@ -2879,6 +2883,8 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
     // declaration registry supplies actual String/Symbol keys, including
     // computed keys, without rerunning key expressions or reading getters.
     const evaluated = OwnInstanceDeclarationsOf(ctor);
+    const isProtected = (member: MemberContract | undefined) => !!member?.Declaration
+      && 'protected' in member.Declaration && !!member.Declaration.protected;
     const properties = new Map(own.Properties.filter((property) => typeof property.key === 'string')
       .map((property) => [property.key as string | SymbolValue, property]));
     const fields = new Set<string | SymbolValue>(own.Fields.filter((key) => typeof key === 'string'));
@@ -2893,7 +2899,7 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
         const checked = field.Declaration && DeclaredClassFieldTypeOf(field.Declaration);
         const type = field.type ?? checked;
         properties.set(key, { ...properties.get(key), key, type: type ? instantiate(type) : anyType,
-          optional: false, readonly: !!field.readonly, ...(!field.type ? { writeType: anyType } : {}) });
+          optional: false, readonly: !!field.readonly, protected: isProtected(field), ...(!field.type ? { writeType: anyType } : {}) });
         continue;
       }
       // A computed declaration can install a different descriptor under a
@@ -2911,13 +2917,14 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
         properties.set(key, { key, type: type?.Kind === 'function' ? { ...type,
           Signatures: type.Signatures.map((signature) => ({ ...signature, ThisType: SelfThisTypeRecord })) }
           : { Kind: 'function', Signatures: [untyped] },
-        optional: false, readonly: false });
+        optional: false, readonly: false, protected: methods.some(isProtected) });
         continue;
       }
       const read = getter?.kind === 'field' ? getter.type : getter?.type?.Kind === 'function' ? getter.type.Signatures[0]?.Return : null;
       const write = setter?.kind === 'field' ? setter.type : setter?.type?.Kind === 'function' ? setter.type.Signatures[0]?.Parameters[0]?.Type : null;
       properties.set(key, { key, type: getter ? read ? instantiate(read) : anyType : builtinTypeRecord('undefined')!,
-        optional: false, readonly: !setter, ...(setter ? { writeType: write ? instantiate(write) : anyType } : {}) });
+        optional: false, readonly: !setter, protected: isProtected(getter) || isProtected(setter),
+        ...(setter ? { writeType: write ? instantiate(write) : anyType } : {}) });
     }
     own.Properties = [...properties.values()];
     own.Fields = [...fields];
@@ -2951,9 +2958,65 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
   return captured ? yield* InCapturedTypeContext(captured, read) : yield* read();
 }
 
+function interfaceMethodApplications(target: TypeRecord, method: ParseNode) {
+  let owner: ParseNode | undefined = InterfaceOfSignature(method) ?? method.parent;
+  while (owner && owner.type !== 'InterfaceDeclaration') owner = owner.parent;
+  return owner ? InterfaceApplicationsOf(target, owner).filter((record): record is Extract<TypeRecord, { Kind: 'nominal' }> => record.Kind === 'nominal') : [];
+}
+
+function interfaceEntryPredicate(declaration: ParseNode, view: SignatureRecord, application: Extract<TypeRecord, { Kind: 'nominal' }>) {
+  const captured = InterfaceTypeContextOf(application);
+  const frame = copyTypeParameterFrame(captured?.TypeParameterFrame ?? new Map());
+  ContractTypeParameters(application.Declaration as ParseNode).forEach((parameter, index) => {
+    const argument = application.Arguments[index];
+    if (argument !== undefined && typeof argument !== 'number') bindTypeParameter(frame, parameter.BindingIdentifier.name, argument, parameter);
+  });
+  return DescribeEntryContract(declaration, view, { ...captured, TypeParameterFrame: frame });
+}
+
+// A partial method can have a different declaring environment from its class.
+// Read internal data descriptors only. A replaced or unavailable body gives
+// no additional capture evidence.
+function implementingMethodContext(ctor: Value, key: string | SymbolValue, source: ParseNode) {
+  for (let at: Value | undefined = ctor; at; at = classTypeContexts.get(at)?.definitionParent) {
+    if (!OwnInstanceDeclarationsOf(at).get(key)?.some((member) => member.Declaration === source)) continue;
+    const home = at instanceof ObjectValue ? at.properties.get(Value('prototype'))?.Value : undefined;
+    const group = home instanceof ObjectValue ? home.properties.get(typeof key === 'string' ? Value(key) : key)?.Value : undefined;
+    const arms = group && ((group as { OverloadFunctions?: readonly Value[] }).OverloadFunctions ?? CaseGroupMembers(group)?.map((arm) => arm.fn) ?? [group]);
+    const method = arms?.find((fn) => (fn as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent === source);
+    return method as CapturedTypeContext | undefined;
+  }
+  return undefined;
+}
+
+// Compare the contracts in their declaring activations without running a
+// predicate. Stage the receiver-specific promises until every target succeeds.
+function verifyInterfaceMethodEntries(ctor: Value, key: string | SymbolValue, body: SignatureRecord, view: SignatureRecord,
+  target: TypeRecord, claims: InterfaceMethodClaim[]): boolean {
+  const source = body[MethodContractDeclaration], contract = view[MethodContractDeclaration];
+  if (!source || !contract || !ImplementsMethodSignature(body, view)) return true;
+  const entries = ContractPartsOf(source).entries;
+  const parts = ContractPartsOf(contract);
+  const inherited = InheritedWhereDeclarationsOf(contract);
+  if (!entries.length && !parts.entries.length && !parts.results.length && !inherited.length
+      && !InheritedResultDeclarationsOf(contract).length && !HasInheritedMethodEntry(source)) return true;
+  const stated = entries.length ? DescribeEntryContract(source, body, implementingMethodContext(ctor, key, source) ?? {}) : undefined;
+  for (const application of interfaceMethodApplications(target, contract)) {
+    if (stated) {
+      for (const declaration of inherited.length ? inherited : [contract]) {
+        for (const reached of interfaceMethodApplications(application, declaration)) {
+          if (!EntryContractImplied(interfaceEntryPredicate(declaration, view, reached), stated)) return false;
+        }
+      }
+    }
+    if (!DirectWhereDeclarationsOf(source).includes(contract)) claims.push({ body: source, view: contract, application });
+  }
+  return true;
+}
+
 /** Verify the claim from declared contracts, never from the claim itself. */
 function* verifyImplementedInterface(node: ParseNode.ClassDeclaration | ParseNode.ClassExpression,
-  ctor: Value, target: TypeRecord, application?: TypeRecord): PlainEvaluator<void> {
+  ctor: Value, target: TypeRecord, claims: InterfaceMethodClaim[], application?: TypeRecord): PlainEvaluator<void> {
   if (target.Kind !== 'nominal' || target.Declaration.type !== 'InterfaceDeclaration') {
     return Throw.TypeError('$1', Value('an implements target must denote an interface'));
   }
@@ -2972,6 +3035,10 @@ function* verifyImplementedInterface(node: ParseNode.ClassDeclaration | ParseNod
         if (!wanted.optional) return fail(`missing member ${String(wanted.key)}`);
       } else if (!DeclaredMemberImplements(actual, wanted)) {
         return fail(`incompatible member ${String(wanted.key)}`);
+      } else if (DeclaredClassContractOf(node)?.UnresolvedInterfaceBase && actual.type.Kind === 'function' && wanted.type.Kind === 'function') {
+        for (const body of actual.type.Signatures) for (const view of wanted.type.Signatures) {
+          if (!verifyInterfaceMethodEntries(ctor, wanted.key, body, view, target, claims)) return fail(`incompatible entry condition for ${String(wanted.key)}`);
+        }
       }
     }
     for (const key of evidence.Fields) {
@@ -3084,9 +3151,11 @@ function* resolveImplementedInterfacesInContext(node: ParseNode.ClassDeclaration
       // whole local graph. Presence/capability is always proved by declarations,
       // and no relation is published or cached until every check succeeds.
       if (args !== undefined || !node.TypeParameters?.TypeParameterList.length) {
+        const claims: InterfaceMethodClaim[] = [];
         for (const target of interfaces) {
-          Q(yield* verifyImplementedInterface(node, ctor, target, self));
+          Q(yield* verifyImplementedInterface(node, ctor, target, claims, self));
         }
+        PublishInterfaceMethodClaims(ctor, claims);
       }
       return interfaces;
     };
