@@ -6,7 +6,10 @@ import { assignTypeArguments } from './type-argument-order.mts';
 import { MatchSpecializationList, SpecializationPatternError, SpecializationPatternsOf } from './specialization-patterns.mts';
 import { IsSubtype } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
-import { instantiateClassBodySelf, makePrimitive, substituteTypeParameters, type TypeRecord } from './records.mts';
+import { instantiateClassBodySelf, makePrimitive, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
+import { declaredFamilyMethod } from './member-contracts.mts';
+import { sameParameterTypes } from './inherited-method-contracts.mts';
+import { HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 
 export function IsPartialDeclaration(node: unknown): boolean {
@@ -117,12 +120,30 @@ export function IsInstanceConversion(member: ParseNode): member is ParseNode.Ope
     && (member.FormalParameters?.length ?? 0) <= 1;
 }
 
+/** Inheriting a class method preserves its lookup surface but does not install
+ * a declaration on the new home. The marker follows substitutions of its key. */
+export function InheritedClassProperties(base: readonly PropertyTypeRecord[], own: readonly Pick<PropertyTypeRecord, 'key'>[]): PropertyTypeRecord[] {
+  const ownKeys = new Set(own.map((property) => property.key));
+  const inherited: PropertyTypeRecord[] = [];
+  for (const property of base) {
+    if (!ownKeys.has(property.key)) inherited.push(property.classMethod === 'own' ? { ...property, classMethod: 'inherited' } : property);
+  }
+  return inherited;
+}
+
+function concreteMethod(property: PropertyTypeRecord, partial = false): SignatureRecord | undefined {
+  if (!property.classMethod || property.type?.Kind !== 'function' || property.type.Signatures.length !== 1) return undefined;
+  const arm = property.type.Signatures[0];
+  return declaredFamilyMethod(arm[MethodContractDeclaration], partial) ? arm : undefined;
+}
+
 /** #sec-partial-classes: all matching extensions contribute, with no winner. */
 export function MergePartialStructures(
   type: TypeRecord,
   contributions: readonly PartialStructureContribution[],
   collision: (key: string) => void,
   staticMembers = false,
+  checkInheritedMethod?: (key: PropertyTypeRecord['key'], inherited: SignatureRecord, replacement: SignatureRecord | undefined, part: PartialStructureContribution) => void,
 ): TypeRecord {
   if (type.Kind !== 'nominal' || contributions.length === 0) return type;
   const parameters = (type.Declaration as { TypeParameters?: ParseNode.TypeParameters | null }).TypeParameters?.TypeParameterList ?? [];
@@ -141,8 +162,14 @@ export function MergePartialStructures(
     ? (type as typeof type & { PartialBaseLookupOnlyMemberKeys?: readonly (string | SymbolValue)[] }).PartialBaseLookupOnlyMemberKeys
     : type.LookupOnlyMemberKeys;
   const lookupOnly = new Set(staticMembers ? [] : baseLookupOnly ?? []);
-  const keys = new Set(structure?.Kind === 'object'
-    ? structure.Properties.filter((property) => !lookupOnly.has(property.key)).map((property) => property.key) : []);
+  const keys = new Set<PropertyTypeRecord['key']>();
+  const inheritedMethods = new Map<PropertyTypeRecord['key'], SignatureRecord>();
+  const isClass = type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression';
+  if (structure?.Kind === 'object') for (const property of structure.Properties) {
+    const inherited = isClass && property.classMethod === 'inherited' && concreteMethod(property);
+    if (inherited) inheritedMethods.set(property.key, inherited);
+    else if (!lookupOnly.has(property.key)) keys.add(property.key);
+  }
   const operatorKeys = (declaration: object): Set<string> => new Set(
     ((declaration as ParseNode.ClassDeclaration).ClassTail?.ClassBody ?? [])
       .filter((member): member is ParseNode.OperatorDefinition => member.type === 'OperatorDefinition' && !IsInstanceConversion(member))
@@ -168,8 +195,21 @@ export function MergePartialStructures(
       structure = { Kind: 'function', Signatures: [...structure.Signatures, ...added.Signatures] };
     } else if (structure.Kind === 'object' && added.Kind === 'object') {
       for (const property of added.Properties) {
-        if (keys.has(property.key)) collision(String(property.key));
+        if (keys.has(property.key)) {
+          collision(String(property.key));
+          continue;
+        }
         keys.add(property.key);
+        const inherited = inheritedMethods.get(property.key);
+        if (!inherited) continue;
+        const replacement = concreteMethod(property, true);
+        const prior = inherited[MethodContractDeclaration];
+        // The shape below replaces an entire group. Different ordinary
+        // signatures can retain overloads and need a composed lookup type.
+        if (MethodSelector(prior) || (replacement && !HasMethodTypeInputs(prior)
+            && !HasMethodTypeInputs(replacement[MethodContractDeclaration]) && sameParameterTypes(replacement, inherited))) {
+          checkInheritedMethod?.(property.key, inherited, replacement, part);
+        } else collision(String(property.key));
       }
       const addedKeys = new Set(added.Properties.map((property) => property.key));
       structure = { Kind: 'object', Properties: [...structure.Properties.filter((property) => !addedKeys.has(property.key)), ...added.Properties],

@@ -3,6 +3,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { directInferenceEvidence, directOverloadBindings } from './direct-overload-inference.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { ContractReadsCall } from './contract-parameters.mts';
+import { MethodSelector, MethodSelectorCovers } from './method-selectors.mts';
 import { sameConstructParameter } from './callable-shapes.mts';
 import { admitsMissingValue } from './reference-rest.mts';
 import { resolveOverloadByTypes, type OverloadResolution, type OverloadSignature } from './overloads.mts';
@@ -27,6 +28,11 @@ export const ambiguousOnOmittedTail = (a: readonly ParameterRecord[], b: readonl
     return resolveOverloadByTypes(candidates as never, witness).Kind === 'ambiguous';
   });
 };
+
+export function coversPublishedSelector(replacement: SignatureRecord, inherited: SignatureRecord): boolean {
+  const next = MethodSelector(replacement[MethodContractDeclaration]);
+  return !!next && sameParameterTypes(replacement, inherited) && MethodSelectorCovers(next, MethodSelector(inherited[MethodContractDeclaration]));
+}
 
 export function changesReferenceContract(sig: SignatureRecord, base: SignatureRecord): boolean {
   return sig.Parameters.some((p, i) => !!p.Ref !== !!base.Parameters[i].Ref) || !SignatureNarrowingsSubtype(sig, base);

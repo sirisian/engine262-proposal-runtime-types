@@ -11,7 +11,7 @@ import { RegisteredNominalConversion } from './ordinary-conversions.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
 import { currentTypeParameterFrame } from './runtime.mts';
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
-import { changesReferenceContract, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
+import { changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { ClassFamilyIdentityOf, ClassFamilyOf, ClassTypeEnvironmentOf, GenericClassDeclarationOf, isTypeObject, LookupClassType, Throw } from '#self';
 
 type Key = string | SymbolValue;
@@ -418,13 +418,7 @@ export function CheckPartialFamilyMethod(ctor: object, method: FamilyMethod) {
   // that was callable on this target before the partial was evaluated.
   const visible = ancestorSlots(family, side, method.key).next().value?.own;
   for (const previous of visible ?? []) {
-    const domain = selector(previous);
-    if (!domain) continue;
-    const covered = method.arms?.some((arm) => {
-      const next = selector(arm);
-      return next && sameParameterTypes(arm, previous) && MethodSelectorCovers(next, domain);
-    });
-    if (!covered) return error(method.key, 'contract');
+    if (selector(previous) && !method.arms?.some((arm) => coversPublishedSelector(arm, previous))) return error(method.key, 'contract');
   }
   if (!method.arms) return undefined;
   const slot = family[side].get(method.key);

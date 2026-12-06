@@ -188,7 +188,10 @@ test('an interface a class implements is checked against the set, by the checker
     + 'class E extends A implements Has { get(a: uint8): string { return "u"; } }')).toMatchObject(rule('rt-implements-contract'));
   // A member the class inherits and an interface names keeps its type.
   expectStaticTypeError('interface Has { get(): string; } class A { get(): string { return "a"; } } class E extends A implements Has {} const s: uint8 = new E().get();');
-  expect(observeScript('interface Has { get(): string; } class A { get(): string { return "a"; } } class E extends A implements Has {} partial class E { get(): string { return "p"; } }'))
+  const inherited = 'interface Has { get(): string; } class A { get(): string { return "a"; } } ';
+  const extend = 'partial class E { get(): string { return "p"; } }';
+  expect(evaluated(inherited + 'class E extends A implements Has {} ' + extend + 'new A().get() + new E().get();')).toBe('ap');
+  expect(observeScript(inherited + 'class E extends A implements Has { get(): string { return "e"; } } ' + extend))
     .toMatchObject(rule('rt-duplicate-member'));
 });
 

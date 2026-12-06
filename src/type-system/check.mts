@@ -57,7 +57,7 @@ import { OriginalLibraryFunction, ProvenLibraryOperations } from './library-oper
 import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-arguments.mts';
 import { ProvenStaticLibraryOperations } from './static-library-origin.mts';
 import { ProvenArrayCapacityMembers } from './array-capacity-origin.mts';
-import { DidExecuteModulePart, IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, ClassBodySelfOwner, MergePartialStructures, PartialBindings, BoundPartialStructure, BoundPartialConversionType, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
+import { DidExecuteModulePart, IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, ClassBodySelfOwner, InheritedClassProperties, MergePartialStructures, PartialBindings, BoundPartialStructure, BoundPartialConversionType, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
 import { VectorMaskMethodSignature } from './vector-signatures.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { CompletionPaths, CompletionValues } from './completion-values.mts';
@@ -124,7 +124,7 @@ import { nominalClass } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
 import { resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
-import { ambiguousOnOmittedTail, changesReferenceContract, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
+import { ambiguousOnOmittedTail, changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
 import { BindNamedArguments, type ArgumentItem } from './named-arguments.mts';
@@ -10634,7 +10634,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         reportType('rt-duplicate-member', root, '$1 is already declared on this type', Value(key));
       };
       if (!staticMembers) checkPartialConversionTargets(type, parts, collision);
-      return MergePartialStructures(type, parts, collision, staticMembers);
+      return MergePartialStructures(type, parts, collision, staticMembers, (key, inherited, replacement, part) => {
+        if (!replacement || (MethodSelector(inherited[MethodContractDeclaration]) && !coversPublishedSelector(replacement, inherited))) {
+          reportType('rt-inherited-contract', part.Declaration, '$1 would remove an inherited method specialization', typeof key === 'string' ? Value(key) : key);
+          return;
+        }
+        checkExactOverride(type.Declaration as ParseNode, key, replacement, inherited, type, part.Declaration);
+      });
     } finally {
       partialStructuresInProgress.delete(type.Declaration);
     }
@@ -12359,9 +12365,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const parts = precedingClassParts(node);
     const partialBase = origin && parts.length
       ? (origin.arguments ? selectedConstructorInstance(origin) : instanceTypeOf(origin.declaration)) : null;
-    const baseProperties = baseObject && baseObject.Kind === 'object'
-      ? (baseObject as unknown as { Properties: readonly { key: string }[] }).Properties
-      : null;
+    const baseProperties = baseObject?.Kind === 'object' ? baseObject.Properties : null;
     // An OVERRIDE wins, which is what the prototype chain does at run time - the
     // same rule and the same order the instance merge uses. An own method
     // keeps the inherited arms it does not override (Question BX), and is
@@ -12371,7 +12375,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       ownMethodKeys(node, true, acc.methods, acc.fieldProperties), baseProperties as never, origin?.declaration, true, parts, partialBase,
       (key, own, inherited) => overrides.push({ key, own, inherited }));
     const merged = baseProperties
-      ? [...baseProperties.filter((p) => !Properties.some((own) => own.key === p.key)), ...staticArms]
+      ? [...InheritedClassProperties(baseProperties, Properties), ...staticArms]
       : staticArms;
     const built = merged.length > 0
       ? ({ Kind: 'object', Properties: merged, IndexSignatures: [], Base: baseObject } as unknown as Known)
@@ -13340,7 +13344,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     };
     const wantStatic = want === 'static';
     const inferences: ReturnInference[] = [];
-    const Properties: { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly?: boolean, writeType?: TypeRecord, protected?: boolean, protectedOwner?: ParseNode, initial?: Value, InitializerNode?: ParseNode }[] = [];
+    const Properties: { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly?: boolean, classMethod?: 'own' | 'inherited', writeType?: TypeRecord, protected?: boolean, protectedOwner?: ParseNode, initial?: Value, InitializerNode?: ParseNode }[] = [];
     const protectedKeys = new Set<string | SymbolValue>();
     // Methods, accumulated per name because a method may be OVERLOADED exactly
     // as a function may. A getter contributes its return type as the
@@ -13831,7 +13835,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // Member lookup and inference must observe the same evolving signature.
       const selfSignatures = Signatures.map((sig) => (sig as SignatureRecord)[AbstractMethodDeclaration]
         ? sig : Object.assign(sig, { ThisType: SelfThisTypeRecord }));
-      Properties.push({ key, type: { Kind: 'function', Signatures: selfSignatures } as unknown as TypeRecord, optional: false });
+      Properties.push({ key, type: { Kind: 'function', Signatures: selfSignatures } as unknown as TypeRecord, optional: false, classMethod: 'own' });
     }
     for (const property of Properties) {
       if (!fieldProperties.has(property.key) && acc.protectedKeys.has(property.key)) {
@@ -14798,7 +14802,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       Arguments: ((n as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList ?? [])
         .map((parameter) => ({ Kind: 'parameter', Name: parameter.BindingIdentifier.name } as TypeRecord)),
       Structure: { Kind: 'object', Properties: baseStructure?.Kind === 'object'
-        ? [...baseStructure.Properties.filter((property) => !Properties.some((own) => own.key === property.key)), ...withArms]
+        ? [...InheritedClassProperties(baseStructure.Properties, Properties), ...withArms]
         : withArms, IndexSignatures: [] },
       Base: base ?? undefined,
       UnresolvedHeritage: heritage && !base && bareHeritage?.type !== 'NullLiteral' ? true : undefined,
@@ -14998,10 +15002,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         for (const p of istruct.Properties) {
           if (!Properties.some((own) => own.key === p.key)) {
+            const inherited = baseStructure?.Kind === 'object' && baseStructure.Properties.find((property) => property.key === p.key);
+            // The inherited method already satisfies this lookup. Projecting the
+            // interface signature here would discard its declaring method.
+            if (inherited && inherited.classMethod) continue;
             Properties.push(p);
-            if (baseStructure?.Kind !== 'object' || !baseStructure.Properties.some((property) => property.key === p.key)) {
-              lookupOnlyKeys.push(p.key);
-            }
+            if (!inherited) lookupOnlyKeys.push(p.key);
           }
         }
       }
@@ -15215,7 +15221,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       checkInheritedArms(n, own.key, property.type.Signatures.slice(0, own.type.Signatures.length), property.type.Signatures.slice(own.type.Signatures.length));
     });
     const merged = baseStructure && baseStructure.Kind === 'object'
-      ? [...baseStructure.Properties.filter((p) => !Properties.some((own) => own.key === p.key)), ...withArms, ...Properties.slice(withArms.length)]
+      ? [...InheritedClassProperties(baseStructure.Properties, Properties), ...withArms, ...Properties.slice(withArms.length)]
       : [...withArms, ...Properties.slice(withArms.length)];
     // #sec-typed-classes, overriding: a method whose parameter types match an
     // inherited signature's OVERRIDES it, and an override may narrow the return

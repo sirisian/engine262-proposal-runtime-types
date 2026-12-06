@@ -32,6 +32,8 @@ export interface PropertyTypeRecord {
   readonly type: TypeRecord;
   /** A ranked method with an unresolved superclass. Its declared arms still constrain overrides. */
   readonly openMethod?: 'instance' | 'static';
+  /** A real class method's placement within this effective class shape. */
+  readonly classMethod?: 'own' | 'inherited';
   /** Effective setter contract, when distinct from the readable type. */
   readonly writeType?: TypeRecord;
   readonly optional: boolean;
