@@ -61,13 +61,17 @@ test('with the feature off, partial is not a class modifier', () => {
 
 test('a rejected known partial conflict publishes neither descriptors nor a contribution', () => {
   const first = 'class B { m(): string {return "base";} } class D extends B {} const d: any = new D();';
+  // A compatible first own method is allowed. The failing registration below
+  // changes the result and must leave its other members available for retry.
+  expect(evaluatedSequence([first, 'const saved=d.m; partial class D { m(): string {return "own";} } '
+    + 'saved.call(d) + "/" + d.m();'])).toBe('base/own');
   expect(evaluatedSequence([first, 'let caught = ""; try {partial class D { fresh(): string {return "bad";} '
-    + 'static marker(): string {return "bad";} m(): string {return "wrong";} }} catch (e) {caught = e.name;} '
+    + 'static marker(): string {return "bad";} m(): number {return 1;} }} catch (e) {caught = e.name;} '
     + 'const installed = typeof d.fresh + "/" + typeof D.marker; partial class D {fresh(): string {return "good";}} '
     + 'caught + "/" + installed + "/" + d.fresh() + "/" + d.m();'])).toBe('TypeError/undefined/undefined/good/base');
   expect(evaluatedSequence(['class B<T: type>{m(): string{return "base";}} class D<T: type> extends B.<T>{} '
     + 'const first = D.<string>; const second = D.<boolean>;', 'let caught = ""; try {partial class D {'
-    + 'fresh(): string {return "bad";} m(): string {return "bad";} }} catch (e) {caught = e.name;} '
+    + 'fresh(): string {return "bad";} m(): number {return 1;} }} catch (e) {caught = e.name;} '
     + 'const a: any = new first(); const b: any = new second(); const c: any = new D.<number>(); '
     + 'caught + "/" + a.m() + "/" + b.m() + "/" + c.m() + "/" + typeof a.fresh;'])).toBe('TypeError/base/base/base/undefined');
 });
@@ -75,11 +79,11 @@ test('a rejected known partial conflict publishes neither descriptors nor a cont
 test('registration checks static names in their own namespace and a future application checks empty names', () => {
   const open = 'class B {static old(): string {return "base";}} class D extends B {} const d: any = new D();';
   expect(evaluatedSequence([open, 'let e = ""; try {partial class D {fresh(): string {return "bad";} '
-    + 'static old(): string {return "wrong";}}} catch (x) {e = x.name;} e + "/" + typeof d.fresh + "/" + D.old();']))
+    + 'static old(): number {return 1;}}} catch (x) {e = x.name;} e + "/" + typeof d.fresh + "/" + D.old();']))
     .toBe('TypeError/undefined/base');
   expect(evaluatedSequence([open, 'partial class D {old(): string {return "instance";}} D.old() + "/" + d.old();']))
     .toBe('base/instance');
   expect(evaluatedSequence(['class B<T: type> {[""](): string {return "base";}} class D<T: type> extends B.<T> {}',
-    'partial class D {[""](): string {return "wrong";}} let e = ""; try {new D.<string>();} catch (x) {e = x.name;} e;']))
+    'partial class D {[""](): number {return 1;}} let e = ""; try {new D.<string>();} catch (x) {e = x.name;} e;']))
     .toBe('TypeError');
 });

@@ -10630,8 +10630,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!parts.length) return type;
     partialStructuresInProgress.add(type.Declaration);
     try {
-      const collision = (key: string): void => {
-        reportType('rt-duplicate-member', root, '$1 is already declared on this type', Value(key));
+      const collision = (key: string, unproved?: PartialStructureContribution): void => {
+        if (unproved) reportType('rt-inherited-contract', unproved.Declaration, 'cannot establish the inherited overload obligations of $1', Value(key));
+        else reportType('rt-duplicate-member', root, '$1 is already declared on this type', Value(key));
       };
       if (!staticMembers) checkPartialConversionTargets(type, parts, collision);
       return MergePartialStructures(type, parts, collision, staticMembers, (key, inherited, replacement, part) => {
@@ -10639,7 +10640,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           reportType('rt-inherited-contract', part.Declaration, '$1 would remove an inherited method specialization', typeof key === 'string' ? Value(key) : key);
           return;
         }
-        checkExactOverride(type.Declaration as ParseNode, key, replacement, inherited, type, part.Declaration);
+        if (sameParameterTypes(replacement, inherited)) {
+          checkExactOverride(type.Declaration as ParseNode, key, replacement, inherited, type, part.Declaration);
+        } else {
+          checkInheritedArms(type.Declaration as ParseNode, key, [replacement], [inherited], part.Declaration);
+        }
       });
     } finally {
       partialStructuresInProgress.delete(type.Declaration);

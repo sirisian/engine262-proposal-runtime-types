@@ -2297,9 +2297,9 @@ function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode
 
 function mergePartialClassStructure(record: Extract<TypeRecord, { Kind: 'nominal' }>, declaration: ParseNode,
   parts: readonly PartialStructureContribution[]): PlainCompletion<TypeRecord> {
-  let conflict: string | undefined;
-  const collision = (key: string): void => {
-    conflict ??= key;
+  let conflict: ReturnType<typeof Throw.TypeError> | undefined;
+  const collision = (key: string, unproved?: PartialStructureContribution): void => {
+    conflict ??= Throw.TypeError(unproved ? 'cannot establish the inherited overload obligations of $1' : '$1 is already declared on this class', Value(key));
   };
   const merged = MergePartialStructures(record, parts, collision);
   // Rebuild the constructor namespace from its own base. The instance record
@@ -2310,7 +2310,7 @@ function mergePartialClassStructure(record: Extract<TypeRecord, { Kind: 'nominal
     const statics = parts.map((part) => ({ ...part, Structure: () => PublishedClassObjectTypeOf(part.Declaration) }));
     MergePartialStructures(target, statics, collision, true);
   }
-  return conflict !== undefined ? Throw.TypeError('$1 is already declared on this class', Value(conflict)) : merged;
+  return conflict ?? merged;
 }
 
 /** Check an already registered destination using only existing bindings and

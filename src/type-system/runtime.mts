@@ -6237,11 +6237,11 @@ function* TypeNodeToTypeRecordBody(node: ParseNode.Type, asDeclaration?: boolean
   if (node.type === 'ComputedType') interfaceConstraintComputation = {};
   let type = Q(yield* TypeNodeToTypeRecordUnchecked(node, asDeclaration));
   if (type.Kind === 'nominal') {
-    let conflict: string | undefined;
-    type = MergePartialStructures(type, RuntimePartialContributions(type.DeclarationIdentity ?? type.Declaration), (key) => {
-      conflict ??= key;
+    let conflict: ReturnType<typeof Throw.TypeError> | undefined;
+    type = MergePartialStructures(type, RuntimePartialContributions(type.DeclarationIdentity ?? type.Declaration), (key, unproved) => {
+      conflict ??= Throw.TypeError(unproved ? 'cannot establish the inherited overload obligations of $1' : '$1 is already declared on this type', Value(key));
     });
-    if (conflict) return Throw.TypeError('$1 is already declared on this interface', Value(conflict));
+    if (conflict) return conflict;
   }
   const invalidRest = invalidTupleRest(type);
   if (invalidRest) return Throw.TypeError('$1', Value(`a tuple rest operand must be an array or tuple type, got ${displayType(invalidRest)}`));

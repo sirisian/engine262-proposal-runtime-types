@@ -6,8 +6,10 @@ import { assignTypeArguments } from './type-argument-order.mts';
 import { MatchSpecializationList, SpecializationPatternError, SpecializationPatternsOf } from './specialization-patterns.mts';
 import { IsSubtype } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
-import { instantiateClassBodySelf, makePrimitive, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
+import { instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
 import { declaredFamilyMethod } from './member-contracts.mts';
+import { InheritedResultDeclarationsOf, InheritedWhereDeclarationOf } from './check.mts';
+import { ContractClauses } from './predicate-implication.mts';
 import { sameParameterTypes } from './inherited-method-contracts.mts';
 import { HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
@@ -131,17 +133,33 @@ export function InheritedClassProperties(base: readonly PropertyTypeRecord[], ow
   return inherited;
 }
 
-function concreteMethod(property: PropertyTypeRecord, partial = false): SignatureRecord | undefined {
-  if (!property.classMethod || property.type?.Kind !== 'function' || property.type.Signatures.length !== 1) return undefined;
-  const arm = property.type.Signatures[0];
-  return declaredFamilyMethod(arm[MethodContractDeclaration], partial) ? arm : undefined;
+function concreteMethodArms(property: PropertyTypeRecord, partial = false): readonly SignatureRecord[] | undefined {
+  if (!property.classMethod || property.type?.Kind !== 'function') return undefined;
+  const arms = property.type.Signatures;
+  if (!arms.length || !arms.every((arm) => declaredFamilyMethod(arm[MethodContractDeclaration], partial))) return undefined;
+  return arms;
+}
+
+const ordinaryArms = (arms: readonly SignatureRecord[]): boolean =>
+  arms.every((arm) => !HasMethodTypeInputs(arm[MethodContractDeclaration]));
+
+// Comparing different ordinary arms by their parameter and result types does
+// not project predicates, reference rights or inferred narrowings onto the
+// winning call. Leave such pairs on the existing conservative path.
+function hasPlainOverloadContract(arm: SignatureRecord): boolean {
+  const source = arm[MethodContractDeclaration];
+  const result = arm.Return ?? arm.InferredReturn;
+  return !!source && !!result && result.Kind !== 'any' && !mentionsTypeParameter(result)
+    && !arm.Narrows?.length && !ContractClauses(source).length
+    && !InheritedWhereDeclarationOf(source) && !InheritedResultDeclarationsOf(source).length
+    && arm.Parameters.every((p) => !p.Ref && !p.Rest && p.Type && p.Type.Kind !== 'any' && !mentionsTypeParameter(p.Type));
 }
 
 /** #sec-partial-classes: all matching extensions contribute, with no winner. */
 export function MergePartialStructures(
   type: TypeRecord,
   contributions: readonly PartialStructureContribution[],
-  collision: (key: string) => void,
+  collision: (key: string, unproved?: PartialStructureContribution) => void,
   staticMembers = false,
   checkInheritedMethod?: (key: PropertyTypeRecord['key'], inherited: SignatureRecord, replacement: SignatureRecord | undefined, part: PartialStructureContribution) => void,
 ): TypeRecord {
@@ -163,10 +181,10 @@ export function MergePartialStructures(
     : type.LookupOnlyMemberKeys;
   const lookupOnly = new Set(staticMembers ? [] : baseLookupOnly ?? []);
   const keys = new Set<PropertyTypeRecord['key']>();
-  const inheritedMethods = new Map<PropertyTypeRecord['key'], SignatureRecord>();
+  const inheritedMethods = new Map<PropertyTypeRecord['key'], readonly SignatureRecord[]>();
   const isClass = type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression';
   if (structure?.Kind === 'object') for (const property of structure.Properties) {
-    const inherited = isClass && property.classMethod === 'inherited' && concreteMethod(property);
+    const inherited = isClass && property.classMethod === 'inherited' && concreteMethodArms(property);
     if (inherited) inheritedMethods.set(property.key, inherited);
     else if (!lookupOnly.has(property.key)) keys.add(property.key);
   }
@@ -194,25 +212,37 @@ export function MergePartialStructures(
     if (structure.Kind === 'function' && added.Kind === 'function') {
       structure = { Kind: 'function', Signatures: [...structure.Signatures, ...added.Signatures] };
     } else if (structure.Kind === 'object' && added.Kind === 'object') {
-      for (const property of added.Properties) {
+      const properties = added.Properties.map((property) => {
         if (keys.has(property.key)) {
           collision(String(property.key));
-          continue;
+          return property;
         }
         keys.add(property.key);
         const inherited = inheritedMethods.get(property.key);
-        if (!inherited) continue;
-        const replacement = concreteMethod(property, true);
-        const prior = inherited[MethodContractDeclaration];
-        // The shape below replaces an entire group. Different ordinary
-        // signatures can retain overloads and need a composed lookup type.
-        if (MethodSelector(prior) || (replacement && !HasMethodTypeInputs(prior)
-            && !HasMethodTypeInputs(replacement[MethodContractDeclaration]) && sameParameterTypes(replacement, inherited))) {
-          checkInheritedMethod?.(property.key, inherited, replacement, part);
+        if (!inherited) return property;
+        const own = concreteMethodArms(property, true);
+        if (own && ordinaryArms(inherited) && ordinaryArms(own)) {
+          // Only equal parameter types replace a base arm. Each retained arm
+          // keeps its own declaration, including its parameter names and result.
+          const singleOverride = own.length === 1 && inherited.length === 1 && sameParameterTypes(own[0], inherited[0]);
+          if (!singleOverride && !(own.every(hasPlainOverloadContract) && inherited.every(hasPlainOverloadContract))) {
+            collision(String(property.key), part);
+            return property;
+          }
+          if (checkInheritedMethod) for (const mine of own) for (const parent of inherited) {
+            checkInheritedMethod(property.key, parent, mine, part);
+          }
+          const kept = inherited.filter((parent) => !own.some((mine) => sameParameterTypes(mine, parent)));
+          if (kept.length && property.type.Kind === 'function') {
+            return { ...property, type: { ...property.type, Signatures: [...own, ...kept] } };
+          }
+        } else if (inherited.length === 1 && MethodSelector(inherited[0][MethodContractDeclaration])) {
+          checkInheritedMethod?.(property.key, inherited[0], own?.length === 1 ? own[0] : undefined, part);
         } else collision(String(property.key));
-      }
-      const addedKeys = new Set(added.Properties.map((property) => property.key));
-      structure = { Kind: 'object', Properties: [...structure.Properties.filter((property) => !addedKeys.has(property.key)), ...added.Properties],
+        return property;
+      });
+      const addedKeys = new Set(properties.map((property) => property.key));
+      structure = { Kind: 'object', Properties: [...structure.Properties.filter((property) => !addedKeys.has(property.key)), ...properties],
         IndexSignatures: [...structure.IndexSignatures, ...added.IndexSignatures] };
     } else collision('call signatures and named members');
   }
