@@ -58,6 +58,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   intrinsicAdmission: (type: ParseNode.Type) => string | undefined,
   bindingIsStableAtKnownInvocations: (read: ParseNode.IdentifierReference) => boolean,
   mayPrecede: (operation: ParseNode, observation?: ParseNode) => boolean,
+  mayInvokeExternalCode: (observation: ParseNode | undefined, transparent: (operation: ParseNode) => boolean) => boolean,
   admissionsAreTransparent: (observation: ParseNode | undefined, proof: (source: ParseNode | undefined, type: ParseNode.Type, admitted?: ParseNode.Type) => boolean) => boolean,
   transparentlyConstructed: (node: ParseNode.ClassDeclaration | ParseNode.ClassExpression) => boolean,
 } {
@@ -639,6 +640,16 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     return effectMayPrecede({ node: operation, deferredOnly: executions !== undefined }, observation)
       || (executions ?? []).some((site) => effectMayPrecede({ node: site, source: operation }, observation));
   };
+  // During a deferred conversion, code outside the linked sources may
+  // publish a partial. The call performing that conversion is not an
+  // earlier installer. Operations evaluating its arguments still count.
+  const mayInvokeExternalCode = (observation: ParseNode | undefined, transparent: (operation: ParseNode) => boolean): boolean => {
+    if (values.exhausted()) return true;
+    for (const operation of values.opaqueEffects()) {
+      if ((!observation || !contains(operation, observation)) && mayPrecede(operation, observation) && !transparent(operation)) return true;
+    }
+    return false;
+  };
   const admissionsAreTransparent = (observation: ParseNode | undefined, proof: (source: ParseNode | undefined, type: ParseNode.Type, admitted?: ParseNode.Type) => boolean): boolean =>
     !values.exhausted() && values.admissionEffects().every((effect) => !mayPrecede(effect.site, observation) || effect.transparent(proof));
   const bindingIsStableAtKnownInvocations = (read: ParseNode.IdentifierReference): boolean => {
@@ -655,5 +666,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   // type spellings, for every analysis that relies on it.
   const transparentlyConstructed = (node: ParseNode.ClassDeclaration | ParseNode.ClassExpression): boolean =>
     TransparentlyConstructedClass(node, intrinsicAdmission, (key) => propertyKey(key as Node), parentClass);
-  return { intrinsicAdmission, affects, mayPrecede, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { intrinsicAdmission, affects, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

@@ -1,3 +1,6 @@
+import { ConversionSourceGraph, ConversionProvidersIn, InboundConversionDeclaration, ConversionSourceOf } from './class-conversion-evidence.mts';
+import { OrdinaryClassPrototype } from './nominal-prototype.mts';
+import { OrdinaryConstructors, OwnOrdinaryConversions } from './ordinary-conversions.mts';
 import { SameContractSubject } from './contract-patterns.mts';
 import { ContractClauses, ContractPartsOf, ContractTypeParameters, DescribePredicates, PredicatesImplied } from './predicate-implication.mts';
 import { ModuleRequestsKeyEqual } from '../static-semantics/ModuleRequests.mts';
@@ -11,7 +14,7 @@ import { skipDebugger, type Evaluator } from '../evaluator.mts';
 import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { MostSpecificPrimitiveOperator, OperandNamesCapture } from '../runtime-semantics/ApplyStringOrNumericBinaryOperator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { CyclicModuleRecord, type AbstractModuleRecord, type ResolvedBindingRecord } from '../modules.mts';
+import { CyclicModuleRecord, SourceTextModuleRecord, type AbstractModuleRecord, type ResolvedBindingRecord } from '../modules.mts';
 import { setNodeParent } from '../parse.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
 import { type PrimitiveOperatorEntry, ContractFactsOf, NumericArmRank, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription } from '../abstract-ops/runtime-types.mts';
@@ -29,7 +32,7 @@ import { refineLeftHandSideExpression } from '../runtime-semantics/AssignmentExp
 import { firstUnreadableControl, readClassControls, readFieldControls, layoutControlsIn } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { FirstEvaluabilityViolation, FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
 import { isRangeObject, endpointOf, type RangeObject } from '../intrinsics/Range.mts';
-import type { EnvironmentRecord } from '../execution-context/Environment.mts';
+import { DeclarativeEnvironmentRecord, RefBindingHolder, ResolveInitializedBinding, type EnvironmentRecord } from '../execution-context/Environment.mts';
 import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ContractFormals, ContractFormalName, ContractReadsCall, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
 import { instantiateClassBodySelf, MethodContractDeclaration } from './records.mts';
@@ -57,7 +60,7 @@ import { OriginalLibraryFunction, ProvenLibraryOperations } from './library-oper
 import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-arguments.mts';
 import { ProvenStaticLibraryOperations } from './static-library-origin.mts';
 import { ProvenArrayCapacityMembers } from './array-capacity-origin.mts';
-import { DidExecuteModulePart, IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, ClassBodySelfOwner, InheritedClassProperties, MergePartialStructures, PartialBindings, BoundPartialStructure, BoundPartialConversionType, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
+import { RuntimePartialContributions, DidExecuteModulePart, IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, ClassBodySelfOwner, InheritedClassProperties, MergePartialStructures, PartialBindings, BoundPartialStructure, BoundPartialConversionType, PublishedPartialContributions, PublishModulePartialContributions, SnapshotModulePartialPublications, type ModulePartialContribution, type PartialStructureContribution } from './partial-types.mts';
 import { VectorMaskMethodSignature } from './vector-signatures.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { CompletionPaths, CompletionValues } from './completion-values.mts';
@@ -155,7 +158,7 @@ import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } f
 import { declaredConstraintOf, rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
 import { ArgumentContexts, FreshArraySpreadSource } from './argument-construction.mts';
 import {
-  R, Throw, wellKnownSymbols, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, LexicalClassFamily,
+  R, Throw, wellKnownSymbols, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
 } from '#self';
 
 /**
@@ -16660,7 +16663,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * ordinary constructor, in which case there is no Static Type to narrow against
    * and the form is left alone.
    */
-  const nominalProtocolScreens = new Map<ParseNode, ReturnType<typeof GlobalBindingMutations>>();
+  const sourceMutationScreens = new Map<ParseNode, ReturnType<typeof GlobalBindingMutations>>();
+  const sourceMutations = (source: ParseNode, module?: AbstractModuleRecord) => {
+    if (source === root) return globalBindingMutations;
+    let mutations = sourceMutationScreens.get(source);
+    if (!mutations) {
+      const realm = surroundingAgent.currentRealmRecord;
+      mutations = GlobalBindingMutations(source, module?.Environment ?? realm.GlobalEnv, realm);
+      sourceMutationScreens.set(source, mutations);
+    }
+    return mutations;
+  };
   const settlingInstanceTests = new Set<ParseNode>();
   const nominalProtocolStable = (expression: ParseNode): boolean => {
     // A module API can be invoked by a consumer outside this dependency graph.
@@ -16884,11 +16897,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     };
     const screen = (source: ParseNode, module?: AbstractModuleRecord): boolean => {
       const endpoint = source === root ? expression : undefined;
-      let mutations = source === root ? globalBindingMutations : nominalProtocolScreens.get(source);
-      if (!mutations) {
-        mutations = GlobalBindingMutations(source, module?.Environment ?? realm.GlobalEnv, realm);
-        nominalProtocolScreens.set(source, mutations);
-      }
+      const mutations = sourceMutations(source, module);
       let unsupportedInvocation = false;
       const safe = (candidate: ParseNode): boolean => {
         if (!mutations.mayPrecede(candidate, endpoint)) return true;
@@ -21514,48 +21523,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   /** The constructions already judged: a target-typed one is typed wherever its position is asked about. */
   const arrayConstructionSites = new WeakSet<ParseNode>();
-  /**
-   * Whether a construction of _declaration_ runs no constructor that a class
-   * declares: neither it nor any class it extends writes one, and the chain is
-   * of class declarations this pass can read, ending at a class that extends
-   * nothing.
-   */
-  /** Whether a primitive block of this source declares a conversion, which may be one to a class. */
-  let primitiveConversionsDeclared: boolean | undefined;
-  const primitiveBlockConversionsDeclared = (): boolean => {
-    if (primitiveConversionsDeclared === undefined) {
-      let found = false;
-      const scan = (node: unknown): void => {
-        if (found || !node || typeof node !== 'object') return;
-        if (Array.isArray(node)) {
-          node.forEach(scan);
-          return;
-        }
-        const n = node as ParseNode & Record<string, unknown>;
-        if (typeof n.type !== 'string') return;
-        if (n.type === 'PrimitiveOperatorDeclaration') {
-          found = ((n as unknown as ParseNode.PrimitiveOperatorDeclaration).OperatorDefinitionList ?? [])
-            .some((e) => e.type === 'OperatorDefinition' && (e as ParseNode.OperatorDefinition).Type !== null);
-          return;
-        }
-        for (const key of Object.keys(n)) {
-          if (key !== 'parent' && key !== 'location' && key !== 'sourceText' && key !== 'strict') scan(n[key]);
-        }
-      };
-      scan(statementList);
-      primitiveConversionsDeclared = found;
-    }
-    return primitiveConversionsDeclared;
-  };
-  /** Whether a class of _declaration_'s chain declares an inbound conversion, `operator T(value)`. */
-  const chainDeclaresInboundConversion = (declaration: ParseNode): boolean => {
-    for (let at: ParseNode | undefined = declaration, depth = 0; at && depth < 32; at = heritageClassOf(at), depth += 1) {
-      if (classBodyOf(at).some((member) => member.type === 'OperatorDefinition'
-        && (member as ParseNode.OperatorDefinition).Type !== null
-        && ((member as ParseNode.OperatorDefinition).FormalParameters?.length ?? 0) > 0)) return true;
-    }
-    return false;
-  };
+  /** Object-literal filling has a separate rule for user constructors. */
   const declaresNoConstructor = (declaration: ParseNode | null | undefined): boolean => {
     let at = declaration ?? undefined;
     for (let depth = 0; at && depth < 32; depth += 1) {
@@ -21563,6 +21531,175 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (ConstructorMethod(at.ClassTail.ClassBody ?? [])) return false;
       if (!at.ClassTail?.ClassHeritage) return true;
       at = heritageClassOf(at);
+    }
+    return false;
+  };
+
+  let conversionSources: ReturnType<typeof ConversionSourceGraph> | undefined;
+  const conversionGraph = () => conversionSources === undefined
+    ? conversionSources = ConversionSourceGraph(root, moduleCheckInputs.get(root)?.sourceModule) : conversionSources;
+  const nativeCaptureProofs = new Map<ParseNode, boolean>();
+  const globalObjectProofs = new Map<ParseNode, boolean>();
+  const nativeStoreProofs = new Map<ParseNode, boolean>();
+  const nativeConversionBase = (reference: ParseNode, depth = 0, purpose: 'heritage' | 'global' | 'store' = 'heritage'): boolean => {
+    const globalObjectRead = purpose === 'global';
+    const proofs = globalObjectRead ? globalObjectProofs : purpose === 'store' ? nativeStoreProofs : nativeCaptureProofs;
+    if (depth >= 256) return false;
+    const cached = proofs.get(reference);
+    if (cached !== undefined) return cached;
+    proofs.set(reference, false);
+    const node = patternExpression(reference);
+    if (!node) return false;
+    for (let at: ParseNode | undefined = node; at; at = at.parent) {
+      if (at.type === 'WithStatement') return false;
+    }
+    const binding = node.type === 'IdentifierReference' ? ResolveBindingDeclaration(node, node.name) : undefined;
+    if (binding?.kind === 'const' && binding.initializer && !nodeField<unknown>(binding.node, 'TypeAnnotation') && !nodeField<boolean>(binding.node, 'Ref')) {
+      const result = nativeConversionBase(binding.initializer, depth + 1);
+      proofs.set(reference, result);
+      return result;
+    }
+    const source = ConversionSourceOf(node), graph = conversionGraph();
+    if (!graph?.has(source)) return false;
+    const module = graph.get(source);
+    const realm = surroundingAgent.currentRealmRecord;
+    if (module && module.Realm !== realm) return false;
+    let resolved: ResolvedBindingRecord | 'ambiguous' | null | undefined;
+    if (binding?.kind === 'import' && node.type === 'IdentifierReference' && module instanceof SourceTextModuleRecord) {
+      const entry = module.ImportEntries.find((item) => item.LocalName.stringValue() === node.name);
+      if (!entry || !(entry.ImportName instanceof JSStringValue)) return false;
+      const dependency = module.LoadedModules.find((item) => ModuleRequestsKeyEqual(item, entry.ModuleRequest))?.Module;
+      resolved = dependency?.ResolveExport(entry.ImportName);
+    } else if (node.type === 'MemberExpression') {
+      resolved = importedNamespaceMember(node);
+    }
+    if (resolved && resolved !== 'ambiguous' && resolved.Module instanceof SourceTextModuleRecord
+      && resolved.Module.Realm === realm && resolved.BindingName instanceof JSStringValue) {
+      const name = resolved.BindingName.stringValue();
+      const item = resolved.Module.ECMAScriptCode.ModuleBody?.ModuleItemList[0];
+      const exported = item && ResolveWrittenBindingDeclaration(item, name);
+      if (exported?.kind !== 'const' || !exported.initializer || nodeField<unknown>(exported.node, 'TypeAnnotation') || nodeField<boolean>(exported.node, 'Ref')) return false;
+      const cell = ResolveInitializedBinding(resolved.Module.Environment, name);
+      const result = cell ? !cell.mutable && !!cell.value && [...BUILTIN_CLASS_BASES].some((key) =>
+        (realm.Intrinsics as unknown as Record<string, Value>)[`%${key}%`] === cell.value) : nativeConversionBase(exported.initializer, depth + 1);
+      proofs.set(reference, result);
+      return result;
+    }
+    const global = node.type === 'MemberExpression' ? node.MemberExpression : node;
+    const name = node.type === 'MemberExpression' ? memberKey(node) : node.type === 'IdentifierReference' ? node.name : undefined;
+    if (global.type !== 'IdentifierReference' || typeof name !== 'string' || !(BUILTIN_CLASS_BASES.has(name) || globalObjectRead && name === 'globalThis')
+      || (node.type === 'MemberExpression' && global.name !== 'globalThis') || ResolveBindingDeclaration(global, global.name)) return false;
+    const intrinsic = globalObjectRead ? realm.GlobalObject : (realm.Intrinsics as unknown as Record<string, Value>)[`%${name}%`];
+    if (!intrinsic || intrinsicData(realm.GlobalObject, Value(name)) !== intrinsic
+      || realm.GlobalEnv.DeclarativeRecord.bindings.has(Value(global.name))
+      || (node.type === 'MemberExpression' && intrinsicData(realm.GlobalObject, Value('globalThis')) !== realm.GlobalObject)) return false;
+    // The heritage of a class is read on each formation. An uncalled nested
+    // factory can run in a different global environment later.
+    const environment = module?.Environment ?? checkingEnvironments.get(source) ?? realm.GlobalEnv;
+    for (let env: EnvironmentRecord | null = environment; env && env !== realm.GlobalEnv; env = env.OuterEnv) {
+      if (!(env instanceof DeclarativeEnvironmentRecord) || RefBindingHolder(env, Value(global.name))) return false;
+    }
+    for (let at = node.parent; at && at !== source; at = at.parent) {
+      if (functionBoundary(at) || at.type === 'FieldDefinition' || at.type === 'ClassStaticBlock'
+        || ['WhileStatement', 'DoWhileStatement', 'ForStatement', 'ForInStatement', 'ForOfStatement', 'ForAwaitStatement'].includes(at.type)) return false;
+    }
+    // A data read cannot invoke a getter. Earlier source or module effects
+    // may still replace the binding before that read. Later effects cannot
+    // retarget the captured value.
+    // The source inside a method body cannot affect an earlier outer class
+    // formation unless that body can actually be invoked before the capture.
+    const stable = (unit: ParseNode, site?: ParseNode): boolean => {
+      const effects = sourceMutations(unit, graph.get(unit));
+      // The mutation inventory can include the lookup or store being
+      // examined. For a proven ordinary global data access, screen the
+      // complete preceding source and exempt only that access itself.
+      if (purpose === 'heritage' && unit === source && (effects.affects(global) || effects.affects(node))) return false;
+      // An intrinsic annotation can still invoke the supplied object's
+      // conversion. Check the value that reaches a preceding initializer.
+      const safeAnnotation = (annotation: ParseNode.TypeAnnotation): boolean => {
+        const type = effects.intrinsicAdmission(annotation.Type);
+        if (!type) return false;
+        const value = patternExpression(nodeField<ParseNode>(annotation.parent, 'Initializer'));
+        return type === 'any' || !value || ['NumericLiteral', 'BigIntLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(value.type);
+      };
+      return intrinsicSourceIsStable(unit, realm, (at) => at === node || purpose === 'store' && at === node.parent || at.type === 'ImportDeclaration'
+        || !effects.mayPrecede(at, site), site, safeAnnotation, name) && effects.admissionsAreTransparent(site, () => false);
+    };
+    let result = true;
+    for (const [unit, dependency] of graph) {
+      if (unit === source) { result = stable(unit, node); break; }
+      if (!(dependency instanceof SourceTextModuleRecord && dependency.Status === 'evaluated') && !stable(unit)) { result = false; break; }
+    }
+    proofs.set(reference, result);
+    return result;
+  };
+  const missingScalarClassConversion = (target: Extract<TypeRecord, { Kind: 'nominal' }>, site?: ParseNode): boolean => {
+    // A callable from an exporting module can run after a consumer registers
+    // a conversion. Even an unexported helper may be reached by that callable.
+    if (root.type === 'Module' && root.ModuleBody?.ModuleItemList.some((item) => item.type === 'ExportDeclaration')) {
+      if (!site) return false;
+      for (let at: ParseNode | undefined = site; at; at = at.parent) {
+        if (functionBoundary(at) || at.type === 'FieldDefinition' && !at.static) return false;
+      }
+    }
+    const primary = target.Declaration;
+    if (primary.type !== 'ClassDeclaration' && primary.type !== 'ClassExpression') return false;
+    const selected = selectedClassCase(target);
+    if (selected === 'open' || (!target.Arguments.length && primary.TypeParameters)) return false;
+    const cls = (selected?.Declaration ?? primary) as typeof primary;
+    const body = cls.ClassTail.ClassBody ?? [];
+    if (classDecorators(cls)?.length || body.some(InboundConversionDeclaration) || ConstructorMethods(body).some((ctor) =>
+      ctor.UniqueFormalParameters?.length === 1 && ctor.UniqueFormalParameters[0]?.type !== 'BindingRestElement')) return false;
+    const sources = conversionGraph();
+    if (!sources) return false;
+    const readsNativeData = (operation: ParseNode): boolean => {
+      // The implicit read of the superclass's permanent prototype property.
+      // Decorators, computed keys and static initializers have their own sites.
+      if (operation.type === 'ClassTail') return !!operation.ClassHeritage && nativeConversionBase(operation.ClassHeritage);
+      if (operation.type === 'AssignmentExpression' && operation.AssignmentOperator === '=') {
+        const slot = operation.LeftHandSideExpression, value = patternExpression(operation.AssignmentExpression);
+        // Storing an ordinary empty class in an existing global data slot
+        // runs no installer. Prove its base, the slot, and the complete RHS;
+        // a setter, computed key or static initializer can publish a partial.
+        return slot.type === 'MemberExpression' && slot.MemberExpression.type === 'IdentifierReference'
+          && slot.MemberExpression.name === 'globalThis' && !!slot.IdentifierName && value?.type === 'ClassExpression'
+          && !classDecorators(value)?.length && !value.ClassTail.ClassBody?.length
+          && (!value.ClassTail.ClassHeritage || nativeConversionBase(value.ClassTail.ClassHeritage))
+          && nativeConversionBase(slot, 0, 'store');
+      }
+      if (operation.type === 'IdentifierReference' && operation.name === 'globalThis') return nativeConversionBase(operation, 0, 'global');
+      return (operation.type === 'IdentifierReference' || operation.type === 'MemberExpression') && nativeConversionBase(operation);
+    };
+    for (const [source, dependency] of sources) {
+      if (!(dependency instanceof SourceTextModuleRecord && dependency.Status === 'evaluated')
+        && sourceMutations(source, dependency).mayInvokeExternalCode(source === root ? site : undefined, readsNativeData)) return false;
+      const declarations = ConversionProvidersIn(source);
+      if (declarations.dynamic || declarations.partials.some((part) => {
+        const owner = source === root ? partialPrimaryOf(part) : undefined;
+        return !owner || owner === primary || owner === cls;
+      })) return false;
+    }
+    if (classPartialContributions(primary).some((part) => part.Declaration.type === 'ClassDeclaration'
+      && part.Declaration.ClassTail.ClassBody?.some(InboundConversionDeclaration))) return false;
+    const source = ConversionSourceOf(cls);
+    const environment = sources.get(source)?.Environment ?? (source === root ? checkingEnvironment : undefined);
+    const family = environment && LexicalClassFamily(primary, environment);
+    if (family && RuntimePartialContributions(ClassFamilyIdentityOf(family)).some((part) =>
+      part.Declaration.type === 'ClassDeclaration' && part.Declaration.ClassTail.ClassBody?.some(InboundConversionDeclaration))) return false;
+    const actual = family && (target.Arguments.length ? SpecializedClassConstructor(primary, target.Arguments, family) : family);
+    const prototype = OrdinaryClassPrototype(actual);
+    if (actual && prototype) {
+      if (OwnOrdinaryConversions(prototype).some((entry) => !entry.Source)) return false;
+      if (OrdinaryConstructors(actual)?.length === 0) return true;
+    }
+    // A written superclass's own constructor and inbound operator convert to
+    // that superclass. Only declarations on this selected target supply its
+    // target-side forms. An unidentified heritage keeps availability open.
+    const seen = new Set<ParseNode>();
+    for (let at: ParseNode | undefined = cls; at && !seen.has(at); at = heritageClassOf(at)) {
+      seen.add(at);
+      const heritage = (at as typeof cls).ClassTail.ClassHeritage;
+      if (!heritage || patternExpression(heritage)?.type === 'NullLiteral' || nativeConversionBase(heritage)) return true;
     }
     return false;
   };
@@ -21757,7 +21894,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (filledAny) {
       for (const [element, elementType] of others) {
         const source = staticType(element);
-        if (explicitConversionAvailability(source, elementType) === 'impossible') {
+        if (explicitConversionAvailability(source, elementType, element) === 'impossible') {
           reportType('rt-explicit-conversion', element, '$1 has no explicit conversion to $2', Value(displayType(source!)), Value(displayType(elementType)));
         }
       }
@@ -21863,7 +22000,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (checkCreationOperand(valueNode, fieldType, depth + 1)) continue;
       // Each value converts to its field's type as a member of a structural
       // target converts: a string at a numeric field has no conversion.
-      if (explicitConversionAvailability(staticType(valueNode), fieldType) === 'impossible') {
+      if (explicitConversionAvailability(staticType(valueNode), fieldType, valueNode) === 'impossible') {
         const source = staticType(valueNode)!;
         const base = source.Kind === 'literal' ? source.Base : source;
         if (base.Kind === 'primitive' && base.Name === 'string' && fieldType.Kind === 'primitive' && isNumericTargetName(fieldType.Name)) {
@@ -23074,34 +23211,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     || name === 'number' || name === 'bigint' || name === 'float128' || name === 'rational'
     || name.startsWith('decimal') || name.startsWith('complex');
 
-  const explicitConversionAvailability = (source: Known, target: Known): ConversionAvailability => {
+  const explicitConversionAvailability = (source: Known, target: Known, site?: ParseNode): ConversionAvailability => {
     if (!source || !target || source.Kind === 'any' || target.Kind === 'any'
       || mentionsTypeParameter(source) || mentionsTypeParameter(target)) return 'unresolved';
     if (SameType(source, target)) return 'possible';
-    if (source.Kind === 'literal') return explicitConversionAvailability(source.Base, target);
+    if (source.Kind === 'literal') return explicitConversionAvailability(source.Base, target, site);
     if (source.Kind === 'union') {
-      const alternatives = source.Members.map((member) => explicitConversionAvailability(member, target));
+      const alternatives = source.Members.map((member) => explicitConversionAvailability(member, target, site));
       if (alternatives.every((result) => result === 'impossible')) return 'impossible';
       return alternatives.every((result) => result === 'possible') ? 'possible' : 'unresolved';
     }
     if (target.Kind === 'union') {
-      const alternatives = target.Members.map((member) => explicitConversionAvailability(source, member));
+      const alternatives = target.Members.map((member) => explicitConversionAvailability(source, member, site));
       if (alternatives.includes('possible')) return 'possible';
       return alternatives.every((result) => result === 'impossible') ? 'impossible' : 'unresolved';
     }
-    // A primitive converts to a class only by a conversion the class declares
-    // (#sec-user-defined-conversions): a constructor taking it, or an inbound
-    // `operator T(value)`. A class whose chain declares neither, and has no
-    // base this pass cannot read, has none, so `"s" := V` and `null := V` are
-    // refused as `"3" := uint8` is; they were refused only when they ran.
+    // A scalar conversion needs a route to this target, including any
+    // applicable partial. Native construction arity supplies no such route.
     if (source.Kind === 'primitive' && target.Kind === 'nominal' && target.EnumMembers === undefined
         && (isNumericOperandName(source.Name) || ['string', 'boolean', 'symbol', 'undefined', 'null', 'bigint'].includes(source.Name))) {
-      // A class of the chain that declares a constructor may take the value,
-      // and a base this pass cannot read may too; the run time decides those.
-      const declaration = classDeclarationOf(target) as ParseNode | undefined;
-      if (declaration && declaresNoConstructor(declaration) && !chainDeclaresInboundConversion(declaration)
-        && !primitiveBlockConversionsDeclared()) return 'impossible';
-      return 'unresolved';
+      return missingScalarClassConversion(target, site) ? 'impossible' : 'unresolved';
     }
     // This closed scalar domain needs neither member inspection nor user
     // evaluation. In particular, do not erase brands to manufacture a proof.
@@ -23163,8 +23292,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return { Kind: 'function', Signatures: [{ Parameters: args.map(() => parameter(laneType)), Return: t as TypeRecord }] } as TypeRecord;
   };
 
-  const requireExplicitConversion = (source: Known, target: Known): void => {
-    if (!source || !target || explicitConversionAvailability(source, target) !== 'impossible') return;
+  const requireExplicitConversion = (source: Known, target: Known, site?: ParseNode): void => {
+    if (!source || !target || explicitConversionAvailability(source, target, site) !== 'impossible') return;
     const base = source.Kind === 'literal' ? source.Base : source;
     if (base.Kind === 'primitive' && base.Name === 'string' && target.Kind === 'primitive'
       && isNumericTargetName(target.Name)) {
@@ -23390,7 +23519,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (checkCreationOperand(operand, target, 0)) return;
       }
     }
-    requireExplicitConversion(staticType(operand), target);
+    requireExplicitConversion(staticType(operand), target, operand);
   };
   /**
    * Records the exact value of a conversion's literal operand where the target
@@ -44392,6 +44521,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const verdict = conversionClassVerdict(declaration as ParseNode, ((aliased as { Arguments?: readonly unknown[] }).Arguments ?? []).length > 0);
       return verdict === 'typed' ? aliased : verdict === 'unknown' ? 'deferred' : undefined;
     }
+    if (application) {
+      const origin = stableClassOrigin(application);
+      if (origin && origin.arguments === application.TypeArguments && !origin.bounded) {
+        const instance = selectedConstructorInstance(origin) ?? (nameNode?.type === 'IdentifierReference'
+          ? calleeClassType(nameNode, application) : null);
+        if (instance?.Kind === 'nominal' && instance.Declaration === origin.declaration
+          && conversionClassVerdict(origin.declaration, true) === 'typed') return instance;
+      }
+    }
     const targets = (fact === undefined ? invocationFact(callee) ?? calleeClassFact(callee) : fact)?.classTargets;
     if (!targets?.length) return undefined;
     const verdicts = targets.map((target) => conversionClassVerdict(target.declaration, !!target.arguments));
@@ -46649,7 +46787,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (['store', 'exchange', 'compareExchange'].includes(operation.name)) {
         // compareExchange always converts expected; replacement conversion is
         // conditional on equality and remains dynamic without a value proof.
-        requireExplicitConversion(args[operand] ? staticType(args[operand]) : undefinedType, target);
+        requireExplicitConversion(args[operand] ? staticType(args[operand]) : undefinedType, target, call);
       } else if (['add', 'sub', 'and', 'or', 'xor'].includes(operation.name)) {
         const value = args[operand] ? staticType(args[operand]) : undefinedType;
         if (everyProtocolAlternative(value, (arm) => knownNonObject(arm)
@@ -52129,9 +52267,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // A conversion with no argument converts *undefined*: `uint8()` is
             // `undefined := uint8`, which is refused before running; the call
             // was refused only when it ran.
-            requireExplicitConversion(undefinedType, conversionTarget);
+            requireExplicitConversion(undefinedType, conversionTarget, n as ParseNode);
           } else if (argNodes.length === 1) {
-            requireExplicitConversion(staticType(argNodes[0]!), conversionTarget);
+            requireExplicitConversion(staticType(argNodes[0]!), conversionTarget, argNodes[0]);
             // The argument is typed IN the target's context, which is what
             // `uint32(f())` needed: the overload resolves because the position
             // says `uint32`.

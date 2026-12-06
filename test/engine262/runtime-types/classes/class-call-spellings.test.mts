@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError } from '../harness.mts';
+import { evaluated, expectStaticTypeError, observeScript } from '../harness.mts';
 import { observeModuleGraph } from '../module-observer.mts';
 
 /**
@@ -52,13 +52,16 @@ test('a call on an alias of a class with no argument or several is refused befor
 });
 
 test('a class over a built-in that participates is called as a type is, and refuses what := refuses', () => {
-  // Annotated on a method, the class participates (Question BV, BV2), so `E(1)`
-  // is `1 := E`, which converts nothing to it and throws when it runs, as `:=`
-  // does. A built-in participates in nothing, so a class over one that
-  // participates in nothing keeps JavaScript's TypeError.
-  for (const declaration of ['class E extends Error { m(): uint8 { return 1; } }', 'class E extends Map { m(): uint8 { return 1; } }']) {
-    expect(evaluated(`${declaration} try { E(1); "converted"; } catch (e) { e.message; }`)).toBe('1 is not assignable to "E"');
-    expect(evaluated(`${declaration} try { (1 := E); "converted"; } catch (e) { e.message; }`)).toBe('1 is not assignable to "E"');
+  // A return annotation makes the class participate. The native parent
+  // forwards a construction, while a scalar conversion needs its own route.
+  for (const base of ['Error', 'Map']) {
+    const declaration = `class E extends ${base} { m(): uint8 { return 1; } }`;
+    for (const form of ['E(v)', '(v := E)']) {
+      expect(observeScript(`${declaration} function f(v: uint8) { return ${form}; }`))
+        .toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-explicit-conversion' } });
+      expect(evaluated(`${declaration} const v: any = 1; try { ${form}; } catch (e) { e.message; }`))
+        .toBe('1 is not assignable to "E"');
+    }
   }
   expect(evaluated('class E extends Error { } try { E(1); "converted"; } catch (e) { e.message; }')).toContain('cannot be invoked without new');
   // With a typed field it is a typed class, and the call converts, as `:=` does.
