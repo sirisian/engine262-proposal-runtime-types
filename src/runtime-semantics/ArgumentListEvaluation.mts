@@ -332,12 +332,13 @@ function parameterInfoOfSignature(sig: SignatureInView): { names: string[], omit
 
 /** Callable views supply candidate names/defaults, never a replacement callee. */
 export function signaturesInView(declaredType: unknown): readonly SignatureRecord[] | undefined {
-  type ViewType = { Kind?: string, Name?: string, Structure?: ViewType, Members?: readonly ViewType[], Signatures?: readonly SignatureRecord[] };
+  type ViewType = { Kind?: string, Name?: string, Structure?: ViewType, Call?: ViewType, Members?: readonly ViewType[], Signatures?: readonly SignatureRecord[] };
   let t = declaredType as ViewType | undefined;
   const seen = new Set<ViewType>();
   while (t && !seen.has(t)) {
     seen.add(t);
     if (t.Kind === 'nominal') t = t.Structure;
+    else if (t.Kind === 'object') t = t.Call;
     else if (t.Kind === 'union') {
       // Nullish members cannot supply a callable. The sole remaining view
       // still owns names/defaults after the caller proves it is present.
@@ -435,6 +436,12 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
 
 /** Rank visible declarations with the original names and already evaluated values. */
 export function* SelectCallView(views: readonly SignatureRecord[], items: readonly ArgumentItem<Value>[], func: Value, context?: TypeRecord, numericInputs?: CallNumericInputs) {
+  const match = Q(yield* TrySelectCallView(views, items, func, context, numericInputs));
+  if (!match) return Throw.TypeError('no overload of $1 matches these arguments', func);
+  return match;
+}
+
+export function* TrySelectCallView(views: readonly SignatureRecord[], items: readonly ArgumentItem<Value>[], func: Value, context?: TypeRecord, numericInputs?: CallNumericInputs) {
   const candidates = views.map((View) => ({ View, Parameters: View.Parameters, ReturnType: View.Return ?? undefined,
     Untyped: (View as SignatureRecord & { Untyped?: boolean }).Untyped, Function: Value.undefined }));
   const source = numericInputs?.size ? {
@@ -449,7 +456,7 @@ export function* SelectCallView(views: readonly SignatureRecord[], items: readon
     },
   } : undefined;
   const resolution = Q(yield* resolveOverloadChecked(candidates, items.map((item) => item.value), context, items, source));
-  if (resolution.Kind === 'none') return Throw.TypeError('no overload of $1 matches these arguments', func);
+  if (resolution.Kind === 'none') return undefined;
   if (resolution.Kind === 'ambiguous') return Throw.TypeError('the call to $1 is ambiguous between overloads', func);
   return { signature: resolution.Signature.View!, groups: resolution.Groups };
 }

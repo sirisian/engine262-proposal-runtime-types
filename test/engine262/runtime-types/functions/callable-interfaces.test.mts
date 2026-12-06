@@ -5,8 +5,7 @@ import { evaluated, ok, expectStaticTypeError, expectThrownKind, expectError } f
 // AN INTERFACE OF CALL SIGNATURES DENOTES A FUNCTION TYPE. #sec-object-types: "A |MethodSignature| with
 // no |PropertyName| is a call signature. An object type OR INTERFACE whose members are all call
 // signatures denotes the ~function~ Type Record whose [[Signatures]] are those signatures in
-// declaration order ... It is a type error for an object type to mix call signatures with named members
-// or an index signature."
+// declaration order." Additional keyed members keep their own structural requirements.
 //
 // So `interface IExample { ({ a: uint32 }): uint32 }` denotes a function type, and a call `a({ a: 1 })`
 // through a parameter of that type is checked as a call through `(uint32) => void` would be: the
@@ -53,11 +52,12 @@ test('a generic call signature, and a callable interface in a union without pare
   expect(evaluated('let b: { (uint32 | null): uint32; } | null = null; String(b);')).toBe('null');
 });
 
-test('mixing call signatures with named members is the clause\'s type error, in both spellings', () => {
-  expectStaticTypeError('interface M { (uint32): uint32; x: string; }');
-  expectStaticTypeError('type M = { (uint32): uint32; x: string };');
-  // A call signature beside an index signature, likewise.
-  expectStaticTypeError('interface M { (uint32): uint32; [k: string]: uint32; }');
+test('a callable can expose keyed members and index signatures beside its call operation', () => {
+  expect(ok('interface M { (uint32): uint32; x: string; }')).toBe(true);
+  expect(ok('type M = { (uint32): uint32; x: string };')).toBe(true);
+  expect(ok('interface M { (uint32): uint32; [k: string]: uint32; }')).toBe(true);
+  expect(evaluated('type H = { ():string; tag:string }; function p():string { return "x"; }'
+    + 'p.tag = "a"; function use(k:H) { return k() + k.tag; } use(p);')).toBe('xa');
 });
 
 test('an unnamed parameter prints as its type alone', () => {

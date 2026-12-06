@@ -50,6 +50,7 @@ export function CollectCaptures(entries: readonly ParseNode[]): ParseNode.Captur
 }
 
 export abstract class TypeParser extends ExpressionParser {
+  protected legacyNewMethods = false;
   // Type :
   //   UnionType
   //   FunctionType
@@ -68,11 +69,13 @@ export abstract class TypeParser extends ExpressionParser {
     // parameter list can begin nothing else in a type, so `<` here is a
     // GENERIC function type and the parenthesized list that follows is not a
     // cover: it must be a function type.
-    if (this.test(Token.LT)) {
+    if (this.test(Token.NEW) || this.test(Token.LT)) {
       const generic = this.startNode<ParseNode.FunctionType>();
-      generic.TypeParameters = this.parseTypeParameters(false, 'signature');
+      if (this.eat(Token.NEW)) generic.Construct = true;
+      generic.TypeParameters = this.test(Token.LT) ? this.parseTypeParameters(false, 'signature') : null;
       const { list } = this.parseCoverParenthesizedTypeAndFunctionTypeParameters();
       this.expect(Token.ARROW);
+      if (generic.Construct && list.some((p) => p.IsThis)) this.unexpected();
       generic.FunctionTypeParameterList = list;
       generic.ReturnType = this.parseType();
       return this.finishNode(generic, 'FunctionType');
@@ -1261,6 +1264,7 @@ export abstract class TypeParser extends ExpressionParser {
       node.Initializer = null;
       return this.finishNode(node, 'TypeMember');
     }
+    const bareNew = !this.legacyNewMethods && this.test(Token.NEW) && !this.peekToken.escaped;
     let PropertyName: ParseNode.PropertyNameLike;
     if (this.test(Token.LBRACK)) {
       const nameNode = this.startNode<ParseNode.PropertyName>();
@@ -1285,6 +1289,11 @@ export abstract class TypeParser extends ExpressionParser {
     node.Optional = this.eat(Token.CONDITIONAL);
     if (this.test(Token.LPAREN) || this.test(Token.LT)) {
       node.MethodSignature = this.parseMethodSignature();
+      if (bareNew && !node.Optional) {
+        node.Construct = true;
+        node.PropertyName = null;
+        if (node.MethodSignature.FunctionTypeParameterList.some((p) => p.IsThis)) this.unexpected();
+      }
       node.TypeAnnotation = null;
       node.Initializer = null;
     } else {

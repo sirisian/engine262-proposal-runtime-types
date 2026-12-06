@@ -9,6 +9,8 @@ import type { StrictRange } from './TypedStrictness.mts';
 import { surroundingAgent, type Feature } from '#self';
 
 export interface ParserOptions {
+  /** Parse old proposal type members when migrating their source. */
+  readonly legacyNewMethods?: boolean;
   readonly typedStrictRanges?: readonly StrictRange[];
   /** `{ bound name -> grammar }` for this module's preprocessor decorations. */
   decoratorGrammars?: ReadonlyMap<string, string>;
@@ -72,12 +74,13 @@ export class Parser extends LanguageParser {
 
   constructor({
     source, specifier, json = false, allowAllPrivateNames = false, decoratingSource,
-    decoratorGrammars, typedStrictRanges = [],
+    decoratorGrammars, typedStrictRanges = [], legacyNewMethods = false,
   }: ParserOptions) {
     super();
     this.source = source;
     this.specifier = specifier;
     this.typedStrictRanges = typedStrictRanges;
+    this.legacyNewMethods = legacyNewMethods;
     this.decoratingSource = decoratingSource;
     this.preprocessorNames = surroundingAgent?.feature?.('runtime-types')
       ? new Set(PrescanPreprocessorNames(source).keys())

@@ -23,7 +23,12 @@ test('a value and a class reach a base through extends, across two levels', () =
 
 test('the edge is one-way, and declaration identity is kept', () => {
   refused(`${B}value class L implements A { a: string = 'x'; } function g(x: B) { return x.b; } g(new L());`, 'rt-assignability');
-  refused(`${B}interface B2 extends A { b: uint8; } value class M implements B2 { a: string = 'x'; b: uint8 = 1; } function g(x: B) { return x.b; } g(new M());`, 'rt-assignability');
+  // The receiving position admits the public shape. Reflection still requires the declared edge.
+  expect(evaluated(`${B}interface B2 extends A { b: uint8; }
+    value class M implements B2 { a: string = 'x'; b: uint8 = 1; }
+    function g(x: B) { return x.b; }
+    String(g(new M())) + ',' + Reflect.isAssignable(M, B) + ',' + Reflect.isAssignable(M, B2);
+  `)).toBe('1,false,true');
 });
 
 test('inherited members are members', () => {
@@ -65,6 +70,12 @@ test('a callable interface is callable with its own signatures and its base\'s',
     .toMatchObject({ completion: { Type: 'normal' } });
 });
 
+test('a function base contributes its call operation beside the derived properties', () => {
+  expect(evaluated('interface F { (string): string; } interface Handler extends F { once: boolean; }'
+    + 'function render(s: string): string { return s; } render.once = true;'
+    + 'function use(k: Handler) { return k("x") + k.once; } use(render);')).toBe('xtrue');
+});
+
 test('a base may be an object type, written through an alias', () => {
   expect(evaluated("type CR = { name: string; }; interface Cls extends CR { tag: uint8; } value class M implements Cls { name: string = 'm'; tag: uint8 = 1; } const m = new M(); m.name + String(m.tag);")).toBe('m1');
   heritage("type CR = { name: string; }; interface Bad extends CR { name: uint8; }");
@@ -90,7 +101,6 @@ test('the early errors of an extends list', () => {
   heritage('interface I2 extends uint8 {}');
   heritage('enum E { a, b } interface I3 extends E {}');
   heritage(`${A}interface I5 extends A, A {}`);
-  heritage('interface F1 { (string): void; } interface Handler extends F1 { once: boolean; }');
   heritage('interface G<T: type> { v: T; } interface H<T: type> extends T {}');
   refused('interface G<T: type> { v: T; } interface H1 extends G {}', 'rt-generic-argument');
   expect(observeScript(`${A}partial interface A extends A {}`)).toMatchObject({ bodyEntered: false, errorClass: 'SyntaxError' });

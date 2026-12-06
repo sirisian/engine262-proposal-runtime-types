@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { evaluated, observeScript } from '../harness.mts';
 
-const property = 'type Maker = { new(s: string): string };';
+const property = 'type Maker = { "new"(s: string): string };';
 const classWithProperty = `
   class C {
     n: uint8;

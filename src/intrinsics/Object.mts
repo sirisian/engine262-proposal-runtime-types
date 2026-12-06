@@ -11,8 +11,6 @@ import {
   JSStringValue,
 } from '../value.mts';
 import { Q, X, type ValueEvaluator } from '../completion.mts';
-import { StampTypedArray } from '../abstract-ops/array-view.mts';
-import { makePrimitive } from '../type-system/records.mts';
 import { registerIntrinsicEffectOrigins } from '../type-system/intrinsic-effect-origin.mts';
 import { AddEntriesFromIterable } from './Map.mts';
 import { bootstrapConstructor } from './bootstrap.mts';
@@ -282,13 +280,7 @@ function* GetOwnPropertyKeys(O: Value, type: 'String' | 'Symbol'): ValueEvaluato
 /** https://tc39.es/ecma262/#sec-object.getownpropertynames */
 function* Object_getOwnPropertyNames([O = Value.undefined]: Arguments): ValueEvaluator {
   // 1. Return ? GetOwnPropertyKeys(O, string).
-  const names = Q(yield* GetOwnPropertyKeys(O, 'String'));
-  // STAMPED as `[].<string>`, the same case as `Object.keys`: the builtin fixes
-  // the element type itself, answering Strings whatever it is given, so the
-  // value can carry what the checker already claims. Without the stamp its
-  // `length` was a Number where a declared array's is the index type.
-  StampTypedArray(names as ObjectValue, makePrimitive('string'));
-  return names;
+  return Q(yield* GetOwnPropertyKeys(O, 'String'));
 }
 
 /** https://tc39.es/ecma262/#sec-object.getownpropertysymbols */
@@ -377,21 +369,7 @@ function* Object_keys([O = Value.undefined]: Arguments): ValueEvaluator {
   // 2. Let nameList be ? EnumerableOwnPropertyNames(obj, key).
   const nameList = Q(yield* EnumerableOwnProperties(obj, 'key'));
   // 3. Return CreateArrayFromList(nameList).
-  const keys = CreateArrayFromList(nameList);
-  // STAMPED as `[].<string>`. `Object.keys` answers Strings whatever it is
-  // given, and the checker already types it so - but the VALUE carried no
-  // element type, and `#sec-overloading-of-the-standard-library` makes an
-  // array's `length` the index type only "where the array HAS an element type".
-  // So `Reflect.typeOf(Object.keys(o).length)` answered `number` where a
-  // declared array's answers `uint.<64>`: the run time disagreed with itself,
-  // and with the checker, about the same kind of value.
-  //
-  // Nothing a program already holds changes - `Object.keys` builds a FRESH
-  // array on every call, `Object.keys(o) === Object.keys(o)` being *false*.
-  // `%TypedArray%` is untouched, which `#sec-relationship-to-typed-arrays`
-  // promises: a `Uint8Array` is a separate array system and is not reached here.
-  StampTypedArray(keys, makePrimitive('string'));
-  return keys;
+  return CreateArrayFromList(nameList);
 }
 
 /** https://tc39.es/ecma262/#sec-object.preventextensions */

@@ -417,7 +417,7 @@ test('Iterator.from and Object.keys', () => {
   // `Object.keys` answers Strings whatever it is given, so it takes no type
   // parameter.
   expect(ok('let b: [].<string> = Object.keys({ a: 1 });')).toBe(true);
-  expectStaticTypeError('let b: [].<uint8> = Object.keys({ a: 1 });');
+  expect(evaluated('let error; try { const a: [].<uint8> = Object.keys({ a: 1 }); } catch (e) { error = e.name; } error;')).toBe('TypeError');
 });
 
 test('Group B preserves participation and the run time', () => {
@@ -1055,49 +1055,20 @@ test('an ABSENT handler passes its type through, and catch unions', () => {
   expectStaticTypeError('let a: [].<uint8> = []; let b: [].<string> = a.map((v) => (1 := uint8));');
 });
 
-// ---------------------------------------------------------------------------
-// `Object.keys` ANSWERS A TYPED ARRAY, AND THE VALUE CARRIES IT.
-//
-// The checker already typed it `[].<string>` - it answers Strings whatever it is
-// given - but the VALUE carried no element type, so
-// `Reflect.typeOf(Object.keys(o).length)` was `number` where a declared array's
-// is `uint.<64>`. `#sec-overloading-of-the-standard-library` makes an array's
-// `length` the index type "where the array HAS an element type", and this one
-// had none: the run time disagreed with itself, and with the checker, about the
-// same kind of value.
-//
-// Stamping it settles that in the direction that keeps ONE array spelling. The
-// alternative considered - a second, "descriptive" array form beside `[].<T>` -
-// was rejected because `[]` exists precisely so that there is no verbose `Array`
-// spelling, and two forms differing only in what they CARRY would be the
-// confusion that syntax avoids.
-//
-// Nothing a program already holds changes: `Object.keys` builds a FRESH array
-// each call. `%TypedArray%` is untouched - a `Uint8Array` is a separate array
-// system, as `#sec-relationship-to-typed-arrays` says.
-// ---------------------------------------------------------------------------
-
-test('Object.keys answers a value that carries its element type', () => {
-  expect(evaluated('const o = { a: 1 }; String(Reflect.typeOf(Object.keys(o)));')).toBe('[].<string>');
-  // The length now agrees with a declared array's, which is the whole defect.
-  expect(evaluated('const o = { a: 1 }; String(Reflect.typeOf(Object.keys(o).length));')).toBe('uint.<64>');
-  expect(evaluated('let a: [].<uint8> = [1]; String(Reflect.typeOf(a.length));')).toBe('uint.<64>');
-  // ...and it carries the capacity operations any `[].<T>` has.
-  expect(evaluated('const o = { a: 1 }; String(typeof Object.keys(o).window);')).toBe('function');
+test('ordinary fixed-string producers preserve Number length and accept ordinary writes', () => {
+  for (const expression of ['Object.keys({p: 1})', 'Object.getOwnPropertyNames({p: 1})', '"p".split(",")']) {
+    expect(evaluated(`const a = ${expression}; let count = 0;
+      for (var i = 0; i < a.length; i++) count++;
+      a.push(7); [count, typeof a[1], Reflect.typeOf(a.length) === number].join(",");`)).toBe('1,number,true');
+    expect(evaluated(`const a = ${expression}; const typed: [].<string> = a;
+      [a === typed, Reflect.typeOf(a.length) === uint64].join(",");`)).toBe('true,true');
+  }
 });
 
-test('the other builtin-FIXED array results carry their element type too', () => {
-  // `Object.getOwnPropertyNames` and `split` answer Strings whatever they are
-  // given, the same case as `Object.keys`: the builtin fixes the element type,
-  // so the value can carry what the checker already claims.
-  expect(evaluated('const o = { a: 1 }; String(Reflect.typeOf(Object.getOwnPropertyNames(o).length));')).toBe('uint.<64>');
-  expect(evaluated('String(Reflect.typeOf("a,b".split(",").length));')).toBe('uint.<64>');
-  expect(evaluated('String(Reflect.typeOf("a,b".split(",")));')).toBe('[].<string>');
-  // An EMPTY result keeps the element type - it comes from the builtin, not the
-  // contents, which is what separates this from inferring at construction.
-  expect(evaluated('String(Reflect.typeOf("".split(",")));')).toBe('[].<string>');
-  expect(evaluated('const o = { a: 1, b: 2 }; Object.getOwnPropertyNames(o).join(",");')).toBe('a,b');
-  expect(evaluated('"a,b,c".split(",").join("|");')).toBe('a|b|c');
+test('borrowed keys retain normal behavior and a custom splitter controls its result', () => {
+  expect(evaluated('const f = Object.keys; const a = Reflect.apply(f, null, [{x:1}]); a.push(9); typeof a[1];')).toBe('number');
+  expect(evaluated('const x = {}; const sep = { [Symbol.split]() { return x; } }; String("a".split(sep) === x);')).toBe('true');
+  expect(evaluated('const a: [].<uint8> = Object.keys({}); String(Reflect.typeOf(a.length) === uint64);')).toBe('true');
 });
 
 test('Array.from carries its SOURCE element type', () => {
@@ -1136,14 +1107,4 @@ test('Array.from leaves untyped sources and mapped results alone', () => {
   // only where its return type is - deferred deliberately.
   expect(evaluated('let a: [].<uint8> = [1]; String(Reflect.typeOf(Array.from(a, x => x).length));')).toBe('number');
   expect(evaluated('Array.from([1,2,3]).join(",");')).toBe('1,2,3');
-});
-
-test('what stamping Object.keys does not change', () => {
-  // The array still behaves as one.
-  expect(evaluated('const o = { a: 1, b: 2 }; Object.keys(o).join(",");')).toBe('a,b');
-  // A fresh array each call, so nothing a program held is affected.
-  expect(evaluated('const o = { a: 1 }; String(Object.keys(o) === Object.keys(o));')).toBe('false');
-  // The static assignability rules are untouched: elements are Strings.
-  expect(ok('let b: [].<string> = Object.keys({ a: 1 });')).toBe(true);
-  expectStaticTypeError('let b: [].<uint8> = Object.keys({ a: 1 });');
 });

@@ -50,6 +50,7 @@ export const callableForm = (t: Known, seen = new Set<TypeRecord>()): Known => {
   if (!t || seen.has(t)) return t;
   seen.add(t);
   if (t.Kind === 'parameter' && t.Constraint) return callableForm(t.Constraint, seen);
+  if (t.Kind === 'object' && t.Call) return t.Call;
   // #sec-isoftype: keyed conjuncts do not erase a value's call contracts.
   // Multiple callable conjuncts use the existing signature selection rules.
   if (t.Kind === 'intersection') {
@@ -61,8 +62,8 @@ export const callableForm = (t: Known, seen = new Set<TypeRecord>()): Known => {
   }
   if (t && t.Kind === 'nominal') {
     const structure = (t as { Structure?: Known }).Structure;
-    if (structure && structure.Kind === 'function') {
-      return structure;
+    if (structure && (structure.Kind === 'function' || structure.Kind === 'intersection' || (structure.Kind === 'object' && structure.Call))) {
+      return callableForm(structure, seen);
     }
   }
   return t;

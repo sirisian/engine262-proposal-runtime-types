@@ -668,7 +668,13 @@ export function SameTypeWithAssumptions(s: TypeRecord, t: TypeRecord, assumption
       // orders. Every source-level test of ordering passed, which is why this
       // took so long to see: the parser normalises, so only a programmatically
       // reversed record exposes it.
-      return t.Kind === 'object' && s.Properties.length === to.Properties.length
+      const sameSlot = (left: TypeRecord | undefined, right: TypeRecord | undefined): boolean =>
+        left && right ? SameTypeWithAssumptions(left, right, next) : left === right;
+      return t.Kind === 'object' && sameSlot(s.Call, to.Call) && sameSlot(s.Construct, to.Construct)
+        && (!s.Construct || s.Construct.Signatures.every((sig, i) => sig.Parameters.every((p, j) => p.Name === to.Construct?.Signatures[i].Parameters[j]?.Name)))
+        && (s.ConstructFamilies?.length ?? 0) === (to.ConstructFamilies?.length ?? 0)
+        && (!s.ConstructFamilies || s.ConstructFamilies.every((family) => to.ConstructFamilies?.some((other) => sameSlot(family, other))))
+        && s.Properties.length === to.Properties.length
         && s.Properties.every((p) => {
           const q = to.Properties.find((other) => other.key === p.key);
           return q !== undefined
@@ -1869,6 +1875,8 @@ function keyTypeAdmitsStringKey(keyType: TypeRecord): boolean {
 
 /** Width subtyping: s has every property t requires, at a subtype. */
 function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: Extract<TypeRecord, { Kind: 'object' }>, assumptions: readonly Assumption[]): boolean {
+  if (t.Call && (!s.Call || !IsSubtype(s.Call, t.Call, assumptions))) return false;
+  if (t.Construct && (!s.Construct || !IsConstructViewSubtype(s.Construct.Signatures, t.Construct.Signatures, assumptions))) return false;
   const propsOk = t.Properties.every((tp) => {
     const sp = s.Properties.find((p) => p.key === tp.key);
     if (!sp) {
@@ -2291,8 +2299,38 @@ export function IsCallableContractSubtype(source: Extract<TypeRecord, { Kind: 'f
   return target.Signatures.every((wanted) => source.Signatures.some((actual) => IsSignatureSubtypeGeneric(actual, wanted, [], true)));
 }
 
+/** Every exposed input needs coverage. A narrower winning overload can
+ * invalidate the result a broader covering declaration advertises. */
+export function IsConstructViewSubtype(actual: readonly SignatureRecord[], promised: readonly SignatureRecord[], assumptions: readonly Assumption[] = []): boolean {
+  const inputs = (a: SignatureRecord, b: SignatureRecord) => IsConstructorSignatureSubtype(
+    { ...a, Return: null, InferredReturn: null }, { ...b, Return: null, InferredReturn: null }, assumptions);
+  const labels = (a: SignatureRecord, b: SignatureRecord) => b.Parameters.every((p, i) =>
+    !p.Name || !a.Parameters.some((q, j) => q.Name === p.Name && i !== j));
+  const covered = (wanted: SignatureRecord): boolean => {
+    const covers = actual.filter((candidate) => labels(candidate, wanted) && inputs(candidate, wanted)
+      && IsConstructorSignatureSubtype(candidate, wanted, assumptions));
+    if (!covers.length) {
+      // Several overloads may jointly cover one promised union parameter.
+      const i = wanted.Parameters.findIndex((p) => !p.Ref && !p.Rest && p.Type.Kind === 'union' && p.Type.Members.length > 1);
+      const type = wanted.Parameters[i]?.Type;
+      if (type?.Kind !== 'union') return false;
+      return type.Members.every((member) => covered({ ...wanted,
+        Parameters: wanted.Parameters.map((p, j) => j === i ? { ...p, Type: member } : p) }));
+    }
+    return actual.every((candidate) => {
+      if (covers.includes(candidate) || !wanted.Return || !candidate.Return || IsSubtype(candidate.Return, wanted.Return, assumptions)) return true;
+      if (covers.some((cover) => inputs(candidate, cover) && !inputs(cover, candidate))) return true;
+      const fixed = (s: SignatureRecord) => s.Parameters.every((p) => !p.Optional && !p.Rest && !p.DeclaredDefault);
+      if (!fixed(candidate) || !fixed(wanted)) return false;
+      return candidate.Parameters.length !== wanted.Parameters.length
+        || candidate.Parameters.some((p, i) => AreDisjoint(p.Type, wanted.Parameters[i].Type));
+    });
+  };
+  return promised.every(covered);
+}
+
 /** #sec-class-replacement-contracts: constructor calls preserve omission and arity. */
-export function IsConstructorSignatureSubtype(source: SignatureRecord, target: SignatureRecord): boolean {
+export function IsConstructorSignatureSubtype(source: SignatureRecord, target: SignatureRecord, assumptions?: readonly Assumption[]): boolean {
   if ((source as SignatureRecord & { Untyped?: boolean }).Untyped) return !target.Parameters.some((p) => p.Ref);
   const sequenceCount = (type: TypeRecord, maximum: boolean): number => {
     if (type.Kind === 'array') return typeof type.Extent === 'number' ? type.Extent : maximum ? Infinity : 0;
@@ -2311,7 +2349,7 @@ export function IsConstructorSignatureSubtype(source: SignatureRecord, target: S
     ...p, Optional: p.Optional || !!p.DeclaredDefault || p.Initial !== undefined,
     DeclaredDefault: false, Initial: undefined,
   })) };
-  return IsSignatureSubtypeCore(source, promised, [], true);
+  return assumptions ? IsSignatureSubtypeGeneric(source, promised, assumptions, true) : IsSignatureSubtypeCore(source, promised, [], true);
 }
 
 /** #sec-typed-classes: the selected override binds its own defaults and rests. */

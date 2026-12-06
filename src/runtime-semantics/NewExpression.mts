@@ -7,9 +7,9 @@ import { SetPendingSoATypeArguments } from '../intrinsics/SoA.mts';
 import { SetPendingThreadLocalTypeArguments } from '../intrinsics/Synchronization.mts';
 import { SetPendingPromiseTypes } from '../type-system/promise-contracts.mts';
 import { Q, EnsureCompletion, NormalCompletion } from '../completion.mts';
-import { RetainCheckedResult } from '../type-system/result-dependencies.mts';
+import { ConstructViewOfResult, RetainCheckedResult } from '../type-system/result-dependencies.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
-import { ComputedConstructionOf, TargetTypedNewType } from '../type-system/check.mts';
+import { AbstractCallSignaturesOf, ConstructOperandView, ComputedConstructionOf, TargetTypedNewType } from '../type-system/check.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
 import { libraryConstructParameters } from '../type-system/std-signatures.mts';
 import { displayType } from '../type-system/records.mts';
@@ -24,7 +24,7 @@ import { typeArgumentNameOf } from '../type-system/type-argument-order.mts';
 import { NamedCallItemsOf } from '../abstract-ops/named-call.mts';
 import { ResolveBinding } from '../execution-context/ExecutionContext.mts';
 import { ArgumentListEvaluation } from './all.mts';
-import { BindCallArgumentItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
+import { ArgumentListEvaluationItems, BindCallArgumentItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
 import { ClassFamilyOf, ClassTypeContextOf, ConstructArrayOfType, GenericClassDeclarationOf, ResolveConstructorOperand, SpecializationForConstruction } from './RuntimeTypesDeclarations.mts';
 import { isOrdinaryObject, surroundingAgent } from '#self';
 import {
@@ -36,6 +36,9 @@ import {
   IsConstructor,
   Throw,
 } from '#self';
+import { ReferenceRecord } from '#self';
+import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
+import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame } from './ConstructView.mts';
 
 /** https://tc39.es/ecma262/#sec-evaluatenew */
 function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: undefined | ParseNode.Arguments, placementArgs?: readonly ParseNode.AssignmentExpressionOrHigher[] | null, newExpression?: ParseNode.NewExpression) {
@@ -64,7 +67,12 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     // does and works in every other position.
     return Throw.TypeError('a window is a view of existing storage; use `Span.<T>(buffer, ...)`');
   }
-  const ref = Q(yield* Evaluate(constructExpr));
+  const operand = EnsureCompletion(yield* Evaluate(constructExpr));
+  if (operand.Type !== 'normal') return operand;
+  const ref = operand.Value;
+  const view = surroundingAgent.feature('runtime-types')
+    ? ConstructGroupsInFrame((ref instanceof ReferenceRecord ? DeclaredReferenceLocationType(ref) : ConstructViewOfResult(operand)) ?? ConstructOperandView(constructExpr))
+    : undefined;
   // 4. Let constructor be ? GetValue(ref).
   let constructor = Q(yield* GetValue(ref as never));
   if (surroundingAgent.feature('runtime-types')) constructor = Q(yield* ResolveConstructorOperand(constructor));
@@ -107,8 +115,17 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     }
   }
   let argList;
+  let resultContract: TypeRecord | undefined;
   // 5. If arguments is empty, let argList be a new empty List.
-  if (args === undefined) {
+  if (view) {
+    const sole = view[0][0].Signatures.length === 1 ? view[0][0].Signatures[0] : undefined;
+    const checkedCall = args && AbstractCallSignaturesOf(args);
+    const contexts = checkedCall?.contexts ?? (args && sole ? ArgumentContexts(args, sole.Parameters) : undefined);
+    const items = args ? Q(yield* ArgumentListEvaluationItems(args, contexts, checkedCall?.numericInputs)) : [];
+    const checked = Q(yield* BindConstructView(view, constructor, items, checkedCall?.numericInputs));
+    argList = checked.args;
+    resultContract = checked.result;
+  } else if (args === undefined) {
     argList = [];
   } else { // 6. Else,
     // A constructor supplies its parameter contexts by the same established
@@ -322,6 +339,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
       Q(yield* StampTypedCollection(constructed, inherited));
     }
   }
+  if (resultContract) Q(yield* CheckConstructResult(constructed, resultContract));
   const result = TransferTypeResultContext(completion, NormalCompletion(constructed));
   const description = newExpression && ComputedConstructionOf(newExpression);
   if (description && actualConstructor instanceof ObjectValue) {

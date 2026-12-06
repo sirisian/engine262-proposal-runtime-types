@@ -18,6 +18,7 @@ import { CountTypeConstructionRequest } from './budget.mts';
 import { AreDisjoint, IsSubtype, SameTypeStructural } from './relations.mts';
 import { OrdinaryObjectCreate, surroundingAgent, ConvertValue, SameValue, Throw, Value, R, X } from '#self';
 import { RequireType } from '#self';
+import { appendOperations, type OperationSlots } from './records.mts';
 
 /**
  * proposal-runtime-types #sec-canonicalizetype and #sec-gettypeobject
@@ -187,14 +188,16 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
     // Index signatures are carried across and re-sorted by the object arm.
     if (t.Kind === 'intersection' && members.length > 1
       && members.every((m) => m.canonical.Kind === 'object')) {
-      type ObjectRecord = {
+      type ObjectRecord = Extract<TypeRecord, { Kind: 'object' }> & {
         Properties: readonly { key: string, type: TypeRecord, optional?: boolean, readonly?: boolean }[],
         IndexSignatures: readonly { Key: TypeRecord, Value: TypeRecord }[],
       };
       const arms = members.map((m) => m.canonical as unknown as ObjectRecord);
       const Properties: { key: string, type: TypeRecord, optional?: boolean, readonly?: boolean }[] = [];
       const IndexSignatures: { Key: TypeRecord, Value: TypeRecord }[] = [];
+      const operations: OperationSlots = {};
       for (const arm of arms) {
+        appendOperations(operations, arm, true);
         for (const property of arm.Properties) {
           const already = Properties.find((q) => q.key === property.key);
           if (!already) {
@@ -217,7 +220,7 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
         }
       }
       return CanonicalizeType(
-        { Kind: 'object', Properties, IndexSignatures } as unknown as TypeRecord,
+        { Kind: 'object', Properties, IndexSignatures, ...operations } as unknown as TypeRecord,
         copies,
       );
     }
@@ -368,6 +371,9 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
       IndexSignatures: unknown[],
     };
     copies.set(t, copy as unknown as TypeRecord);
+    if (t.Call) Object.assign(copy, { Call: CanonicalizeType(t.Call, copies) });
+    if (t.ConstructFamilies) Object.assign(copy, { ConstructFamilies: t.ConstructFamilies.map((family) => CanonicalizeType(family, copies)) });
+    if (t.Construct) Object.assign(copy, { Construct: CanonicalizeType(t.Construct, copies) });
     // #sec-sameobjecttype: "Canonicalization orders the [[Properties]] of an
     // ~object~ Type Record by key, which is what allows the interning of
     // #sec-gettypeobject to give them one Type Object, and orders the

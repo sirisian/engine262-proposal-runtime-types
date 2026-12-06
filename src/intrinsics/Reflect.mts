@@ -17,11 +17,11 @@ import { MetadataSubtypeJudgment } from '../type-system/check-pass.mts';
 import type { DeferredMetadataCheck } from '../type-system/check.mts';
 import { MemberDeclarationOf } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { RegisterReflectionContexts } from '../type-system/reflection-contexts.mts';
-import { type MetadataRecord, propertyKeyValue, parameter, type ParameterRecord, type NarrowingRecord, displayType } from '../type-system/records.mts';
+import { operationBody, constructResult, makePrimitive, type FunctionRecord, type OperationSlots, type MetadataRecord, propertyKeyValue, parameter, type ParameterRecord, type NarrowingRecord, displayType } from '../type-system/records.mts';
 import { RuntimeTypeOf } from '../type-system/runtime.mts';
 import { invalidTupleRest } from '../type-system/tuple-rests.mts';
 import { bindLibraryTypeArguments, libraryTypeParameters } from '../type-system/library-type-arguments.mts';
-import { IsAssignable } from '../type-system/relations.mts';
+import { IsAssignable, SameType } from '../type-system/relations.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import type {
   IndexSignatureRecord, PropertyTypeRecord, SignatureRecord, TupleElementRecord, TypeRecord,
@@ -57,6 +57,8 @@ import {
   type FunctionObject,
   surroundingAgent,
 } from '#self';
+import { ArgumentResultOf, ConstructViewOfResult } from '../type-system/result-dependencies.mts';
+import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame } from '../runtime-semantics/ConstructView.mts';
 
 /** https://tc39.es/ecma262/#sec-reflect.apply */
 function* Reflect_apply([target = Value.undefined, thisArgument = Value.undefined, argumentsList = Value.undefined]: Arguments) {
@@ -73,7 +75,9 @@ function* Reflect_apply([target = Value.undefined, thisArgument = Value.undefine
 }
 
 /** https://tc39.es/ecma262/#sec-reflect.construct */
-function* Reflect_construct([target = Value.undefined, argumentsList = Value.undefined, newTarget]: Arguments) {
+function* Reflect_construct(inputs: Arguments) {
+  let [target = Value.undefined, argumentsList = Value.undefined, newTarget] = inputs;
+  const view = surroundingAgent.feature('runtime-types') ? ConstructGroupsInFrame(ConstructViewOfResult(ArgumentResultOf(inputs, 0))) : undefined;
   if (surroundingAgent.feature('runtime-types')) target = Q(yield* ResolveConstructorOperand(target));
   // 1. If IsConstructor(target) is false, throw a TypeError exception.
   if (!IsConstructor(target)) {
@@ -89,7 +93,11 @@ function* Reflect_construct([target = Value.undefined, argumentsList = Value.und
   // 4. Let args be ? CreateListFromArrayLike(argumentsList).
   const args = Q(yield* CreateListFromArrayLike(argumentsList));
   // 5. Return ? Construct(target, args, newTarget).
-  return Q(yield* Construct(target, args, newTarget as FunctionObject));
+  if (!view) return Q(yield* Construct(target, args, newTarget as FunctionObject));
+  const contract = Q(yield* BindConstructView(view, target, args.map((value) => ({ value }))));
+  const result = Q(yield* Construct(target, contract.args, newTarget as FunctionObject));
+  if (target === newTarget) return Q(yield* CheckConstructResult(result, contract.result));
+  return result;
 }
 
 /** https://tc39.es/ecma262/#sec-reflect.defineproperty */
@@ -671,7 +679,37 @@ function* nodeToTypeRecord(node: Value): PlainEvaluator<TypeRecord> {
           IndexSignatures.push({ Key, Value: ValueRec });
         }
       }
-      return { Kind: 'object', Properties, IndexSignatures };
+      const slots: OperationSlots = {};
+      for (const [key, slot] of [['call', 'Call'], ['construct', 'Construct']] as const) {
+        const value = Q(yield* Get(obj, Value(key)));
+        if (value === Value.undefined) continue;
+        const fn = Q(yield* nodeToTypeRecord(value));
+        if (fn.Kind !== 'function') return Throw.TypeError('$1 must describe signatures', Value(key));
+        if (slot === 'Construct') {
+          const signatures: SignatureRecord[] = [];
+          for (const signature of fn.Signatures) {
+            const result = constructResult(signature.Return ?? makePrimitive('object'));
+            if (!result || signature.ThisType) return Throw.TypeError('invalid construct signature');
+            signatures.push({ ...signature, Return: result });
+          }
+          slots.Construct = { Kind: 'function', Signatures: signatures };
+        } else slots.Call = fn;
+      }
+      const families = Q(yield* Get(obj, Value('constructFamilies')));
+      if (families !== Value.undefined) {
+        if (!(families instanceof ObjectValue) || !slots.Construct) return Throw.TypeError('invalid construct families');
+        const forms = Q(yield* CreateListFromArrayLike(families));
+        const records: FunctionRecord[] = [];
+        for (const form of forms) {
+          const record = Q(yield* nodeToTypeRecord(form));
+          if (record.Kind !== 'function') return Throw.TypeError('invalid construct family');
+          records.push(record);
+        }
+        const combined: FunctionRecord = { Kind: 'function', Signatures: records.flatMap((family) => family.Signatures) };
+        if (records.length < 2 || !SameType(combined, slots.Construct)) return Throw.TypeError('inconsistent construct families');
+        slots.ConstructFamilies = records;
+      }
+      return operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots });
     }
     case 'function': {
       const sigs = Q(yield* listProp('signatures'));
@@ -1002,6 +1040,9 @@ function recordToNode(t: TypeRecord, realm: Realm): ObjectValue {
         return ir as Value;
       });
       set('indexSignatures', CreateArrayFromList(indexSignatures));
+      if (t.Call) set('call', typeObj(t.Call));
+      if (t.Construct) set('construct', recordToNode(t.Construct, realm));
+      if (t.ConstructFamilies) set('constructFamilies', CreateArrayFromList(t.ConstructFamilies.map((family) => recordToNode(family, realm))));
       break;
     }
     case 'function': {

@@ -3335,6 +3335,7 @@ export namespace ParseNode {
 
   // TypeMember : PropertyName `?`? TypeAnnotation Initializer? / PropertyName `?`? MethodSignature
   export interface TypeMember extends BaseParseNode {
+    readonly Construct?: true;
     readonly type: 'TypeMember';
     /**
      * *null* for a CALL SIGNATURE (#sec-object-types): a MethodSignature with no
@@ -3368,6 +3369,7 @@ export namespace ParseNode {
 
   // FunctionType : FunctionTypeParameters `=>` Type
   export interface FunctionType extends BaseParseNode {
+    readonly Construct?: true;
     readonly type: 'FunctionType';
     /**
      * proposal-runtime-types #sec-function-types: `<T>(x: T) => T` is the type

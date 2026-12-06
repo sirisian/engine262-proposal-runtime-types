@@ -45,7 +45,7 @@ import { ApplyValidateHook, HasMetaHooks, MetaTypeClaiming, CheckedConvertValue,
 import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
 import { isTokenStream } from '../intrinsics/TokenStream.mts';
 import { MetadataObjectFor } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
-import { GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf, ClassCaseApplication } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { ResolveConstructorOperand, GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf, ClassCaseApplication } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
 import type { OverloadSignature } from './overloads.mts';
 import { PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
@@ -94,7 +94,7 @@ import { isRangeShapeName, rangeMatchesBoundArguments, rangeShapeMatches } from 
 import { IsAssignable, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { SelfThisTypeRecord } from './check.mts';
 import { SameType } from './relations.mts';
-import { IsSubtype } from './relations.mts';
+import { IsConstructViewSubtype, IsSubtype } from './relations.mts';
 import { CloseInferredNominal } from './inferred-nominals.mts';
 import { intrinsicDeclarationRecord, intrinsicDeclarationName } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyWildcardName, FamilyPatternError, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault, deferredOverUnboundParameter } from './family-patterns.mts';
@@ -104,9 +104,10 @@ import { matchesFamilyPattern } from './family-patterns.mts';
 import { SameTypeStructural } from './relations.mts';
 import {
   LexicalClassFamily, ClassDeclarationIdentity, ClassFamilyOf, ClassFamilyIdentityOf, ClassFamilyConstructorOf, DeclaredReferenceLocationType, OrdinaryRestsOf, ScalarRestsOf, ScalarRestShape, type ScalarRestPattern, type ScalarRestStorage,
-  Call, Get, GetValue, HasProperty, IsCallable, IsDataDescriptor, OrdinaryFunctionCreate, R, ResolveBinding, SameValue, surroundingAgent, Throw, ToBoolean, SymbolKeyDependencyOf,
+  Call, Get, GetValue, HasProperty, IsCallable, IsConstructor, IsDataDescriptor, OrdinaryFunctionCreate, R, ResolveBinding, SameValue, surroundingAgent, Throw, ToBoolean, SymbolKeyDependencyOf,
   NormalCompletion, RetainCheckedResult,
 } from '#self';
+import { MethodContractDeclaration, operationBody, appendOperations, constructResult, type OperationSlots, type FunctionRecord } from './records.mts';
 
 /**
  * proposal-runtime-types #sec-isoftype
@@ -3426,6 +3427,30 @@ export function SignatureTypeOf(value: ObjectValue): TypeRecord {
   }
 }
 
+/** Membership observes only internal capabilities and declaration metadata. */
+function* AdmitsConstructOperation(value: ObjectValue, view: FunctionRecord): PlainEvaluator<boolean> {
+  const target = Q(yield* ResolveConstructorOperand(value));
+  if (!IsConstructor(target) || (target as { IsAbstract?: boolean }).IsAbstract) return false;
+  const declared = SignatureTypeOf(target);
+  if (declared.Kind !== 'function') return false;
+  const family = GenericClassDeclarationOf(target);
+  const familyParameters = typeParameterRecordsOf(family?.TypeParameters?.TypeParameterList);
+  return view.Signatures.every((wanted) => {
+    if (wanted.TypeParameters?.length && !familyParameters.length) return false;
+    const candidates = declared.Signatures.flatMap((actual) => {
+      if (wanted.TypeParameters?.length) {
+        const parameters = actual.TypeParameters ?? familyParameters;
+        if (parameters.length !== wanted.TypeParameters.length || parameters.some((p, i) =>
+          p.Kind !== wanted.TypeParameters![i].Kind || p.Arity !== wanted.TypeParameters![i].Arity
+          || p.Variadic !== wanted.TypeParameters![i].Variadic || p.Name !== wanted.TypeParameters![i].Name)) return [];
+        return [{ ...actual, TypeParameters: parameters, Return: null, InferredReturn: null }];
+      }
+      return [{ ...actual, Return: null, InferredReturn: null }];
+    });
+    return IsConstructViewSubtype(candidates, [{ ...wanted, Return: null, InferredReturn: null }]);
+  });
+}
+
 /** The all-`any` catch-all: the parameters the function takes, untyped, from the nodes alone. */
 function untypedSignatureOf(value: ObjectValue): TypeRecord {
   const shape = skipDebugger(OverloadSignatureOf(value, false));
@@ -4443,6 +4468,9 @@ export function SubstituteTypeArguments(
     if (r.Kind === 'object') {
       const out = { Kind: 'object', Properties: r.Properties, IndexSignatures: r.IndexSignatures } as TypeRecord;
       seen.set(r, out);
+      if (r.Call) Object.assign(out, { Call: walk(r.Call) });
+      if (r.ConstructFamilies) Object.assign(out, { ConstructFamilies: r.ConstructFamilies.map(walk) });
+      if (r.Construct) Object.assign(out, { Construct: walk(r.Construct) });
       (out as { Properties: unknown }).Properties = r.Properties.map((prop) => ({
         ...prop, type: walk(prop.type as TypeRecord),
         ...(prop.writeType ? { writeType: walk(prop.writeType) } : {}),
@@ -5430,6 +5458,16 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
       return true;
     }
     case 'nominal': {
+      if (t.Structure?.Kind === 'object' && (t.Structure.Construct || t.Structure.Call)) {
+        if (!(value instanceof ObjectValue)) return false;
+        if (t.Structure.Construct) {
+          if (!Q(yield* AdmitsConstructOperation(value, t.Structure.Construct))) return false;
+        }
+        if (t.Structure.Call) {
+          if ((value as { IsClassConstructor?: Value }).IsClassConstructor === Value.true) return false;
+          if (!Q(yield* isMember(value, t.Structure.Call))) return false;
+        }
+      }
       if (t.EnumMembers) {
         // #sec-enums: an enum is "a ~nominal~ type whose values are its
         // enumerators", so a value is of this enum only where THIS declaration
@@ -5797,6 +5835,13 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
       if (!(value instanceof ObjectValue)) {
         return false;
       }
+      if (t.Construct) {
+        if (!Q(yield* AdmitsConstructOperation(value, t.Construct))) return false;
+      }
+      if (t.Call) {
+        if ((value as { IsClassConstructor?: Value }).IsClassConstructor === Value.true) return false;
+        if (!Q(yield* isMember(value, t.Call))) return false;
+      }
       // FIRST, the step the ~parameterized~ arm below already applies: "If
       // IsSubtype(RuntimeTypeOf(value), _t_, << >>) is *true*, return *true*."
       // A value that already carries a runtime type satisfying the target needs
@@ -5872,7 +5917,10 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
           }
         }
       }
-      storage?.push({ kind: 'object', object: value, type: t });
+      if (t.Properties.length || t.IndexSignatures.length) {
+        const keyed = t.Call || t.Construct ? { Kind: 'object' as const, Properties: t.Properties, IndexSignatures: t.IndexSignatures } : t;
+        storage?.push({ kind: 'object', object: value, type: keyed });
+      }
       return true;
     }
     case 'function': {
@@ -7587,17 +7635,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       return { Kind: 'literal', Value: Value(raw as never), Base: literalBase(node.kind), SourceText: node.SourceText };
     }
     case 'ObjectType': {
-      // proposal-runtime-types #sec-object-types: an object type whose members
-      // are all CALL SIGNATURES denotes the function type they form, so
-      // `{ (uint32): uint32 }` is `(uint32) => uint32` in braces and the braces
-      // buy the overloaded and generic forms the arrow cannot spell. Mixing
-      // call signatures with named members is refused: a callable value has a
-      // function type and a keyed value an object type, and the design writes
-      // no shape that is both.
-      const asFunction = Q(yield* functionRecordFromCallSignatures(node.TypeMemberList));
-      if (asFunction !== undefined) {
-        return asFunction;
-      }
+      const slots = Q(yield* operationSlotsFromMembers(node.TypeMemberList));
       const Properties = [];
       const IndexSignatures = [];
       for (const member of node.TypeMemberList) {
@@ -7608,6 +7646,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           });
           continue;
         }
+        if (!member.PropertyName) continue;
         const rawName = member.PropertyName as { name?: string, value?: string | number | bigint };
         // A numeric or string property name contributes its value; a numeric key
         // canonicalizes to its string form, as an object key does in JavaScript
@@ -7734,16 +7773,17 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         const keyDependency = member.PropertyName ? SymbolKeyDependencyOf(member.PropertyName) : undefined;
         Properties.push({ key, keyDependency, type, optional: member.Optional, readonly: member.Readonly, initial });
       }
-      return { Kind: 'object', Properties, IndexSignatures };
+      return operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots });
     }
-    case 'FunctionType':
-      // #sec-function-types: a generic function type's own parameters are in
-      // scope for its parameter and return types.
-      return Q(yield* functionRecordFromSignature(
-        node.FunctionTypeParameterList,
-        { Type: node.ReturnType } as ParseNode.TypeAnnotation,
-        (node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList,
-      ));
+    case 'FunctionType': {
+      const fn = Q(yield* functionRecordFromSignature(node.FunctionTypeParameterList,
+        { Type: node.ReturnType } as ParseNode.TypeAnnotation, node.TypeParameters?.TypeParameterList)) as FunctionRecord;
+      if (!node.Construct) return fn;
+      const signature = fn.Signatures[0];
+      const result = constructResult(signature.Return!);
+      if (!result) return Throw.TypeError('$1', Value('a construct signature requires an object result'));
+      return { Kind: 'object', Properties: [], IndexSignatures: [], Construct: { Kind: 'function', Signatures: [{ ...signature, Return: result }] } };
+    }
     case 'ReferenceType': {
       // proposal-runtime-types (references extension; spec ~reference~ kind): a
       // `ref T` type is a reference to a storage location holding a T. Its Type
@@ -8263,37 +8303,24 @@ export function fitsNumericType(v: number | bigint, name: string, args: readonly
   return false;
 }
 
-/**
- * #sec-object-types: "An object type or interface whose members are all call
- * signatures denotes the ~function~ Type Record whose [[Signatures]] are those
- * signatures in declaration order", and "it is a type error for an object type
- * to mix call signatures with named members or an index signature". Answers
- * undefined where the list has no call signature (the caller builds its object
- * structure), the function record where every member is one, and the mixing
- * TypeError otherwise. One builder for the object-type and the interface
- * spellings, so `interface I { (uint32): uint32 }` and `{ (uint32): uint32 }`
- * are one type - the interface had refused a call signature outright, "not
- * supported yet", while the object type beside it built this record.
- */
-export function* functionRecordFromCallSignatures(members: readonly ParseNode[]): PlainEvaluator<TypeRecord | undefined> {
-  const callSignatures = members.filter((m) => m.type === 'TypeMember' && (m as ParseNode.TypeMember).PropertyName === null) as ParseNode.TypeMember[];
-  if (callSignatures.length === 0) {
-    return undefined;
+/** Operation members have no property key. Ordinary methods retain their receiver. */
+export function* operationSlotsFromMembers(members: readonly ParseNode[]): PlainEvaluator<OperationSlots> {
+  const slots: OperationSlots = {};
+  for (const member of members) {
+    if (member.type !== 'TypeMember' || member.PropertyName || !member.MethodSignature) continue;
+    const sig = member.MethodSignature;
+    const fn = Q(yield* functionRecordFromSignature(sig.FunctionTypeParameterList, sig.TypeAnnotation, sig.TypeParameters?.TypeParameterList)) as FunctionRecord;
+    if (!member.Construct) {
+      appendOperations(slots, fn);
+      continue;
+    }
+    const signature = fn.Signatures[0];
+    const result = sig.TypeAnnotation ? constructResult(signature.Return!) : makePrimitive('object');
+    if (!result) return Throw.TypeError('$1', Value('a construct signature requires an object result'));
+    appendOperations(slots, { Kind: 'object', Properties: [], IndexSignatures: [],
+      Construct: { Kind: 'function', Signatures: [{ ...signature, Return: result, [MethodContractDeclaration]: sig }] } });
   }
-  if (callSignatures.length !== members.length) {
-    return Throw.TypeError('$1', Value('call signatures do not mix with named members in one object type'));
-  }
-  const Signatures: SignatureRecord[] = [];
-  for (const m of callSignatures) {
-    const sig = m.MethodSignature!;
-    const built = Q(yield* functionRecordFromSignature(
-      sig.FunctionTypeParameterList,
-      sig.TypeAnnotation,
-      sig.TypeParameters?.TypeParameterList,
-    ));
-    Signatures.push(...(built as unknown as { Signatures: readonly SignatureRecord[] }).Signatures);
-  }
-  return CanonicalizeType({ Kind: 'function', Signatures } as TypeRecord);
+  return slots;
 }
 
 export function* functionRecordFromSignature(params: readonly ParseNode.FunctionTypeParameter[], returnAnnotation: ParseNode.TypeAnnotation | null, typeParameters?: readonly ParseNode.TypeParameter[] | null): PlainEvaluator<TypeRecord> {

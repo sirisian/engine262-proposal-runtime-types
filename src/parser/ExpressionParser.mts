@@ -1320,6 +1320,7 @@ export abstract class ExpressionParser extends FunctionParser {
       //    `(type) - 1`; a property access like `o.type[0]` never reaches here.
       if (surroundingAgent.feature('runtime-types') && this.test('type') && !this.peekAhead().hadLineTerminatorBefore) {
         switch (this.peekAhead().type) {
+          case Token.NEW:
           case Token.IDENTIFIER:
           case Token.YIELD:
           case Token.AWAIT:

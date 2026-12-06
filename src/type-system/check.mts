@@ -160,6 +160,7 @@ import { ArgumentContexts, FreshArraySpreadSource } from './argument-constructio
 import {
   R, Throw, wellKnownSymbols, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, ClassTypeContextOf, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
 } from '#self';
+import { constructAlternatives, constructGroups, operationBody, appendOperations, constructResult, type OperationSlots, type FunctionRecord } from './records.mts';
 
 /**
  * proposal-runtime-types #sec-static-type-of-an-expression and #sec-type-errors
@@ -4029,6 +4030,9 @@ export function RecheckAfterTypeEvaluation(root: ParseNode.Script | ParseNode.Mo
 const inferredConstTypes = new WeakMap<object, TypeRecord>();
 // A computed construction contributes its checked argument expressions to the
 // result. Only these sites need an evaluation-specific specialization receipt.
+const constructOperandViews = new WeakMap<ParseNode, TypeRecord>();
+export const ConstructOperandView = (node: ParseNode) => constructOperandViews.get(node);
+
 const computedConstructions = new WeakMap<ParseNode.NewExpression, Extract<TypeRecord, { Kind: 'nominal' }>>();
 export function ComputedConstructionOf(node: ParseNode.NewExpression) {
   return computedConstructions.get(node);
@@ -9464,6 +9468,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const admitted = admitNumericPattern(source, target.Base);
       if (admitted.Kind === 'literal' && SameValue(admitted.Value, target.Value)) return;
     }
+    if (target.Kind === 'nominal' && target.Structure?.Kind === 'object' && (target.Structure.Construct || target.Structure.Call)
+        && (source.Kind === 'object' || source.Kind === 'function')) {
+      requireAssignable(source, target.Structure, at);
+      return;
+    }
+    // A property-only class-side description does not say whether its value
+    // constructs. The receiving boundary can check the missing operation.
+    if (target.Kind === 'object' && (target.Construct || target.Call)
+        && (source.Kind === 'function' || (source.Kind === 'object' && !source.Call && !source.Construct))) {
+      if (source.Kind === 'function') {
+        if (!target.Call || IsAssignable(source, target.Call)) return;
+      } else if ((!target.Call || !source.Properties.length) && IsAssignable(source, {
+        Kind: 'object', Properties: target.Properties, IndexSignatures: target.IndexSignatures,
+      })) return;
+    }
     if (freshMapResultFits(source, target, at)) {
       return;
     }
@@ -11344,11 +11363,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (base.Kind === 'parameter') return 'a type parameter, whose members are not known here';
     if (base.Kind === 'union') return 'a union';
     if (base.Kind === 'primitive' || base.Kind === 'literal') return 'a primitive';
-    if (base.Kind === 'function') return 'a function type, which only an interface of call signatures extends';
     return 'not an interface or a type with a structural form';
   };
   const extendInterface = (node: ParseNode, record: Known, Properties: InterfaceProperty[], IndexSignatures: { Key: TypeRecord, Value: TypeRecord }[],
-    ownKeys: ReadonlySet<unknown>): void => {
+    ownKeys: ReadonlySet<unknown>, operations: OperationSlots): void => {
     const heritage = (node as { Heritage?: readonly ParseNode.Type[] }).Heritage ?? [];
     if (heritage.length === 0) return;
     const name = (node as { BindingIdentifier?: { name?: string } }).BindingIdentifier?.name ?? 'this interface';
@@ -11374,7 +11392,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             nonObjectBases.push(part);
             continue;
           }
-          if (!isInterface && part.Kind !== 'object') {
+          if (!isInterface && part.Kind !== 'object' && part.Kind !== 'function') {
             report(entry, `\`${name}\` cannot extend ${label}: it is ${baseKindOf(part)}`);
             continue;
           }
@@ -11396,11 +11414,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const structure = (isInterface ? structureOf(part as Known) : part) as unknown as {
               Kind?: string, Properties?: readonly InterfaceProperty[], IndexSignatures?: readonly { Key: TypeRecord, Value: TypeRecord }[],
             } | null;
-            if (structure?.Kind === 'function') {
-              // #sec-object-types: call signatures do not mix with named members.
-              report(entry, `\`${name}\` cannot extend ${label}: only an interface whose members are all call signatures extends a callable type`);
-              return;
-            }
+            if (structure) appendOperations(operations, structure as TypeRecord, true);
             if (!structure || structure.Kind !== 'object') return;
             for (const member of structure.Properties ?? []) {
               if (ownKeys.has(member.key) && typeof member.key === 'string' && isInterface) {
@@ -11568,41 +11582,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const memberSources = declarations.flatMap((d, declarationIndex) => ((d as unknown as {
       InterfaceMemberList?: readonly ParseNode[],
     }).InterfaceMemberList ?? []).map((m) => ({ member: m, declarationIndex })));
-    // #sec-object-types: an interface whose members are all call signatures
-    // denotes the ~function~ Type Record - the checker half of what the run
-    // time's interface declaration now builds. The memoized record above was
-    // made with an object Structure so a recursive reference resolves; for a
-    // callable interface that Structure is REPLACED by the function record, in
-    // the type-parameter scope so a generic call signature resolves its
-    // parameters, and the member walk below (which builds an object) is
-    // skipped. Before this the checker had no reading of the interface's call
-    // signatures at all, so a parameter of the interface type was ~any~ and a
-    // call through it with the wrong arguments was checked nowhere.
-    const callable = callSignaturesOf(memberSources.map(({ member }) => member));
-    if (callable !== undefined) {
-      // A callable interface is callable with its own signatures and with each base's.
-      const inheritedSignatures: unknown[] = [];
-      const callableBases: TypeRecord[] = [];
-      for (const entry of (node as { Heritage?: readonly ParseNode.Type[] }).Heritage ?? []) {
-        const base = resolveType(entry) as TypeRecord | null;
-        const structure = base && (base.Kind === 'nominal' ? structureOf(base as Known) : base) as unknown as { Kind?: string, Signatures?: readonly unknown[] } | null;
-        if (!base || structure?.Kind !== 'function') {
-          if (base && base.Kind !== 'any') reportType('rt-interface-heritage', entry, '$1', Value(`a callable interface extends only callable types, and \`${entry.sourceText}\` is not one`));
-          continue;
-        }
-        inheritedSignatures.push(...structure.Signatures ?? []);
-        if (base.Kind === 'nominal') callableBases.push(base);
-      }
-      const merged = inheritedSignatures.length === 0 ? callable
-        : { ...(callable as object), Signatures: [...(callable as unknown as { Signatures: readonly unknown[] }).Signatures, ...inheritedSignatures] } as unknown as Known;
-      (inProgress as unknown as { Structure: Known }).Structure = merged;
-      if (callableBases.length > 0) (inProgress as unknown as { Extends: TypeRecord[] }).Extends = callableBases;
-      checkedInterfaceTypes.set(node, inProgress as TypeRecord);
-      interfaceFormed(node);
-      return inProgress;
-    }
+    const operations = operationSlotsOf(memberSources.map(({ member }) => member));
     const declaredIn = new Map<string, number>();
     for (const { member, declarationIndex } of memberSources) {
+      if (member.type === 'TypeMember' && !member.PropertyName) continue;
       if (member.type === 'IndexSignature') {
         // Built as the OBJECT TYPE arm builds one (`check.mts:5027`): the key
         // and value annotations resolved, and the signature skipped where either
@@ -11787,7 +11770,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         Properties.push({ key, type: t, optional: tm.Optional === true, readonly: !!(tm as { Readonly?: boolean }).Readonly, initial: tmInitial, InitializerNode: tmInit ?? undefined });
       }
     }
-      extendInterface(node, inProgress, Properties as unknown as InterfaceProperty[], IndexSignatures, new Set(declaredIn.keys()));
+      extendInterface(node, inProgress, Properties as unknown as InterfaceProperty[], IndexSignatures, new Set(declaredIn.keys()), operations);
+      const structure = (inProgress as { Structure: TypeRecord }).Structure;
+      const own = structure.Kind === 'intersection' ? structure.Members[structure.Members.length - 1] : structure;
+      Object.assign(own, operations);
+      if (structure.Kind === 'object') (inProgress as { Structure: TypeRecord }).Structure = operationBody(structure);
     } finally {
       if (ifaceParamNames.length > 0) {
         typeParameterScopes.pop();
@@ -15017,11 +15004,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const unsatisfied = (istruct.Members as readonly TypeRecord[]).find((member) => member.Kind === 'array' || member.Kind === 'tuple');
         if (unsatisfied) reportType('rt-implements-contract', n, '$1 extends $2, which a class instance is not', Value(nm), Value(displayType(unsatisfied)));
       }
-      if (istruct?.Kind === 'function') {
+      const callSlot = istruct?.Kind === 'function' ? istruct : istruct?.Kind === 'object' ? istruct.Call : undefined;
+      if (callSlot || (istruct?.Kind === 'object' && istruct.Construct)) {
         const capability = classCallCapability(n);
         if (capability === 'noncallable') {
-          reportType('rt-implements-contract', n, 'a non-callable class instance cannot implement $1', Value(nm));
-        } else if (capability) requireAssignable(capability, istruct, n as ParseNode);
+          if (istruct?.Kind === 'object' && istruct.Construct) {
+            reportType('rt-implements-contract', n, '$1 requires constructible instances', Value(nm));
+          } else reportType('rt-implements-contract', n, 'a non-callable class instance cannot implement $1', Value(nm));
+        } else if (capability && callSlot) requireAssignable(capability, callSlot, n as ParseNode);
       }
       if (istruct && istruct.Kind === 'object') {
         // `implements` is VERIFIED, not merely declared. Every member the
@@ -18331,38 +18321,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  /**
-   * #sec-object-types, for a member list: undefined where it has no call
-   * signature; the ~function~ Type Record where every member is one; and a
-   * recorded type error where they are mixed - "it is a type error for an object
-   * type to mix call signatures with named members or an index signature".
-   * Shared by the object-type and interface spellings.
-   */
-  const callSignaturesOf = (members: readonly ParseNode[]): Known | undefined => {
-    const sigs = members.filter((m) => m.type === 'TypeMember' && (m as ParseNode.TypeMember).PropertyName === null) as ParseNode.TypeMember[];
-    if (sigs.length === 0) {
-      return undefined;
+  const checkedConstructSignature = (fn: FunctionRecord, at: ParseNode, omitted = false): FunctionRecord => {
+    const signature = fn.Signatures[0];
+    const result = omitted ? makePrimitive('object') : constructResult(signature.Return!);
+    if (!result) reportType('rt-type-required', at, '$1', Value('a construct signature requires an object result'));
+    return { Kind: 'function', Signatures: [{ ...signature, Return: result ?? neverType,
+      ...(at.type === 'MethodSignature' ? { [MethodContractDeclaration]: at } : {}) }] };
+  };
+  const operationSlotsOf = (members: readonly ParseNode[]): OperationSlots => {
+    const slots: OperationSlots = {};
+    for (const member of members) {
+      if (member.type !== 'TypeMember' || member.PropertyName || !member.MethodSignature) continue;
+      const sig = member.MethodSignature;
+      const fn = functionTypeFromParts(sig.TypeParameters?.TypeParameterList, sig.FunctionTypeParameterList, sig.TypeAnnotation?.Type ?? null, sig);
+      if (fn?.Kind !== 'function') continue;
+      if (member.Construct) {
+        appendOperations(slots, { Kind: 'object', Properties: [], IndexSignatures: [], Construct: checkedConstructSignature(fn, sig, !sig.TypeAnnotation) });
+      } else appendOperations(slots, fn);
     }
-    if (sigs.length !== members.length) {
-      const completion = CreateTypeDiagnostic('rt-type-required', root, diagnosticPhase, '$1', Value('call signatures do not mix with named members in one object type')) as ThrowCompletion;
-      errors.push(completion.Value as ObjectValue);
-      return null;
-    }
-    const Signatures: SignatureRecord[] = [];
-    for (const m of sigs) {
-      const sig = m.MethodSignature!;
-      const one = functionTypeFromParts(
-        sig.TypeParameters?.TypeParameterList,
-        sig.FunctionTypeParameterList,
-        sig.TypeAnnotation?.Type ?? null,
-        sig,
-      );
-      if (!one || one.Kind !== 'function') {
-        return null;
-      }
-      Signatures.push(...(one as { Signatures: readonly SignatureRecord[] }).Signatures);
-    }
-    return { Kind: 'function', Signatures } as unknown as Known;
+    return slots;
   };
 
   // Describing a default is speculative: only an application needing it
@@ -19906,36 +19883,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return type;
       }
       case 'FunctionType': {
-        // #sec-function-types: a GENERIC function type, `<T>(x: T) => T`, puts
-        // its own parameters in scope for its parameter and return types and
-        // carries their Type Parameter Records. Answering null here instead
-        // would leave a binding annotated with such a type UNCHECKED - the
-        // `let` boundary is the checker's - so the checker reads it itself.
-        return functionTypeFromParts(
-          (node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList,
-          node.FunctionTypeParameterList,
-          node.ReturnType,
-          node,
-        );
+        const fn = functionTypeFromParts(node.TypeParameters?.TypeParameterList, node.FunctionTypeParameterList, node.ReturnType, node);
+        if (!node.Construct || fn?.Kind !== 'function') return fn;
+        return { Kind: 'object', Properties: [], IndexSignatures: [], Construct: checkedConstructSignature(fn, node) };
       }
       case 'ObjectType': {
-        // #sec-object-types: a CALL SIGNATURE (a member with no name) makes
-        // this a function type - "`{ (uint32): uint32 }` is `(uint32) =>
-        // uint32` written with braces". The checker had answered null here,
-        // leaving the type unknown, so a parameter of `{ (string, uint32);
-        // (uint32) }` was ~any~ and `a("a")` through it was checked nowhere -
-        // where the same call through `(uint32) => void` is a StaticTypeError.
-        // Each signature is built by the same closure the arrow form uses.
-        const callSigs = callSignaturesOf(node.TypeMemberList);
-        if (callSigs !== undefined) {
-          return callSigs;
-        }
+        const slots = operationSlotsOf(node.TypeMemberList);
         const Properties = [];
         const IndexSignatures = [];
         // Keys already seen in THIS object type, for the duplicate check below.
         // The interface path has its own, `declaredIn`.
         const objectTypeKeys = new Set<string | SymbolValue>();
         for (const member of node.TypeMemberList) {
+          if (member.type === 'TypeMember' && !member.PropertyName) continue;
           // An INDEX SIGNATURE member. Any member that was not a
           // `TypeMember` made the WHOLE type resolve to *null*, so
           // `{ [key: string]: uint8 }` had no Static Type at all - which is why
@@ -20137,7 +20097,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           Properties.push({ key, type: r, optional: member.Optional, readonly: member.Readonly, initial, InitializerNode: memberInitializer ?? undefined });
         }
         checkIndexSignatures(IndexSignatures);
-        return { Kind: 'object', Properties, IndexSignatures };
+        return operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots });
       }
       case 'LiteralType': {
         if (node.kind === 'imaginary') {
@@ -21200,11 +21160,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               .map((x) => ({ Type: x, Rest: false, Initial: 'none' })),
           } as unknown as TypeRecord);
       };
-    }
-    if (base.name === 'Object' && method === 'keys') {
-      // `Object.keys(o: object): [].<string>` - no type parameter, since it
-      // answers Strings whatever it is given.
-      return () => arrayOfElement(makePrimitive('string') as TypeRecord);
     }
     if (base.name === 'Object' && method === 'groupBy') {
       return (args) => {
@@ -30584,6 +30539,48 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // the expression's type - which is what lets `new C().x` be read at the
         // field's declared type.
         const target = patternExpression((node as { MemberExpression?: ParseNode }).MemberExpression);
+        const operand = target?.type === 'TypeArgumentsExpression' ? target.Expression : target;
+        const view = operand && staticType(operand);
+        const alternatives = constructAlternatives(view);
+        if (alternatives && view && operand) {
+          journalSet(constructOperandViews, node.MemberExpression, view);
+          const resultOf = (signature: SignatureRecord): TypeRecord => {
+            if (!signature.TypeParameters?.length) return signature.Return ?? makePrimitive('object');
+            const parameters = signature.TypeParameters;
+            const bindings = new Map<string, TypeRecord>();
+            if (target?.type === 'TypeArgumentsExpression') {
+              const args = target.TypeArguments.TypeArgumentList;
+              const ordered = orderTypeArgumentsShared(parameters.map((p) => p.Name), args, args.map(typeArgumentNameOfShared));
+              if (ordered.ok) ordered.ordered.forEach((arg, i) => {
+                const resolved = arg && resolveType(arg);
+                if (resolved && parameters[i]) bindings.set(parameters[i].Name, resolved);
+              });
+            }
+            for (const [i, arg] of (node.Arguments ?? []).entries()) {
+              const p = arg.type === 'NamedArgument' ? signature.Parameters.find((slot) => slot.Name === arg.Name) : signature.Parameters[i];
+              if (p?.Type.Kind === 'parameter' && !bindings.has(p.Type.Name)) {
+                const value = argumentStaticType(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg);
+                if (value) bindings.set(p.Type.Name, value);
+              }
+            }
+            const result = substituteTypeParameters(signature.Return, bindings);
+            return result && !mentionsTypeParameter(result) ? result : makePrimitive('object');
+          };
+          const arguments_ = (node.Arguments ?? []).map((arg) => argumentStaticType(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg) ?? anyTypeRecord);
+          const results = alternatives.map((families): TypeRecord => {
+            const promises = families.flatMap((group) => {
+              const candidates = group.Signatures.map((signature) => ({ Parameters: signature.Parameters, Function: Value.undefined, signature }));
+              const match = resolveOverloadByTypes(candidates, arguments_);
+              if (match.Kind === 'resolved') return [resultOf((match.Signature as typeof candidates[number]).signature)];
+              if (match.Kind === 'none' && families.length > 1 && arguments_.every((a) => a.Kind !== 'any')) return [];
+              const possible = group.Signatures.map(resultOf);
+              return [possible.length === 1 ? possible[0] : CanonicalizeType({ Kind: 'union', Members: possible })];
+            });
+            return promises.length === 0 ? makePrimitive('object') : promises.length === 1 ? promises[0]
+              : CanonicalizeType({ Kind: 'intersection', Members: promises });
+          });
+          if (results.length) return results.length === 1 ? results[0] : CanonicalizeType({ Kind: 'union', Members: results });
+        }
         const origin = target ? stableClassOrigin(target) : undefined;
         // An unapplied immutable constructor alias retains its lexical class
         // declaration. Application bindings still belong to their source use.
@@ -52235,6 +52232,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       }
       case 'CallExpression': {
+        const first = n.Arguments?.[0];
+        if (first && first.type !== 'AssignmentRestElement' && first.type !== 'NamedArgument') {
+          const view = staticType(first);
+          if (view && constructGroups(view)) journalSet(constructOperandViews, first, view);
+        }
         const neverReturns = establishedNeverCall(n);
         neverCallResults.set(n, neverReturns);
         recordTrialObligation(n as ParseNode.CallExpression);
@@ -52543,6 +52545,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       }
       case 'NewExpression': {
+        const operand = n.MemberExpression.type === 'TypeArgumentsExpression' ? n.MemberExpression.Expression : n.MemberExpression;
+        const view = staticType(operand);
+        const families = constructGroups(view);
+        if (view && families) {
+          journalSet(constructOperandViews, n.MemberExpression, view);
+          for (const alternative of constructAlternatives(view)!) {
+            const signatures = alternative.flatMap((family) => family.Signatures);
+            if (alternative.length === 1 && signatures.every((s) => !s.TypeParameters?.length)) {
+              checkCallArguments({ Arguments: n.Arguments }, { Kind: 'function', Signatures: signatures }, n);
+            }
+          }
+          if (n.Arguments && families.length > 1) {
+            const signatures = families.flatMap((family) => family.Signatures);
+            journalSet(abstractCallSignatures, n.Arguments, { signatures, deferred: true, ...deferredMethodInputs(n.Arguments, signatures) });
+          }
+        }
         checkProxyTarget(n.MemberExpression, n.Arguments ?? []);
         checkArgumentSpreads(n.Arguments);
         const ne = n;

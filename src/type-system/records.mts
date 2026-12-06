@@ -767,13 +767,90 @@ export type TypeRecord =
   // is a value of Target - the modifier decides placement and what the checker
   // may assume of the slot between two reads, not the representation.
   | { readonly Kind: 'shared', readonly Target: TypeRecord }
-  | { readonly Kind: 'object', readonly Properties: readonly PropertyTypeRecord[], readonly IndexSignatures: readonly IndexSignatureRecord[] }
+  | ({ readonly Kind: 'object', readonly Properties: readonly PropertyTypeRecord[], readonly IndexSignatures: readonly IndexSignatureRecord[] } & OperationSlots)
   | {
     readonly Kind: 'function';
     readonly Signatures: readonly SignatureRecord[];
     /** Checker evidence of a method that requires a receiver but has an incomplete overload set. */
     readonly OpenMethod?: true;
   };
+
+export type FunctionRecord = Extract<TypeRecord, { Kind: 'function' }>;
+export type ObjectRecord = Extract<TypeRecord, { Kind: 'object' }>;
+export interface OperationSlots {
+  Call?: FunctionRecord;
+  Construct?: FunctionRecord;
+  /** Separately inherited operation families each retain their applicable result. */
+  ConstructFamilies?: readonly FunctionRecord[];
+}
+
+/** Call-only bodies retain the same type as an arrow. Named and construct members stay independent. */
+export function operationBody(shape: ObjectRecord): TypeRecord {
+  return shape.Call && !shape.Construct && !shape.Properties.length && !shape.IndexSignatures.length ? shape.Call : shape;
+}
+
+export function appendOperations(slots: OperationSlots, source: TypeRecord, independent = false): void {
+  const add = (kind: 'Call' | 'Construct', fn: FunctionRecord | undefined): void => {
+    if (fn) slots[kind] = slots[kind] ? { Kind: 'function', Signatures: [...slots[kind]!.Signatures, ...fn.Signatures] } : fn;
+  };
+  if (source.Kind === 'function') add('Call', source);
+  if (source.Kind === 'object') {
+    add('Call', source.Call);
+    if (source.Construct) {
+      if (independent && slots.Construct) {
+        slots.ConstructFamilies = [...(slots.ConstructFamilies ?? [slots.Construct]), ...(source.ConstructFamilies ?? [source.Construct])];
+      } else if (source.ConstructFamilies) slots.ConstructFamilies = source.ConstructFamilies;
+      add('Construct', source.Construct);
+    }
+  }
+}
+
+/** An impossible success is represented by never. Unknown success still yields an Object. */
+export function constructResult(type: TypeRecord): TypeRecord | undefined {
+  if (type.Kind === 'any') return makePrimitive('object');
+  if (type.Kind === 'void' || type.Kind === 'reference' || type.Kind === 'literal' || (type.Kind === 'primitive' && !['object', 'type'].includes(type.Name))) return undefined;
+  if (type.Kind === 'parameterized' && !constructResult(type.Base)) return undefined;
+  if (type.Kind === 'intersection' && type.Members.some((member) => !constructResult(member))) return undefined;
+  if (type.Kind === 'union' && type.Members.length) {
+    const members = type.Members.flatMap((member) => constructResult(member) ?? []);
+    if (!members.length) return undefined;
+    return members.length === 1 ? members[0] : { Kind: 'union', Members: members };
+  }
+  return type;
+}
+
+/** The outer alternatives are possible targets. Inside one alternative each
+ * independently inherited operation contributes if its inputs apply. */
+export function constructAlternatives(type: TypeRecord | null | undefined, seen?: Set<TypeRecord>): readonly (readonly FunctionRecord[])[] | undefined {
+  if (!type || seen?.has(type)) return undefined;
+  if (type.Kind === 'object') return type.Construct ? [type.ConstructFamilies ?? [type.Construct]] : undefined;
+  if (!['nominal', 'union', 'intersection', 'parameter'].includes(type.Kind)) return undefined;
+  seen ??= new Set();
+  seen.add(type);
+  try {
+    if (type.Kind === 'nominal') return constructAlternatives(type.Structure, seen);
+    if (type.Kind === 'parameter') return constructAlternatives(type.Constraint, seen);
+    if (type.Kind === 'union') {
+      const arms = type.Members.map((member) => constructAlternatives(member, seen));
+      return arms.length && arms.every((arm) => arm !== undefined) ? arms.flat() : undefined;
+    }
+    if (type.Kind === 'intersection') {
+      let arms: readonly (readonly FunctionRecord[])[] = [[]];
+      for (const member of type.Members) {
+        const groups = constructAlternatives(member, seen);
+        if (groups) arms = arms.flatMap((left) => groups.map((right) => [...left, ...right]));
+      }
+      return arms[0]?.length ? arms : undefined;
+    }
+    return undefined;
+  } finally {
+    seen.delete(type);
+  }
+}
+
+export function constructGroups(type: TypeRecord | null | undefined): readonly FunctionRecord[] | undefined {
+  return constructAlternatives(type)?.flat();
+}
 
 export const anyType: TypeRecord = { Kind: 'any' };
 export const voidType: TypeRecord = { Kind: 'void' };
@@ -1595,7 +1672,7 @@ function orderKeyFields(t: TypeRecord, seen: readonly TypeRecord[]): string {
       // sort the same union two ways, giving it two Type Objects. Sorting here
       // makes the key what #sec-sameobjecttype says identity is: independent of
       // the order the members were written in.
-      return `object:${propertiesInKeyOrder(t.Properties).map((p) => `${p.readonly ? 'readonly ' : ''}${String(p.key)}${p.optional ? '?' : ''}:${orderKey(p.type)}${defaultOrderKey(p.initial)}`).join(',')};${t.IndexSignatures.map((ix) => `[${orderKey(ix.Key)}]:${orderKey(ix.Value)}`).join(',')}`;
+      return `object:${t.Call ? `call:${orderKey(t.Call)};` : ''}${t.Construct ? `construct:${(t.ConstructFamilies ?? [t.Construct]).map((family) => orderKey(family)).join("&")};` : ''}${propertiesInKeyOrder(t.Properties).map((p) => `${p.readonly ? 'readonly ' : ''}${String(p.key)}${p.optional ? '?' : ''}:${orderKey(p.type)}${defaultOrderKey(p.initial)}`).join(',')};${t.IndexSignatures.map((ix) => `[${orderKey(ix.Key)}]:${orderKey(ix.Value)}`).join(',')}`;
     // A parameter's Rest and Optional flags are
     // part of a signature's identity, so they belong in the canonical order key.
     // Without them `(...a: [].<uint8>) => void` and `(a: [].<uint8>) => void`
@@ -1830,6 +1907,10 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
       for (const s of t.IndexSignatures) {
         parts.push(`[${displayType(s.Key)}]: ${displayType(s.Value)}`);
       }
+      const format = (s: SignatureRecord): string => displayType({ Kind: 'function', Signatures: [s] });
+      if (t.Construct?.Signatures.length === 1 && !parts.length && !t.Call) return `new ${format(t.Construct.Signatures[0])}`;
+      for (const sig of t.Call?.Signatures ?? []) parts.push(format(sig).replace(') => ', '): '));
+      for (const sig of t.Construct?.Signatures ?? []) parts.push(`new ${format(sig).replace(') => ', '): ')}`);
       return parts.length === 0 ? '{}' : `{ ${parts.join(', ')} }`;
     }
     case 'function': {
@@ -2186,6 +2267,7 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
   if (t.Kind === 'parameter') {
     return true;
   }
+  if (t.Kind === 'object' && ((t.Call && mentionsTypeParameter(t.Call, seen)) || (t.Construct && mentionsTypeParameter(t.Construct, seen)))) return true;
   if (t.Kind === 'nominal' && t.CapturedBindings?.some((capture) => mentionsTypeParameter(capture.Type, seen))) return true;
   if ((t.Kind === 'reference' || t.Kind === 'shared') && mentionsTypeParameter(t.Target, seen)) return true;
   const withMembers = t as { Members?: readonly TypeRecord[] };
@@ -2562,6 +2644,8 @@ const substituteTypeParametersUncached = (t: Known, bindings: ReadonlyMap<string
   if ((withProperties.Properties || withProperties.IndexSignatures) && (captures.classBodySelf || mentionsTypeParameter(t))) {
     return {
       ...t,
+      ...(t.Kind === 'object' && t.Call ? { Call: walk(t.Call) } : {}),
+      ...(t.Kind === 'object' && t.Construct ? { Construct: walk(t.Construct), ...(t.ConstructFamilies ? { ConstructFamilies: t.ConstructFamilies.map(walk) } : {}) } : {}),
       ...(withProperties.Properties ? {
         Properties: withProperties.Properties.map((prop) => (prop?.type
           ? { ...prop, type: walk(prop.type),

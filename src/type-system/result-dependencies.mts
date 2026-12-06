@@ -1,14 +1,21 @@
-import { anyType, makePrimitive, mentionsTypeParameter, type TypeRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
+import { constructGroups, anyType, makePrimitive, mentionsTypeParameter, type TypeRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
 import { SameArgumentList, SameType } from './relations.mts';
 import { ReadTypeResultContext, TransferTypeResultContext } from './type-result-context.mts';
 import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBindingHolder,
-  EnsureCompletion, Evaluate, GetValue, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
+  surroundingAgent, EnsureCompletion, Evaluate, GetValue, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
   ClassFamilyOf, NumberValue, isTypedNumber, Value as MakeValue } from '#self';
+import { ConstructOperandView } from './check.mts';
+import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 
 // These keys are internal completions, immutable bindings or data descriptors, never returned values,
 // function values or shared syntax. A forwarded dependency is only a candidate
 // until the receiving function's own result admission succeeds.
+const constructViews = new WeakMap<object, TypeRecord>();
+export function ConstructViewOfResult(result: object | undefined): TypeRecord | undefined {
+  return result && constructViews.get(result);
+}
+
 const accepted = new WeakMap<object, TypeRecord>();
 const forwarded = new WeakMap<object, TypeRecord>();
 const receivers = new WeakMap<ReferenceRecord, TypeRecord>();
@@ -108,7 +115,7 @@ const parameterResults = new WeakMap<object, { value: Value | undefined, result:
 
 export function RetainArgumentResult(args: readonly (Value | undefined)[], index: number, result: object | undefined): void {
   const value = args[index];
-  if (!value || !result || !ConstructionSelectionsOf(result)?.length) return;
+  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result))) return;
   let entries = argumentResults.get(args);
   if (!entries) argumentResults.set(args, entries = new Map());
   entries.set(index, { value, result });
@@ -425,6 +432,8 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
 export function RetainCheckedResult(completion: object | undefined, type: TypeRecord): void {
   if (!completion) return;
   constructionSelections.delete(completion);
+  if (constructGroups(type)) constructViews.set(completion, type);
+  else constructViews.delete(completion);
   if (type.Kind === 'object' || type.Kind === 'function' || (sourceNominal(type) && type.Constructor instanceof ObjectValue)) accepted.set(completion, type);
   else accepted.delete(completion);
 }
@@ -432,6 +441,9 @@ export function RetainCheckedResult(completion: object | undefined, type: TypeRe
 /** Preserve an admitted contract when the interpreter wraps the same result. */
 export function TransferResultDependency<T extends object>(from: object, to: T, construction = true): T {
   TransferTypeResultContext(from, to);
+  const view = constructViews.get(from);
+  if (view) constructViews.set(to, view);
+  else constructViews.delete(to);
   const selections = construction && constructionSelections.get(from);
   if (selections) constructionSelections.set(to, selections);
   else constructionSelections.delete(to);
@@ -553,6 +565,8 @@ export function* GetResultValue(result: NormalCompletion<ReferenceRecord | Value
   // transfer metadata from a reference evaluated before the value was read.
   if (result.Value instanceof ReferenceRecord) {
     ReadTypeResultContext(result.Value, read);
+    const declared = surroundingAgent.feature('runtime-types') ? DeclaredReferenceLocationType(result.Value) : undefined;
+    if (declared && constructGroups(declared)) constructViews.set(read, declared);
     return read;
   }
   return TransferResultDependency(result, read);
@@ -562,7 +576,12 @@ export function* GetResultValue(result: NormalCompletion<ReferenceRecord | Value
 export function* EvaluateResultValue(node: ParseNode.AssignmentExpressionOrHigher): ValueEvaluator {
   const result = EnsureCompletion(yield* Evaluate(node));
   if (result.Type !== 'normal') return result;
-  return yield* GetResultValue(result);
+  const value = EnsureCompletion(yield* GetResultValue(result));
+  if (value.Type === 'normal' && !constructViews.has(value)) {
+    const view = ConstructOperandView(node);
+    if (view) constructViews.set(value, view);
+  }
+  return value;
 }
 
 /** Only a successfully initialized immutable ordinary binding retains evidence. */

@@ -7,7 +7,7 @@ import { assignTypeArguments } from './type-argument-order.mts';
 import { MatchSpecializationList, SpecializationPatternError, SpecializationPatternsOf } from './specialization-patterns.mts';
 import { IsSubtype, SameType } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
-import { instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
+import { appendOperations, type OperationSlots, instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
 import { replacementMethodMismatch, declaredFamilyMethod } from './member-contracts.mts';
 import { InheritedResultDeclarationsOf, InheritedWhereDeclarationOf } from './check.mts';
 import { ContractClauses, ContractPartsOf } from './predicate-implication.mts';
@@ -242,13 +242,18 @@ export function MergePartialStructures(
       if (operators.has(key)) collision(key);
       operators.add(key);
     }
-    const added = BoundPartialStructure(type, part, bindings);
+    let added = BoundPartialStructure(type, part, bindings);
     if (!added) continue;
     if (added.Kind === 'object') for (const property of added.Properties) lookupOnly.delete(property.key);
     if (!structure) {
       structure = added;
       if (added.Kind === 'object') for (const property of added.Properties) keys.add(property.key);
       continue;
+    }
+    if (structure.Kind === 'function' && added.Kind === 'object') {
+      structure = { Kind: 'object', Properties: [], IndexSignatures: [], Call: structure };
+    } else if (structure.Kind === 'object' && added.Kind === 'function') {
+      added = { Kind: 'object', Properties: [], IndexSignatures: [], Call: added };
     }
     if (structure.Kind === 'function' && added.Kind === 'function') {
       structure = { Kind: 'function', Signatures: [...structure.Signatures, ...added.Signatures] };
@@ -288,7 +293,10 @@ export function MergePartialStructures(
         return property;
       });
       const addedKeys = new Set(properties.map((property) => property.key));
-      structure = { Kind: 'object', Properties: [...structure.Properties.filter((property) => !addedKeys.has(property.key)), ...properties],
+      const slots: OperationSlots = {};
+      appendOperations(slots, structure);
+      appendOperations(slots, added, true);
+      structure = { Kind: 'object', ...slots, Properties: [...structure.Properties.filter((property) => !addedKeys.has(property.key)), ...properties],
         IndexSignatures: [...structure.IndexSignatures, ...added.IndexSignatures] };
     } else collision('call signatures and named members');
   }

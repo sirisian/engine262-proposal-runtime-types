@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { Agent, ManagedRealm, Parser, setSurroundingAgent } from '#self';
 
 function quoteLegacyMethods(source, goal, filename) {
-  const parser = new Parser({ source, specifier: filename });
+  const parser = new Parser({ source, specifier: filename, legacyNewMethods: true });
   const tree = goal === '--module' ? parser.parseModule() : parser.parseScript();
   if (parser.earlyErrors.size) {
     const [error] = parser.earlyErrors;

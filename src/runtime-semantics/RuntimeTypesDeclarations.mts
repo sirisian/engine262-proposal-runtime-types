@@ -64,7 +64,7 @@ import { FirstInlineCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
 import { BindTypeParameterTyped, toNumericArgument,
   SubstituteTypeArguments, GenericAliasDeclarationShape, InstantiateGenericAlias, ApplyGenericInterface, IsOfType, TypeNodeToTypeRecord, spreadElementsOf,
-  pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, functionRecordFromCallSignatures, RegisterSpecializedFunctionType, ResolveWrittenTypeArgument } from '../type-system/runtime.mts';
+  pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, operationSlotsFromMembers, RegisterSpecializedFunctionType, ResolveWrittenTypeArgument } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvironment, BindPartialClassSelf, BindTypeArgumentsInto, MetadataObjectFromType, publishedReturnTypeOfFunction, WithClassInterfaceChecks } from '../type-system/runtime.mts';
 import { InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { bindLibraryTypeArguments, RememberLibraryApplication } from '../type-system/library-type-arguments.mts';
@@ -94,6 +94,7 @@ import { MetadataObjectFor } from './ClassDefinitionEvaluation.mts';
 import { classTypeParameterFrame } from './CallExpression.mts';
 import { EnvironmentRecord, RefBindingHolder, Assert, IsConstructor, OrdinaryObjectCreate, CreateDataProperty, InCapturedTypeContext, BindTypeArgumentRecordsInto, specializationDepthExhausted, CompleteSpecializationResult, ClassMethodThisTypeOf, type CapturedTypeContext } from '#self';
 import { ClaimMetaKey, MetaTypeClaiming, OrdinaryFunctionCreate, R, RegisterMetaDefaultSnapshot, RegisterMetaShape, NormalizeMetadataRecord, MetadataSatisfiesShape, RegisterMetaHook, RegisterMetaTypeName, RegisterMetaTypeParameterName, SnapshotMetadataValue, Throw, surroundingAgent } from '#self';
+import { operationBody, appendOperations } from '../type-system/records.mts';
 
 /**
  * proposal-runtime-types
@@ -624,27 +625,8 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
         }
       }
     }
-    const ownCallable = Q(yield* functionRecordFromCallSignatures(node.InterfaceMemberList as readonly ParseNode[]));
-    // A callable interface is callable with its own signatures and with each base's.
-    const inheritedSignatures = inheritedStructures.filter((structure) => structure.Kind === 'function').flatMap((structure) => structure.Signatures ?? []);
-    const callable = ownCallable !== undefined && inheritedSignatures.length > 0
-      ? { ...(ownCallable as object), Signatures: [...(ownCallable as unknown as { Signatures: readonly unknown[] }).Signatures, ...inheritedSignatures] } as unknown as typeof ownCallable
-      : ownCallable;
-    if (callable !== undefined) {
-      const fnRecord: TypeRecord = {
-        Kind: 'nominal',
-        Declaration: node,
-        Arguments: [],
-        Structure: callable,
-        ...(Extends.length > 0 ? { Extends } : {}),
-        ...(Bases.length > 0 ? { Bases } : {}),
-      } as unknown as TypeRecord;
-      if (shapeOnly) {
-        shapeOnly(fnRecord);
-        return undefined;
-      }
-      value = GetTypeObject(fnRecord);
-    } else {
+    const slots = Q(yield* operationSlotsFromMembers(node.InterfaceMemberList));
+    for (const inherited of inheritedStructures) appendOperations(slots, inherited as TypeRecord, true);
     for (const member of node.InterfaceMemberList) {
       if (member.type === 'IndexSignature') {
         const ix = member as unknown as {
@@ -668,12 +650,8 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       // record here (an object structure) cannot yet hold. Refused loudly
       // rather than bound to a nameless key; the function-typed reading with
       // generic-signature satisfaction is not implemented.
-      // A call signature among named members reached here only if the mix
-      // check above did not fire, which it always does for one; kept as an
-      // assertion of that.
-      if (m.PropertyName === null && m.MethodSignature) {
-        return Throw.TypeError('$1', Value('call signatures do not mix with named members in one object type'));
-      }
+      // Anonymous operations were collected separately from keyed properties.
+      if (!m.PropertyName) continue;
       // A SYMBOL-KEYED member is written `[k]: T`, a COMPUTED property name -
       // an index signature needs an identifier and a `:` inside the brackets,
       // so the two forms do not collide. Its key has to be EVALUATED, and this
@@ -836,7 +814,9 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       // the same lesson at a second site: rebinding the name is not the same
       // as changing the type, because a reference in type position reads the
       // declaration and not the binding.
-      (priorRecord as { Structure?: { Kind: string, Properties: unknown[], IndexSignatures: unknown[] } }).Structure = {
+      const merged = { ...slots };
+      if (existing.TypeRecord.Kind === 'nominal' && existing.TypeRecord.Structure) appendOperations(merged, existing.TypeRecord.Structure, true);
+      (priorRecord as { Structure?: { Kind: string, Properties: unknown[], IndexSignatures: unknown[] } }).Structure = { ...merged,
         Kind: 'object',
         Properties: [...prior, ...Properties],
         IndexSignatures: [],
@@ -869,8 +849,8 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       // #sec-object-types: where a base is not an object type, the structural
       // form is the intersection of that base with the record of the members.
       Structure: nonObjectBases.length > 0
-        ? { Kind: 'intersection', Members: [...nonObjectBases, { Kind: 'object', Properties, IndexSignatures }] }
-        : { Kind: 'object', Properties, IndexSignatures },
+        ? { Kind: 'intersection', Members: [...nonObjectBases, operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots })] }
+        : operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots }),
       ...(Extends.length > 0 ? { Extends } : {}),
       ...(Bases.length > 0 ? { Bases } : {}),
     } as TypeRecord;
@@ -879,7 +859,6 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       return undefined;
     }
     value = GetTypeObject(record);
-    }
     } finally {
       if (ifaceFrame.size > 0) {
         popTypeParameterFrame();
@@ -3043,9 +3022,11 @@ function* verifyImplementedInterface(node: ParseNode.ClassDeclaration | ParseNod
   const shape = target.Structure && SubstituteTypeArguments(target.Structure, target.Declaration, target.Arguments);
   const fail = (member: string) => Throw.TypeError('$1 does not implement $2: $3',
     Value(node.BindingIdentifier?.name ?? 'the class'), Value(displayType(target)), Value(member));
-  if (shape?.Kind === 'function') {
+  if (shape?.Kind === 'object' && shape.Construct && evidence.Call === 'noncallable') return fail('instances are not constructible');
+  const call = shape?.Kind === 'function' ? shape : shape?.Kind === 'object' ? shape.Call : undefined;
+  if (call) {
     if (evidence.Call === 'noncallable') return fail('instances are not callable');
-    if (evidence.Call && !IsAssignable(evidence.Call, shape)) return fail('incompatible call signature');
+    if (evidence.Call && !IsAssignable(evidence.Call, call)) return fail('incompatible call signature');
   }
   if (shape?.Kind === 'object') {
     for (const wanted of shape.Properties) {
