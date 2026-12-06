@@ -80,14 +80,22 @@ test('inferred construction results carry the specialization from that evaluatio
     + 'function make<N:uint8>(){return new Box.<Succ(N)>();} ';
   expect(evaluated(src + 'const a=make.<2>(); const b:Box.<9>=make.<8>(); String(a.n())+"/"+String(b.n());')).toBe('3/9');
   expect(observeScript(src + 'const wrong:Box.<6>=make.<8>();')).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
-  expect(evaluated('class Other{} class Box<N:uint8>{constructor(){const value:any=new Other();return value;}} '
-    + 'function Succ(x:uint8):uint8{return x+1;} function make<N:uint8>(){return new Box.<Succ(N)>();} '
-    + 'try{make.<8>();}catch(e){String(String(e).includes("Box.<9>"));}')).toBe('true');
   expect(evaluated('class P<...Ns:[].<uint8>>{size(){return Ns.length;}} function Inc(x:uint8):uint8{return x+1;} '
     + 'function f<N:uint8>(){return new P.<Inc(N),3>();} const p=f.<8>();const q:P.<9,3>=p;String(q.size());')).toBe('2');
   expect(evaluated('function outer<N:uint8>(){class Local<M:uint8>{n(){return M;}} function Add(x:uint8):uint8{return N+x;} '
     + 'return function<M:uint8>(){return new Local.<Add(M)>();};} const a=outer.<1>();const b=outer.<2>(); '
     + 'const x=a.<5>();const y=b.<5>();String(x.n())+"/"+String(y.n())+"/"+String(x.constructor===y.constructor);')).toBe('6/7/false');
+});
+
+test('a computed constructor argument cannot promise the allocated instance when the constructor replaces it', () => {
+  const producer = 'class Other {} class Box<N:uint8> { constructor() { const other:any = new Other(); return other; } } '
+    + 'function Succ(x:uint8):uint8 { return x + 1; } '
+    + 'function computed<N:uint8>() { return new Box.<Succ(N)>(); } function written() { return new Box.<9>(); } ';
+  expect(evaluated(producer + 'const a:Other = computed.<8>(); const b:Other = written(); String(a instanceof Other && b instanceof Other);'))
+    .toBe('true');
+  for (const call of ['computed.<8>()', 'written()']) {
+    expect(observeScript(producer + `const wrong:Box.<9> = ${call};`)).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  }
 });
 
 test('an imported inferred factory keeps its own builder and parameter bindings', async () => {

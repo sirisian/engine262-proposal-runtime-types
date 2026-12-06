@@ -73,6 +73,7 @@ export interface SpecializationMatchHost<S> {
   resolveFixed(node: ParseNode): S;
   /** SameType for a type and SameValue for a value (#sec-matchspecializationpattern). */
   sameArgument(a: S, b: S): boolean;
+  sameValuePackElement?(subject: S, pattern: S): boolean;
   /** #sec-structural-matching, for a fixed leaf in ~type-subject~ mode. */
   structuralMatch(subject: S, fixed: S): boolean;
   /** The constructor a nested application names, resolved in the capture scope; *null* if it names none. */
@@ -168,7 +169,7 @@ interface RunItem {
 class Matcher<S> {
   readonly env = new Map<CaptureRecord, S>();
 
-  readonly deferred: { node: ParseNode, subject: S }[] = [];
+  readonly deferred: { node: ParseNode, subject: S, same: (subject: S, pattern: S) => boolean }[] = [];
 
   private readonly byName: ReadonlyMap<string, CaptureRecord>;
 
@@ -216,7 +217,7 @@ class Matcher<S> {
   }
 
   /** #sec-matchspecializationpattern */
-  match(pattern: ParseNode, subject: S, metadataSlot = false): boolean {
+  match(pattern: ParseNode, subject: S, metadataSlot = false, same = this.host.sameArgument): boolean {
     const { host } = this;
     // 1. The wildcard matches anything and binds nothing.
     if (this.isWildcard(pattern)) {
@@ -262,13 +263,13 @@ class Matcher<S> {
     // 5. Anything else that reads a capture is a forward computation, checked
     //    once every structural position has bound what it reads.
     if (this.hasPatternPart(pattern)) {
-      this.deferred.push({ node: pattern, subject });
+      this.deferred.push({ node: pattern, subject, same });
       return true;
     }
     // 6. A fixed leaf: identity for a specialization, structural matching for
     //    a type-subject pattern.
     const fixed = host.resolveFixed(pattern);
-    return this.mode === 'type-subject' ? host.structuralMatch(subject, fixed) : host.sameArgument(subject, fixed);
+    return this.mode === 'type-subject' ? host.structuralMatch(subject, fixed) : same(subject, fixed);
   }
 
   private bind(capture: CaptureRecord, _pattern: ParseNode, subject: S, metadataSlot: boolean): boolean {
@@ -331,7 +332,8 @@ class Matcher<S> {
         if (!elements) {
           return false;
         }
-        if (!this.matchSequence(run.map((pattern) => ({ pattern, variadic: isSpread(pattern) })), elements, at)) {
+        const same = parameter.Kind === 'value' ? this.host.sameValuePackElement ?? this.host.sameArgument : this.host.sameArgument;
+        if (!this.matchSequence(run.map((pattern) => ({ pattern, variadic: isSpread(pattern) })), elements, at, same)) {
           return false;
         }
         continue;
@@ -358,13 +360,13 @@ class Matcher<S> {
    * A run matched against a sequence: elementwise, with at most one spread
    * taking the middle. A repeated pack compares by length and elementwise.
    */
-  private matchSequence(items: readonly RunItem[], elements: readonly S[], at: ParseNode): boolean {
+  private matchSequence(items: readonly RunItem[], elements: readonly S[], at: ParseNode, same = this.host.sameArgument): boolean {
     const spreads = items.filter((i) => i.variadic);
     if (spreads.length > 1) {
       throw new SpecializationPatternError('unusable-boundary', 'two spreads in one run leave no boundary between them', at);
     }
     if (spreads.length === 0) {
-      return items.length === elements.length && items.every((item, i) => this.match(item.pattern, elements[i]));
+      return items.length === elements.length && items.every((item, i) => this.match(item.pattern, elements[i], false, same));
     }
     const at0 = items.indexOf(spreads[0]);
     const after = items.length - at0 - 1;
@@ -372,12 +374,12 @@ class Matcher<S> {
       return false;
     }
     for (let i = 0; i < at0; i += 1) {
-      if (!this.match(items[i].pattern, elements[i])) {
+      if (!this.match(items[i].pattern, elements[i], false, same)) {
         return false;
       }
     }
     for (let i = 0; i < after; i += 1) {
-      if (!this.match(items[at0 + 1 + i].pattern, elements[elements.length - after + i])) {
+      if (!this.match(items[at0 + 1 + i].pattern, elements[elements.length - after + i], false, same)) {
         return false;
       }
     }
@@ -393,19 +395,19 @@ class Matcher<S> {
       return this.sameSequence(bound, middle);
     }
     // A spread of a fixed tuple, `...[uint8, string]`.
-    return this.sameSequence(this.host.resolveFixed(spread), middle);
+    return this.sameSequence(this.host.resolveFixed(spread), middle, same);
   }
 
-  private sameSequence(bound: S, middle: readonly S[]): boolean {
+  private sameSequence(bound: S, middle: readonly S[], same = this.host.sameArgument): boolean {
     const elements = this.host.sequenceOf(bound);
-    return elements !== null && elements.length === middle.length && elements.every((e, i) => this.host.sameArgument(e, middle[i]));
+    return elements !== null && elements.length === middle.length && elements.every((e, i) => same(middle[i], e));
   }
 
   /** The deferred computations, then the written bounds (#sec-matchspecializationlist). */
   finish(): boolean {
     const env = this.envByName();
-    for (const { node, subject } of this.deferred) {
-      if (!this.host.sameArgument(this.host.evaluate(node, env), subject)) {
+    for (const { node, subject, same } of this.deferred) {
+      if (!same(subject, this.host.evaluate(node, env))) {
         return false;
       }
     }

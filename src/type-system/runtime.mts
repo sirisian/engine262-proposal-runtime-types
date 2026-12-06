@@ -55,7 +55,7 @@ import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
 import { BuilderEvaluabilityViolation } from './builder-evaluability.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-library.mts';
-import type { ParameterRecord, SignatureRecord, TypeRecord } from './records.mts';
+import type { ParameterRecord, SignatureRecord, TupleElementRecord, TypeRecord } from './records.mts';
 import { joinTypes } from './logical-types.mts';
 import { literalFitsNumericType } from './literal-fit.mts';
 import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setDeferredOperatorImpl, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
@@ -76,7 +76,7 @@ import { CanonicalizeType, GetTypeObject, isTypeObject, isClassTypeObject, TypeO
 import { invalidTupleRest } from './tuple-rests.mts';
 import { PreferredConstructionAlternative, type ConstructionSelections } from './result-dependencies.mts';
 import { RegisterSourceWherePredicate, BeginWhereDefaultObservation, EndWhereDefaultObservation, IsAdmittedWherePredicate, AdmitWherePredicate } from './where-predicates.mts';
-import { TupleStorageShapeOf, TupleSequenceLengthRange, TupleLengthRange, TupleStorageTypeAt, TuplePrefixLength, TupleSuffixLength, TuplePrefixElement, TupleDefaultPlacementError, type TupleStorageShape } from './tuple-storage.mts';
+import { TupleStorageShapeOf, TupleFixedPositions, TupleSequenceLengthRange, TupleLengthRange, TupleStorageTypeAt, TuplePrefixLength, TupleSuffixLength, TuplePrefixElement, TupleDefaultPlacementError, type TupleStorageShape } from './tuple-storage.mts';
 import { MetadataStorageKey, MetadataKey, MetadataEntries } from './metadata-keys.mts';
 import { GenericWhereVerified } from './generic-where.mts';
 import { CreateGenericAliasRecord, GenericAliasContextOf } from './generic-alias-context.mts';
@@ -934,10 +934,11 @@ export function lookupTypeParameter(name: string, reference?: ParseNode): TypeRe
 }
 
 /** The elements a spread type argument contributes: a tuple's, or an extent-many copies of an array's; null where the length is not static. */
-export function spreadElementsOf(t: TypeRecord): TypeRecord[] | null {
+export function spreadElementsOf(t: TypeRecord): readonly TypeRecord[] | null {
   if (t.Kind === 'tuple') {
     if (t.Elements.some((e) => e.Rest)) {
-      return null;
+      const shape = TupleStorageShapeOf(t);
+      return shape ? TupleFixedPositions(shape) ?? null : null;
     }
     return t.Elements.map((e) => e.Type);
   }
@@ -951,7 +952,10 @@ export function spreadElementsOf(t: TypeRecord): TypeRecord[] | null {
 }
 
 /** The element type a variadic parameter's constraint admits per argument; null where the constraint is not a collection. */
-function packElementTypeOf(constraint: TypeRecord): TypeRecord | null {
+export function packElementTypeOf(constraint: TypeRecord): TypeRecord | null {
+  if (constraint.Kind === 'tuple' && constraint.Elements.some((e) => e.Rest)) {
+    return CanonicalizeType({ Kind: 'union', Members: constraint.Elements.map((e) => e.Rest ? packElementTypeOf(e.Type) ?? e.Type : e.Type) });
+  }
   if (constraint.Kind === 'array' || constraint.Kind === 'tuple') {
     return restElementType(constraint);
   }
@@ -965,7 +969,7 @@ function packElementTypeOf(constraint: TypeRecord): TypeRecord | null {
  * a `uint32` parameter; the binding's conversion is the exact judgment after).
  */
 export function packElementAdmits(record: TypeRecord, elementBound: TypeRecord): boolean {
-  if (IsAssignable(record, elementBound)) {
+  if (IsAssignable(record, elementBound) || (elementBound.Kind === 'union' && literalFitsNumericType(record, elementBound))) {
     return true;
   }
   if (record.Kind === 'literal' && elementBound.Kind === 'primitive') {
@@ -1007,6 +1011,96 @@ export function packConstraintRefuses(elements: readonly TypeRecord[], constrain
     return elements.some((e, i) => !packElementAdmits(e, constraint.Elements[i]!.Type));
   }
   return true;
+}
+
+/** Place a concrete value pack in its collection domain before converting its
+ * elements. A tuple can give two identical source literals different domains. */
+export function valuePackDomains(values: readonly TypeRecord[], constraint: TypeRecord): readonly TypeRecord[] | null {
+  if (constraint.Kind === 'array') {
+    if (typeof constraint.Extent === 'number' && constraint.Extent !== values.length) return null;
+    return values.every((value) => packElementAdmits(value, constraint.Element))
+      ? values.map(() => constraint.Element) : null;
+  }
+  if (constraint.Kind !== 'tuple') return null;
+  const shape = TupleStorageShapeOf(constraint);
+  if (shape) {
+    const { min, max } = TupleLengthRange(shape);
+    if (values.length < min || values.length > max) return null;
+    const targets: TypeRecord[] = [];
+    for (const [i, value] of values.entries()) {
+      const target = TupleStorageTypeAt(shape, i, values.length);
+      if (!target || !packElementAdmits(value, target)) return null;
+      targets.push(target);
+    }
+    return targets;
+  }
+  const segments = constraint.Elements;
+  const counts = SequenceAssignment(segments.map((e) => ({ Rest: e.Rest, Optional: e.Initial !== 'none' })), values.length,
+    (i, k) => segments[k].Rest || packElementAdmits(values[i], segments[k].Type),
+    (start, count, k) => !segments[k].Rest || valuePackDomains(values.slice(start, start + count), segments[k].Type) !== null);
+  if (counts === 'unmatched') return null;
+  const targets: TypeRecord[] = [];
+  for (const [i, count] of counts.entries()) {
+    if (!count) continue;
+    const segment = segments[i];
+    if (segment.Rest) {
+      const nested = valuePackDomains(values.slice(targets.length, targets.length + count), segment.Type);
+      if (!nested) return null;
+      for (const target of nested) targets.push(target);
+    } else targets.push(segment.Type);
+  }
+  return targets;
+}
+
+/** A default supplies tuple elements just as a written spread does. Store the
+ * admitted constants in a plain argument tuple, before any consumer keys it. */
+function* AdmitValuePack(pack: TypeRecord, constraint: TypeRecord | null, name: string): PlainEvaluator<TypeRecord> {
+  const values = pack.Kind === 'tuple' ? spreadElementsOf(pack) : null;
+  if (!values || values.some((v) => v.Kind !== 'literal' && v.Kind !== 'parameter')) {
+    return Throw.TypeError('$1 requires a fixed tuple of value arguments', Value(name));
+  }
+  const targets = constraint ? valuePackDomains(values, constraint) : null;
+  if (constraint && !targets) return Throw.TypeError('$1 is not assignable to $2', Value(displayType(pack)), Value(displayType(constraint)));
+  return yield* AdmittedValuePackElements(values, targets);
+}
+
+function* AdmittedValuePackElements(values: readonly TypeRecord[], targets: readonly TypeRecord[] | null): PlainEvaluator<TypeRecord> {
+  const elements: TupleElementRecord[] = [];
+  for (const [i, v] of values.entries()) {
+    const admitted = targets && v.Kind === 'literal' ? Q(yield* AdmitPackConstant(v, targets[i])) : v;
+    elements.push({ Type: admitted, Rest: false, Initial: 'none' });
+  }
+  return CanonicalizeType({ Kind: 'tuple', Elements: elements });
+}
+
+function* AdmitPackConstant(literal: TypeRecord & { Kind: 'literal' }, target: TypeRecord): PlainEvaluator<TypeRecord> {
+  const converted = Q(yield* CheckedConvertValue(literal.Value, target));
+  return { ...literal, Base: target, Value: target.Kind === 'primitive' ? ValueAtUnderlyingType(converted, target) : converted };
+}
+
+/** Describe only closed primitive conversions. Binding an unevaluated
+ * expression or running a user-defined hook is not a static comparison. */
+export function describeValuePack(pack: TypeRecord, domain: TypeRecord | null | undefined): TypeRecord {
+  if (pack.Kind !== 'tuple' || !domain || mentionsTypeParameter(pack) || mentionsTypeParameter(domain)) return pack;
+  const values = spreadElementsOf(pack);
+  if (!values || values.some((v) => v.Kind !== 'literal' || v.Value instanceof ObjectValue)) return pack;
+  const targets = valuePackDomains(values, domain);
+  if (!targets?.every(plainPackDomain)) return pack;
+  const result = EnsureCompletion(skipDebugger(AdmittedValuePackElements(values, targets)));
+  return result.Type === 'normal' ? result.Value as TypeRecord : pack;
+}
+
+function plainPackDomain(type: TypeRecord): boolean {
+  return type.Kind === 'primitive' || (type.Kind === 'union' && type.Members.every(plainPackDomain));
+}
+
+/** Judge a fixed selector at the value pack position it actually matches. */
+export function sameValuePackElement(subject: TypeRecord, pattern: TypeRecord): boolean {
+  if (SameType(subject, pattern)) return true;
+  if (subject.Kind !== 'literal' || pattern.Kind !== 'literal' || pattern.Value instanceof ObjectValue
+      || !plainPackDomain(subject.Base) || !packElementAdmits(pattern, subject.Base)) return false;
+  const result = EnsureCompletion(skipDebugger(AdmitPackConstant(pattern, subject.Base)));
+  return result.Type === 'normal' && SameType(subject, result.Value as TypeRecord);
 }
 
 function typeArgumentBindingError(kind: string, applied: string, name?: string): ThrowCompletion {
@@ -1205,22 +1299,11 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
           return Throw.TypeError('$1', Value(`the default of the variadic parameter ${name ?? String(j)} of ${applied} must be a tuple`));
         }
       } else {
-        const elementBound = constraint ? packElementTypeOf(constraint) : null;
-        const elements: TypeRecord[] = [];
-        for (const e of run) {
-          let r = e.record;
-          if (q.IsValueParameter && r.Kind === 'literal' && elementBound) {
-            const converted = EnsureCompletion(yield* CheckedConvertValue(r.Value as Value, elementBound as never));
-            if (converted.Type !== 'normal') {
-              return Throw.TypeError('$1 is not assignable to $2', Value(displayType(r)), Value(displayType(elementBound)));
-            }
-            r = { ...r, Value: converted.Value as Value, Base: elementBound } as TypeRecord;
-          }
-          elements.push(r);
-        }
-        record = CanonicalizeType({ Kind: 'tuple', Elements: elements.map((t) => ({ Type: t, Rest: false, Initial: 'none' as const })) } as TypeRecord);
+        record = { Kind: 'tuple', Elements: run.map((e) => ({ Type: e.record, Rest: false, Initial: 'none' })) };
       }
-      if (constraint && packConstraintRefuses((record as { Elements: readonly { Type: TypeRecord }[] }).Elements.map((e) => e.Type), constraint)) {
+      if (q.IsValueParameter) {
+        record = Q(yield* AdmitValuePack(record, constraint, name ?? applied));
+      } else if (constraint && packConstraintRefuses(record.Elements.map((e) => e.Type), constraint)) {
         return Throw.TypeError('$1 is not assignable to $2', Value(displayType(record)), Value(displayType(constraint)));
       }
     } else {
@@ -2226,7 +2309,9 @@ export function* InferGenericBindingsFrom(
         bindTypeParameter(frame, paramName, pre, tp);
         if (checkerSupplied && tp.TypeParameterConstraint) {
           const preConstraint = Q(yield* TypeParameterSourceRecord(tp, tp.TypeParameterConstraint, frame, parameterRecords));
-          if (preConstraint !== null && !Q(yield* ConstraintAdmits(pre, preConstraint))
+          if (tp.IsVariadic && tp.IsValueParameter) {
+            bindTypeParameter(frame, paramName, Q(yield* AdmitValuePack(pre, preConstraint, paramName)), tp);
+          } else if (preConstraint !== null && !Q(yield* ConstraintAdmits(pre, preConstraint))
               && !literalArmsFit(pre, preConstraint)) {
             return Throw.TypeError('$1 is not assignable to $2', Value(displayType(pre)), Value(displayType(preConstraint)));
           }
@@ -2451,7 +2536,9 @@ export function* InferGenericBindingsFrom(
       // literal rule inferred a tuple for an array constraint `[].<E>`, the check
       // is element-wise (each inferred element against E), since a fixed tuple of
       // the element type satisfies the array constraint.
-      if (constraint !== null) {
+      if (tp.IsVariadic && tp.IsValueParameter) {
+        bound = Q(yield* AdmitValuePack(bound, constraint, paramName));
+      } else if (constraint !== null) {
         if (constraint.Kind === 'array' && bound.Kind === 'tuple') {
           for (const el of bound.Elements) {
             // On LITERAL-FIT terms, as `literalArmsFit` judges the same pair -

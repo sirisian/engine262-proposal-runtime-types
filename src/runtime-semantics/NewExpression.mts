@@ -25,7 +25,7 @@ import { NamedCallItemsOf } from '../abstract-ops/named-call.mts';
 import { ResolveBinding } from '../execution-context/ExecutionContext.mts';
 import { ArgumentListEvaluation } from './all.mts';
 import { BindCallArgumentItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
-import { ClassFamilyOf, ClassTypeContextOf, ArrayTypeConstructorOf, ConstructArrayOfType, GenericClassDeclarationOf, MaterializeSpecialization } from './RuntimeTypesDeclarations.mts';
+import { ClassFamilyOf, ClassTypeContextOf, ArrayTypeConstructorOf, ConstructArrayOfType, GenericClassDeclarationOf, MaterializeSpecialization, SpecializationForConstruction } from './RuntimeTypesDeclarations.mts';
 import { isOrdinaryObject, surroundingAgent } from '#self';
 import {
   Assert,
@@ -239,6 +239,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
   if (invalidWhereCall) return invalidWhereCall;
   if (placementBacking !== undefined) SetPendingPlacement(placementBacking);
   // 8. Return ? Construct(constructor, argList).
+  let actualConstructor = constructor;
   let completion;
   // The context is handed to [[Construct]] as the placement is: set just
   // before, taken at the constructor's entry, cleared whatever happened.
@@ -257,7 +258,16 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     SetPendingCalleeContext(constructionContext);
   }
   try {
-    completion = EnsureCompletion(yield* Construct(constructor, argList));
+    // Retain the constructor chosen by inference for the result boundary.
+    // An explicit application already supplies that constructor directly.
+    if (newExpression && ComputedConstructionOf(newExpression)) {
+      const declaration = GenericClassDeclarationOf(constructor);
+      if (declaration?.TypeParameters?.TypeParameterList.some((p) => p.IsValueParameter && p.IsVariadic)) {
+        const selected = Q(yield* SpecializationForConstruction(declaration, constructor, argList as readonly Value[]));
+        if (selected && IsConstructor(selected)) actualConstructor = selected;
+      }
+    }
+    completion = EnsureCompletion(yield* Construct(actualConstructor, argList));
     if (completion.Type !== 'normal') return completion;
   } finally {
     // Cleared whatever happened, so a failed construction cannot leave a
@@ -345,14 +355,14 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
   }
   const result = TransferTypeResultContext(completion, NormalCompletion(constructed));
   const description = newExpression && ComputedConstructionOf(newExpression);
-  if (description && constructor instanceof ObjectValue) {
-    const applied = (LookupClassType(constructor) as { TypeRecord?: TypeRecord } | undefined)?.TypeRecord;
+  if (description && actualConstructor instanceof ObjectValue) {
+    const applied = (LookupClassType(actualConstructor) as { TypeRecord?: TypeRecord } | undefined)?.TypeRecord;
     const frame = currentTypeParameterFrame();
     const site = frame ? instantiateTypeInFrame(description, frame) : description;
     if (site.Kind === 'nominal' && applied?.Kind === 'nominal' && site.Declaration === applied.Declaration) {
       // The evaluated constructor supplies the expected specialization even
       // when its body returns a different object. Admission still checks it.
-      const captured = ClassTypeContextOf(ClassFamilyOf(constructor))?.TypeParameterFrame;
+      const captured = ClassTypeContextOf(ClassFamilyOf(actualConstructor))?.TypeParameterFrame;
       const captures = captured ? applied.CapturedBindings?.map((c) => ({ ...c, Type: instantiateTypeInFrame(c.Type, captured) })) : applied.CapturedBindings;
       RetainCheckedResult(result, { ...applied, CapturedBindings: captures, ConstructionArguments: site.Arguments });
     }

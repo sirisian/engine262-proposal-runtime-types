@@ -33,7 +33,7 @@ import {
   SpecializationPatternsOf, SpecializationPatternError, type PatternSlotParameter, type SpecializationMatchHost,
 } from './specialization-patterns.mts';
 import type { CallableGroupHost } from './specialization-selection.mts';
-import { MetadataObjectFromType } from './runtime.mts';
+import { MetadataObjectFromType, packElementTypeOf, packElementAdmits, sameValuePackElement, valuePackDomains } from './runtime.mts';
 import { CanonicalizeType } from './intern.mts';
 import { libraryTypeParameterNames, orderTypeArguments, typeArgumentNameOf } from './type-argument-order.mts';
 import { intrinsicParameters } from './intrinsic-generics.mts';
@@ -351,6 +351,7 @@ function componentHost(resolve: (node: ParseNode) => TypeRecord | null, unknownS
       return record;
     },
     sameArgument: same,
+    sameValuePackElement: (a, b) => typeof a === 'number' || typeof b === 'number' ? same(a, b) : sameValuePackElement(a, b),
     structuralMatch: same,
     // A primitive that declares no parameters takes its `.<...>` as METADATA:
     // one metadata parameter, whose argument is the parameterized type itself.
@@ -601,6 +602,10 @@ export function CallableGroupHostFor(
       if (slot.Kind === 'value') {
         const domain = slot.Binder?.TypeParameterDomain ?? slot.Binder?.TypeParameterConstraint;
         const domainRecord = domain ? resolve(domain as unknown as ParseNode) : null;
+        if (parameter.Variadic && domainRecord) {
+          const element = packElementTypeOf(domainRecord);
+          if (element) return resolved.Kind === 'literal' && packElementAdmits(resolved, element);
+        }
         return resolved.Kind === 'literal' && (!domainRecord || isSubtype(resolved, domainRecord) || literalFitsNumericType(resolved, domainRecord));
       }
       const bound = slot.Binder?.TypeParameterConstraint;
@@ -609,6 +614,13 @@ export function CallableGroupHostFor(
         return !boundRecord || isSubtype(resolved, boundRecord);
       }
       return true;
+    },
+    admitsValuePackRun: (entries, parameter) => {
+      const domain = slotOf(parameter).Binder?.TypeParameterDomain;
+      const bound = domain && resolve(domain);
+      if (!bound || (bound.Kind !== 'array' && bound.Kind !== 'tuple')) return true;
+      const fixed = entries.map((e) => resolve(e));
+      return fixed.some((v) => !v || v.Kind !== 'literal') || valuePackDomains(fixed as TypeRecord[], bound) !== null;
     },
     admitsStructure: (_entry, parameter) => slotOf(parameter).Kind !== 'value',
   };

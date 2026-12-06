@@ -116,7 +116,7 @@ import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, Interface
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
-import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadataValueFromType, MetaTypeNamedByArgument, fitsNumericType, KeyTypesOf, IndexedAccessTypeRecord, SubstituteTypeArguments, toNumericArgument, spreadElementsOf, packElementAdmits, packConstraintRefuses } from './runtime.mts';
+import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadataValueFromType, MetaTypeNamedByArgument, fitsNumericType, KeyTypesOf, IndexedAccessTypeRecord, SubstituteTypeArguments, toNumericArgument, spreadElementsOf, packElementAdmits, packElementTypeOf, packConstraintRefuses, describeValuePack, valuePackDomains } from './runtime.mts';
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
@@ -9448,6 +9448,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!source || !target) {
       return;
     }
+    // A numeric singleton with a receiving base checks the converted
+    // constant, just as CheckedConvertValue does at the runtime boundary.
+    if (source.Kind === 'literal' && !source.FixedNumericDomain && source.Value instanceof NumberValue
+        && target.Kind === 'literal' && target.Value instanceof TypedNumberValue) {
+      const admitted = admitNumericPattern(source, target.Base);
+      if (admitted.Kind === 'literal' && SameValue(admitted.Value, target.Value)) return;
+    }
     if (freshMapResultFits(source, target, at)) {
       return;
     }
@@ -11242,6 +11249,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // Only closed primitive numeric domains need rounding here. Keep the full
   // record for substitution, and leave other conversions to their own binder.
   const admittedValueArgument = (parameter: ParseNode.TypeParameter | undefined, argument: TypeRecord): TypeRecord => {
+    if (parameter?.IsValueParameter && parameter.IsVariadic && parameter.TypeParameterDomain) {
+      const domain = declaredConstraintOf(parameter.TypeParameterDomain) ?? resolveType(parameter.TypeParameterDomain);
+      return describeValuePack(argument, domain);
+    }
     if (!parameter?.IsValueParameter || parameter.IsVariadic || !parameter.TypeParameterDomain
       || argument.Kind !== 'literal' || !(argument.Value instanceof NumberValue)) return argument;
     const domain = declaredConstraintOf(parameter.TypeParameterDomain) ?? resolveType(parameter.TypeParameterDomain);
@@ -11274,7 +11285,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const filled = resolved && substituteTypeParameters(resolved, bindings);
         if (!filled) return [];
         bindings.set(parameter.BindingIdentifier.name, filled);
-        out.push(declaration.type === 'InterfaceDeclaration' ? toNumericArgument(filled) : admittedValueArgument(parameter, filled));
+        const admitted = admittedValueArgument(parameter, filled);
+        out.push(declaration.type === 'InterfaceDeclaration' ? toNumericArgument(admitted) : admitted);
       }
       return out;
     } finally {
@@ -14402,7 +14414,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     args: readonly (TypeRecord | number | undefined)[], application?: GenericDefaultCheck['application'],
     describe = (n: ParseNode) => resolveType(n as ParseNode.Type)): TypeRecord | undefined => {
     const value = SelectorDefaultOf(binders, index, args, describe);
-    if (value && value.Kind !== 'deferred') return value;
+    if (value && value.Kind !== 'deferred') return admittedValueArgument(binders[index], value);
     const node = binders[index].TypeParameterDefault;
     if (!node || !application) return undefined;
     const parameters = typeParameterRecordsOf(binders);
@@ -14415,7 +14427,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       sourceModule: importedDeclarationSourceModule(binders[index]) };
     const evaluated = EvaluatedGenericType(check);
     if (!evaluated && !describingGenericDefaults.size) genericDefaults.push(check);
-    return evaluated;
+    return evaluated && admittedValueArgument(binders[index], evaluated);
   };
   /**
    * The case an alias application selects (the function rule), with its
@@ -15753,12 +15765,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   /** The specialization a bare construction yields: the declaration's record at the bindings above. */
+  const retainPackConstruction = (node: ParseNode, result: Known): Known => {
+    if (node.type === 'NewExpression' && result?.Kind === 'nominal'
+        && (result.Declaration.type === 'ClassDeclaration' || result.Declaration.type === 'ClassExpression')
+        && result.Declaration.TypeParameters?.TypeParameterList.some((p) => p.IsVariadic && p.IsValueParameter)) {
+      computedConstructions.set(node, result);
+    }
+    return result;
+  };
+
   const constructedType = (node: ParseNode, declared: Known): Known => {
     const args = constructionArguments(node, declared);
     if (!args) {
       return declared;
     }
-    return CanonicalizeType({ ...(declared as TypeRecord), Arguments: args } as TypeRecord) as Known;
+    return retainPackConstruction(node, CanonicalizeType({ ...(declared as TypeRecord), Arguments: args } as TypeRecord));
   };
 
   /** Construct signatures by class node, for checking `new C(...)`. */
@@ -20232,7 +20253,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             genericDefaults.push(check);
           }
         }
-        const supplied = into.get(tp.Name);
+        let supplied = into.get(tp.Name);
         if (!supplied) {
           if (validation.complete && !tp.DefaultNode && !validation.mayInfer?.(tp.Name)) {
             reportType('rt-generic-argument', root, 'the type parameter $1 is not determined by the arguments and has no default', Value(tp.Name));
@@ -20265,12 +20286,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // refuse it a second time, since a type name is not a ~literal~ -
         // but a Type Object is exactly the value a `type`-typed parameter
         // takes, so a type argument IS the value argument there.
+        if (tp.Variadic && tp.Kind === 'value' && supplied.Kind === 'tuple' && !mentionsTypeParameter(supplied)) {
+          const values = spreadElementsOf(supplied);
+          if (!values || values.some((v) => v.Kind !== 'literal')) {
+            reportType('rt-generic-argument', validation.application, '$1 requires a fixed tuple of value arguments', Value(tp.Name));
+          } else {
+            supplied = describeValuePack(supplied, bound);
+            into.set(tp.Name, supplied);
+          }
+        }
         const constrainedToType = bound?.Kind === 'primitive' && (bound as { Name?: string }).Name === 'type';
         if (bound && !mentionsTypeParameter(bound) && !mentionsTypeParameter(supplied)) {
           // #sec-computed-constraints: a collected tuple is checked by its
           // contributed positions, including the collection's stated extent.
           if (supplied.Kind === 'tuple' && (tp.Variadic || (bound.Kind === 'array' && supplied.Elements.every((e) => !e.Rest)))) {
-            if (packConstraintRefuses(supplied.Elements.map((element) => element.Type), bound)) report(supplied, bound);
+            const values = supplied.Elements.map((e) => e.Type);
+            if (tp.Variadic && tp.Kind === 'value' ? !valuePackDomains(values, bound) : packConstraintRefuses(values, bound)) report(supplied, bound);
           } else if (constrainedToType) {
             // A literal is a value that is not a type, and is the one thing a
             // `type`-constrained parameter refuses: `f.<4>` for `f<T: type>`.
@@ -20312,15 +20343,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           return pendingAssignment();
         }
-        const extent = (t as { Extent?: number | string }).Extent;
-        if (t.Kind === 'tuple') {
-          for (const e of (t as { Elements: readonly { Type: TypeRecord }[] }).Elements) {
-            entries.push({ node: null, record: e.Type, name: undefined });
-          }
-        } else if (t.Kind === 'array' && typeof extent === 'number') {
-          for (let k = 0; k < extent; k += 1) {
-            entries.push({ node: null, record: (t as { Element: TypeRecord }).Element, name: undefined });
-          }
+        const elements = spreadElementsOf(t);
+        if (elements) {
+          for (const type of elements) entries.push({ node: null, record: type, name: undefined });
         } else if (t.Kind === 'array' || (t.Kind !== 'any' && t.Kind !== 'deferred' && !mentionsTypeParameter(t))) {
           // #sec-type-references: an unstated extent or a known non-sequence
           // cannot supply a spread. A closed scalar is not a pending pack.
@@ -20348,7 +20373,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const constraint = typeParameterConstraint(tp, into, typeParams);
         const record = entry.record ?? (entry.node ? resolveType(entry.node as ParseNode.Type) : null);
         return !constraint || !record || mentionsTypeParameter(constraint) || mentionsTypeParameter(record)
-          || packElementAdmits(record, restElementType(constraint));
+          || packElementAdmits(record, packElementTypeOf(constraint) ?? constraint);
       },
     );
     if (!assigned.ok) {
@@ -20404,10 +20429,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       }
       if (tp.Variadic && (resolvedRun.length > 0 || !tp.DefaultNode)) {
-        into.set(tp.Name, {
-          Kind: 'tuple',
-          Elements: resolvedRun.map((r) => ({ Type: r as TypeRecord, Rest: false, Initial: 'none' })),
-        } as unknown as TypeRecord);
+        const tuple: TypeRecord = { Kind: 'tuple', Elements: resolvedRun.map((r) => ({ Type: r as TypeRecord, Rest: false, Initial: 'none' })) };
+        into.set(tp.Name, tp.Kind === 'value' ? describeValuePack(tuple, typeParameterConstraint(tp, into, typeParams)) : tuple);
       } else if (resolvedRun.length > 0) {
         into.set(tp.Name, admittedValueArgument(tp.Declaration, resolvedRun[0] as TypeRecord));
       }
@@ -27587,7 +27610,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const assigned = assignTypeArgumentsShared(owner.Parameters ?? [], args, names, (j, argument) => {
           const constraint = params[j]?.TypeParameterConstraint;
           const bound = constraint ? describe(constraint) : null;
-          return !bound || mentionsTypeParameter(bound) || packElementAdmits(argument, restElementType(bound));
+          return !bound || mentionsTypeParameter(bound) || packElementAdmits(argument, packElementTypeOf(bound) ?? bound);
         });
         if (!assigned.ok) continue;
         const frame = new Map<string, TypeRecord>();
@@ -27606,8 +27629,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const written = param.TypeParameterConstraint;
           const resolvedBound = written ? describe(written) : null;
           const bound = resolvedBound ? substituteTypeParameters(resolvedBound, frame) : null;
+          if (record && param.IsVariadic && param.IsValueParameter) record = describeValuePack(record, bound);
           if (!record || (bound && !mentionsTypeParameter(bound) && (param.IsVariadic && record.Kind === 'tuple'
-            ? packConstraintRefuses(record.Elements.map((e) => e.Type), bound)
+            ? (param.IsValueParameter ? !valuePackDomains(record.Elements.map((e) => e.Type), bound) : packConstraintRefuses(record.Elements.map((e) => e.Type), bound))
             : !IsAssignable(record, bound) && !literalFitsNumericType(record, bound)))) {
             complete = false;
             break;
@@ -30289,7 +30313,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // An unapplied immutable constructor alias retains its lexical class
         // declaration. Application bindings still belong to their source use.
         const application = target?.type === 'TypeArgumentsExpression' ? target : undefined;
-        if (origin?.arguments && !application) return selectedConstructorInstance(origin);
+        if (origin?.arguments && !application) return retainPackConstruction(node, selectedConstructorInstance(origin));
         // A class expression written inline where it is constructed is an
         // established class, and `new` of it has its instance type
         // (#sec-typed-classes).
@@ -30457,11 +30481,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const base = family ? instanceTypeOf(family) : origin ? instanceTypeOf(origin.declaration) : !binding ? libraryTypeRecord(specName) : null;
             if (base && base.Kind === 'nominal') {
               if ((base.Declaration.type === 'ClassDeclaration' || base.Declaration.type === 'ClassExpression')
-                  && spec.TypeArguments.TypeArgumentList.some((arg) => arg.type === 'ComputedType')) {
+                  && (spec.TypeArguments.TypeArgumentList.some((arg) => arg.type === 'ComputedType')
+                    || base.Declaration.TypeParameters?.TypeParameterList.some((p) => p.IsVariadic && p.IsValueParameter))) {
                 const parameters = typeParameterRecordsOf(base.Declaration.TypeParameters?.TypeParameterList ?? []);
                 const bindings = new Map<string, TypeRecord>();
                 const pending = bindExplicitTypeArguments(parameters, spec.TypeArguments.TypeArgumentList, bindings, undefined, true);
                 if (!pending.size) {
+                  if (parameters.some((p) => p.Variadic && p.Kind === 'value')) {
+                    finishTypeArgumentBindings(parameters, bindings, { complete: false, application: node });
+                  }
                   // Use the declaration's assignment, including named slots,
                   // expanded spreads and runs, for both the result and its witness.
                   const args = fillClassDefaults(base, parameters.map((p) => bindings.get(p.Name)), node);

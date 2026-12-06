@@ -484,6 +484,7 @@ export interface CallableGroupHost<S> extends SpecificityHost<S> {
    * only a case whose applications its contract admits.
    */
   admits(entry: ParseNode, parameter: PatternSlotParameter<S>): boolean;
+  admitsValuePackRun?(entries: readonly ParseNode[], parameter: PatternSlotParameter<S>): boolean;
   /**
    * Whether some application of a STRUCTURAL entry - one containing a capture
    * or wildcard, `Box.<const E>` - could stand in _parameter_: at least its
@@ -562,6 +563,11 @@ function acceptsStructure<S>(owner: CallableDeclaration<S>, list: ParseNode.Type
       if (entry.type === 'CaptureBinding') capturedSlots.set(entry.BindingIdentifier.name, parameters[q]);
     }
   });
+  for (const [q, run] of assigned.runs.entries()) {
+    const slot = parameters[q];
+    if (slot.Variadic && slot.Kind === 'value' && run.length && run.every((entry) => !isSpread(entry) && !terms.mentions(entry))
+        && host.admitsValuePackRun && !host.admitsValuePackRun(run, slot)) return false;
+  }
   return assigned.runs.every((run, q) => run.every((entry) => {
     // A capture or wildcard takes its slot's domain, so it fits any slot;
     // a nested application fits where its constructor's result could.
