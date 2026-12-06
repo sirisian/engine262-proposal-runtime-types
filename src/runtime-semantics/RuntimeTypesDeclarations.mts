@@ -74,7 +74,7 @@ import { builtinTypeRecord, displayType, propertyKeyValue } from '../type-system
 import { markBuiltinFunctionAsConstructor } from '../abstract-ops/function-operations.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import { anyType, ArgumentWeight, GROWING_APPLICATION_LIMIT } from '../type-system/records.mts';
-import { ConvertValue, AssociateClassType, LookupClassType } from '../abstract-ops/runtime-types.mts';
+import { ConvertValue, AssociateClassType, LookupClassType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
 import { JSStringValue as JSStringValueClass } from '../value.mts';
 import {
   SameValue, SameValueZero, HasProperty, Get, Call, IsCallable, IteratorToList, GetIterator,
@@ -92,7 +92,7 @@ import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
 import { InitializeBoundName } from './BindingInitialization.mts';
 import { MetadataObjectFor } from './ClassDefinitionEvaluation.mts';
 import { classTypeParameterFrame } from './CallExpression.mts';
-import { EnvironmentRecord, RefBindingHolder, Assert, OrdinaryObjectCreate, CreateDataProperty, InCapturedTypeContext, BindTypeArgumentRecordsInto, specializationDepthExhausted, CompleteSpecializationResult, ClassMethodThisTypeOf, type CapturedTypeContext } from '#self';
+import { EnvironmentRecord, RefBindingHolder, Assert, IsConstructor, OrdinaryObjectCreate, CreateDataProperty, InCapturedTypeContext, BindTypeArgumentRecordsInto, specializationDepthExhausted, CompleteSpecializationResult, ClassMethodThisTypeOf, type CapturedTypeContext } from '#self';
 import { ClaimMetaKey, MetaTypeClaiming, OrdinaryFunctionCreate, R, RegisterMetaDefaultSnapshot, RegisterMetaShape, NormalizeMetadataRecord, MetadataSatisfiesShape, RegisterMetaHook, RegisterMetaTypeName, RegisterMetaTypeParameterName, SnapshotMetadataValue, Throw, surroundingAgent } from '#self';
 
 /**
@@ -1974,6 +1974,25 @@ function* ArrayTypeConstructorFor(node: ParseNode.TypeArgumentsExpression): Valu
   const args = node.TypeArguments.TypeArgumentList;
   const element = args.length > 0 ? Q(yield* TypeNodeToTypeRecord(args[0]!)) : anyType;
   return ArrayTypeConstructorOf(CanonicalizeType({ Kind: 'array', Element: element, Extent: extent } as never) as TypeRecord & { Kind: 'array' });
+}
+
+/**
+ * Resolve a class or array Type Object in a constructor operand position.
+ * An existing constructor keeps its identity, including a Proxy or a bound function.
+ * Property names and the result of calling a conversion carry no such evidence.
+ */
+export function* ResolveConstructorOperand(value: Value): PlainEvaluator<Value> {
+  if (!isTypeObject(value) || IsConstructor(value)) return value;
+  const record = value.TypeRecord;
+  if (record.Kind === 'array') return ArrayTypeConstructorOf(record);
+  if (record.Kind !== 'nominal') return value;
+  const ctor = ClassRecordConstructor(record);
+  if (!(ctor instanceof ObjectValue) || (ctor as { IsClassConstructor?: Value }).IsClassConstructor !== Value.true) return value;
+  const declaration = GenericClassDeclarationOf(ctor);
+  if (!declaration) return ctor;
+  if (!record.Arguments.length) return value;
+  const specialized = Q(yield* MaterializeSpecialization(declaration, record.Arguments, ctor));
+  return specialized instanceof ObjectValue ? specialized : value;
 }
 
 /**

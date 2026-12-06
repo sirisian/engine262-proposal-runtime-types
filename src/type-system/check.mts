@@ -46796,6 +46796,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }) };
   };
 
+  const typeExcludesConstructor = (type: Known): boolean => {
+    const at = erasedForJudgment(callableForm(type));
+    if (!at) return false;
+    if (at.Kind === 'union' || at.Kind === 'intersection') {
+      return at.Members.length > 0 && at.Members.every(typeExcludesConstructor);
+    }
+    return at.Kind === 'void' || knownNonObject(at);
+  };
+
   const checkLibraryOperation = (call: ParseNode.CallExpression): void => {
     const proof = libraryOperations();
     const operation = proof.members.get(call.CallExpression);
@@ -46819,7 +46828,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (operation.kind === 'reflectConstruct') {
       const checkTarget = (expression: ParseNode): void => {
         checkInvocation(expression, true);
-        if (operandParticipates(expression) && knownNonObject(staticType(expression))) {
+        if (operandParticipates(expression) && typeExcludesConstructor(staticType(expression))) {
           reportType('rt-builtin-argument', expression, 'a Reflect.construct target must be a constructor');
         }
       };
@@ -48529,13 +48538,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             || (origin.annotated && !frame.bindings.has(node.name))
             || (!origin.immutable && (assignedNames.has(node.name) || assignedGlobalProperties.has(node.name) || hasDirectEval))) return null;
           seen.add(origin);
-          const fact = invocationFact(origin.node, i, seen, budget);
-          // A declared conversion may replace an object literal's identity.
-          // Preserve its ordinary-object origin only across plain structures;
-          // a nominal/metadata annotation needs its own conversion proof.
           const declared = frame.bindings.get(node.name);
+          const init = patternExpression(origin.node);
+          // A collection annotation can admit an object through its prototype.
+          // A fresh construction by the established intrinsic has no [[Construct]].
+          if (init?.type === 'NewExpression' && declared?.Kind === 'nominal'
+            && COLLECTION_LIBRARY_NAMES.has(declared.LibraryName ?? '')
+            && intrinsicOrigin(init.MemberExpression, declared.LibraryName as 'Map' | 'Set' | 'WeakMap' | 'WeakSet', i)) {
+            return { callable: false, constructible: false, typed: true, ordinaryObject: true };
+          }
+          const fact = invocationFact(origin.node, i, seen, budget);
+          // A conversion can replace an ordinary object. Plain structural storage
+          // and the fresh instance's own closed, nongeneric type preserve this evidence.
           if (fact?.ordinaryObject && origin.annotated && declared?.Kind !== 'object'
-            && !(declared?.Kind === 'primitive' && declared.Name === 'object')) return null;
+            && !(declared?.Kind === 'primitive' && declared.Name === 'object')) {
+            if (init?.type !== 'NewExpression' || !declared || !nominalClass(declared)
+              || stableClassOrigin(init.MemberExpression)?.declaration !== declared.Declaration
+              || declared.Arguments.length) return null;
+          }
           return fact ? { ...fact, typed: fact.typed || origin.annotated } : null;
         }
         if (frame.declaredNames.has(node.name) || frame.bindingKinds.has(node.name) || frame.dynamicBindings) return null;
@@ -48547,6 +48567,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return fact ? { ...fact, classTargets: fact.classTargets?.map((target) => ({ ...target, arguments: node.TypeArguments })) } : null;
     }
     if (node.type === 'ObjectLiteral') return { callable: false, constructible: false, typed: false, ordinaryObject: true };
+    if (node.type === 'NewExpression' && !node.PlacementArguments) {
+      const origin = stableClassOrigin(node.MemberExpression);
+      // A derived constructor can acquire a different super constructor after formation.
+      if (origin && [origin.declaration, ...classCasesOf(origin.declaration)].every((cls) =>
+        (cls.type === 'ClassDeclaration' || cls.type === 'ClassExpression')
+        && !cls.ClassTail.ClassHeritage && constructionPreservesInstance(cls))) {
+        return { callable: false, constructible: false, typed: ClassParticipatesInTypes(origin.declaration), ordinaryObject: true };
+      }
+    }
     if (node.type === 'ClassExpression' || node.type === 'ClassDeclaration') {
       if (node.Decorators?.length) return null;
       const typed = ClassParticipatesInTypes(node);
@@ -49036,6 +49065,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const checkInvocation = (expression: ParseNode, construct: boolean, site = expression, fact = invocationFact(expression), converts = false): void => {
     if (fact?.typed && !(construct ? fact.constructible : fact.callable)) {
+      if (construct && fact.ordinaryObject) {
+        reportType('rt-constructor-required', site, 'this object is not a constructor');
+        return;
+      }
       // The class-constructor wording is TRUE ONLY OF A CLASS - a target that is
       // constructible and not callable. It was chosen on `!callable` alone, so
       // every typed non-callable value got it: an object literal bound to
@@ -52538,42 +52571,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         // An unused bare generic construction still has to bind its parameters.
         if (origin && !origin.arguments && origin.declaration.TypeParameters) staticType(n);
-        // A VALUE OF A PRIMITIVE TYPE IS NOT A CONSTRUCTOR, for the reason a
-        // value of one is not callable: `new n()` for a `uint8` n was the run
-        // time's "1 (typed) is not a constructor", and the type is written at
-        // the declaration. A conversion cannot appear here - `new uint32(1)` is
-        // not a conversion - so this needs no exemption of its own.
-        //
-        // Asked only of an IDENTIFIER that names no class. Typing the target is
-        // not free: `staticType` of a generic class's name reaches the rule that
-        // refuses a BARE generic, so asking it about `new Box()` inside `class
-        // Box<T> { static default = new Box(); }` reports a type parameter that
-        // is not determined - a diagnostic this judgment never wanted to
-        // provoke. A class is not a primitive, so skipping one costs nothing.
-        // A TOPIC is asked as well as an identifier: it names no class either,
-        // and `n |> new %()` is the same mistake as `new n()`.
+        // A class name may be a bare generic. Its construction handles specialization
+        // above without asking for its value type. Elsewhere a structural annotation
+        // describes properties on either a constructor or an ordinary object.
         if (target && !namedInstance && !origin) {
-          const notConstructor = (t: Known): boolean => {
-            const at = erasedForJudgment(callableForm(t));
-            if (!at) {
-              return false;
-            }
-            if (at.Kind === 'union' || at.Kind === 'intersection') {
-              const members = (at as { Members?: readonly TypeRecord[] }).Members ?? [];
-              return members.length > 0 && members.every((mem) => notConstructor(mem as Known));
-            }
-            // The same shapes callability refuses. A class INSTANCE is not a
-            // constructor any more than it is callable, and a class NAME is not
-            // reached - its Static Type is a ~function~, which is what `new C()`
-            // needs.
-            const innerC = structureOf(at);
-            return (at.Kind === 'primitive' && at.Name !== 'type') || at.Kind === 'void'
-              || (!!innerC && innerC.Kind === 'object') || at.Kind === 'nominal';
-          };
-          const constructee = callableForm(staticType(target));
-          const cbase = erasedForJudgment(constructee);
-          if (cbase && notConstructor(cbase)) {
-            reportType('rt-constructor-required', node, 'a value of $1 is not a constructor', Value(displayType(constructee as TypeRecord)));
+          const constructee = staticType(target);
+          if (constructee && typeExcludesConstructor(constructee)) {
+            reportType('rt-constructor-required', node, 'a value of $1 is not a constructor', Value(displayType(constructee)));
           }
         }
         // Abstract identity follows the same guarded origins as invocation

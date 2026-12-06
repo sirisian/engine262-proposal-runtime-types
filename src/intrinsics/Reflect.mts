@@ -1,6 +1,6 @@
 import { MetadataEntries } from '../type-system/metadata-keys.mts';
 import { registerIntrinsicEffectOrigins } from '../type-system/intrinsic-effect-origin.mts';
-import { SelectedDeclarationOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { ResolveConstructorOperand, SelectedDeclarationOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { JSStringValue, ObjectValue, Value, type Arguments } from '../value.mts';
 import { Q } from '../completion.mts';
 import {
@@ -74,6 +74,7 @@ function* Reflect_apply([target = Value.undefined, thisArgument = Value.undefine
 
 /** https://tc39.es/ecma262/#sec-reflect.construct */
 function* Reflect_construct([target = Value.undefined, argumentsList = Value.undefined, newTarget]: Arguments) {
+  if (surroundingAgent.feature('runtime-types')) target = Q(yield* ResolveConstructorOperand(target));
   // 1. If IsConstructor(target) is false, throw a TypeError exception.
   if (!IsConstructor(target)) {
     return Throw.TypeError('$1 is not a constructor', target);
@@ -81,8 +82,9 @@ function* Reflect_construct([target = Value.undefined, argumentsList = Value.und
   // 2. If newTarget is not present, set newTarget to target.
   if (newTarget === undefined) {
     newTarget = target;
-  } else if (!IsConstructor(newTarget)) { // 3. Else if IsConstructor(newTarget) is false, throw a TypeError exception.
-    return Throw.TypeError('$1 is not a constructor', newTarget);
+  } else {
+    if (surroundingAgent.feature('runtime-types')) newTarget = Q(yield* ResolveConstructorOperand(newTarget));
+    if (!IsConstructor(newTarget)) return Throw.TypeError('$1 is not a constructor', newTarget);
   }
   // 4. Let args be ? CreateListFromArrayLike(argumentsList).
   const args = Q(yield* CreateListFromArrayLike(argumentsList));

@@ -62,7 +62,7 @@ import {
   ClassFieldDefinitionEvaluation_decorator,
 } from './all.mts';
 import { ArgumentListEvaluation } from './ArgumentListEvaluation.mts';
-import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment, LexicalClassFamily } from './RuntimeTypesDeclarations.mts';
+import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment, LexicalClassFamily, ResolveConstructorOperand } from './RuntimeTypesDeclarations.mts';
 import { Evaluate_PropertyName } from './PropertyName.mts';
 import { TakeEvaluatedMethodKey, StagePartialMethod } from './MethodDefinitionEvaluation.mts';
 import {
@@ -706,6 +706,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
     surroundingAgent.runningExecutionContext.LexicalEnvironment = env;
     // d. Let superclass be ? GetValue(superclassRef).
     let superclass = Q(yield* GetValue(superclassRef));
+    if (surroundingAgent.feature('runtime-types')) superclass = Q(yield* ResolveConstructorOperand(superclass));
     // e. If superclass is null, then
     if (superclass instanceof NullValue) {
       // i. Let protoParent be null.

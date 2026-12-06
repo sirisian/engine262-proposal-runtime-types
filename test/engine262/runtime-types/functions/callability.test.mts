@@ -149,8 +149,9 @@ test('an INTERSECTION is decided, for the opposite reason a union is', () => {
   // same answer from opposite reasoning.
   expectThrown(dead('interface I { a: uint8 } interface J { b: uint8 }'
     + ' function g(v: I & J) { let q = v(); }'), 'is not callable');
-  expectThrown(dead('interface I { a: uint8 } interface J { b: uint8 }'
-    + ' function g(v: I & J) { let q = new v(); }'), 'is not a constructor');
+  // Either structural view can describe properties of a constructor.
+  expect(ok(dead('interface I { a: uint8 } interface J { b: uint8 }'
+    + ' function g(v: I & J) { let q = new v(); }'))).toBe(true);
   // One callable member makes the intersection callable.
   expect(ok(dead('interface F { (): uint8 } interface J { b: uint8 }'
     + ' function g(v: F & J) { let q = v(); }'))).toBe(true);
@@ -164,14 +165,10 @@ test('~void~ has no values, so nothing it describes can be called', () => {
   expectThrown(dead('let checked: number = 0; function f(): void { } let q = new (f())();'), 'is not a constructor');
 });
 
-test('construction refuses what calling refuses', () => {
-  // The two tests had drifted: callability reached an object structure and a
-  // nominal, construction only a primitive.
+test('construction uses the value origin and leaves structural parameters open', () => {
   expectThrown(dead('class C { } let c: C = new C(); let q = new c();'), 'is not a constructor');
-  expectThrown(dead('interface I { a: uint8 } function g(v: I) { let q = new v(); }'),
-    'is not a constructor');
-  expectThrown(dead('let m: Map.<string, uint8> = new Map(); let q = new m();'),
-    'is not a constructor');
+  expect(ok(dead('interface I { a: uint8 } function g(v: I) { let q = new v(); }'))).toBe(true);
+  expectThrown('let m: Map.<string, uint8> = new Map(); let q = new m();', 'is not a constructor');
   // A class NAME is not reached: its Static Type is a ~function~, which is what
   // `new C()` needs.
   expect(ok(dead('class C { } let q = new C();'))).toBe(true);
