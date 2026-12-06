@@ -1,6 +1,7 @@
 import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { ContractSubjectsOf, ContractPatternLayout, CorrespondingContractName, PotentialContractSubjects, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
+import { requiredClassParameter } from '../type-system/inherited-method-contracts.mts';
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
 import { ResultPredicateBindings, SameResultPredicate } from '../type-system/entry-predicate-contracts.mts';
 import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
@@ -13,7 +14,7 @@ import { WithoutFreshAccessors } from '../type-system/inferred-binding.mts';
 import { CallableCaseInputs, InCapturedTypeContext, copyTypeParameterFrame, FunctionTypeParameterDeclarations, bindTypeParameter, markValueParameterBinding, implicitFalseDefaultMatches } from '../type-system/runtime.mts';
 import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumericBinaryOperator.mts';
 import { PrimitiveParameterDefault } from '../type-system/specialization-patterns.mts';
-import { TakeParameterConstruction, ConstructionSelectionsOf, PreferredConstructionAlternative, type ConstructionSelections } from '../type-system/result-dependencies.mts';
+import { CopyArgumentResults, TakeParameterConstruction, ConstructionSelectionsOf, PreferredConstructionAlternative, type ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { contextualParameters } from '../type-system/contextual-parameters.mts';
 import { TupleStorageShapeOf, TupleSequenceLengthRange, TupleLengthRange, TupleStorageTypeAt, TuplePrefixLength, TuplePrefixElement, TupleFixedPositions, TupleBackingLength, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { MetadataStorageKey, MetadataKey, MetadataKeys, MetadataEntries } from '../type-system/metadata-keys.mts';
@@ -6562,13 +6563,19 @@ type ContractActivation = {
   fixed?: readonly (ParseNode | Value)[],
 };
 const contractActivations = new WeakMap<EnvironmentRecord, ContractActivation>();
+// Only the fresh argument list delivered to the winning call carries its sources.
+const displacedResults = new WeakMap<readonly (Value | undefined)[], { target: Value, sources: readonly Value[] }>();
 
 /** Keep only activations that must supply an inherited contract. In
  * particular, async completion and iterator completion carry no argument list. */
 export function* RetainContractActivation(fn: object, declaration: ParseNode, environment: EnvironmentRecord, args: readonly (Value | undefined)[]): PlainEvaluator<void> {
-  if ((methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length) && environment instanceof DeclarativeEnvironmentRecord) {
+  const displaced = displacedResults.get(args);
+  const sources = displaced?.target === fn ? displaced.sources : undefined;
+  if (sources) displacedResults.delete(args);
+  if ((sources || methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length) && environment instanceof DeclarativeEnvironmentRecord) {
     const entryOrigins = readOrigins(fn, 'entries', true);
     const resultOrigins = readOrigins(fn, 'results', true);
+    for (const source of sources ?? []) resultOrigins.push(...readOrigins(source, 'results', true));
     const inputs = contractInputs(fn, entryOrigins, resultOrigins);
     const entries = Q(yield* applyContractSelectors(fn, entryOrigins, inputs));
     const matched = Q(yield* applyContractSelectors(fn, resultOrigins, inputs));
@@ -7524,7 +7531,11 @@ interface OverloadSlots {
   InheritedFrom?: { readonly Home: ObjectValue, readonly Key: import('../value.mts').PropertyKeyValue };
   /** Until its class completes, a method sees only the inherited groups
    * available at formation. A static initializer can leak even a failed class. */
-  InitialInherited?: { methods: readonly Value[]; signatures?: readonly OverloadSignature[] };
+  InitialInherited?: {
+    methods: readonly Value[];
+    signatures?: readonly OverloadSignature[];
+    views?: readonly (readonly OverloadSignature[])[];
+  };
   /** The inherited method last read for InheritedFrom, with its signatures. */
   InheritedCache?: { readonly Method: Value, readonly Signatures: readonly OverloadSignature[] };
 }
@@ -7673,7 +7684,8 @@ export function* CallOverloadBody(fn: Value, receiver: Value, args: Arguments = 
 function* DispatchOrdinaryOverload(overloaded: Value, receiver: Value, args: readonly Value[], name: Value,
   callContext: TypeRecord | undefined): ValueEvaluator {
   const slots = overloaded as unknown as OverloadSlots;
-  const signatures = Q(yield* DispatchSignaturesOf(overloaded));
+  const views: (readonly OverloadSignature[])[] | undefined = slots.InheritedFrom ? [] : undefined;
+  const signatures = Q(yield* DispatchSignaturesOf(overloaded, undefined, undefined, views));
   // A method made a set with its base's arms whose own arm overrides every
   // one the base has when it is called is that one function, and is called
   // as it is alone, with the call's position handed on: a missing argument
@@ -7686,7 +7698,9 @@ function* DispatchOrdinaryOverload(overloaded: Value, receiver: Value, args: rea
     SetPendingCalleeContext(callContext);
     return yield* CallOverloadBody(fn, receiver, placed);
   }
-  let resolution = Q(yield* resolveOverloadChecked(signatures, args, callContext, NamedCallItemsOf(args), undefined, CheckedNumberViewOf(args, overloaded)));
+  const promisedViews = views?.filter((view) => view.some(displacedResultParameter)).reverse();
+  let resolution = Q(yield* resolveOverloadChecked(signatures, args, callContext, NamedCallItemsOf(args), undefined,
+    CheckedNumberViewOf(args, overloaded), promisedViews));
   if (resolution.Kind === 'none') resolution = abstractCallImplementation(overloaded, signatures, args, callContext);
   if (resolution.Kind === 'none') {
     return Throw.TypeError('no overload of $1 matches these arguments', name);
@@ -7694,8 +7708,22 @@ function* DispatchOrdinaryOverload(overloaded: Value, receiver: Value, args: rea
   if (resolution.Kind === 'ambiguous') {
     return Throw.TypeError('the call to $1 is ambiguous between overloads', name);
   }
-  const selectedArgs = resolution.Groups
+  let selectedArgs = resolution.Groups
     ? SelectedNamedArguments(resolution.Signature.Function, resolution.Signature.Parameters, args, resolution.Groups) : args;
+  if (resolution.Displaced) {
+    const chosen = resolution.Signature;
+    const target = requiredClassParameter(chosen.Parameters, (chosen.Function as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent);
+    if (target) {
+      const sources = resolution.Displaced.filter((previous) => {
+        const parameter = displacedResultParameter(previous);
+        return parameter && !SameParameterTypes(chosen, previous) && IsSubtype(target, parameter, []);
+      }).map((previous) => previous.Function);
+      if (sources.length) {
+        if (selectedArgs === args) selectedArgs = CopyArgumentResults(args, [...args]);
+        displacedResults.set(selectedArgs, { target: chosen.Function, sources });
+      }
+    }
+  }
   // The selected invocation owns its checked result dependency. Unwrapping
   // and recreating its completion would lose that context at the dispatcher.
   return yield* CallOverloadBody(resolution.Signature.Function, receiver, selectedArgs);
@@ -7838,8 +7866,21 @@ function methodLineage(method: Value): Value[] {
 // without retaining the constructor merely to discharge this initialization.
 const formingMethodGroups = new WeakMap<object, OverloadSlots[]>();
 
-function mergedSignatures(own: readonly OverloadSignature[], inherited: readonly OverloadSignature[]): readonly OverloadSignature[] {
+function resultDeclaration(fn: Value): ParseNode | undefined {
+  const declaration = (fn as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent;
+  return declaration && (methodContracts.get(fn)?.results.length || ContractPartsOf(declaration).results.length
+    || InheritedResultDeclarationsOf(declaration).length) ? declaration : undefined;
+}
+
+function displacedResultParameter(signature: OverloadSignature): TypeRecord | undefined {
+  return requiredClassParameter(signature.Parameters, resultDeclaration(signature.Function));
+}
+
+function mergedSignatures(own: readonly OverloadSignature[], inherited: readonly OverloadSignature[], views?: (readonly OverloadSignature[])[]): readonly OverloadSignature[] {
   const kept = inherited.filter((signature) => !own.some((mine) => SameParameterTypes(mine, signature)));
+  // Even if every old arm is overridden by an equal one, another new arm
+  // can displace the winner of the old view on this particular call.
+  if (views && inherited.length) views.push(inherited);
   return kept.length === 0 ? own : [...own, ...kept];
 }
 
@@ -8015,20 +8056,23 @@ function* LoneSignatureOf(fn: Value): PlainEvaluator<OverloadSignature> {
  * call, as `super` reads it, and its signatures are kept for as long as the
  * chain holds the same method.
  */
-export function* DispatchSignaturesOf(overloaded: Value, only?: (fn: Value) => boolean, visited?: Set<Value>): PlainEvaluator<readonly OverloadSignature[]> {
+export function* DispatchSignaturesOf(overloaded: Value, only?: (fn: Value) => boolean, visited?: Set<Value>, views?: (readonly OverloadSignature[])[]): PlainEvaluator<readonly OverloadSignature[]> {
   const own = Q(yield* SignaturesOf(overloaded, only));
   const slots = overloaded as unknown as OverloadSlots;
   if (!slots.InheritedFrom) return own;
   const initial = slots.InitialInherited;
   if (initial) {
     if (!initial.signatures) {
+      const earlier: (readonly OverloadSignature[])[] = [];
       let inherited: readonly OverloadSignature[] = [];
       for (let i = initial.methods.length - 1; i >= 0; i -= 1) {
-        inherited = mergedSignatures(Q(yield* ownMethodSignatures(initial.methods[i])), inherited);
+        inherited = mergedSignatures(Q(yield* ownMethodSignatures(initial.methods[i])), inherited, earlier);
       }
       initial.signatures = inherited;
+      initial.views = earlier;
     }
-    return mergedSignatures(own, initial.signatures);
+    if (views && initial.views) views.push(...initial.views);
+    return mergedSignatures(own, initial.signatures, views);
   }
   const inherited = InheritedMethodOf(slots.InheritedFrom.Home, slots.InheritedFrom.Key);
   if (inherited === undefined || inherited === overloaded || visited?.has(inherited) || MethodArmsOf(inherited).some(IsCaseArm)) return own;
@@ -8038,14 +8082,14 @@ export function* DispatchSignaturesOf(overloaded: Value, only?: (fn: Value) => b
     // too, so what it has is not kept here.
     const seen = visited ?? new Set<Value>();
     seen.add(overloaded);
-    signatures = Q(yield* DispatchSignaturesOf(inherited, undefined, seen));
+    signatures = Q(yield* DispatchSignaturesOf(inherited, undefined, seen, views));
   } else if (slots.InheritedCache?.Method === inherited) {
     signatures = slots.InheritedCache.Signatures;
   } else {
     signatures = Q(yield* ownMethodSignatures(inherited));
     slots.InheritedCache = { Method: inherited, Signatures: signatures };
   }
-  return mergedSignatures(own, signatures);
+  return mergedSignatures(own, signatures, views);
 }
 
 /**
@@ -8069,9 +8113,9 @@ export function MergesInheritedArms(ctor: Value, key: string | SymbolValue): boo
  * defined and before any of its static elements run, so a static block sees
  * the set the class declares.
  *
- * A method every inherited arm of which an own arm restates as written stays
- * the function it is, since it overrides them all. One the checker would
- * judge the same way through an alias is told apart at the call.
+ * A lone exact override keeps its ordinary call slot. A multi-arm group may
+ * need the previous winner's result even when it overrides every inherited arm.
+ * Types spelled through an alias are compared at the call.
  */
 export function* MergeInheritedOverloads(home: ObjectValue, ctor: ObjectValue): PlainEvaluator<void> {
   for (const [key, property] of [...home.properties]) {
@@ -8089,7 +8133,8 @@ export function* MergeInheritedOverloads(home: ObjectValue, ctor: ObjectValue): 
     // Every arm of the inherited set, its own base's among them.
     const lineage = methodLineage(inherited);
     const inheritedArms = lineage.flatMap(MethodArmsOf);
-    if (inheritedArms.every((arm) => own.some((mine) => SameWrittenParameters(mine, arm)))) continue;
+    const overridesAll = inheritedArms.every((arm) => own.some((mine) => SameWrittenParameters(mine, arm)));
+    if (overridesAll && (own.length === 1 || !inheritedArms.some(resultDeclaration))) continue;
     EnableInheritedMethod(value, key);
     const slots = value as OverloadSlots;
     slots.InitialInherited = { methods: lineage };

@@ -9,8 +9,8 @@ import { operatorTableKey } from './overloads.mts';
 import { instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
 import { declaredFamilyMethod } from './member-contracts.mts';
 import { InheritedResultDeclarationsOf, InheritedWhereDeclarationOf } from './check.mts';
-import { ContractClauses } from './predicate-implication.mts';
-import { sameParameterTypes } from './inherited-method-contracts.mts';
+import { ContractClauses, ContractPartsOf } from './predicate-implication.mts';
+import { requiredClassParameter, sameParameterTypes } from './inherited-method-contracts.mts';
 import { HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 
@@ -155,6 +155,25 @@ function hasPlainOverloadContract(arm: SignatureRecord): boolean {
     && arm.Parameters.every((p) => !p.Ref && !p.Rest && p.Type && p.Type.Kind !== 'any' && !mentionsTypeParameter(p.Type));
 }
 
+// A result-only overlap has a second proof: the selected body supplies a
+// binding that every potentially displaced result declaration can read.
+function projectsClassResults(own: readonly SignatureRecord[], inherited: readonly SignatureRecord[]): boolean {
+  const arms = [...own, ...inherited];
+  if (!arms.every((arm) => {
+    const declaration = arm[MethodContractDeclaration];
+    const result = arm.Return ?? arm.InferredReturn;
+    return declaration && result && result.Kind !== 'any' && !mentionsTypeParameter(result)
+      && !arm.Narrows?.length && !ContractPartsOf(declaration).entries.length && !InheritedWhereDeclarationOf(declaration)
+      && requiredClassParameter(arm.Parameters, declaration);
+  })) return false;
+  const promisesResult = (arm: SignatureRecord) => {
+    const source = arm[MethodContractDeclaration]!;
+    return ContractPartsOf(source).results.length > 0 || InheritedResultDeclarationsOf(source).length > 0;
+  };
+  return own.every((arm) => inherited.every((parent) => (!promisesResult(parent) && !promisesResult(arm))
+    || IsSubtype(arm.Parameters[0].Type!, parent.Parameters[0].Type!, [])));
+}
+
 /** #sec-partial-classes: all matching extensions contribute, with no winner. */
 export function MergePartialStructures(
   type: TypeRecord,
@@ -225,7 +244,8 @@ export function MergePartialStructures(
           // Only equal parameter types replace a base arm. Each retained arm
           // keeps its own declaration, including its parameter names and result.
           const singleOverride = own.length === 1 && inherited.length === 1 && sameParameterTypes(own[0], inherited[0]);
-          if (!singleOverride && !(own.every(hasPlainOverloadContract) && inherited.every(hasPlainOverloadContract))) {
+          if (!singleOverride && !(own.every(hasPlainOverloadContract) && inherited.every(hasPlainOverloadContract))
+              && !projectsClassResults(own, inherited)) {
             collision(String(property.key), part);
             return property;
           }

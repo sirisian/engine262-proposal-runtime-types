@@ -814,7 +814,7 @@ function compareWrittenPositions(a: RankedSignature, b: RankedSignature): number
 
 /** The outcome of resolving a call against a set of signatures. */
 export type OverloadResolution =
-  | { readonly Kind: 'resolved', readonly Signature: OverloadSignature, readonly Groups?: readonly number[][] }
+  | { readonly Kind: 'resolved', readonly Signature: OverloadSignature, readonly Groups?: readonly number[][], readonly Displaced?: readonly OverloadSignature[] }
   | { readonly Kind: 'none' }
   | { readonly Kind: 'ambiguous' };
 
@@ -1029,7 +1029,7 @@ export function operatorTableKey(e: ParseNode.OperatorDefinition): string {
 
 
 /** Runtime viability evaluates defaults before ranking, preserving abrupt failures. */
-export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, source?: NumericSource, checkedView?: SignatureRecord): PlainEvaluator<OverloadResolution> {
+export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, source?: NumericSource, checkedView?: SignatureRecord, inheritedViews?: readonly (readonly OverloadSignature[])[]): PlainEvaluator<OverloadResolution> {
   const args: TypeRecord[] = [];
   const valueTypes: TypeRecord[] = [];
   const referents: Value[] = [];
@@ -1041,10 +1041,15 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     valueTypes.push(type);
     args.push(borrowed ? { Kind: 'reference', Target: DeclaredReferenceLocationType(value.Location) ?? type } : type);
   }
+  // Retained and hidden arms share the evaluated inputs and the admission
+  // caches. A hidden equal-signature arm participates only in its former view.
+  const views = inheritedViews ?? [];
+  const current = views.length ? new Set(signatures) : undefined;
+  const candidates = current ? new Set([...current, ...views.flat()]) : signatures;
   // Current referent membership is distinct from invariant location metadata.
   // Compute it once per leaf contract, without converting borrowed storage.
   const admitted = args.map(() => new Map<TypeRecord, boolean>());
-  for (const signature of signatures) {
+  for (const signature of candidates) {
     for (const { type, byReference } of PlanReferenceArguments(signature.Parameters).contracts) {
       if (!byReference) continue;
       const wanted = type.Kind === 'reference' ? type.Target : type;
@@ -1158,7 +1163,7 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     pending.push({ index, target });
     return true;
   };
-  for (const signature of signatures) {
+  for (const signature of candidates) {
     let admits = true;
     const numericAdmission: NumericArgumentAdmission = source
       ? (i, target) => source.admits(i, target) ?? numericArgumentAdmits(i, target) : numericArgumentAdmits;
@@ -1185,5 +1190,16 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     }
     if (admits) viable.push(ranked);
   }
-  return selectRankedOverloads(rankDirectBindings(viable, valueTypes, contextualType, source), contextualType);
+  const select = (rows: RankedSignature[]) => selectRankedOverloads(rankDirectBindings(rows, valueTypes, contextualType, source), contextualType);
+  if (!current) return select(viable);
+  const winner = select(viable.filter(({ sig }) => current.has(sig)));
+  if (winner.Kind !== 'resolved') return winner;
+  const displaced: OverloadSignature[] = [];
+  for (const view of views) {
+    const members = new Set(view);
+    const previous = select(viable.filter(({ sig }) => members.has(sig)));
+    if (previous.Kind === 'resolved' && previous.Signature.Function !== winner.Signature.Function
+        && !displaced.some((sig) => sig.Function === previous.Signature.Function)) displaced.push(previous.Signature);
+  }
+  return displaced.length ? { ...winner, Displaced: displaced } : winner;
 }

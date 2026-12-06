@@ -81,13 +81,37 @@ for (const side of ['instance', 'static']) {
       .toMatchObject(early('rt-duplicate-member'));
   });
 
-  test(side + ' an inherited result predicate on a different call domain needs a separate proof', () => {
+  test(side + ' a displaced result promise follows an equal-signature intermediate', () => {
     const setup = `class Animal {} class Dog extends Animal {}
       class Root { ${prefix}read(x:Animal):number where return>3 {return 5;} }
       class Base extends Root { ${prefix}read(x:Animal):number {return 5;} }
       class Middle extends Base {}`;
-    expect(observeScript(setup + `partial class Middle { ${prefix}read(x:Dog):number {return 2;} }`))
-      .toMatchObject(early('rt-inherited-contract'));
+    expect(evaluated(setup + `partial class Middle { ${prefix}read(x:Dog):number {return 2;} }
+      const Target=Middle, view:any=${receiver}; let r;
+      try {r=view.read(new Dog());} catch(e) {r=e.name;} String(r);`)).toBe('TypeError');
+  });
+
+  test(side + ' only a call previously admitted by the base owes its result', () => {
+    for (const middle of ['class Target extends A {}', 'function make(P){return class extends P{};}const Target=make(A);']) {
+      const source = `class Animal {} class Dog extends Animal {} let reads=0, body=0;
+        class A {${prefix}get limit(){reads++;return 3;}
+          ${prefix}read(base:Animal):number where return>this.limit {return 5;}}
+        ${middle} const v:any=${receiver}, saved=v.read;
+        partial class Target {${prefix}read(pet:Dog):number {body++;return 2;}}
+        let r; try {r=v.read(new Dog());} catch(e){r=e.name;}
+        [r,v.read(pet:new Dog()),v.read(base:new Dog()),saved.call(v,new Dog()),reads,body].join("/");`;
+      expect(evaluated(source)).toBe('TypeError/2/5/5/3/2');
+    }
+  });
+
+  test(side + ' a narrower entry cannot remove the isolated positional call at publication', () => {
+    const source = `let checks=0, calls=0; class Animal {} class Dog extends Animal {get ok(){checks++;return false;}}
+      class A {${prefix}read(base:Animal):number {calls++;return 8;}}
+      function wrap(P){return class extends P{};} const Middle=wrap(A), Target=Middle, v:any=${receiver}, saved=v.read;
+      function extend(K){partial class K{${prefix}tag(){} ${prefix}read(pet:Dog):number where pet.ok {return 2;}}}
+      let reason;try{extend(Middle);}catch(e){reason=e.name;}
+      [reason,Object.hasOwn(${home},"tag"),saved===v.read,v.read(new Dog()),checks,calls].join("/");`;
+    expect(evaluated(source)).toBe('TypeError/false/true/8/0/1');
   });
 
   test(side + ' separately evaluated modules expose retained overloads through a re-export', async () => {
@@ -108,7 +132,67 @@ for (const side of ['instance', 'static']) {
 test('a callable accessor still occupies the name, and an interface result predicate remains visible', () => {
   expect(observeScript('class A {get m(){return x=>5;}}class B extends A{} partial class B{m(s:string):string{return s;}}'))
     .toMatchObject(early('rt-duplicate-member'));
-  expect(observeScript('class Animal{} class Dog extends Animal{} interface I{m(x:Animal):number where return>3;}'
+  expect(evaluated('class Animal{} class Dog extends Animal{} interface I{m(x:Animal):number where return>3;}'
     + 'class A implements I{m(x:Animal):number{return 5;}}class B extends A{}'
-    + 'partial class B{m(x:Dog):number{return 2;}}')).toMatchObject(early('rt-inherited-contract'));
+    + 'partial class B{m(x:Dog):number{return 2;}}const v:any=new B();let r;'
+    + 'try{r=v.m(new Dog());}catch(e){r=e.name;}String(r);')).toBe('TypeError');
+});
+
+test('a formerly ambiguous call gains a body while a named call keeps its unique old promise', () => {
+  const source = `class Animal{} class Pet extends Animal{} class Dog extends Pet{}
+    class A {m(animal:Animal):number where return>10{return 12;}
+      m(pet:Pet):number where return>3{return 5;}}
+    class B extends A{} partial class B{m(pet:Dog):number{return 2;}}
+    const v:any=new B();let old;try{old=v.m(pet:new Dog());}catch(e){old=e.name;}
+    [v.m(new Dog()),old,v.m(animal:new Dog())].join("/");`;
+  expect(evaluated(source)).toBe('2/TypeError/12');
+});
+
+test('a group which redeclares every old arm can still displace its former winner', () => {
+  const source = `class Animal{} class Pet extends Animal{} class Dog extends Pet{} let checks=0;
+    class Root {get bound(){checks++;return 10;} m(a:Animal):number where return>this.bound{return 12;}}
+    class Middle extends Root {m(a:Animal):number{return 12;} m(p:Pet):number{return 5;}}
+    class D extends Middle{} partial class D{m(d:Dog):number{return 7;}}
+    const m:any=new Middle(),v:any=new D(),out=[];
+    for (const call of [()=>m.m(new Pet()),()=>m.m(p:new Pet()),()=>v.m(new Dog()),()=>v.m(d:new Dog()),()=>v.m(a:new Dog())]) {
+      try{out.push(call());}catch(e){out.push(e.name);}
+    }
+    [out.join(","),checks].join("/");`;
+  expect(evaluated(source)).toBe('TypeError,5,TypeError,7,12/3');
+});
+
+test('the contextual written result can determine which inherited promise applies', () => {
+  const source = `class R {level:number=2;} class S extends R {}
+    class Animal{} class Pet extends Animal{} class Dog extends Pet{}
+    class Base { m(x:Animal):R {return new R();}
+      m(x:Pet):S where return.level>5 {const s=new S();s.level=7;return s;} }
+    class B extends Base{} partial class B {m(x:Dog):S{return new S();}}
+    const v:any=new B();const free=v.m(new Dog());let checked;
+    try{const exact:S=v.m(new Dog());checked=exact.level;}catch(e){checked=e.name;}
+    [free.level,checked].join("/");`;
+  expect(evaluated(source)).toBe('2/TypeError');
+});
+
+test('the selected invocation supplies its live renamed binding and preserves the declaring capture', () => {
+  const source = `class Animal{limit:number=2;} class Dog extends Animal{}
+    function root(floor){return class {m(old:Animal):number where return>old.limit+floor {return old.limit+floor+1;}};}
+    function add(A){class B extends A{} partial class B{m(next:Dog):number{next=new Dog();next.limit=5;return 7;}}return new B();}
+    const a:any=add(root(1)), b:any=add(root(4)); let refused;
+    try{refused=b.m(new Dog());}catch(e){refused=e.name;}
+    [a.m(new Dog()),refused,b.m(next:new Dog()),a.m(new Dog())].join("/");`;
+  expect(evaluated(source)).toBe('7/TypeError/7/7');
+});
+
+test('two outstanding calls retain different promises until async or iterator completion', async () => {
+  for (const mode of ['async', 'generator']) {
+    const iterator=mode==='generator', kind=iterator?'*':'async ', result=iterator?'Generator.<number,number,void>':'Promise.<number>';
+    const suspend=iterator?'yield 1;':'await 0;', finish=(name:string)=>iterator?`${name}.next().value`:`await ${name}`;
+    const main=`class Animal{} class Dog extends Animal{} let checks=0,body=0;
+      class A{get limit(){checks++;return 3;} ${kind}m(base:Animal):${result} where return>this.limit{${suspend}return 5;}}
+      class B extends A{} partial class B{${kind}m(pet:Dog):${result}{body++;${suspend}return 2;}}
+      const v:any=new B(),a=v.m(new Dog()),b=v.m(pet:new Dog());${iterator?'a.next();b.next();':''}
+      let r;try{r=${finish('a')};}catch(e){r=e.name;}const n=${finish('b')};
+      if([r,n,checks,body].join("/")!=="TypeError/2/1/2")throw Error("completion");`;
+    expect((await observeModuleSequence({main}, ['main']))[0]).toMatchObject({status:'fulfilled',bodyEntries:['main']});
+  }
 });

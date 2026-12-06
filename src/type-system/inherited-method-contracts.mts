@@ -2,8 +2,8 @@ import { Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { directInferenceEvidence, directOverloadBindings } from './direct-overload-inference.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
-import { ContractReadsCall } from './contract-parameters.mts';
-import { MethodSelector, MethodSelectorCovers } from './method-selectors.mts';
+import { ContractFormals, ContractReadsCall } from './contract-parameters.mts';
+import { HasMethodTypeInputs, MethodSelector, MethodSelectorCovers } from './method-selectors.mts';
 import { sameConstructParameter } from './callable-shapes.mts';
 import { admitsMissingValue } from './reference-rest.mts';
 import { resolveOverloadByTypes, type OverloadResolution, type OverloadSignature } from './overloads.mts';
@@ -13,6 +13,19 @@ import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDe
 /** #sec-typed-classes: one arm overrides another by its parameter types alone. */
 export const sameParameterTypes = (x: SignatureRecord, y: SignatureRecord): boolean => x.Parameters.length === y.Parameters.length
   && (x.Parameters as readonly ParameterRecord[]).every((p, i) => sameConstructParameter(p.Type ?? null, (y.Parameters as readonly ParameterRecord[])[i]?.Type ?? null));
+
+/** A single required by-value binding supplies a positional witness for a class
+ * overload and one live binding for projecting an inherited predicate. */
+export function requiredClassParameter(parameters: SignatureRecord['Parameters'], declaration?: ParseNode): Extract<TypeRecord, { Kind: 'nominal' }> | undefined {
+  if (parameters.length !== 1 || !declaration || HasMethodTypeInputs(declaration)) return undefined;
+  const [parameter] = parameters;
+  const [formal] = ContractFormals(declaration);
+  const type = parameter.Type;
+  if (formal?.type !== 'SingleNameBinding' || formal.Initializer || parameter.Optional || parameter.Rest || parameter.Ref || parameter.DeclaredDefault
+      || type?.Kind !== 'nominal' || mentionsTypeParameter(type)
+      || (type.Declaration.type !== 'ClassDeclaration' && type.Declaration.type !== 'ClassExpression')) return undefined;
+  return type;
+}
 
 export const ambiguousOnOmittedTail = (a: readonly ParameterRecord[], b: readonly ParameterRecord[]): boolean => {
   if (!a.some(admitsMissingValue) || !b.some(admitsMissingValue)) return false;

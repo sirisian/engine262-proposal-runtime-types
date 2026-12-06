@@ -8,10 +8,11 @@ import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector, MethodSel
 import { declaredFamilyMethod, type MemberContract } from './member-contracts.mts';
 import { MethodContractDeclaration, type SignatureRecord, type TypeRecord } from './records.mts';
 import { RegisteredNominalConversion } from './ordinary-conversions.mts';
+import { IsSubtype } from './relations.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
 import { currentTypeParameterFrame } from './runtime.mts';
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
-import { changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
+import { requiredClassParameter, changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { ClassFamilyIdentityOf, ClassFamilyOf, ClassTypeEnvironmentOf, GenericClassDeclarationOf, isTypeObject, LookupClassType, Throw } from '#self';
 
 type Key = string | SymbolValue;
@@ -233,6 +234,18 @@ function checkEntryChange(family: Family, side: Side, key: Key, own: EntryArm[],
     if (install) { arm.effective = effective; arm.coverage = coverage; }
     return { signature: arm.signature, effective, coverage };
   };
+  // With one declaration on each side a positional value of the strict subclass
+  // was admitted by the base and selects the more specific declaration. Distinct
+  // labels cannot remove this witness. Other overloads can change its old winner.
+  if (own.length === 1 && inherited.length === 1 && own[0].stated) {
+    const derived = own[0].signature;
+    const base = inherited[0].signature;
+    const narrow = requiredClassParameter(derived.Parameters, derived[MethodContractDeclaration]);
+    const broad = requiredClassParameter(base.Parameters, base[MethodContractDeclaration]);
+    if (narrow && broad && !(narrow.Declaration as ParseNode.ClassDeclaration).ClassModifiers?.includes('abstract')
+        && IsSubtype(narrow, broad, []) && !IsSubtype(broad, narrow, [])
+        && inherited[0].effective.some((entry) => !EntryContractImplied(entry, own[0].stated!))) return false;
+  }
   const next: EntryView[] = [];
   for (const arm of own) {
     const view = project(arm, inherited.find((base) => sameParameterTypes(arm.signature, base.signature)));
