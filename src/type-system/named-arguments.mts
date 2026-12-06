@@ -56,6 +56,54 @@ export function EveryFixedArgumentPair<P extends { Name: string }>(
   return true;
 }
 
+/** A sufficient declaration proof for all shared placements of two fixed lists. */
+export function FixedResultBindingsCompatible<P extends { Name: string, Optional: boolean }>(
+  old: readonly P[], next: readonly P[], required: number,
+  sameReceivingType: (a: P, b: P) => boolean, accepts: (base: P, selected: P) => boolean,
+): boolean {
+  if (old.length > next.length) return false;
+  if (old.length === required) return EveryFixedArgumentPair(old, next.slice(0, required), accepts);
+  // With at most one trailing slot, a shared call supplies it on both sides
+  // or leaves just that slot unfilled. Completing the pair gives the same
+  // correspondences as for two fully supplied lists.
+  if (old.length === required + 1 && old.length === next.length) {
+    return EveryFixedArgumentPair(old, next, accepts);
+  }
+  const at = new Map(next.map((p, i) => [p.Name, i]));
+  const allPairs = (a: readonly P[], b: readonly P[]) =>
+    a.every((parent) => b.every((child) => accepts(parent, child)));
+  if (old.some((p, i) => {
+    const j = at.get(p.Name);
+    return j !== undefined && (i < required) !== (j < required);
+  })) return allPairs(old, next);
+
+  if (!EveryFixedArgumentPair(old.slice(0, required), next.slice(0, required), accepts)) return false;
+  const baseTail = old.slice(required), selectedTail = next.slice(required);
+  // With the same receiving types and aligned common labels, either binder
+  // skips the same optional holes, including on type-dependent mixed calls.
+  if (baseTail.length === selectedTail.length && baseTail.every((p, i) =>
+    (!at.has(p.Name) || at.get(p.Name) === required + i) && p.Optional === selectedTail[i].Optional && sameReceivingType(p, selectedTail[i]))) {
+    return baseTail.every((p, i) => accepts(p, selectedTail[i]));
+  }
+  return allPairs(baseTail, selectedTail);
+}
+
+/** Both fixed placements retain the same supplied occurrences. For a source no
+ * wider than the selected signature there is a selected omission for each old
+ * omission. This operation neither fills holes nor replays argument binding. */
+export function FixedResultPositions(selected: readonly (readonly number[])[]) {
+  const slots = new Map<number, number>();
+  const omitted: number[] = [];
+  selected.forEach((group, i) => {
+    if (group.length) slots.set(group[0], i);
+    else omitted.push(i);
+  });
+  return (old: readonly (readonly number[])[]): number[] => {
+    let missing = 0;
+    return old.map((group) => group.length ? slots.get(group[0])! : omitted[missing++]);
+  };
+}
+
 /** Pin names without reading values; runtime admission can then suspend. */
 export function PrepareNamedArguments<T, P extends NamedSlot>(
   parameters: readonly P[],

@@ -1,7 +1,8 @@
 import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { ContractSubjectsOf, ContractPatternLayout, CorrespondingContractName, PotentialContractSubjects, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
-import { classResultPrefix } from '../type-system/inherited-method-contracts.mts';
+import { FixedResultPositions } from '../type-system/named-arguments.mts';
+import { classResultPrefix, resultParameterSubtype } from '../type-system/inherited-method-contracts.mts';
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
 import { ResultPredicateBindings, SameResultPredicate } from '../type-system/entry-predicate-contracts.mts';
 import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
@@ -6443,7 +6444,7 @@ function bindingsOf(origin: ReadContract): ResultBindings {
   if (!reading.projectedBindings) {
     const positions = reading.positions;
     const offset = ContractTypeParameters(reading.declaration).length;
-    const names = [...bindings.names];
+    const names = bindings.names.slice(0, offset);
     positions.forEach((slot, i) => { names[offset + slot] = bindings.names[offset + i] ?? ''; });
     reading.projectedBindings = { ...bindings, names, positions };
   }
@@ -7730,7 +7731,7 @@ function* DispatchOrdinaryOverload(overloaded: Value, receiver: Value, args: rea
   let selectedArgs = resolution.Groups
     ? SelectedNamedArguments(resolution.Signature.Function, resolution.Signature.Parameters, args, resolution.Groups) : args;
   if (resolution.Displaced) {
-    const sources = displacedClassResults(resolution, resolution.Displaced);
+    const sources = Q(displacedClassResults(resolution, resolution.Displaced));
     if (sources.length) {
       if (selectedArgs === args) selectedArgs = CopyArgumentResults(args, [...args]);
       displacedResults.set(selectedArgs, { target: resolution.Signature.Function, sources });
@@ -7885,29 +7886,22 @@ function resultDeclaration(fn: Value): ParseNode | undefined {
 }
 
 function hasDisplacedClassResult(signature: OverloadSignature): boolean {
-  return signature.Parameters.length > 0 && classResultPrefix(signature.Parameters, resultDeclaration(signature.Function)) === signature.Parameters.length;
+  return classResultPrefix(signature.Parameters, resultDeclaration(signature.Function)) > 0;
 }
 
-function displacedClassResults(winner: PlacedOverload, previous: readonly PlacedOverload[]): DisplacedResultSource[] {
+function displacedClassResults(winner: PlacedOverload, previous: readonly PlacedOverload[]): DisplacedResultSource[] | ThrowCompletion {
   const chosen = winner.Signature;
-  const width = classResultPrefix(chosen.Parameters, (chosen.Function as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent);
-  if (!width) return [];
-  // Named arguments may be interleaved with earlier positional occurrences,
-  // or pinned more than once. Use only the winning occurrences on each side.
-  const selectedSlot = winner.Groups && new Map<number, number>();
-  if (winner.Groups && selectedSlot) {
-    for (let i = 0; i < width; i++) selectedSlot.set(winner.Groups[i][0], i);
-  }
+  const declaration = (chosen.Function as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent;
+  if (!classResultPrefix(chosen.Parameters, declaration)) return [];
+  const pairPositions = winner.Groups && FixedResultPositions(winner.Groups);
   const sources: DisplacedResultSource[] = [];
   for (const old of previous) {
     const base = old.Signature;
-    if (base.Parameters.length !== width || SameParameterTypes(chosen, base) || !hasDisplacedClassResult(base)) continue;
-    let positions = old.Groups?.map(([occurrence]) => selectedSlot?.get(occurrence) ?? -1);
-    if (!base.Parameters.every((parameter, i) => {
-      const next = chosen.Parameters[positions?.[i] ?? i];
-      return next && IsSubtype(next.Type, parameter.Type, []);
-    })) continue;
-    if (width !== chosen.Parameters.length) {
+    if (base.Parameters.length > chosen.Parameters.length || SameParameterTypes(chosen, base) || !hasDisplacedClassResult(base)) continue;
+    let positions = old.Groups && pairPositions?.(old.Groups);
+    const incompatible = base.Parameters.find((p, i) => !resultParameterSubtype(p, chosen.Parameters[positions?.[i] ?? i]));
+    if (incompatible) return Throw.TypeError('incompatible binding for inherited result parameter $1', Value(incompatible.Name));
+    if (base.Parameters.length !== chosen.Parameters.length) {
       positions ??= base.Parameters.map((_, i) => i);
     } else if (positions?.every((slot, i) => slot === i)) {
       positions = undefined;

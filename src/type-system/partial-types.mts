@@ -4,14 +4,14 @@ import { surroundingAgent } from '../execution-context/Agent.mts';
 import { CallableGroupHostFor, SelectorDefaultOf } from './component-patterns.mts';
 import { assignTypeArguments } from './type-argument-order.mts';
 import { MatchSpecializationList, SpecializationPatternError, SpecializationPatternsOf } from './specialization-patterns.mts';
-import { IsSubtype } from './relations.mts';
+import { IsSubtype, SameType } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
-import { instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type ParameterRecord, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
+import { instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
 import { declaredFamilyMethod } from './member-contracts.mts';
 import { InheritedResultDeclarationsOf, InheritedWhereDeclarationOf } from './check.mts';
 import { ContractClauses, ContractPartsOf } from './predicate-implication.mts';
-import { EveryFixedArgumentPair } from './named-arguments.mts';
-import { classResultPrefix, sameParameterTypes } from './inherited-method-contracts.mts';
+import { FixedResultBindingsCompatible } from './named-arguments.mts';
+import { classResultPrefix, resultParameterSubtype, sameParameterTypes } from './inherited-method-contracts.mts';
 import { HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 
@@ -159,7 +159,7 @@ function hasPlainOverloadContract(arm: SignatureRecord): boolean {
 // A result-only overlap has a second proof: the selected body supplies a
 // binding that every potentially displaced result declaration can read.
 function projectsClassResults(own: readonly SignatureRecord[], inherited: readonly SignatureRecord[]): boolean {
-  const prefixes = new Map<SignatureRecord, readonly ParameterRecord[]>();
+  const widths = new Map<SignatureRecord, number>();
   for (const arm of [...own, ...inherited]) {
     const declaration = arm[MethodContractDeclaration];
     const result = arm.Return ?? arm.InferredReturn;
@@ -167,7 +167,7 @@ function projectsClassResults(own: readonly SignatureRecord[], inherited: readon
         || arm.Narrows?.length || ContractPartsOf(declaration).entries.length || InheritedWhereDeclarationOf(declaration)) return false;
     const width = classResultPrefix(arm.Parameters, declaration);
     if (!width) return false;
-    prefixes.set(arm, width === arm.Parameters.length ? arm.Parameters : arm.Parameters.slice(0, width));
+    widths.set(arm, width);
   }
   const promisesResult = (arm: SignatureRecord) => {
     const source = arm[MethodContractDeclaration]!;
@@ -175,9 +175,9 @@ function projectsClassResults(own: readonly SignatureRecord[], inherited: readon
   };
   return own.every((arm) => inherited.every((parent) => {
     if (!promisesResult(parent) && !promisesResult(arm)) return true;
-    const old = prefixes.get(parent)!;
-    return old.length === parent.Parameters.length
-      && EveryFixedArgumentPair(old, prefixes.get(arm)!, (base, next) => IsSubtype(next.Type, base.Type, []));
+    const required = Math.min(widths.get(parent)!, widths.get(arm)!);
+    return FixedResultBindingsCompatible(parent.Parameters, arm.Parameters, required,
+      (a, b) => SameType(a.Type, b.Type), resultParameterSubtype);
   }));
 }
 

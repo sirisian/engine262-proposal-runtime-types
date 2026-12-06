@@ -2,35 +2,49 @@ import { Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { directInferenceEvidence, directOverloadBindings } from './direct-overload-inference.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { joinTypes } from './logical-types.mts';
 import { ContractFormals, ContractReadsCall } from './contract-parameters.mts';
 import { HasMethodTypeInputs, MethodSelector, MethodSelectorCovers } from './method-selectors.mts';
 import { sameConstructParameter } from './callable-shapes.mts';
 import { admitsMissingValue } from './reference-rest.mts';
 import { resolveOverloadByTypes, type OverloadResolution, type OverloadSignature } from './overloads.mts';
 import { IsAssignable, IsSubtype, OverrideParametersSubtype, SameType, SignatureNarrowingsSubtype } from './relations.mts';
-import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, builtinTypeRecord, substituteFreeTypeParameters, mentionsTypeParameter, type Known, type ParameterRecord, type SignatureRecord, type TypeRecord } from './records.mts';
+import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, builtinTypeRecord, makePrimitive, substituteFreeTypeParameters, mentionsTypeParameter, type Known, type ParameterRecord, type SignatureRecord, type TypeRecord } from './records.mts';
 
 /** #sec-typed-classes: one arm overrides another by its parameter types alone. */
 export const sameParameterTypes = (x: SignatureRecord, y: SignatureRecord): boolean => x.Parameters.length === y.Parameters.length
   && (x.Parameters as readonly ParameterRecord[]).every((p, i) => sameConstructParameter(p.Type ?? null, (y.Parameters as readonly ParameterRecord[])[i]?.Type ?? null));
 
 /** Width of the simple required class prefix used by a displaced result.
- * A selected body may also initialize trailing optional by-value bindings. */
+ * Remaining fixed by-value parameters can be required, then optional/defaulted. */
 export function classResultPrefix(parameters: readonly ParameterRecord[], declaration?: ParseNode): number {
   if (!declaration || HasMethodTypeInputs(declaration)) return 0;
   const formals = ContractFormals(declaration);
   if (formals.length !== parameters.length) return 0;
   let required = 0;
+  let hasOptional = false;
   for (const [i, parameter] of parameters.entries()) {
     const formal = formals[i], type = parameter.Type;
     if (formal.type !== 'SingleNameBinding' || parameter.Rest || parameter.Ref || !type
         || type.Kind === 'reference' || type.Kind === 'any' || mentionsTypeParameter(type)) return 0;
-    if (parameter.Optional || parameter.DeclaredDefault || formal.Initializer) continue;
-    if (i !== required || type.Kind !== 'nominal'
-        || (type.Declaration.type !== 'ClassDeclaration' && type.Declaration.type !== 'ClassExpression')) return 0;
-    required++;
+    if (parameter.Optional || parameter.DeclaredDefault || parameter.Initial !== undefined || formal.Initializer) {
+      hasOptional = true;
+    } else {
+      if (hasOptional) return 0;
+      if (i === required && type.Kind === 'nominal'
+          && (type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression')) required++;
+    }
   }
   return required;
+}
+
+const missingType = makePrimitive('undefined');
+const liveParameterType = (p: ParameterRecord) => p.Optional && !p.DeclaredDefault && p.Initial === undefined
+  ? joinTypes(p.Type, missingType) : p.Type;
+
+/** Result clauses read the binding after initialization and body reassignment. */
+export function resultParameterSubtype(base: ParameterRecord, next: ParameterRecord): boolean {
+  return IsSubtype(liveParameterType(next), liveParameterType(base), []);
 }
 
 /** The isolated positional witness used when comparing inherited entries. */
