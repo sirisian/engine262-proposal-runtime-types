@@ -8,7 +8,7 @@ import { MatchSpecializationList, SpecializationPatternError, SpecializationPatt
 import { IsSubtype, SameType } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
 import { instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
-import { declaredFamilyMethod } from './member-contracts.mts';
+import { replacementMethodMismatch, declaredFamilyMethod } from './member-contracts.mts';
 import { InheritedResultDeclarationsOf, InheritedWhereDeclarationOf } from './check.mts';
 import { ContractClauses, ContractPartsOf } from './predicate-implication.mts';
 import { FixedResultBindingsCompatible } from './named-arguments.mts';
@@ -280,6 +280,10 @@ export function MergePartialStructures(
           }
         } else if (inherited.length === 1 && MethodSelector(inherited[0][MethodContractDeclaration])) {
           checkInheritedMethod?.(property.key, inherited[0], own?.length === 1 ? own[0] : undefined, part);
+        } else if (!staticMembers && !property.classMethod && !own) {
+          // A partial getter supplies its returned callable; a setter-only
+          // descriptor supplies undefined. Neither installs a method arm.
+          if (replacementMethodMismatch(property.type, { Kind: 'function', Signatures: inherited }, type)) collision(String(property.key), part);
         } else collision(String(property.key));
         return property;
       });

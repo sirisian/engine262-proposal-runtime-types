@@ -54,8 +54,10 @@ test("inherited method parameters", () => {
   expectStaticTypeError("class B{m(x:uint8):uint8{return x;}}class D extends B{m:(x:string)=>uint8=()=>1;}");
 });
 
-test("inherited generic bad", () => {
-  expectThrownKind("class B<T:type>{m():T{throw 1;}}class D<T:type> extends B.<T>{m:string='s';}new D.<uint8>();", 'TypeError');
+test('a closed field mismatch is early and an erased class application checks at evaluation', () => {
+  const classes = "class B<T:type>{m():T{throw 1;}}class D<T:type> extends B.<T>{m:string='s';}";
+  expectStaticTypeError(classes + 'new D.<uint8>();');
+  expectThrownKind(classes + 'const family:any=D;new family.<uint8>();', 'TypeError');
 });
 
 test("rejects override generic getter field", () => {

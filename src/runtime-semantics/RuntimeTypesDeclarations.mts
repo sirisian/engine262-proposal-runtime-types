@@ -39,7 +39,7 @@ import type { Arguments, ReferenceRecord } from '../value.mts';
 import { ClaimEnumerator, MergesInheritedArms } from '../abstract-ops/runtime-types.mts';
 import { CreateArrayFromList } from '../abstract-ops/all.mts';
 import { CheckedPropertyKeyOf } from '../type-system/symbol-key-dependencies.mts';
-import { addMemberContract, declaredFamilyMethod, ordinaryTypedMethod, type MemberContract } from '../type-system/member-contracts.mts';
+import { instanceMemberParts, addMemberContract, declaredFamilyMethod, ordinaryTypedMethod, type MemberContract } from '../type-system/member-contracts.mts';
 import { IsAssignable, IsSubtype, SameType } from '../type-system/relations.mts';
 import { TypedNumberValue } from '../value.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
@@ -2883,8 +2883,7 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
     for (const [key, members] of evaluated) {
       // Ordinary fields live on the instance. A generated accessor contributes
       // a prototype pair under its public name and a separate private slot.
-      const data = members.filter((member) => member.Declaration?.type === 'FieldDefinition' && !member.Declaration.accessor);
-      const field = data.find((member) => member.type) ?? data.at(-1);
+      const { field, methods, getter, setter } = instanceMemberParts(members);
       if (field) {
         fields.add(key);
         // A field declaration's runtime contract has its evaluated key and
@@ -2901,11 +2900,9 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
         const name = Declaration && 'ClassElementName' in Declaration ? Declaration.ClassElementName : undefined;
         return name?.type !== 'PropertyName' || CheckedPropertyKeyOf(name) === key;
       })) continue;
-      const lastMethod = members.findLastIndex((member) => member.kind === 'method');
-      const lastAccessor = members.findLastIndex((member) => member.kind !== 'method');
-      if (lastMethod > lastAccessor) {
+      if (methods) {
         const arms: MemberContract[] = [];
-        for (const member of members.slice(lastAccessor + 1)) addMemberContract(arms, member);
+        for (const member of methods) addMemberContract(arms, member);
         const method = arms[0]!;
         const untyped = { Parameters: [], Return: null, Untyped: true, ThisType: SelfThisTypeRecord };
         const type = method.type ? instantiate(method.type) : undefined;
@@ -2915,9 +2912,6 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
         optional: false, readonly: false });
         continue;
       }
-      const pair = members.slice(lastMethod + 1);
-      const getter = pair.findLast((member) => member.kind === 'get' || member.kind === 'field');
-      const setter = pair.findLast((member) => member.kind === 'set' || (member.kind === 'field' && !member.readonly));
       const read = getter?.kind === 'field' ? getter.type : getter?.type?.Kind === 'function' ? getter.type.Signatures[0]?.Return : null;
       const write = setter?.kind === 'field' ? setter.type : setter?.type?.Kind === 'function' ? setter.type.Signatures[0]?.Parameters[0]?.Type : null;
       properties.set(key, { key, type: getter ? read ? instantiate(read) : anyType : builtinTypeRecord('undefined')!,

@@ -1,6 +1,6 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { SymbolValue } from '../value.mts';
-import { generatorDeclaredType, mentionsTypeParameter, type Known, type SignatureRecord, type TypeRecord } from './records.mts';
+import { makePrimitive, generatorDeclaredType, mentionsTypeParameter, substituteTypeParameters, type Known, type SignatureRecord, type TypeRecord } from './records.mts';
 import { MethodSelector } from './method-selectors.mts';
 import { IsSubtype, IsAssignable, SameType } from './relations.mts';
 
@@ -151,9 +151,31 @@ export function sameFieldContract(a: FieldContract, b: FieldContract): boolean {
       .every((key) => a.controls![key] === b.controls![key]));
 }
 
-/** #sec-typed-classes: an own field must preserve the inherited member's use. */
-export function inheritedFieldViolation(chain: readonly (readonly MemberContract[])[], receiver?: Known): string | SymbolValue | null {
-  if (!(chain[0] ?? []).some((member) => member.kind === 'field' && !member.static && member.type)) return null;
+/** Own storage wins over prototype declarations. Otherwise the final data
+ * descriptor or accessor pair determines what an ordinary read obtains. */
+export function instanceMemberParts(group: readonly MemberContract[]) {
+  const fields = group.filter((m) => m.Declaration?.type === 'FieldDefinition' && !m.Declaration.accessor);
+  const field = fields.find((m) => m.type) ?? fields.at(-1);
+  if (field) return { field };
+  const lastMethod = group.findLastIndex((m) => m.kind === 'method');
+  const lastAccessor = group.findLastIndex((m) => m.kind !== 'method');
+  if (lastMethod > lastAccessor) return { methods: group.slice(lastAccessor + 1) };
+  const pair = group.slice(lastMethod + 1);
+  return { getter: pair.findLast((m) => m.kind === 'get' || m.kind === 'field'),
+    setter: pair.findLast((m) => m.kind === 'set' || (m.kind === 'field' && !m.readonly)) };
+}
+
+export function replacementRead(parts: ReturnType<typeof instanceMemberParts>): Known {
+  if (parts.methods) return null;
+  if (parts.field) return parts.field.type;
+  if (!parts.getter) return parts.setter ? makePrimitive('undefined') : null;
+  if (parts.getter.kind === 'field') return parts.getter.type;
+  const signature = parts.getter.type?.Kind === 'function' ? parts.getter.type.Signatures[0] : undefined;
+  return signature?.Return ?? signature?.InferredReturn ?? null;
+}
+
+/** Describe the actual member-call receiver for an explicit this contract. */
+export function memberCallReceiver(chain: readonly (readonly MemberContract[])[], receiver?: Known): TypeRecord {
   // Runtime specialization has resolved the field records even when the
   // published declaration still names parameters. Rebuild only the read view
   // needed by an explicit receiver contract; no property is read from a value.
@@ -168,38 +190,54 @@ export function inheritedFieldViolation(chain: readonly (readonly MemberContract
     return { key, type: type ?? { Kind: 'any' }, optional: false,
       readonly: field ? !!field.readonly : member.kind === 'method' || !declarations.some((part) => part.kind === 'set') };
   }) };
-  const actual = receiver?.Kind === 'nominal' ? { ...receiver, Structure: shape } : shape;
-  const callable = (type: Known): Known => type?.Kind === 'function' ? { ...type,
-    Signatures: type.Signatures.map((signature) => ({ ...signature,
-      ThisType: signature.ThisType?.Kind === 'nominal' && signature.ThisType.Declaration.type === ('SelfThisMarker' as string)
-        ? undefined : signature.ThisType,
-    })),
-  } : type;
-  for (const field of chain[0] ?? []) {
-    if (field.kind !== 'field' || field.static || !field.type || field.type.Kind === 'any' || mentionsTypeParameter(field.type)) continue;
-    // An inherited own field already masks every prototype descriptor. Its
-    // independent storage redeclaration rule owns this case.
-    if (chain.slice(1).some((level) => level.some((member) => !member.static && member.key === field.key && member.kind === 'field'))) continue;
-    const inherited = chain.slice(1).map((level) => level.filter((member) => !member.static && member.key === field.key))
-      .find((level) => level.length > 0) ?? [];
-    for (const member of inherited) {
-      if (member.abstract || !member.type || member.type.Kind === 'any' || mentionsTypeParameter(member.type)) continue;
-      if (member.kind === 'method') {
-        let supplied = callable(field.type)!;
-        if (supplied.Kind === 'function') supplied = { ...supplied, Signatures: supplied.Signatures
-          .filter((signature) => !signature.ThisType || mentionsTypeParameter(signature.ThisType)
-            || mentionsTypeParameter(actual) || IsAssignable(actual, signature.ThisType))
-          .map((signature) => ({ ...signature, ThisType: undefined })) };
-        if (!IsSubtype(supplied, callable(member.type)!, [])) return field.key;
-      } else if (member.type.Kind === 'function') {
-        for (const signature of member.type.Signatures) {
-          const required = member.kind === 'get' ? signature.Return ?? signature.InferredReturn : signature.Parameters[0]?.Type;
-          if (!required || required.Kind === 'any') continue;
-          if (member.kind === 'get' ? !IsSubtype(field.type, required, [])
-            : field.readonly || !IsSubtype(required, field.type, [])) return field.key;
-        }
-      }
-    }
-  }
-  return null;
+  return receiver?.Kind === 'nominal' ? { ...receiver, Structure: shape } : shape;
+}
+
+/** A member call supplies the actual receiver. Retain only the arms that
+ * accept it, then compare their ordinary argument and result contracts. */
+type MemberReceiver = Known | (() => Known) | undefined;
+
+export function callableOnReceiver(type: TypeRecord, receiver: MemberReceiver): TypeRecord {
+  if (type.Kind === 'union') return { ...type, Members: type.Members.map((arm) => callableOnReceiver(arm, receiver)) };
+  if (type.Kind !== 'function' || !type.Signatures.some((arm) => arm.ThisType)) return type;
+  return { ...type, Signatures: type.Signatures
+    .filter(({ ThisType }) => {
+      if (!ThisType || (ThisType.Kind === 'nominal' && ThisType.Declaration.type === ('SelfThisMarker' as string))) return true;
+      const actual = typeof receiver === 'function' ? receiver() : receiver;
+      return !actual || mentionsTypeParameter(ThisType) || mentionsTypeParameter(actual) || IsAssignable(actual, ThisType);
+    })
+    .map((arm) => ({ ...arm, ThisType: undefined })) };
+}
+
+/** Signature-local parameters are bound even before any particular method
+ * call. Only a free class or enclosing parameter needs specialization here. */
+function openMethodSignature(signature: SignatureRecord): boolean {
+  const type = armType(signature);
+  if (!signature.TypeParameters?.length) return mentionsTypeParameter(type);
+  const locals = new Map<string, TypeRecord>(signature.TypeParameters.map((formal) => [formal.Name, { Kind: 'any' }]));
+  return mentionsTypeParameter(substituteTypeParameters(type, locals));
+}
+
+/** A gradual input defers that position. It cannot discharge another arm's
+ * concrete type. A union-valued read must meet the promise on every branch. */
+export function replacementMethodMismatch(supplied: Known | undefined, method: Known, receiver?: MemberReceiver): boolean {
+  if (!supplied || supplied.Kind === 'any' || method?.Kind !== 'function') return false;
+  if (supplied.Kind === 'union') return supplied.Members.some((arm) => replacementMethodMismatch(arm, method, receiver));
+  if (supplied.Kind === 'function' ? supplied.Signatures.some(openMethodSignature) : mentionsTypeParameter(supplied)) return false;
+  const candidate = callableOnReceiver(supplied, receiver);
+  return method.Signatures.some((signature) => {
+    const promised = armType(signature);
+    return !openMethodSignature(signature) && !IsSubtype(candidate, promised, []);
+  });
+}
+
+/** For a dynamically discovered accessor, preserve the earlier field
+ * read/write checks. The declaration-level field/accessor kind rule is separate. */
+export function fieldAccessorMismatch(field: MemberContract, parts: ReturnType<typeof instanceMemberParts>): boolean {
+  if (!field.type || field.type.Kind === 'any' || mentionsTypeParameter(field.type)) return false;
+  const { getter, setter } = parts;
+  const read = getter && replacementRead(parts);
+  if (read && read.Kind !== 'any' && !mentionsTypeParameter(read) && !IsSubtype(field.type, read, [])) return true;
+  const write = setter?.kind === 'field' ? setter.type : setter?.type?.Kind === 'function' ? setter.type.Signatures[0]?.Parameters[0]?.Type : null;
+  return !!write && write.Kind !== 'any' && !mentionsTypeParameter(write) && (!!field.readonly || !IsSubtype(write, field.type, []));
 }

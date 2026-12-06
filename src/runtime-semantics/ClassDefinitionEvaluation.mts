@@ -1,4 +1,4 @@
-import { CheckEvaluatedPartialMethods, PrepareClassMethodFamily } from '../type-system/partial-method-families.mts';
+import { CheckEvaluatedPartialMethods, PrepareClassMethodFamily, RecordMethodReplacement } from '../type-system/partial-method-families.mts';
 import { operatorTableKey } from '../type-system/overloads.mts';
 import { OwnOrdinaryConversions, type OrdinaryConversionDeclaration } from '../type-system/ordinary-conversions.mts';
 import type { OverloadSignature } from '../type-system/overloads.mts';
@@ -8,7 +8,7 @@ import { TypeNodeToTypeRecord, IsOfType } from '../type-system/runtime.mts';
 import { COLLECTION_LIBRARY_NAMES, SameType } from '../type-system/relations.mts';
 import { ClassParticipatesInTypes } from '../type-system/class-participation.mts';
 import { MethodContractDeclaration, AbstractMethodDeclaration, displayType, typeParameterRecordsOf, parameterFromDeclaration, mentionsTypeParameter } from '../type-system/records.mts';
-import { CallDecorator, OpenDecorationContext, CloseDecorationContext, MergeInheritedOverloads } from '../abstract-ops/runtime-types.mts';
+import { CallDecorator, OpenDecorationContext, CloseDecorationContext, MergeInheritedOverloads, MergesInheritedArms } from '../abstract-ops/runtime-types.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
 import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
 import { TakePendingPlacement } from '../abstract-ops/placement.mts';
@@ -45,10 +45,11 @@ import { DefinePropertyOrThrow, OrdinaryHasInstance } from '../abstract-ops/all.
 import { DefaultValueOf, evaluateTypeInitializer } from '../type-system/runtime.mts';
 import { CreateArrayFromList } from '../abstract-ops/all.mts';
 import { anyType } from '../type-system/records.mts';
+import { sameParameterTypes } from '../type-system/inherited-method-contracts.mts';
 import { CreateTokenStream } from '../intrinsics/TokenStream.mts';
 import { TokensOf } from '../parser/TokensOf.mts';
 import { PublishedReturnTypeOf, PublishedClassTypeOf, SpecializedAccessorReadViolation } from '../type-system/check.mts';
-import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from '../type-system/member-contracts.mts';
+import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, instanceMemberParts, replacementRead, fieldAccessorMismatch, memberCallReceiver, callableOnReceiver, replacementMethodMismatch, type MemberContract, sameFieldContract, type FieldContract } from '../type-system/member-contracts.mts';
 import { TakePendingCalleeContext } from '../type-system/runtime.mts';
 import {
   DefineMethod,
@@ -748,7 +749,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   }
   if (surroundingAgent.feature('runtime-types') && !unspecializedGeneric && ClassTail.parent) {
     const mismatch = SpecializedAccessorReadViolation(ClassTail.parent);
-    if (mismatch) return Throw.TypeError('method $1 cannot supply the specialized inherited accessor read type $2',
+    if (mismatch) return Throw.TypeError('member $1 does not preserve the specialized inherited contract $2',
       typeof mismatch.key === 'string' ? Value(mismatch.key) : mismatch.key, Value(displayType(mismatch.read)));
   }
   // 9. Let proto be OrdinaryObjectCreate(protoParent).
@@ -1610,13 +1611,16 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       }
       memberContracts.set(F, own);
       const chain: MemberContract[][] = [];
+      const owners: Value[] = [];
       let contractOwner: Value = F;
       while (contractOwner instanceof ObjectValue) {
+        owners.push(contractOwner);
         chain.push(memberContracts.get(contractOwner) ?? []);
         contractOwner = Q(yield* contractOwner.GetPrototypeOf());
       }
-      const masked = unspecializedGeneric ? null : inheritedFieldViolation(chain, ClassTail.parent && PublishedClassTypeOf(ClassTail.parent));
-      if (masked !== null) return Throw.TypeError('field $1 does not preserve its inherited member contract',
+      const receiver = ClassTail.parent && PublishedClassTypeOf(ClassTail.parent);
+      const masked = unspecializedGeneric ? null : evaluatedMethodMask(owners, chain, receiver);
+      if (masked !== null) return Throw.TypeError('member $1 does not preserve its inherited member contract',
         typeof masked === 'string' ? Value(masked) : masked);
       const violation = abstractMemberViolation(chain, modifiers.includes('abstract'));
       if (violation) return Throw.TypeError(violation.kind === 'signature'
@@ -2708,6 +2712,38 @@ export function ImplementedAbstractSignature(fn: Value, key: string | SymbolValu
 /** Evaluated declaration keys and contracts, without reading instance values. */
 export function OwnClassMemberContractsOf(owner: Value): readonly MemberContract[] {
   return memberContracts.get(owner) ?? [];
+}
+
+/** Use evaluated keys and public declarations, without obtaining the property
+ * or running a getter. Only ordinary overloads merged by the actual family
+ * contribute more signatures from further up the chain. */
+function evaluatedMethodMask(owners: readonly Value[], chain: readonly (readonly MemberContract[])[], receiver?: TypeRecord) {
+  const parents = owners.slice(1);
+  let actual: TypeRecord | undefined;
+  for (const [key, group] of OwnInstanceDeclarationsOf(owners[0])) {
+    const own = instanceMemberParts(group);
+    const supplied = replacementRead(own);
+    if (!supplied || supplied.Kind === 'any') continue;
+    const inherited = parents.map((owner) => OwnInstanceDeclarationsOf(owner).get(key));
+    if (inherited.some((level) => level?.some((m) => m.Declaration?.type === 'FieldDefinition' && !m.Declaration.accessor))) continue;
+    const arms: SignatureRecord[] = [];
+    for (const [i, level] of inherited.entries()) {
+      if (!level) continue;
+      const parts = instanceMemberParts(level);
+      if (!parts.methods) {
+        if (!arms.length && own.field && fieldAccessorMismatch(own.field, parts)) return key;
+        break;
+      }
+      const signatures = parts.methods.flatMap((m) => !m.abstract && m.type?.Kind === 'function' ? m.type.Signatures : []);
+      const retained = signatures.filter((arm) => !arms.some((nearer) => sameParameterTypes(nearer, arm)));
+      arms.push(...retained);
+      if (!MergesInheritedArms(parents[i], key)) break;
+    }
+    const read = callableOnReceiver(supplied, () => actual ??= memberCallReceiver(chain, receiver));
+    if (replacementMethodMismatch(read, { Kind: 'function', Signatures: arms })) return key;
+    RecordMethodReplacement(owners[0], key, read);
+  }
+  return null;
 }
 
 /** Per-key declaration order distinguishes prototype accessor halves from own storage. */

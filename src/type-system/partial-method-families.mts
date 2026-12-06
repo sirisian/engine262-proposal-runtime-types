@@ -10,7 +10,7 @@ import { DescribeEntryContract, EntryContractImplied, UnrestrictedMethodEntry, t
 import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector, MethodSelectorCovers } from './method-selectors.mts';
 import { ContractReadsCall } from './contract-parameters.mts';
 import { AreDisjoint } from './relations.mts';
-import { declaredFamilyMethod, type MemberContract } from './member-contracts.mts';
+import { declaredFamilyMethod, replacementMethodMismatch, instanceMemberParts, replacementRead, callableOnReceiver, type MemberContract } from './member-contracts.mts';
 import { MethodContractDeclaration, type SignatureRecord, type TypeRecord } from './records.mts';
 import { RegisteredNominalConversion } from './ordinary-conversions.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
@@ -34,6 +34,7 @@ interface EntryArm {
   coverage?: readonly ParseNode.TypeParameters[];
 }
 interface Slot {
+  replacementRead?: TypeRecord;
   own?: Arms | null;
   partial?: boolean;
   method?: WeakRef<ObjectValue>;
@@ -125,7 +126,10 @@ function below(first: Slot | undefined, key: Key, added: Arms) {
   const pending = [...first?.children ?? []].map((slot) => ({ slot, incoming: added }));
   while (pending.length) {
     const { slot, incoming } = pending.pop()!;
-    if (slot.own === null) continue;
+    if (slot.own === null) {
+      if (replacementMethodMismatch(slot.replacementRead, { Kind: 'function', Signatures: incoming })) return error(key, 'contract');
+      continue;
+    }
     let kept = incoming;
     if (slot.own) {
       const why = conflict(slot.own, incoming);
@@ -399,9 +403,39 @@ export function PrepareClassMethodFamily(ctor: Value, parent: Value, declaration
   return failed;
 }
 
+/** Remember the read type, with explicit receiver requirements already
+ * checked. The descendant constructor is not needed by later publication. */
+export function RecordMethodReplacement(ctor: Value, key: Key, supplied: TypeRecord): void {
+  const family = families.get(ctor);
+  if (!family) return;
+  const slot = family.instance.get(key) ?? {};
+  slot.own = null;
+  slot.replacementRead = supplied;
+  family.instance.set(key, slot);
+}
+
+function conflictsWithReplacement(family: Family, key: Key, read: TypeRecord, partialOnly = false): boolean {
+  let nearer: Arms = [];
+  for (const prior of ancestorSlots(family, 'instance', key)) {
+    const inherited = remaining(prior.own!, nearer);
+    if ((!partialOnly || prior.partial) && replacementMethodMismatch(read, { Kind: 'function', Signatures: inherited })) return true;
+    nearer = nearer.concat(inherited);
+  }
+  return false;
+}
+
+function partialRead(ctor: object, member: MemberContract, members: readonly MemberContract[]) {
+  if (member.static || (member.kind !== 'get' && member.kind !== 'set')) return undefined;
+  const read = replacementRead(instanceMemberParts(members.filter((m) => !m.static && m.key === member.key)));
+  if (!read || read.Kind === 'any') return undefined;
+  const receiver = ctor instanceof ObjectValue && LookupClassType(ctor);
+  return callableOnReceiver(read, receiver && isTypeObject(receiver) ? receiver.TypeRecord : null);
+}
+
 function checkFormation(family: Family) {
   if (family.checkedEpoch === partialEpoch) return undefined;
   if (family.parent) for (const side of ['instance', 'static'] as const) for (const [key, slot] of family[side]) {
+    if (slot.replacementRead && conflictsWithReplacement(family, key, slot.replacementRead, true)) return error(key, 'contract');
     if (!slot.own) continue;
     const failed = above(family, side, key, slot.own, !!slot.partial);
     if (failed) return failed;
@@ -448,7 +482,7 @@ export function PublishClassMethodFamily(ctor: object) {
     enableDescendants(slot, key, next);
   }
   for (const side of ['instance', 'static'] as const) for (const [key, slot] of family[side]) {
-    if (slot.own || slot.children?.size) connect(family, side, key, slot);
+    if (slot.own || slot.replacementRead || slot.children?.size) connect(family, side, key, slot);
   }
   return undefined;
 }
@@ -488,6 +522,9 @@ export function CheckPartialFamilyMethod(ctor: object, method: FamilyMethod) {
  * declaration decorator has already run and cannot replace the method body. */
 export function CheckEvaluatedPartialMethods(ctor: Value, members: readonly MemberContract[], homes: readonly { home: ObjectValue, holder: ObjectValue }[]) {
   for (const member of members) {
+    const read = partialRead(ctor, member, members);
+    const family = families.get(ctor);
+    if (family && read && conflictsWithReplacement(family, member.key, read)) return error(member.key, 'contract');
     const arms = familyMethodArms(member, true);
     if (!HasPartialFamilyComparison(ctor, member.key, member.static)) continue;
     const holder = homes.find((side) => (side.home === ctor) === !!member.static)?.holder;
@@ -513,6 +550,7 @@ export function PublishPartialFamilyMethods(ctor: object, node: ParseNode.ClassD
       slots.set(member.key, slot);
     }
     slot.own = familyMethodArms(member, true);
+    slot.replacementRead = partialRead(ctor, member, members);
     slot.partial = true;
     if (slot.own) {
       slot.method = declaredMethod(family, ctor, member.key, member.static);
@@ -523,6 +561,6 @@ export function PublishPartialFamilyMethods(ctor: object, node: ParseNode.ClassD
       enableDescendants(slot, member.key);
     }
     partialEpoch = {};
-    if (!existed && slot.own && family.published) connect(family, side, member.key, slot);
+    if (!existed && (slot.own || slot.replacementRead) && family.published) connect(family, side, member.key, slot);
   }
 }

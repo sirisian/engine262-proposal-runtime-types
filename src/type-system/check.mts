@@ -112,7 +112,7 @@ import {
   typeArgumentNameOf as typeArgumentNameOfShared,
   assignTypeArguments as assignTypeArgumentsShared,
 } from './type-argument-order.mts';
-import { ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { signatureResult, ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
@@ -148,7 +148,7 @@ import {
   awaitedElementType, numericFamilyOf, isRangeFamilyName, rangePropertyType, rangeArithmeticResultType, rangeIntersectionResultType, boundOrdinalOf, spanElementOfReceiver, isReadonlySpanReceiver, WINDOW_LIBRARY_NAMES, spanExtentOfReceiver, iteratorMethodSignature, collectionMethodSignature, promiseMethodSignature,
   libraryConstructParameters, iteratorHelperType,
 } from './std-signatures.mts';
-import { ordinaryTypedMethod, declaredFamilyMethod, memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, inheritedFieldViolation, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
+import { ordinaryTypedMethod, declaredFamilyMethod, memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, callableOnReceiver, replacementMethodMismatch, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
 import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
@@ -1666,7 +1666,7 @@ const publishedClassTypes = new WeakMap<object, TypeRecord>();
 // Imported member signatures can point back across a linking component.
 // Keep one shell per top-level class until all of its member edges are filled.
 let linkingClassShells: Map<ParseNode, TypeRecord> | undefined;
-type AccessorReadContract = { key: string | SymbolValue, method: ParseNode, read: TypeRecord, supplied: TypeRecord };
+type AccessorReadContract = { key: string | SymbolValue, method: ParseNode, read: TypeRecord, supplied: TypeRecord, callReceiver?: TypeRecord };
 type AccessorClassParameter = ParseNode.TypeParameter | ParseNode.CaptureBinding;
 const pendingAccessorReads = new WeakMap<ParseNode, { contracts: AccessorReadContract[], formals: readonly AccessorClassParameter[] }>();
 
@@ -1684,10 +1684,15 @@ export function SpecializedAccessorReadViolation(declaration: ParseNode, binding
   const { contracts, formals } = pending;
   const bound = bindings ?? TypeParameterBindingsFor(formals, currentTypeParameterFrame());
   if (!bound.size) return undefined;
-  for (const { key, method, read, supplied } of contracts) {
+  for (const { key, method, read, supplied, callReceiver } of contracts) {
+    // Construction validates replacement reads against the executed class's
+    // declaration records. A checker description alone has no evaluated family identity.
+    if (callReceiver && !bindings) continue;
     const expected = substituteFreeTypeParameters(read, bound, formals);
     const actual = substituteFreeTypeParameters(supplied, bound, formals);
-    if (expected && actual && (knownNonObject(expected) || incompatibleCallableRead(expected, actual))) {
+    if (expected && actual && (callReceiver
+      ? replacementMethodMismatch(actual, expected, substituteFreeTypeParameters(callReceiver, bound, formals))
+      : knownNonObject(expected) || incompatibleCallableRead(expected, actual))) {
       return { key, method, read: expected };
     }
   }
@@ -7584,7 +7589,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // selected body's evaluation discharge its obligations in that family.
     if (pendingAccessorReads.has(declaration) && !aliasCasesOf(declaration).length) {
       const mismatch = SpecializedAccessorReadViolation(declaration, bindings);
-      if (mismatch) reportType('rt-inherited-contract', mismatch.method, 'method $1 cannot supply the specialized inherited accessor read type $2',
+      if (mismatch) reportType('rt-inherited-contract', mismatch.method, 'member $1 does not preserve the specialized inherited contract $2',
         typeof mismatch.key === 'string' ? Value(mismatch.key) : mismatch.key, Value(displayType(mismatch.read)));
     }
   };
@@ -12637,26 +12642,34 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return item.parent;
   };
   type MethodGroups = Map<string | SymbolValue, readonly SignatureRecord[]>;
-  type ClassGroups = { instance?: MethodGroups, static?: MethodGroups };
+  type ClassGroups = { instance?: MethodGroups, static?: MethodGroups, reads?: Map<string | SymbolValue, TypeRecord> };
   const earlierMethodGroups = new WeakMap<ParseNode, Map<ParseNode, ClassGroups>>();
-  const rememberMethodGroups = (cls: ParseNode, properties: readonly { key: string | SymbolValue, type: TypeRecord }[],
-    keys: ReadonlySet<string | SymbolValue>, staticMembers: boolean): void => {
-    if (keys.size === 0 || IsPartialDeclaration(cls) || !(cls.type === 'ClassDeclaration' || cls.type === 'ClassExpression')
-      || !cls.ClassTail.ClassHeritage || cls.TypeParameters || classDecorators(cls)?.length) return;
+  const classGroupsForPartial = (cls: ParseNode): ClassGroups | undefined => {
+    if (IsPartialDeclaration(cls) || !(cls.type === 'ClassDeclaration' || cls.type === 'ClassExpression')
+      || !cls.ClassTail.ClassHeritage || cls.TypeParameters || classDecorators(cls)?.length) return undefined;
     const list = classStatementList(cls);
-    if (!list || !containsPartial.has(list)) return;
-    const groups: MethodGroups = new Map();
-    for (const { key, type } of properties) if (keys.has(key) && type?.Kind === 'function'
-      && type.Signatures.some((arm) => !(arm as DeclaredOverload).Untyped)) groups.set(key, type.Signatures);
-    if (!groups.size) return;
+    if (!list || !containsPartial.has(list)) return undefined;
     let classes = earlierMethodGroups.get(list);
     if (!classes) {
       classes = new Map();
       earlierMethodGroups.set(list, classes);
     }
-    const sides = classes.get(cls) ?? {};
-    sides[staticMembers ? 'static' : 'instance'] = groups;
-    classes.set(cls, sides);
+    let sides = classes.get(cls);
+    if (!sides) {
+      sides = {};
+      classes.set(cls, sides);
+    }
+    return sides;
+  };
+  const rememberMethodGroups = (cls: ParseNode, properties: readonly { key: string | SymbolValue, type: TypeRecord }[],
+    keys: ReadonlySet<string | SymbolValue>, staticMembers: boolean): void => {
+    if (!keys.size) return;
+    const sides = classGroupsForPartial(cls);
+    if (!sides) return;
+    const groups: MethodGroups = new Map();
+    for (const { key, type } of properties) if (keys.has(key) && type?.Kind === 'function'
+      && type.Signatures.some((arm) => !(arm as DeclaredOverload).Untyped)) groups.set(key, type.Signatures);
+    if (groups.size) sides[staticMembers ? 'static' : 'instance'] = groups;
   };
 
   /**
@@ -13060,19 +13073,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     base: Extract<TypeRecord, { Kind: 'nominal' }>, directBase: Known, between: readonly ParseNode[], priorParts: readonly ParseNode[], reportFor: (key: string | SymbolValue) => typeof reportType): void => {
     for (const side of ['instance', 'static'] as const) {
       const own = sides[side];
-      if (!own) continue;
       const isStatic = side === 'static';
-      if (![...own.keys()].some((key) => declaresMethod(part, key, isStatic))) continue;
+      const reads = isStatic ? undefined : sides.reads;
+      if (![...own?.keys() ?? [], ...reads?.keys() ?? []].some((key) => declaresMethod(part, key, isStatic))) continue;
       const contribution = partialContribution(part, isStatic);
       const bindings = PartialBindings(base, contribution);
       if (!bindings) continue;
       const shape = BoundPartialStructure(base, contribution, bindings);
       if (shape?.Kind !== 'object') continue;
       for (const { key, type } of shape.Properties) {
-        const mine = own.get(key);
-        if (!mine || type?.Kind !== 'function' || !declaresMethod(part, key, isStatic)) continue;
+        const mine = own?.get(key), read = reads?.get(key);
+        if ((!mine && !read) || type?.Kind !== 'function' || !declaresMethod(part, key, isStatic)) continue;
         const diagnose = reportFor(key);
         const incoming = inheritedAcross(key, side, type.Signatures, between, groups, priorParts);
+        if (replacementMethodMismatch(read, { Kind: 'function', Signatures: incoming })) {
+          diagnose('rt-inherited-contract', part, 'method $1 is incompatible with a derived member read',
+            typeof key === 'string' ? Value(key) : key);
+        }
+        if (!mine) continue;
         for (const sig of mine) for (const parent of incoming) {
           if (sameParameterTypes(sig, parent)) checkExactOverride(cls, key, sig, parent, directBase, part, diagnose);
         }
@@ -14800,18 +14818,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
       }
     }
-    if (dependentReads.length) {
-      // An ordinary local class can close over a surrounding class or function
-      // parameter. Pick the nearest declaration of each visible name.
-      const formals = new Map<string, AccessorClassParameter>();
-      for (let owner: ParseNode | undefined | null = n; owner; owner = owner.parent) {
-        const params = (owner as ParseNode.ClassDeclaration).TypeParameters;
-        for (const formal of [...params?.TypeParameterList ?? [], ...params?.Captures ?? []]) {
-          if (!formals.has(formal.BindingIdentifier.name)) formals.set(formal.BindingIdentifier.name, formal);
-        }
-      }
-      pendingAccessorReads.set(n, { contracts: dependentReads, formals: [...formals.values()] });
-    } else pendingAccessorReads.delete(n);
     const withArms = withInheritedArms(n, Properties, instanceMethodKeys, inheritedMembers, origin?.declaration, false, parts, base);
     const effectiveDeclaredProperties = [...withArms];
     const receiver: TypeRecord = {
@@ -14826,6 +14832,56 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       PendingHeritageArguments: pendingHeritageArguments || undefined,
     } as TypeRecord;
     inferClassMethods(acc, () => receiver);
+    // The inherited surface already contains the retained overloads and the
+    // substitutions from specialization. A getter supplies the function it
+    // returns; a setter-only descriptor supplies undefined on a read.
+    const maskedMethods = new Set<string | SymbolValue>();
+    const parent = origin ?? boundedOrigin;
+    if (parent && overrideStructure?.Kind === 'object') {
+      for (const property of Properties) {
+        const key = property.key;
+        if (inheritedFields.includes(key) || !(acc.fieldProperties.has(key) || getterKeys.has(key) || setterTypes.has(key))) continue;
+        const own = declaredClassMember(n, key, false);
+        if (!own || own.owner !== n || own.kind === 'method') continue;
+        const read = own.kind === 'setter' ? undefinedType : own.node.type === 'FieldDefinition' && !own.node.TypeAnnotation
+          ? anyTypeRecord : inferredPropertyType(property);
+        if (read && read.Kind !== 'any') {
+          const sides = classGroupsForPartial(n);
+          if (sides) (sides.reads ??= new Map()).set(key, callableOnReceiver(read, receiver));
+        }
+        const prior = declaredClassMember(parent.declaration, key, false);
+        const published = overrideStructure.Properties.find((p) => p.key === key)?.type;
+        if (published?.Kind !== 'function') continue;
+        if (prior?.kind !== 'method' && (prior || !parts.length || !inheritedMethodType(parent.declaration, key, false, parts, base, published))) {
+          // The combined type can already include a later partial. Its actual
+          // publication owns the check when no present declaration supplies it.
+          if (!prior) maskedMethods.add(key);
+          continue;
+        }
+        maskedMethods.add(key);
+        if (!read || read.Kind === 'any' || published.Signatures.every((arm) => arm.Untyped && !signatureResult(arm))) continue;
+        if (replacementMethodMismatch(read, published, receiver)) {
+          reportType('rt-inherited-contract', own.node, 'member $1 does not preserve its inherited method contract',
+            typeof key === 'string' ? Value(key) : key);
+        }
+        if (mentionsTypeParameter(read) || mentionsTypeParameter(published)) {
+          dependentReads.push({ key, method: own.node, read: published, supplied: read, callReceiver: receiver });
+        }
+      }
+    }
+    if (dependentReads.length) {
+      // An ordinary local class can close over a surrounding class or function
+      // parameter. Pick the nearest declaration of each visible name.
+      const formals = new Map<string, AccessorClassParameter>();
+      for (let owner: ParseNode | undefined | null = n; owner; owner = owner.parent) {
+        const params = (owner as ParseNode.ClassDeclaration).TypeParameters;
+        for (const formal of [...params?.TypeParameterList ?? [], ...params?.Captures ?? []]) {
+          if (!formals.has(formal.BindingIdentifier.name)) formals.set(formal.BindingIdentifier.name, formal);
+        }
+      }
+      pendingAccessorReads.set(n, { contracts: dependentReads, formals: [...formals.values()] });
+    } else pendingAccessorReads.delete(n);
+
     const operators = new Map<string, TypeRecord>();
     const contribution = partialContribution(n);
     for (const member of classBodyOf(n)) {
@@ -15187,6 +15243,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // what unblocks it is a primitive case carrying the design's table of
       // free conversions.
       for (const key of getterKeys) {
+        if (maskedMethods.has(key)) continue;
         const own = Properties.find((prop) => prop.key === key);
         const inherited = overrideStructure.Properties.find((prop) => prop.key === key);
         // Judged for every pair of types, not only class ones. This was once
@@ -53470,8 +53527,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           inheritedMembers.push(...level.filter((prior) => !inheritedMembers.some((nearer) => replacesContract(nearer, prior))));
           chain.push(members);
         }
-        const masked = inheritedFieldViolation(chain, instanceType);
-        if (masked !== null) reportType('rt-inherited-contract', (node as ParseNode), 'field $1 does not preserve its inherited member contract', typeof masked === 'string' ? Value(masked) : masked);
         // Attach each reachable contract to the body that overrides or implements its call view.
         for (const member of ownMembers) {
           if (member.kind === 'field' || !member.Declaration) continue;

@@ -2060,7 +2060,7 @@ export function HasSlotInsideApplication(pattern: TypeRecord): boolean {
 }
 
 /** The result contract consulted by conformance, never by overload identity. */
-function signatureResult(signature: SignatureRecord): TypeRecord | null {
+export function signatureResult(signature: SignatureRecord): TypeRecord | null {
   // A completed any join publishes no contract. Keep it distinct from a
   // written any annotation, which is a declared result promise.
   return signature.Return ?? (signature.InferredReturn?.Kind === 'any' ? null : signature.InferredReturn) ?? null;
