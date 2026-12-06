@@ -6,11 +6,12 @@ import { assignTypeArguments } from './type-argument-order.mts';
 import { MatchSpecializationList, SpecializationPatternError, SpecializationPatternsOf } from './specialization-patterns.mts';
 import { IsSubtype } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
-import { instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
+import { instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type ParameterRecord, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
 import { declaredFamilyMethod } from './member-contracts.mts';
 import { InheritedResultDeclarationsOf, InheritedWhereDeclarationOf } from './check.mts';
 import { ContractClauses, ContractPartsOf } from './predicate-implication.mts';
-import { requiredClassParameter, sameParameterTypes } from './inherited-method-contracts.mts';
+import { EveryFixedArgumentPair } from './named-arguments.mts';
+import { classResultPrefix, sameParameterTypes } from './inherited-method-contracts.mts';
 import { HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 
@@ -158,20 +159,26 @@ function hasPlainOverloadContract(arm: SignatureRecord): boolean {
 // A result-only overlap has a second proof: the selected body supplies a
 // binding that every potentially displaced result declaration can read.
 function projectsClassResults(own: readonly SignatureRecord[], inherited: readonly SignatureRecord[]): boolean {
-  const arms = [...own, ...inherited];
-  if (!arms.every((arm) => {
+  const prefixes = new Map<SignatureRecord, readonly ParameterRecord[]>();
+  for (const arm of [...own, ...inherited]) {
     const declaration = arm[MethodContractDeclaration];
     const result = arm.Return ?? arm.InferredReturn;
-    return declaration && result && result.Kind !== 'any' && !mentionsTypeParameter(result)
-      && !arm.Narrows?.length && !ContractPartsOf(declaration).entries.length && !InheritedWhereDeclarationOf(declaration)
-      && requiredClassParameter(arm.Parameters, declaration);
-  })) return false;
+    if (!declaration || !result || result.Kind === 'any' || mentionsTypeParameter(result)
+        || arm.Narrows?.length || ContractPartsOf(declaration).entries.length || InheritedWhereDeclarationOf(declaration)) return false;
+    const width = classResultPrefix(arm.Parameters, declaration);
+    if (!width) return false;
+    prefixes.set(arm, width === arm.Parameters.length ? arm.Parameters : arm.Parameters.slice(0, width));
+  }
   const promisesResult = (arm: SignatureRecord) => {
     const source = arm[MethodContractDeclaration]!;
     return ContractPartsOf(source).results.length > 0 || InheritedResultDeclarationsOf(source).length > 0;
   };
-  return own.every((arm) => inherited.every((parent) => (!promisesResult(parent) && !promisesResult(arm))
-    || IsSubtype(arm.Parameters[0].Type!, parent.Parameters[0].Type!, [])));
+  return own.every((arm) => inherited.every((parent) => {
+    if (!promisesResult(parent) && !promisesResult(arm)) return true;
+    const old = prefixes.get(parent)!;
+    return old.length === parent.Parameters.length
+      && EveryFixedArgumentPair(old, prefixes.get(arm)!, (base, next) => IsSubtype(next.Type, base.Type, []));
+  }));
 }
 
 /** #sec-partial-classes: all matching extensions contribute, with no winner. */

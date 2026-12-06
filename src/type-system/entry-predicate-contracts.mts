@@ -21,6 +21,7 @@ export interface PredicateContext {
 
 interface Capture { identity?: object; name?: string; primitiveType?: string; value?: bigint | number; domain?: TypeRecord }
 interface PredicateBindings {
+  positions?: readonly number[];
   names: readonly string[];
   captures: ReadonlyMap<string, Capture>;
   contexts: ReadonlyMap<ParseNode, object>;
@@ -117,7 +118,7 @@ export function ResultPredicateBindings(source: ParseNode, context: PredicateCon
 
 export function SameResultPredicate(left: ParseNode.WhereClause, a: PredicateBindings, right: ParseNode.WhereClause, b: PredicateBindings): boolean {
   return SameContractPredicate(left.RefinementPredicate, right.RefinementPredicate, a.names, b.names, (x, y) => {
-    const property = SameContractSubject(x, y);
+    const property = SameContractSubject(x, y, a.positions, b.positions);
     if (property !== undefined) return property;
     if (x.name === 'arguments' && y.name === 'arguments') return true;
     const from = a.captures.get(x.name), to = b.captures.get(y.name);

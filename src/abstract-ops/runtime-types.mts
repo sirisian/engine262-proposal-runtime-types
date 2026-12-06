@@ -1,7 +1,7 @@
 import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { ContractSubjectsOf, ContractPatternLayout, CorrespondingContractName, PotentialContractSubjects, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
-import { requiredClassParameter } from '../type-system/inherited-method-contracts.mts';
+import { classResultPrefix } from '../type-system/inherited-method-contracts.mts';
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
 import { ResultPredicateBindings, SameResultPredicate } from '../type-system/entry-predicate-contracts.mts';
 import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
@@ -54,7 +54,7 @@ import { BindCallArgumentItems } from '../runtime-semantics/ArgumentListEvaluati
 import { TakeBodyContext, TakePendingCalleeContext, SetPendingCalleeContext } from '../type-system/runtime.mts';
 import { ClassFamilyOf, GenericClassDeclarationOf, MaterializeSpecialization } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { classConstructorOfNode, ImplementedAbstractSignature } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
-import { describeParameters, minimumArity, resolveOverloadChecked, resolveOverloadByTypes, type OverloadResolution, type OverloadParameter, type OverloadSignature, operatorTableKey } from '../type-system/overloads.mts';
+import { describeParameters, minimumArity, resolveOverloadChecked, resolveOverloadByTypes, type OverloadResolution, type OverloadParameter, type OverloadSignature, type PlacedOverload, operatorTableKey } from '../type-system/overloads.mts';
 import { CreateRangeObject, isRangeObject } from '../intrinsics/Range.mts';
 import { isDecimalObject, DoubleFromDecimal, CreateDecimalValue, CreateDecimalSpecial, ParseDecimalDigits, DecimalFromRational, DecimalFromResult } from '../intrinsics/Decimal.mts';
 import { CreateComplexValue, isComplexObject } from '../intrinsics/Complex.mts';
@@ -6218,7 +6218,7 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
   }
   // A clause written on this body reads the ordinary activation, including
   // locals introduced by destructuring. Other readings use positional bindings.
-  const scope = (reading: ContractReading) => reading.captured === fn && reading.declaration === implementation ? undefined : reading;
+  const scope = (reading: ContractReading) => !reading.positions && reading.captured === fn && reading.declaration === implementation ? undefined : reading;
   if (phase !== 'result') {
     let refusal: ThrowCompletion | undefined;
     for (const entry of invocation.entries) {
@@ -6254,6 +6254,10 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
 
 type ContractReading = {
   declaration: ParseNode,
+  // Indexed by the displaced declaration's formal, independent of argument value identity.
+  positions?: readonly number[],
+  projectedFormals?: readonly ParseNode[],
+  projectedBindings?: ResultBindings,
   selectorBindings?: ReadonlyMap<string, TypeRecord>,
   application?: Extract<TypeRecord, { Kind: 'nominal' }>,
   captured?: CapturedTypeContext,
@@ -6323,7 +6327,7 @@ export function InheritMethodContracts(method: object, parent: object, intersect
 
 function sameReading(prior: ReadContract, method: object, reading: ContractReading): boolean {
   const other = prior.reading;
-  return other.declaration === reading.declaration && other.home === reading.home
+  return other.positions === reading.positions && other.declaration === reading.declaration && other.home === reading.home
     && (method === prior.method || (!!reading.application && other.captured === reading.captured))
     && (other.application === reading.application || (!!other.application && !!reading.application && SameType(other.application, reading.application)));
 }
@@ -6435,7 +6439,15 @@ function bindingsOf(origin: ReadContract): ResultBindings {
     bindings = ResultPredicateBindings(reading.declaration, { ...reading.captured, TypeParameterFrame: frame, HomeObject: reading.home });
     byDeclaration.set(reading.declaration, bindings);
   }
-  return bindings;
+  if (!reading.positions) return bindings;
+  if (!reading.projectedBindings) {
+    const positions = reading.positions;
+    const offset = ContractTypeParameters(reading.declaration).length;
+    const names = [...bindings.names];
+    positions.forEach((slot, i) => { names[offset + slot] = bindings.names[offset + i] ?? ''; });
+    reading.projectedBindings = { ...bindings, names, positions };
+  }
+  return reading.projectedBindings;
 }
 
 // A pair of views has a fixed syntax and environment. Hot calls reuse its
@@ -6564,7 +6576,8 @@ type ContractActivation = {
 };
 const contractActivations = new WeakMap<EnvironmentRecord, ContractActivation>();
 // Only the fresh argument list delivered to the winning call carries its sources.
-const displacedResults = new WeakMap<readonly (Value | undefined)[], { target: Value, sources: readonly Value[] }>();
+type DisplacedResultSource = { method: Value, positions?: readonly number[] };
+const displacedResults = new WeakMap<readonly (Value | undefined)[], { target: Value, sources: readonly DisplacedResultSource[] }>();
 
 /** Keep only activations that must supply an inherited contract. In
  * particular, async completion and iterator completion carry no argument list. */
@@ -6575,7 +6588,11 @@ export function* RetainContractActivation(fn: object, declaration: ParseNode, en
   if ((sources || methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length) && environment instanceof DeclarativeEnvironmentRecord) {
     const entryOrigins = readOrigins(fn, 'entries', true);
     const resultOrigins = readOrigins(fn, 'results', true);
-    for (const source of sources ?? []) resultOrigins.push(...readOrigins(source, 'results', true));
+    for (const { method, positions } of sources ?? []) {
+      const origins = readOrigins(method, 'results', true);
+      for (const origin of origins) origin.reading.positions = positions;
+      resultOrigins.push(...origins);
+    }
     const inputs = contractInputs(fn, entryOrigins, resultOrigins);
     const entries = Q(yield* applyContractSelectors(fn, entryOrigins, inputs));
     const matched = Q(yield* applyContractSelectors(fn, resultOrigins, inputs));
@@ -6589,7 +6606,7 @@ export function* RetainContractActivation(fn: object, declaration: ParseNode, en
     let projection: ContractProjection | undefined;
     for (const source of [...entries, ...results]) {
       const { reading, clauses } = source;
-      if (reading.captured === fn && reading.declaration === declaration) continue;
+      if (!reading.positions && reading.captured === fn && reading.declaration === declaration) continue;
       for (const clause of clauses) {
         const subjects = PotentialContractSubjects(clause);
         if (!subjects.length) continue;
@@ -6760,7 +6777,9 @@ export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRec
   return false;
 }
 
-function contractSlots(activation: ContractActivation, sourceFormals: readonly ParseNode[], initialized = true): readonly ContractSlot[] {
+function contractSlots(activation: ContractActivation, reading: ContractReading, initialized = true): readonly ContractSlot[] {
+  if (reading.positions) return reading.projectedFormals ??= reading.positions.map((i) => activation.formals[i]);
+  const sourceFormals = ContractFormals(reading.declaration);
   if (!activation.runs || sourceFormals.some((p) => p.type === 'BindingRestElement' || (p.type === 'FunctionTypeParameter' && p.Rest))) {
     return activation.formals;
   }
@@ -6784,7 +6803,7 @@ function beginContractIterator(activation: ContractActivation, id: ParseNode | n
   const actual = typeof id === 'number' ? undefined : projection.implementation.formals.get(id);
   let plan: ContractIteratorPlan | undefined;
   for (const [source, subjects] of projection.iteratorSubjects) {
-    const slots = contractSlots(activation, ContractFormals(source.reading.declaration), initialized);
+    const slots = contractSlots(activation, source.reading, initialized);
     for (const subject of subjects) {
       if (contractSlotId(slots[subject.position], subject.position) !== id
           || (subject.iteratorRoot?.path ?? '') !== rootPath || CorrespondingContractName(actual?.get(subject.path), subject)) continue;
@@ -6846,7 +6865,7 @@ function* readContractProperty(activation: ContractActivation, slot: ObservedSlo
 function* PrepareContractSubjects(fn: object, activation: ContractActivation, clauses: readonly ParseNode.WhereClause[], reading: ContractReading): ValueEvaluator {
   const projection = activation.projection;
   if (!projection || !clauses.length) return Value.undefined;
-  const slots = contractSlots(activation, ContractFormals(reading.declaration));
+  const slots = contractSlots(activation, reading);
   let names = projection.names.get(reading);
   if (!names) projection.names.set(reading, names = new Map());
   for (const clause of clauses) {
@@ -6952,7 +6971,7 @@ function inheritContractScope(fn: object, reading: ContractReading, prior: Envir
   const impl = (fn as MethodSource).ECMAScriptCode?.parent;
   if (activation && impl) {
     const sourceFormals = ContractFormals(reading.declaration);
-    const slots = contractSlots(activation, sourceFormals);
+    const slots = contractSlots(activation, reading);
     sourceFormals.forEach((formal, i) => {
       const name = ContractFormalName(formal);
       if (!name) return;
@@ -7698,7 +7717,7 @@ function* DispatchOrdinaryOverload(overloaded: Value, receiver: Value, args: rea
     SetPendingCalleeContext(callContext);
     return yield* CallOverloadBody(fn, receiver, placed);
   }
-  const promisedViews = views?.filter((view) => view.some(displacedResultParameter)).reverse();
+  const promisedViews = views?.filter((view) => view.some(hasDisplacedClassResult)).reverse();
   let resolution = Q(yield* resolveOverloadChecked(signatures, args, callContext, NamedCallItemsOf(args), undefined,
     CheckedNumberViewOf(args, overloaded), promisedViews));
   if (resolution.Kind === 'none') resolution = abstractCallImplementation(overloaded, signatures, args, callContext);
@@ -7711,17 +7730,10 @@ function* DispatchOrdinaryOverload(overloaded: Value, receiver: Value, args: rea
   let selectedArgs = resolution.Groups
     ? SelectedNamedArguments(resolution.Signature.Function, resolution.Signature.Parameters, args, resolution.Groups) : args;
   if (resolution.Displaced) {
-    const chosen = resolution.Signature;
-    const target = requiredClassParameter(chosen.Parameters, (chosen.Function as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent);
-    if (target) {
-      const sources = resolution.Displaced.filter((previous) => {
-        const parameter = displacedResultParameter(previous);
-        return parameter && !SameParameterTypes(chosen, previous) && IsSubtype(target, parameter, []);
-      }).map((previous) => previous.Function);
-      if (sources.length) {
-        if (selectedArgs === args) selectedArgs = CopyArgumentResults(args, [...args]);
-        displacedResults.set(selectedArgs, { target: chosen.Function, sources });
-      }
+    const sources = displacedClassResults(resolution, resolution.Displaced);
+    if (sources.length) {
+      if (selectedArgs === args) selectedArgs = CopyArgumentResults(args, [...args]);
+      displacedResults.set(selectedArgs, { target: resolution.Signature.Function, sources });
     }
   }
   // The selected invocation owns its checked result dependency. Unwrapping
@@ -7872,8 +7884,37 @@ function resultDeclaration(fn: Value): ParseNode | undefined {
     || InheritedResultDeclarationsOf(declaration).length) ? declaration : undefined;
 }
 
-function displacedResultParameter(signature: OverloadSignature): TypeRecord | undefined {
-  return requiredClassParameter(signature.Parameters, resultDeclaration(signature.Function));
+function hasDisplacedClassResult(signature: OverloadSignature): boolean {
+  return signature.Parameters.length > 0 && classResultPrefix(signature.Parameters, resultDeclaration(signature.Function)) === signature.Parameters.length;
+}
+
+function displacedClassResults(winner: PlacedOverload, previous: readonly PlacedOverload[]): DisplacedResultSource[] {
+  const chosen = winner.Signature;
+  const width = classResultPrefix(chosen.Parameters, (chosen.Function as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent);
+  if (!width) return [];
+  // Named arguments may be interleaved with earlier positional occurrences,
+  // or pinned more than once. Use only the winning occurrences on each side.
+  const selectedSlot = winner.Groups && new Map<number, number>();
+  if (winner.Groups && selectedSlot) {
+    for (let i = 0; i < width; i++) selectedSlot.set(winner.Groups[i][0], i);
+  }
+  const sources: DisplacedResultSource[] = [];
+  for (const old of previous) {
+    const base = old.Signature;
+    if (base.Parameters.length !== width || SameParameterTypes(chosen, base) || !hasDisplacedClassResult(base)) continue;
+    let positions = old.Groups?.map(([occurrence]) => selectedSlot?.get(occurrence) ?? -1);
+    if (!base.Parameters.every((parameter, i) => {
+      const next = chosen.Parameters[positions?.[i] ?? i];
+      return next && IsSubtype(next.Type, parameter.Type, []);
+    })) continue;
+    if (width !== chosen.Parameters.length) {
+      positions ??= base.Parameters.map((_, i) => i);
+    } else if (positions?.every((slot, i) => slot === i)) {
+      positions = undefined;
+    }
+    sources.push({ method: base.Function, positions });
+  }
+  return sources;
 }
 
 function mergedSignatures(own: readonly OverloadSignature[], inherited: readonly OverloadSignature[], views?: (readonly OverloadSignature[])[]): readonly OverloadSignature[] {

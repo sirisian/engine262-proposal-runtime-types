@@ -812,9 +812,15 @@ function compareWrittenPositions(a: RankedSignature, b: RankedSignature): number
   return Number(bBetter) - Number(aBetter);
 }
 
+/** Groups index each formal's supplied occurrences before any binding or conversion. */
+export interface PlacedOverload {
+  readonly Signature: OverloadSignature;
+  readonly Groups?: readonly number[][];
+}
+
 /** The outcome of resolving a call against a set of signatures. */
 export type OverloadResolution =
-  | { readonly Kind: 'resolved', readonly Signature: OverloadSignature, readonly Groups?: readonly number[][], readonly Displaced?: readonly OverloadSignature[] }
+  | ({ readonly Kind: 'resolved', readonly Displaced?: readonly PlacedOverload[] } & PlacedOverload)
   | { readonly Kind: 'none' }
   | { readonly Kind: 'ambiguous' };
 
@@ -1194,12 +1200,12 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
   if (!current) return select(viable);
   const winner = select(viable.filter(({ sig }) => current.has(sig)));
   if (winner.Kind !== 'resolved') return winner;
-  const displaced: OverloadSignature[] = [];
+  const displaced: PlacedOverload[] = [];
   for (const view of views) {
     const members = new Set(view);
     const previous = select(viable.filter(({ sig }) => members.has(sig)));
     if (previous.Kind === 'resolved' && previous.Signature.Function !== winner.Signature.Function
-        && !displaced.some((sig) => sig.Function === previous.Signature.Function)) displaced.push(previous.Signature);
+        && !displaced.some((prior) => prior.Signature.Function === previous.Signature.Function)) displaced.push(previous);
   }
   return displaced.length ? { ...winner, Displaced: displaced } : winner;
 }

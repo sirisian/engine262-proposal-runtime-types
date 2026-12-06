@@ -321,13 +321,14 @@ function selectorSubject(ref: ParseNode.IdentifierReference) {
   return undefined;
 }
 
-export function SameContractSubject(a: ParseNode.IdentifierReference, b: ParseNode.IdentifierReference): boolean | undefined {
+export function SameContractSubject(a: ParseNode.IdentifierReference, b: ParseNode.IdentifierReference,
+  leftPositions?: readonly number[], rightPositions?: readonly number[]): boolean | undefined {
   const left = subjectReference(a), right = subjectReference(b);
   if (!left && !right) {
     const x = selectorSubject(a), y = selectorSubject(b);
     if (x || y) return x?.path !== undefined && x.path === y?.path;
     return undefined;
   }
-  return !!left && !!right && left.position === right.position && left.path === right.path
+  return !!left && !!right && (leftPositions?.[left.position] ?? left.position) === (rightPositions?.[right.position] ?? right.position) && left.path === right.path
     && !left.fallbackName && !right.fallbackName && Object.is(left.fallback, right.fallback);
 }

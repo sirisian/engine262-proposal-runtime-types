@@ -21,6 +21,41 @@ export interface NamedBindingPlan<T, P extends NamedSlot> {
   positional: T[];
 }
 
+/** Test the formal pairs that can receive the same supplied occurrence in two
+ * nonempty, equally wide lists of required fixed parameters. A common named
+ * argument pins a slot in each list. The unpinned slots receive positionals
+ * in order. Any subset of the other common labels can be pinned. */
+export function EveryFixedArgumentPair<P extends { Name: string }>(
+  previous: readonly P[], selected: readonly P[], accepts: (old: P, next: P) => boolean,
+): boolean {
+  if (previous.length !== selected.length) return false;
+  const at = new Map(selected.map((p, j) => [p.Name, j]));
+  const before = new Map(previous.map((p, i) => [p.Name, i]));
+  if (previous.every((p, i) => !at.has(p.Name) || at.get(p.Name) === i)) {
+    return previous.every((p, i) => accepts(p, selected[i]));
+  }
+  let oldSharedBefore = 0;
+  for (const [i, old] of previous.entries()) {
+    let newSharedBefore = 0;
+    let sharedBeforeBoth = 0;
+    const named = at.get(old.Name);
+    for (const [j, next] of selected.entries()) {
+      const prior = before.get(next.Name);
+      // A pin strictly before just one slot shifts its positional ordinal by
+      // one. Neither of the two slots itself can be pinned on this route.
+      const shiftOld = oldSharedBefore - sharedBeforeBoth - Number(prior !== undefined && prior < i);
+      const shiftNew = newSharedBefore - sharedBeforeBoth - Number(named !== undefined && named < j);
+      if ((named === j || (i - j >= -shiftNew && i - j <= shiftOld)) && !accepts(old, next)) return false;
+      if (prior !== undefined) {
+        newSharedBefore++;
+        if (prior < i) sharedBeforeBoth++;
+      }
+    }
+    if (named !== undefined) oldSharedBefore++;
+  }
+  return true;
+}
+
 /** Pin names without reading values; runtime admission can then suspend. */
 export function PrepareNamedArguments<T, P extends NamedSlot>(
   parameters: readonly P[],

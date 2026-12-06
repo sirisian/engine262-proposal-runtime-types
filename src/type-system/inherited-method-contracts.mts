@@ -14,17 +14,29 @@ import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDe
 export const sameParameterTypes = (x: SignatureRecord, y: SignatureRecord): boolean => x.Parameters.length === y.Parameters.length
   && (x.Parameters as readonly ParameterRecord[]).every((p, i) => sameConstructParameter(p.Type ?? null, (y.Parameters as readonly ParameterRecord[])[i]?.Type ?? null));
 
-/** A single required by-value binding supplies a positional witness for a class
- * overload and one live binding for projecting an inherited predicate. */
+/** Width of the simple required class prefix used by a displaced result.
+ * A selected body may also initialize trailing optional by-value bindings. */
+export function classResultPrefix(parameters: readonly ParameterRecord[], declaration?: ParseNode): number {
+  if (!declaration || HasMethodTypeInputs(declaration)) return 0;
+  const formals = ContractFormals(declaration);
+  if (formals.length !== parameters.length) return 0;
+  let required = 0;
+  for (const [i, parameter] of parameters.entries()) {
+    const formal = formals[i], type = parameter.Type;
+    if (formal.type !== 'SingleNameBinding' || parameter.Rest || parameter.Ref || !type
+        || type.Kind === 'reference' || type.Kind === 'any' || mentionsTypeParameter(type)) return 0;
+    if (parameter.Optional || parameter.DeclaredDefault || formal.Initializer) continue;
+    if (i !== required || type.Kind !== 'nominal'
+        || (type.Declaration.type !== 'ClassDeclaration' && type.Declaration.type !== 'ClassExpression')) return 0;
+    required++;
+  }
+  return required;
+}
+
+/** The isolated positional witness used when comparing inherited entries. */
 export function requiredClassParameter(parameters: SignatureRecord['Parameters'], declaration?: ParseNode): Extract<TypeRecord, { Kind: 'nominal' }> | undefined {
-  if (parameters.length !== 1 || !declaration || HasMethodTypeInputs(declaration)) return undefined;
-  const [parameter] = parameters;
-  const [formal] = ContractFormals(declaration);
-  const type = parameter.Type;
-  if (formal?.type !== 'SingleNameBinding' || formal.Initializer || parameter.Optional || parameter.Rest || parameter.Ref || parameter.DeclaredDefault
-      || type?.Kind !== 'nominal' || mentionsTypeParameter(type)
-      || (type.Declaration.type !== 'ClassDeclaration' && type.Declaration.type !== 'ClassExpression')) return undefined;
-  return type;
+  const type = parameters[0]?.Type;
+  return parameters.length === 1 && type?.Kind === 'nominal' && classResultPrefix(parameters, declaration) === 1 ? type : undefined;
 }
 
 export const ambiguousOnOmittedTail = (a: readonly ParameterRecord[], b: readonly ParameterRecord[]): boolean => {
