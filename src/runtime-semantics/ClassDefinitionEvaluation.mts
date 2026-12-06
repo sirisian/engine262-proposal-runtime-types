@@ -890,7 +890,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   }
   if (surroundingAgent.feature('runtime-types')) {
     const declaration = ClassTail.parent as ParseNode.ClassDeclaration | ParseNode.ClassExpression;
-    RegisterClassTypeEnvironment(F, classScope, outerPrivateEnvironment, { family, key: applicationKey, declaration });
+    RegisterClassTypeEnvironment(F, classScope, outerPrivateEnvironment, { family, key: applicationKey, declaration, definitionParent: constructorParent });
     const owner = family && sealedClassModules.get(family);
     if (owner) sealedClassModules.set(F, owner);
     else if (declaration?.ClassModifiers?.includes('sealed')) {

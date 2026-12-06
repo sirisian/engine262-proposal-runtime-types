@@ -62,6 +62,7 @@ const join = (into: State, a: State, b: State): void => {
 export function ClassValueOrigins(root: ParseNode,
   globalBindingIsStable: (read: ParseNode.IdentifierReference) => boolean,
   transparentlyConstructed: (node: ParseNode.ClassDeclaration) => boolean,
+  inertErrorConstruction: (site: ParseNode.NewExpression, selected: ParseNode, sourceOf: (node: ParseNode) => ParseNode | undefined) => boolean,
   casesOf: (node: ParseNode) => readonly ParseNode[], intrinsic: (type: ParseNode.Type) => string | undefined) {
   const applications = ClassApplicationEffects(casesOf, intrinsic);
   const observations = new WeakMap<ParseNode, Origin | undefined>();
@@ -692,10 +693,15 @@ export function ClassValueOrigins(root: ParseNode,
         return undefined;
       }
       case 'CallExpression': case 'NewExpression': {
-        visit(node.type === 'CallExpression' ? node.CallExpression : node.MemberExpression, state);
+        const callee = visit(node.type === 'CallExpression' ? node.CallExpression : node.MemberExpression, state);
         visit(node.PlacementArguments, state);
         visit(node.Arguments, state);
-        effect(state, node, directEval(node));
+        const establishedSource = (read: ParseNode): ParseNode | undefined => {
+          const origin = observations.get(read);
+          return origin && !origin.deeper && !origin.arguments ? origin.source : undefined;
+        };
+        if (!(node.type === 'NewExpression' && callee && !callee.deeper && !callee.arguments
+          && inertErrorConstruction(node, callee.source, establishedSource))) effect(state, node, directEval(node));
         return observe(node, undefined);
       }
       case 'MemberExpression':

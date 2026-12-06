@@ -911,7 +911,7 @@ const libraryTypeNames = new Set([
   'AggregateError', 'ArrayBuffer', 'DataView', 'Date', 'Error', 'EvalError',
   'FinalizationRegistry', 'Map', 'Proxy', 'RangeError', 'ReferenceError',
   'ProxyHandler',
-  'RegExp', 'Set', 'SharedArrayBuffer', 'Symbol', 'SyntaxError', 'TypeError',
+  'RegExp', 'Set', 'SharedArrayBuffer', 'StaticTypeError', 'Symbol', 'SyntaxError', 'TypeError',
   'URIError', 'WeakMap', 'WeakRef', 'WeakSet',
   // proposal-runtime-types (decoratorreplacement.md): the stream a replacement
   // decorator receives and returns. It belongs in this list for the same reason

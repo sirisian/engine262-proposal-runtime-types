@@ -68,7 +68,7 @@ function* StaticTypeErrorConstructor([message = Value.undefined, options = Value
     X(CreateNonEnumerableDataPropertyOrThrow(O, Value('message'), msg));
   }
   Q(yield* InstallErrorCause(O, options));
-  Q(yield* setErrorHostInternalSlot(O, captureStack()));
+  setErrorHostInternalSlot(O, captureStack());
   return O;
 }
 

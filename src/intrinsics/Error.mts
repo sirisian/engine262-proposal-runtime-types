@@ -14,6 +14,7 @@ import {
 import { type CallSite, CallFrame } from '../utils/stack.mts';
 import { bootstrapConstructor } from './bootstrap.mts';
 import { surroundingAgent } from '#self';
+import { OrdinaryDataValue } from '../type-system/runtime.mts';
 import {
   DefinePropertyOrThrow,
   OrdinaryCreateFromConstructor,
@@ -22,9 +23,7 @@ import {
   type FunctionObject,
   IsError,
   Realm,
-  Call,
   JSStringValue,
-  type PlainEvaluator,
 } from '#self';
 
 export interface ErrorObject extends ObjectValue {
@@ -44,12 +43,24 @@ export const ErrorHostInternalSlots = Object.freeze([
   'HostDefinedMessageString',
 ] as const);
 
-export function* setErrorHostInternalSlot(O: ErrorObject, { nativeStack, stack }: ReturnType<typeof captureStack>, errorStringPredefined?: string): PlainEvaluator {
-  const errorString = errorStringPredefined ?? (Q(yield* Call(surroundingAgent.intrinsic('%Error.prototype.toString%'), O)) as JSStringValue).stringValue();
-  const errorStack = callSiteToErrorStack(stack, nativeStack);
+export function setErrorHostInternalSlot(O: ErrorObject, { nativeStack, stack }: ReturnType<typeof captureStack>, heading?: string): void {
   O.HostDefinedStack = stack;
-  O.HostDefinedFormattedStack = errorStack;
-  O.HostDefinedMessageString = errorString;
+  O.HostDefinedFormattedStack = callSiteToErrorStack(stack, nativeStack);
+  // Error construction never formats guest objects. Preserve the captured
+  // heading for ordinary string data, including engine-generated diagnostics.
+  // An accessor, proxy or coercion belongs to the first explicit stack read.
+  if (heading === undefined) {
+    const name = OrdinaryDataValue(O, Value('name'));
+    const message = OrdinaryDataValue(O, Value('message'));
+    if (name instanceof JSStringValue && message instanceof JSStringValue) {
+      heading = formatErrorHeading(name.stringValue(), message.stringValue());
+    }
+  }
+  O.HostDefinedMessageString = heading ?? Value.undefined;
+}
+
+export function formatErrorHeading(name: string, message: string): string {
+  return name && message ? `${name}: ${message}` : name || message;
 }
 
 export { IsError as isErrorObject } from '../abstract-ops/error-objects.mts';
@@ -86,7 +97,7 @@ function* ErrorConstructor([message = Value.undefined, options = Value.undefined
   // 4. Perform ? InstallErrorCause(O, options).
   Q(yield* InstallErrorCause(O, options));
 
-  Q(yield* setErrorHostInternalSlot(O, captureStack()));
+  setErrorHostInternalSlot(O, captureStack());
 
   // 5. Return O.
   return O;

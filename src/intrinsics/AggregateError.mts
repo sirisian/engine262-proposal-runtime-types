@@ -53,7 +53,7 @@ function* AggregateErrorConstructor([errors = Value.undefined, message = Value.u
     Value: CreateArrayFromList(errorsList),
   })));
 
-  Q(yield* setErrorHostInternalSlot(O, captureStack()));
+  setErrorHostInternalSlot(O, captureStack());
 
   // 7. Return O.
   return O;

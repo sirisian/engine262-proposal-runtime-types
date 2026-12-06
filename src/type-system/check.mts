@@ -95,7 +95,7 @@ import { CompileTimeEvaluabilityChecker, ResolveBindingDeclaration as ResolveWri
 import { DiscriminatingChainOf } from './DiscriminatingChain.mts';
 import { ProjectRefinement, RefinementPath, RefinementProjectionSize } from './refinement-narrowing.mts';
 import { SourceWhereOrigin } from './runtime.mts';
-import { GlobalBindingMutations } from './global-binding-mutations.mts';
+import { GlobalBindingMutations, simpleErrorConstructorNames } from './global-binding-mutations.mts';
 import { NondeterministicMember } from './evaluable-fragment.mts';
 import { ExcludedGlobalReach } from './fragment-library.mts';
 import { TypeExpressionEvaluabilityViolation } from './builder-evaluability.mts';
@@ -158,7 +158,7 @@ import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } f
 import { declaredConstraintOf, rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
 import { ArgumentContexts, FreshArraySpreadSource } from './argument-construction.mts';
 import {
-  R, Throw, wellKnownSymbols, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
+  R, Throw, wellKnownSymbols, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, ClassTypeContextOf, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
 } from '#self';
 
 /**
@@ -2483,7 +2483,7 @@ function signedLiteralValue(node: ParseNode, read = exactBigIntOf): bigint | nul
 /** The constructors of the language a class may extend, none of them a typed class. */
 const BUILTIN_CLASS_BASES: ReadonlySet<string> = new Set([
   'Object', 'Function', 'Array', 'Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError',
-  'URIError', 'AggregateError', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef', 'FinalizationRegistry', 'Promise',
+  'URIError', 'StaticTypeError', 'AggregateError', 'Map', 'Set', 'WeakMap', 'WeakSet', 'WeakRef', 'FinalizationRegistry', 'Promise',
   'Date', 'RegExp', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Boolean', 'Number', 'String',
   'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
   'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
@@ -10351,7 +10351,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }));
       if (!storesBeforeSeal(m)) {
         for (const key of keys) {
-          const unreachable = typeof key === 'string' ? libraryMemberNotStorable(sealedReceiver, key) : null;
+          const unreachable = typeof key === 'string' ? libraryMemberNotStorable(sealedReceiver, key, m) : null;
           if (unreachable) {
             reportType('rt-undeclared-member', expression, '$1 is not a writable own property of every $2, and an instance of $3 is sealed, so a store to it may fail; declare $1 as a field of $3 to store to it',
               Value(key as string), Value(unreachable.base), Value(displayType(unreachable.receiver)));
@@ -11850,7 +11850,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   }).ClassTail?.ClassBody ?? [];
   type ClassOrigin = ImportedConstructorOrigin;
   const { observations: classValueOrigins, containsPartial } = ClassValueOrigins(root, (read) => globalBindingMutations.bindingIsStableAtKnownInvocations(read),
-    (node) => globalBindingMutations.transparentlyConstructed(node), classCasesOf, globalBindingMutations.intrinsicAdmission);
+    globalBindingMutations.transparentlyConstructed, globalBindingMutations.inertErrorConstruction, classCasesOf, globalBindingMutations.intrinsicAdmission);
   const constructorSelections = new WeakMap<ParseNode, ConstructorSelection>();
   // Contribution queries can reach a const before its ordinary source walk.
   // Re-enter that declaration's prepared scope, never the querying function's.
@@ -12489,7 +12489,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (construct?.Kind === 'function') {
         constructSignatures.set(n, construct.Signatures.map((signature) => ({ Parameters: [...signature.Parameters] })));
       }
-      const instance = completed.get('instance')!;
+      const instance = contextualErrorBase(completed.get('instance')!);
       classTypeMemo.set(n, instance);
       return instance;
     }
@@ -14728,8 +14728,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const origin = heritageOriginOf(n);
     const bareHeritage = heritage ? patternExpression(heritage) : undefined;
     const libraryTarget = bareHeritage?.type === 'TypeArgumentsExpression' ? patternExpression(bareHeritage.Expression) : bareHeritage;
-    const libraryName = libraryTarget?.type === 'IdentifierReference'
+    const spelling = libraryTarget?.type === 'IdentifierReference'
       && !ResolveBindingDeclaration(libraryTarget, libraryTarget.name) ? libraryTarget.name : undefined;
+    let libraryName = spelling;
+    if (!origin && libraryTarget && (!spelling || simpleErrorConstructorNames.has(spelling))) {
+      const errorName = errorBaseName(n, libraryTarget);
+      if (errorName || spelling && simpleErrorConstructorNames.has(spelling)) libraryName = errorName;
+    }
     const bareBase = origin ? instanceTypeOf(origin.declaration) : libraryName ? libraryTypeRecord(libraryName) : null;
     // A superclass application can forward both type and value parameters.
     const pushedForHeritage = pushTypeParameterScopeOf(n);
@@ -21538,36 +21543,35 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   let conversionSources: ReturnType<typeof ConversionSourceGraph> | undefined;
   const conversionGraph = () => conversionSources === undefined
     ? conversionSources = ConversionSourceGraph(root, moduleCheckInputs.get(root)?.sourceModule) : conversionSources;
-  const nativeCaptureProofs = new Map<ParseNode, boolean>();
-  const globalObjectProofs = new Map<ParseNode, boolean>();
-  const nativeStoreProofs = new Map<ParseNode, boolean>();
-  const nativeConversionBase = (reference: ParseNode, depth = 0, purpose: 'heritage' | 'global' | 'store' = 'heritage'): boolean => {
+  const nativeCaptureProofs = new Map<ParseNode, string | undefined>();
+  const globalObjectProofs = new Map<ParseNode, string | undefined>();
+  const nativeStoreProofs = new Map<ParseNode, string | undefined>();
+  const nativeBaseName = (reference: ParseNode, depth = 0, purpose: 'heritage' | 'global' | 'store' = 'heritage'): string | undefined => {
     const globalObjectRead = purpose === 'global';
     const proofs = globalObjectRead ? globalObjectProofs : purpose === 'store' ? nativeStoreProofs : nativeCaptureProofs;
-    if (depth >= 256) return false;
-    const cached = proofs.get(reference);
-    if (cached !== undefined) return cached;
-    proofs.set(reference, false);
+    if (depth >= 256) return undefined;
+    if (proofs.has(reference)) return proofs.get(reference);
+    proofs.set(reference, undefined);
     const node = patternExpression(reference);
-    if (!node) return false;
+    if (!node) return undefined;
     for (let at: ParseNode | undefined = node; at; at = at.parent) {
-      if (at.type === 'WithStatement') return false;
+      if (at.type === 'WithStatement') return undefined;
     }
     const binding = node.type === 'IdentifierReference' ? ResolveBindingDeclaration(node, node.name) : undefined;
     if (binding?.kind === 'const' && binding.initializer && !nodeField<unknown>(binding.node, 'TypeAnnotation') && !nodeField<boolean>(binding.node, 'Ref')) {
-      const result = nativeConversionBase(binding.initializer, depth + 1);
+      const result = nativeBaseName(binding.initializer, depth + 1);
       proofs.set(reference, result);
       return result;
     }
     const source = ConversionSourceOf(node), graph = conversionGraph();
-    if (!graph?.has(source)) return false;
+    if (!graph?.has(source)) return undefined;
     const module = graph.get(source);
     const realm = surroundingAgent.currentRealmRecord;
-    if (module && module.Realm !== realm) return false;
+    if (module && module.Realm !== realm) return undefined;
     let resolved: ResolvedBindingRecord | 'ambiguous' | null | undefined;
     if (binding?.kind === 'import' && node.type === 'IdentifierReference' && module instanceof SourceTextModuleRecord) {
       const entry = module.ImportEntries.find((item) => item.LocalName.stringValue() === node.name);
-      if (!entry || !(entry.ImportName instanceof JSStringValue)) return false;
+      if (!entry || !(entry.ImportName instanceof JSStringValue)) return undefined;
       const dependency = module.LoadedModules.find((item) => ModuleRequestsKeyEqual(item, entry.ModuleRequest))?.Module;
       resolved = dependency?.ResolveExport(entry.ImportName);
     } else if (node.type === 'MemberExpression') {
@@ -21578,30 +21582,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const name = resolved.BindingName.stringValue();
       const item = resolved.Module.ECMAScriptCode.ModuleBody?.ModuleItemList[0];
       const exported = item && ResolveWrittenBindingDeclaration(item, name);
-      if (exported?.kind !== 'const' || !exported.initializer || nodeField<unknown>(exported.node, 'TypeAnnotation') || nodeField<boolean>(exported.node, 'Ref')) return false;
+      if (exported?.kind !== 'const' || !exported.initializer || nodeField<unknown>(exported.node, 'TypeAnnotation') || nodeField<boolean>(exported.node, 'Ref')) return undefined;
       const cell = ResolveInitializedBinding(resolved.Module.Environment, name);
-      const result = cell ? !cell.mutable && !!cell.value && [...BUILTIN_CLASS_BASES].some((key) =>
-        (realm.Intrinsics as unknown as Record<string, Value>)[`%${key}%`] === cell.value) : nativeConversionBase(exported.initializer, depth + 1);
+      const result = cell ? [...BUILTIN_CLASS_BASES].find((key) => !cell.mutable && cell.value !== undefined
+        && (realm.Intrinsics as unknown as Record<string, Value>)[`%${key}%`] === cell.value)
+        : nativeBaseName(exported.initializer, depth + 1);
       proofs.set(reference, result);
       return result;
     }
     const global = node.type === 'MemberExpression' ? node.MemberExpression : node;
     const name = node.type === 'MemberExpression' ? memberKey(node) : node.type === 'IdentifierReference' ? node.name : undefined;
     if (global.type !== 'IdentifierReference' || typeof name !== 'string' || !(BUILTIN_CLASS_BASES.has(name) || globalObjectRead && name === 'globalThis')
-      || (node.type === 'MemberExpression' && global.name !== 'globalThis') || ResolveBindingDeclaration(global, global.name)) return false;
+      || (node.type === 'MemberExpression' && global.name !== 'globalThis') || ResolveBindingDeclaration(global, global.name)) return undefined;
     const intrinsic = globalObjectRead ? realm.GlobalObject : (realm.Intrinsics as unknown as Record<string, Value>)[`%${name}%`];
     if (!intrinsic || intrinsicData(realm.GlobalObject, Value(name)) !== intrinsic
       || realm.GlobalEnv.DeclarativeRecord.bindings.has(Value(global.name))
-      || (node.type === 'MemberExpression' && intrinsicData(realm.GlobalObject, Value('globalThis')) !== realm.GlobalObject)) return false;
+      || (node.type === 'MemberExpression' && intrinsicData(realm.GlobalObject, Value('globalThis')) !== realm.GlobalObject)) return undefined;
     // The heritage of a class is read on each formation. An uncalled nested
     // factory can run in a different global environment later.
     const environment = module?.Environment ?? checkingEnvironments.get(source) ?? realm.GlobalEnv;
     for (let env: EnvironmentRecord | null = environment; env && env !== realm.GlobalEnv; env = env.OuterEnv) {
-      if (!(env instanceof DeclarativeEnvironmentRecord) || RefBindingHolder(env, Value(global.name))) return false;
+      if (!(env instanceof DeclarativeEnvironmentRecord) || RefBindingHolder(env, Value(global.name))) return undefined;
     }
     for (let at = node.parent; at && at !== source; at = at.parent) {
       if (functionBoundary(at) || at.type === 'FieldDefinition' || at.type === 'ClassStaticBlock'
-        || ['WhileStatement', 'DoWhileStatement', 'ForStatement', 'ForInStatement', 'ForOfStatement', 'ForAwaitStatement'].includes(at.type)) return false;
+        || ['WhileStatement', 'DoWhileStatement', 'ForStatement', 'ForInStatement', 'ForOfStatement', 'ForAwaitStatement'].includes(at.type)) return undefined;
     }
     // A data read cannot invoke a getter. Earlier source or module effects
     // may still replace the binding before that read. Later effects cannot
@@ -21630,8 +21635,44 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (unit === source) { result = stable(unit, node); break; }
       if (!(dependency instanceof SourceTextModuleRecord && dependency.Status === 'evaluated') && !stable(unit)) { result = false; break; }
     }
-    proofs.set(reference, result);
-    return result;
+    const established = result ? name : undefined;
+    proofs.set(reference, established);
+    return established;
+  };
+  const nativeConversionBase = (ref: ParseNode, purpose: 'heritage' | 'global' | 'store' = 'heritage'): boolean =>
+    nativeBaseName(ref, 0, purpose) !== undefined;
+  // A producer can publish its structural record before an earlier sibling
+  // in the consumer's evaluation order has run. Validate a native Error
+  // inventory in that graph, or use the actual parent saved at formation.
+  const errorBaseName = (declaration: ParseNode, heritage: ParseNode): string | undefined => {
+    const source = ConversionSourceOf(declaration);
+    const module = conversionGraph()?.get(source);
+    const family = module?.Environment && LexicalClassFamily(declaration, module.Environment);
+    if (family) {
+      const parent = ClassTypeContextOf(family)?.definitionParent;
+      if (!parent) return undefined;
+      const intrinsics = surroundingAgent.currentRealmRecord.Intrinsics as unknown as Record<string, Value>;
+      for (const key of simpleErrorConstructorNames) if (intrinsics[`%${key}%`] === parent) return key;
+      return undefined;
+    }
+    const local = source === root && globalBindingMutations.capturedErrorName(heritage);
+    if (local) return local;
+    const name = nativeBaseName(heritage);
+    return name && simpleErrorConstructorNames.has(name) ? name : undefined;
+  };
+  const contextualErrorBase = (instance: TypeRecord, seen = new Set<TypeRecord>()): TypeRecord => {
+    if (instance.Kind !== 'nominal' || seen.has(instance)) return instance;
+    seen.add(instance);
+    const cls = instance.Declaration;
+    if (cls.type !== 'ClassDeclaration' && cls.type !== 'ClassExpression' || !cls.ClassTail.ClassHeritage) return instance;
+    let base = instance.Base;
+    if (base?.Kind === 'nominal' && !base.LibraryName) base = contextualErrorBase(base, seen);
+    else if (!base || base.Kind === 'nominal' && base.LibraryName && simpleErrorConstructorNames.has(base.LibraryName)) {
+      const name = errorBaseName(cls, cls.ClassTail.ClassHeritage);
+      if (base?.Kind === 'nominal' && base.LibraryName === name) return instance;
+      base = name ? libraryTypeRecord(name) ?? undefined : undefined;
+    }
+    return base === instance.Base ? instance : { ...instance, Base: base };
   };
   const missingScalarClassConversion = (target: Extract<TypeRecord, { Kind: 'nominal' }>, site?: ParseNode): boolean => {
     // A callable from an exporting module can run after a consumer registers
@@ -21665,9 +21706,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           && slot.MemberExpression.name === 'globalThis' && !!slot.IdentifierName && value?.type === 'ClassExpression'
           && !classDecorators(value)?.length && !value.ClassTail.ClassBody?.length
           && (!value.ClassTail.ClassHeritage || nativeConversionBase(value.ClassTail.ClassHeritage))
-          && nativeConversionBase(slot, 0, 'store');
+          && nativeConversionBase(slot, 'store');
       }
-      if (operation.type === 'IdentifierReference' && operation.name === 'globalThis') return nativeConversionBase(operation, 0, 'global');
+      if (operation.type === 'IdentifierReference' && operation.name === 'globalThis') return nativeConversionBase(operation, 'global');
       return (operation.type === 'IdentifierReference' || operation.type === 'MemberExpression') && nativeConversionBase(operation);
     };
     for (const [source, dependency] of sources) {
@@ -27013,6 +27054,40 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return get || set ? { get, set, arguments: indices } : null;
   };
 
+  // A default derived constructor can initialize different own properties
+  // after its super link changes, even when a const still holds the same
+  // class. A later relink cannot add fields to an already allocated object.
+  const closedMemberInventory = (receiver: TypeRecord, access?: ParseNode.MemberExpression): boolean => {
+    if (!sealedWithDeclaredMembers(receiver, true)) return false;
+    const chain: ParseNode[] = [];
+    for (let at: TypeRecord | undefined = receiver; at?.Kind === 'nominal'; at = at.Base) {
+      if (at.LibraryName) {
+        if (!simpleErrorConstructorNames.has(at.LibraryName)) return true;
+        break;
+      }
+      if (!at.Base) return true;
+      chain.push(at.Declaration);
+    }
+    const graph = conversionGraph();
+    if (!graph) return false;
+    let observation: ParseNode | undefined = access;
+    let value = access && patternExpression(access.MemberExpression);
+    const seen = new Set<ParseNode>();
+    while (value?.type === 'IdentifierReference' && !seen.has(value)) {
+      seen.add(value);
+      const binding = ResolveBindingDeclaration(value, value.name);
+      if (binding?.kind !== 'const' || !binding.initializer || nodeField<boolean>(binding.node, 'Ref')) break;
+      value = patternExpression(binding.initializer);
+    }
+    if (value?.type === 'NewExpression') observation = value;
+    const owner = observation && ConversionSourceOf(observation);
+    for (const [unit, module] of graph) {
+      const effects = sourceMutations(unit, module);
+      if (chain.some((cls) => effects.mayRelinkConstructor(cls, unit === owner ? observation : undefined))) return false;
+      if (unit === owner) break;
+    }
+    return true;
+  };
   /**
    * Question AP, AP2: the built-in members of a sealed class over a built-in
    * that a store cannot reach on every instance: a member no instance holds
@@ -27022,15 +27097,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * message, so they are refused; a field the class declares is storage of
    * every instance, and is how a program that stores to one says so.
    */
-  const libraryMemberNotStorable = (receiver: Known, named: string): { receiver: TypeRecord, base: string } | null => {
+  const libraryMemberNotStorable = (receiver: Known, named: string, access: ParseNode.MemberExpression): { receiver: TypeRecord, base: string } | null => {
     if (receiver?.Kind === 'union') {
       for (const arm of receiver.Members) {
-        const found = libraryMemberNotStorable(arm, named);
+        const found = libraryMemberNotStorable(arm, named, access);
         if (found) return found;
       }
       return null;
     }
-    if (receiver?.Kind !== 'nominal' || !sealedWithDeclaredMembers(receiver, true)) return null;
+    if (receiver?.Kind !== 'nominal' || !closedMemberInventory(receiver, access)) return null;
     const seen = new Set<object>();
     for (let at: Known = receiver; at?.Kind === 'nominal' && !seen.has(at); at = (at as { Base?: Known }).Base ?? null) {
       seen.add(at);
@@ -27068,7 +27143,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const classesNotDeclaring = (receiver: Known, named: string | SymbolValue, access?: ParseNode.MemberExpression): TypeRecord[] => {
     if (receiver?.Kind === 'union') return receiver.Members.flatMap((arm) => classesNotDeclaring(arm, named, access));
-    if (receiver?.Kind !== 'nominal' || !sealedWithDeclaredMembers(receiver, true) || (access && indexAccess(access, receiver))) return [];
+    if (receiver?.Kind !== 'nominal' || !closedMemberInventory(receiver, access) || (access && indexAccess(access, receiver))) return [];
     const sealedStructure = structureOf(receiver);
     const declaresName = (type: Known, seen = new Set<object>()): boolean => {
       if (type?.Kind !== 'nominal' || seen.has(type)) return false;

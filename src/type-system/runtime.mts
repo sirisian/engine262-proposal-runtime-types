@@ -4868,6 +4868,11 @@ function ordinaryDataObservation(object: ObjectValue, key: PropertyKeyValue): Or
   return undefined;
 }
 
+/** Read only ordinary data descriptors, including inherited ones. */
+export function OrdinaryDataValue(object: ObjectValue, key: PropertyKeyValue): Value | undefined {
+  return ordinaryDataObservation(object, key)?.value;
+}
+
 /** No observable lookup. An admission's own verified shadowing write may
  * ignore the new receiver property while checking the old inherited path. */
 export function OrdinaryDataObservationValid(observation: OrdinaryDataObservation, key: PropertyKeyValue, ownWrite = false): boolean {

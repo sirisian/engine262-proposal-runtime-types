@@ -69,7 +69,7 @@ export function bootstrapNativeError(realmRec: Realm) {
       // 4. Perform ? InstallErrorCause(O, options).
       Q(yield* InstallErrorCause(O, options));
       // NON-SPEC
-      Q(yield* setErrorHostInternalSlot(O, captureStack()));
+      setErrorHostInternalSlot(O, captureStack());
       return O;
     };
     Object.defineProperty(Constructor, 'name', {

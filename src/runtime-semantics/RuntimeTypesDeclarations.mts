@@ -2751,10 +2751,11 @@ function* MaterializeClassApplication(declaration: ParseNode.ClassDeclaration,
 // Defaults are evaluated in the class declaration's scope, including for a
 // built-in default constructor that has no ECMAScript [[Environment]] slot.
 const classTypeEnvironments = new WeakMap<Value, EnvironmentRecord>();
-const classTypeContexts = new WeakMap<Value, CapturedTypeContext>();
+type ClassTypeContext = CapturedTypeContext & { readonly definitionParent?: Value };
+const classTypeContexts = new WeakMap<Value, ClassTypeContext>();
 export function RegisterClassTypeEnvironment(ctor: Value, environment: EnvironmentRecord,
   privateEnvironment = surroundingAgent.runningExecutionContext.PrivateEnvironment,
-  application: { family?: Value, key?: string, declaration?: ParseNode.ClassDeclaration | ParseNode.ClassExpression } = {}): void {
+  application: { family?: Value, key?: string, declaration?: ParseNode.ClassDeclaration | ParseNode.ClassExpression, definitionParent?: Value } = {}): void {
   const { family, key: applicationKey, declaration } = application;
   classTypeEnvironments.set(ctor, environment);
   classFamilies.set(ctor, family ?? ctor);
@@ -2785,12 +2786,13 @@ export function RegisterClassTypeEnvironment(ctor: Value, environment: Environme
   }
   const context = surroundingAgent.runningExecutionContext;
   classTypeContexts.set(ctor, {
+    definitionParent: application.definitionParent,
     Environment: environment, PrivateEnvironment: privateEnvironment,
     TypeParameterFrame: currentTypeParameterFrame(), Realm: context.Realm, ScriptOrModule: context.ScriptOrModule,
   });
 }
 /** The actual class activation owns normalization of inferred arguments too. */
-export function ClassTypeContextOf(ctor: Value): CapturedTypeContext | undefined {
+export function ClassTypeContextOf(ctor: Value): ClassTypeContext | undefined {
   return classTypeContexts.get(ctor);
 }
 

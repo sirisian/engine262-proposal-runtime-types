@@ -64,7 +64,13 @@ export function TransparentlyConstructedClass(node: ClassNode, intrinsicAdmissio
     const parent = parentClass?.(tail.ClassHeritage);
     if (!parent || !TransparentlyConstructedClass(parent, intrinsicAdmission, propertyKey, parentClass, seen)) return false;
   }
-  for (const element of tail.ClassBody ?? []) {
+  return TransparentInstanceElements(node, intrinsicAdmission, propertyKey);
+}
+
+/** Instance work shared by the class-wide and operation-specific proofs. */
+export function TransparentInstanceElements(node: ClassNode, intrinsicAdmission: (type: ParseNode.Type) => string | undefined,
+  propertyKey: (node: ParseNode) => string | undefined): boolean {
+  for (const element of node.ClassTail.ClassBody ?? []) {
     if ((element as { Decorators?: readonly unknown[] | null }).Decorators?.length) return false;
     switch (element.type) {
       case 'MethodDefinition': case 'GeneratorMethod': case 'AsyncMethod': case 'AsyncGeneratorMethod':
@@ -123,6 +129,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   element: (node: ParseNode | undefined, index: number) => Set<string>,
   exhausted: () => boolean,
   opaqueEffects: () => ReadonlySet<ParseNode>,
+  constructorRelinks: (declaration: ParseNode) => readonly ParseNode[],
   admissionEffects: () => readonly AdmissionEffect[],
   executionSites: (site: ParseNode, within?: ParseNode, canProject?: (site: ParseNode, callable: ParseNode) => boolean) => readonly ParseNode[] | undefined,
   activationMayRepeat: (site: ParseNode) => boolean,
@@ -2060,6 +2067,11 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     },
     exhausted: () => exhausted,
     opaqueEffects: () => opaqueEffects,
+    // Neither setPrototypeOf intrinsic nor the legacy setter is constructible.
+    // A source constructor's own relink has a distinct call or assignment site.
+    constructorRelinks: (declaration) => pendingPrototypeTargets.flatMap(({ source, site }) =>
+      site.type !== 'NewExpression' && (!source.values.size || [...source.values].some((value) => value === 'opaque-value'
+        || typeof value !== 'string' && propertiesOf(value)?.sourceClass === declaration)) ? [site] : []),
     admissionEffects: () => admissionEffects,
     globalWrites: () => globalWrites,
   };

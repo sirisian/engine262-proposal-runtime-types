@@ -58,6 +58,7 @@ export const LIBRARY_INSTANCE_MEMBERS: Readonly<Record<string, LibraryInstanceMe
   RangeError: { base: 'Error', instance: [], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
   ReferenceError: { base: 'Error', instance: [], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
   SyntaxError: { base: 'Error', instance: [], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
+  StaticTypeError: { base: 'Error', instance: [], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
   TypeError: { base: 'Error', instance: [], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
   URIError: { base: 'Error', instance: [], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
   AggregateError: { base: 'Error', instance: ['errors'], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },

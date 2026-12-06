@@ -47,7 +47,7 @@ export function CreateTypeErrorCopy(realmRecord: Realm, non_spec_evalRealm: Real
           message = messageProp.Value.stringValue();
         }
       }
-      X(setErrorHostInternalSlot(newError, S, message));
+      setErrorHostInternalSlot(newError, S, message);
     }
   }
   return newError;

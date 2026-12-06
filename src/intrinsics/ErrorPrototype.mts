@@ -8,12 +8,13 @@ import {
 } from '../value.mts';
 import { Q, X, type ValueEvaluator } from '../completion.mts';
 import { bootstrapPrototype } from './bootstrap.mts';
-import { isErrorObject } from './Error.mts';
+import { formatErrorHeading, isErrorObject } from './Error.mts';
 import {
   surroundingAgent,
 } from '#self';
 import {
   Assert,
+  Call,
   Get,
   SetterThatIgnoresPrototypeProperties,
   ToString,
@@ -46,16 +47,8 @@ function* ErrorProto_toString(_args: Arguments, { thisValue }: FunctionCallConte
   } else {
     msg = Q(yield* ToString(msg));
   }
-  // 7. If name is the empty String, return msg.
-  if (name.stringValue() === '') {
-    return msg;
-  }
-  // 8. If msg is the empty String, return name.
-  if (msg.stringValue() === '') {
-    return name;
-  }
-  // 9. Return the string-concatenation of name, the code unit 0x003A (COLON), the code unit 0x0020 (SPACE), and msg.
-  return Value(`${name.stringValue()}: ${msg.stringValue()}`);
+  // 7–9. Join nonempty name and message.
+  return Value(formatErrorHeading(name.stringValue(), msg.stringValue()));
 }
 
 /** https://tc39.es/proposal-error-stack-accessor/#sec-get-error.prototype.stack */
@@ -69,6 +62,10 @@ function* ErrorProto_stack_getter(_args: Arguments, { thisValue }: FunctionCallC
   }
   // 4. Return an implementation-defined string that represents the stack trace of error.
   Assert(typeof error.HostDefinedFormattedStack === 'string');
+  if (typeof error.HostDefinedMessageString !== 'string') {
+    const heading = Q(yield* Call(surroundingAgent.intrinsic('%Error.prototype.toString%'), error)) as JSStringValue;
+    error.HostDefinedMessageString = heading.stringValue();
+  }
   return Value(error.HostDefinedMessageString + error.HostDefinedFormattedStack);
 }
 

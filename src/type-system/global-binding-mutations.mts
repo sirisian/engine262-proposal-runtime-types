@@ -5,12 +5,14 @@ import { ObjectValue, Value, wellKnownSymbols } from '../value.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { AddWrittenNames, intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 import { intrinsicEffectOrigin } from './intrinsic-effect-origin.mts';
-import { GlobalEffectValues, TransparentlyConstructedClass } from './global-effect-values.mts';
+import { GlobalEffectValues, TransparentInstanceElements, TransparentlyConstructedClass } from './global-effect-values.mts';
+import { OrdinaryPrototypeLacks } from './literal-prototype.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 
 type Node = ParseNode & Record<string, unknown>;
 type Origin = 'global' | 'eval' | 'Function' | 'dynamic-function' | 'Object' | 'Reflect'
   | 'String' | 'Symbol' | 'getOwnPropertyDescriptor' | 'reflect-getOwnPropertyDescriptor' | 'getOwnPropertyDescriptors' | 'prototype-setter' | 'create' | 'setPrototypeOf' | 'reflect-setPrototypeOf' | 'function-call' | 'function-apply' | 'function-bind' | 'set' | 'reflect-defineProperty' | 'defineProperty' | 'deleteProperty' | 'defineProperties' | 'assign' | 'opaque-value' | 'opaque-callable';
+export const simpleErrorConstructorNames: ReadonlySet<string> = new Set(['Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'StaticTypeError']);
 const allOrigins: readonly Origin[] = ['global', 'eval', 'Function', 'dynamic-function', 'Object', 'Reflect',
   'String', 'Symbol', 'getOwnPropertyDescriptor', 'reflect-getOwnPropertyDescriptor', 'getOwnPropertyDescriptors', 'prototype-setter', 'create', 'setPrototypeOf', 'reflect-setPrototypeOf', 'function-call', 'function-apply', 'function-bind', 'set', 'reflect-defineProperty', 'defineProperty', 'deleteProperty', 'defineProperties', 'assign', 'opaque-value', 'opaque-callable'];
 type Binding = { node: ParseNode, name: string };
@@ -55,6 +57,10 @@ const propertyKey = (node: Node): string | undefined => node.type === 'Identifie
  */
 export function GlobalBindingMutations(root: ParseNode, environment: EnvironmentRecord, realm: Realm): {
   affects: (expression: ParseNode) => boolean,
+  capturedErrorName: (node: ParseNode) => string | undefined,
+  mayRelinkConstructor: (declaration: ParseNode, site?: ParseNode) => boolean,
+  inertErrorConstruction: (site: ParseNode.NewExpression, selected: ParseNode,
+    sourceOf: (node: ParseNode) => ParseNode | undefined) => boolean,
   intrinsicAdmission: (type: ParseNode.Type) => string | undefined,
   bindingIsStableAtKnownInvocations: (read: ParseNode.IdentifierReference) => boolean,
   mayPrecede: (operation: ParseNode, observation?: ParseNode) => boolean,
@@ -666,5 +672,128 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   // type spellings, for every analysis that relies on it.
   const transparentlyConstructed = (node: ParseNode.ClassDeclaration | ParseNode.ClassExpression): boolean =>
     TransparentlyConstructedClass(node, intrinsicAdmission, (key) => propertyKey(key as Node), parentClass);
-  return { intrinsicAdmission, affects, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  // A required class-origin judgment for a particular invocation. The
+  // class-wide transparency predicate above also serves check elision and
+  // cannot express Error's argument-dependent message and cause operations.
+  const inertNews = new WeakSet<ParseNode>();
+  const ordinaryHeritage = new WeakSet<ParseNode>();
+  const capturedErrors = new WeakMap<ParseNode, string | undefined>();
+  const globalDataIs = (id: ParseNode.IdentifierReference, name: string, value: Value | undefined): boolean => {
+    if (!value || ResolveBindingDeclaration(id, id.name) || realm.GlobalEnv.DeclarativeRecord.bindings.has(Value(id.name))) return false;
+    for (let env: EnvironmentRecord | null = environment; env !== realm.GlobalEnv; env = env.OuterEnv) {
+      if (!(env instanceof DeclarativeEnvironmentRecord) || env.bindings.has(Value(id.name))) return false;
+    }
+    return intrinsicData(realm.GlobalObject, Value(name)) === value;
+  };
+  const literal = (node: ParseNode | undefined): boolean => !!node
+    && ['NumericLiteral', 'BigIntLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(node.type);
+  const stablePrefix = (site: ParseNode, name?: string): boolean => {
+    // An imported module can run before its importer's first statement.
+    // Deferred and repeated activations can follow a different global state.
+    for (let at = site.parent; at && at !== root; at = at.parent) {
+      if (functionKeys.some((key) => key in at) || at.type === 'FieldDefinition' || at.type === 'ClassStaticBlock'
+        || at.type === 'WithStatement' || /^(For|While|DoWhile)/.test(at.type)) return false;
+    }
+    if (root.type !== 'Script' && (root.type !== 'Module' || root.ModuleBody?.ModuleItemList.some((item) =>
+      item.type === 'ImportDeclaration' || item.type === 'ExportDeclaration' && item.FromClause))) return false;
+    const inert = (op: ParseNode): boolean => op === site || inertNews.has(op) || ordinaryHeritage.has(op);
+    if (mayInvokeExternalCode(site, inert) || !admissionsAreTransparent(site, () => false)) return false;
+    // The new operand is captured before evaluating arguments. Its default
+    // constructor obtains its super constructor afterwards. A child operation
+    // can therefore relink a class before invocation even though its source
+    // position follows the 'new' keyword.
+    if (site.type === 'NewExpression' && (site.Arguments?.length || site.PlacementArguments)) {
+      for (const op of values.opaqueEffects()) if (contains(site, op) && !inert(op)) return false;
+      for (const op of nodes) if (contains(site, op) && !inert(op)
+        && (op.type === 'CallExpression' || op.type === 'NewExpression' || op.type === 'TypeArgumentsExpression')) return false;
+    }
+    return intrinsicSourceIsStable(root, realm, (op) => inert(op) || !contains(site, op) && !mayPrecede(op, site), site,
+      (annotation) => {
+        const target = intrinsicAdmission(annotation.Type);
+        const initial = unwrap((annotation.parent as Node | undefined)?.Initializer);
+        return !!target && (target === 'any' || !initial || literal(initial));
+      }, name);
+  };
+  // Resolve the intrinsic at the read that captured it. Changing its global
+  // binding later does not change an existing constructor's super link.
+  const capturedErrorName = (source: ParseNode, depth = 0): string | undefined => {
+    const node = unwrap(source);
+    if (!node || depth >= 256) return undefined;
+    if (capturedErrors.has(node)) return capturedErrors.get(node);
+    capturedErrors.set(node, undefined);
+    const base = node.type === 'MemberExpression' ? unwrap(node.MemberExpression) : node;
+    if (base?.type !== 'IdentifierReference') return undefined;
+    const binding = ResolveBindingDeclaration(base, base.name);
+    if (node === base && binding?.kind === 'const' && binding.initializer && !(binding.node as Node).TypeAnnotation && !(binding.node as Node).Ref) {
+      const result = capturedErrorName(binding.initializer, depth + 1);
+      capturedErrors.set(node, result);
+      return result;
+    }
+    const name = node.type === 'MemberExpression' ? keyOf(node) : base.name;
+    if (!name || !simpleErrorConstructorNames.has(name) || node !== base && (base.name !== 'globalThis'
+      || !globalDataIs(base, 'globalThis', realm.GlobalObject) || affects(base))) return undefined;
+    const original = (realm.Intrinsics as unknown as Record<string, Value>)[`%${name}%`];
+    if (!globalDataIs(base, name, original) || affects(base) || !stablePrefix(node, name)) return undefined;
+    capturedErrors.set(node, name);
+    ordinaryHeritage.add(node);
+    return name;
+  };
+  const primitiveArgument = (arg: ParseNode, depth = 0): boolean => {
+    const node = unwrap(arg);
+    if (!node || depth >= 256) return false;
+    if (literal(node) || node.type === 'UnaryExpression' && (node.operator === 'void'
+      || node.operator === '-' && unwrap(node.UnaryExpression)?.type === 'NumericLiteral')) return true;
+    if (node.type !== 'IdentifierReference') return false;
+    if (node.name === 'undefined' && globalDataIs(node, 'undefined', Value.undefined)) return true;
+    const binding = ResolveBindingDeclaration(node, node.name);
+    if (!binding || !['const', 'let', 'var'].includes(binding.kind) || (binding.node as Node).Ref
+      || ((binding.node as Node).BindingIdentifier as { name?: string } | undefined)?.name !== node.name) return false;
+    const annotation = (binding.node as Node).TypeAnnotation as ParseNode.TypeAnnotation | undefined;
+    const kind = annotation && intrinsicAdmission(annotation.Type);
+    if (kind && /^(?:null|undefined|boolean|string|number|bigint|u?int(?:8|16|32|64)?|float(?:16|32|64))$/.test(kind)) return true;
+    return binding.kind === 'const' && !!binding.initializer && (!annotation || kind === 'any') && primitiveArgument(binding.initializer, depth + 1);
+  };
+  const inertOptions = (argument: ParseNode): boolean => {
+    if (primitiveArgument(argument)) return true;
+    const options = unwrap(argument);
+    if (options?.type !== 'ObjectLiteral') return false;
+    let ownCause = false;
+    for (const entry of options.PropertyDefinitionList ?? []) {
+      const key = entry.type === 'IdentifierReference' ? entry.name
+        : entry.type === 'PropertyDefinition' && entry.PropertyName && !entry.TypeAnnotation
+          && entry.PropertyName.type !== 'PropertyName' ? propertyKey(entry.PropertyName as Node) : undefined;
+      if (key === undefined || key === '__proto__') return false;
+      if (key === 'cause') ownCause = true;
+    }
+    // The prefix screen also excludes changes to Object.prototype before use.
+    return ownCause || OrdinaryPrototypeLacks(realm.Intrinsics['%Object.prototype%'], Value('cause'));
+  };
+  const inertErrorConstruction = (site: ParseNode.NewExpression, selected: ParseNode, sourceOf: (node: ParseNode) => ParseNode | undefined): boolean => {
+    if (selected.type !== 'ClassDeclaration' && selected.type !== 'ClassExpression' || site.PlacementArguments
+      || site.Arguments?.some((arg) => arg.type === 'AssignmentRestElement' || arg.type === 'NamedArgument')) return false;
+    const [message, options] = site.Arguments ?? [];
+    if (message && !primitiveArgument(message) || options && !inertOptions(options)) return false;
+    const chain: ParseNode.ClassTail[] = [];
+    const seen = new Set<ParseNode>();
+    for (let cls: ParseNode | undefined = selected; cls?.type === 'ClassDeclaration' || cls?.type === 'ClassExpression';) {
+      const tail: ParseNode.ClassTail = cls.ClassTail;
+      if (!tail.ClassHeritage || seen.has(cls) || cls.Decorators?.length || cls.TypeParameters || tail.WhereClauses?.length
+        || cls.ClassModifiers?.some((modifier) => modifier !== 'sealed') || !TransparentInstanceElements(cls, intrinsicAdmission, (key) => propertyKey(key as Node))) return false;
+      seen.add(cls);
+      chain.push(tail);
+      const parent = sourceOf(tail.ClassHeritage);
+      if (parent?.type === 'ClassDeclaration' || parent?.type === 'ClassExpression') { cls = parent; continue; }
+      if (!capturedErrorName(tail.ClassHeritage)) return false;
+      // Reading .prototype on these established class constructor values is
+      // ordinary. This licenses only that read, never class initialization.
+      for (const part of chain) ordinaryHeritage.add(part);
+      if (!stablePrefix(site)) return false;
+      inertNews.add(site);
+      return true;
+    }
+    return false;
+  };
+  const mayRelinkConstructor = (declaration: ParseNode, site?: ParseNode): boolean => values.exhausted()
+    || values.constructorRelinks(declaration).some((change) => site && contains(site, change) || mayPrecede(change, site));
+  return { mayRelinkConstructor, capturedErrorName, inertErrorConstruction, intrinsicAdmission, affects, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }
