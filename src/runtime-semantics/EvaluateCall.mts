@@ -15,7 +15,7 @@ import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { fitsNumericType } from '../type-system/runtime.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { CheckedNumberCallView } from '../type-system/check.mts';
-import { CallArgumentItems, NamedCallArguments, NamedCallItemsOf, SetCheckedNumberView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
+import { CallArgumentItems, NamedCallArguments, CasePlacementOf, SetCasePlacement, NamedCallItemsOf, SetCheckedNumberView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
 import { contextualTypeFor, SetPendingCalleeContext, currentTypeParameterFrame, IsOfType } from '../type-system/runtime.mts';
 import { soleSignatureParameterTypes, LookupClassType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
@@ -162,6 +162,8 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   if (evaluatedArguments) {
     const items = NamedCallItemsOf(evaluatedArguments);
     argList = items ? NamedCallArguments(items) : CopyArgumentResults(evaluatedArguments, [...evaluatedArguments]);
+    const placement = CasePlacementOf(evaluatedArguments);
+    if (placement) SetCasePlacement(argList, placement);
   } else if (conversionContext !== undefined && Array.isArray(args)) {
     // Keyed on the ARGUMENT EXPRESSION, because `contextualTypeFor` is asked for
     // a call node: the inner `f()` in `uint32(f())` looks itself up, not the

@@ -33,7 +33,7 @@ import { assignTypeArguments } from '../type-system/type-argument-order.mts';
 import { Evaluate } from '../evaluator.mts';
 import { IsFamilyConstraintEvaluationFailure } from '../type-system/runtime.mts';
 import { DispatchSignaturesOf, classFrameOfMethod, SignaturesOf, InferGenericCallBindings, functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject, CheckedConvertValue } from './runtime-types.mts';
-import { NamedCallArguments, NamedCallItemsOf, CheckedNumberViewOf, SelectedNamedArguments } from './named-call.mts';
+import { SetCasePlacement, NamedCallArguments, NamedCallItemsOf, CheckedNumberViewOf, SelectedNamedArguments } from './named-call.mts';
 import {
   Throw, Value, Q, Call, CreateBuiltinFunction, EnsureCompletion, GetValue, ExecutionContext, surroundingAgent, type PlainEvaluator, type ValueEvaluator,
 } from '#self';
@@ -51,6 +51,7 @@ export interface CaseChoice {
   readonly frame: Map<string, TypeRecord> | undefined;
   readonly owner?: boolean;
   readonly arguments?: readonly Value[];
+  readonly parameters?: readonly ParameterRecord[];
 }
 
 const isCase = (d: Declaration | undefined) => d?.TypeParameters?.ListKind === 'specialization' || d?.TypeParameters?.ListKind === 'mixed';
@@ -599,7 +600,7 @@ export function* InCallableDeclarationContext<T>(fn: Value, frame: Map<string, T
 export type CaseSelection =
   | { readonly Kind: 'case', readonly Declaration: ParseNode, readonly Bindings: readonly { readonly Name: string, readonly Value: TypeRecord | number }[] }
   | { readonly Kind: 'owner', readonly Declaration: ParseNode }
-  | { readonly Kind: 'error', readonly Message: string };
+  | { readonly Kind: 'error', readonly Message: string, readonly noMatch?: boolean };
 
 type Ordered = { ok: true, ordered: (TypeRecord | undefined)[] } | { ok: false, unknown?: string };
 
@@ -733,14 +734,14 @@ export function* SelectCase(
   }
   if (unknown.size > 0 && !labelsTaken) {
     const label = [...unknown][0];
-    return { Kind: 'error', Message: `\`${label}\` names no type parameter of \`${name}\` that the arguments reach; a capture's name is not a label, and a pattern-only case's positions take none` };
+    return { Kind: 'error', noMatch: true, Message: `\`${label}\` names no type parameter of \`${name}\` that the arguments reach; a capture's name is not a label, and a pattern-only case's positions take none` };
   }
   // Why the owner's body is not the fallback: there is none, it has no body,
   // or it does not take these arguments (their count or labels).
   const why = analysis.Owners.length === 0 ? 'it has no owner'
     : analysis.Owners.every((o) => (o.Node as { BodylessOwner?: boolean }).BodylessOwner) ? 'its owner has no body'
       : 'its owner does not take these arguments';
-  return { Kind: 'error', Message: `no overload of \`${name}\` applies to ${tuple}: no case matches, and ${why}` };
+  return { Kind: 'error', noMatch: true, Message: `no overload of \`${name}\` applies to ${tuple}: no case matches, and ${why}` };
 }
 
 /**
@@ -945,6 +946,25 @@ export function* SelectExplicitCase(
   classFrame: Map<string, TypeRecord> | null = null,
   preparedTypes?: readonly TypeRecord[],
 ): PlainEvaluator<CaseChoice> {
+  return Q(yield* selectCaseForCall(members, typeArguments, name, evaluateArguments, classFrame, preparedTypes))!;
+}
+
+/** Consult a previous method group without entering a body. No-match means
+ * the child admits a new call. A genuine ambiguity or abrupt gate propagates. */
+export function* SelectInheritedCase(methods: readonly Value[], inputs: readonly TypeRecord[], items: readonly ArgumentItem<Value>[]): PlainEvaluator<CaseChoice | undefined> {
+  const members = methods.map((fn) => ({ fn, declaration: (fn as unknown as { ECMAScriptCode: { parent: Declaration } }).ECMAScriptCode.parent }));
+  return yield* selectCaseForCall(members, [], 'inherited method', function* () { return items; }, classFrameOfMethod(methods[0]), inputs, true);
+}
+
+function* selectCaseForCall(
+  members: readonly { fn: Value, declaration: Declaration }[],
+  typeArguments: readonly ParseNode[],
+  name: string,
+  evaluateArguments?: () => PlainEvaluator<readonly ArgumentItem<Value>[]>,
+  classFrame: Map<string, TypeRecord> | null = null,
+  preparedTypes?: readonly TypeRecord[],
+  inherited = false,
+): PlainEvaluator<CaseChoice | undefined> {
   // A named argument's label, ordered per candidate by SelectCase.
   // The arguments, and every written type the group's lists name, resolved now.
   // A spread argument - `f.<...Rest>()` from a case that captured `...const
@@ -978,6 +998,7 @@ export function* SelectExplicitCase(
   }
   const typeOf = (v: Value) => types.get(v) ?? RuntimeTypeOf(v);
   const placedArguments = new Map<ParseNode, readonly Value[]>();
+  const parameterLists = new Map<ParseNode, readonly ParameterRecord[]>();
   const ownerOfCase = new Set(analysis.Attached.map((a) => a.Case.Node));
   const candidateFrames = new Map<ParseNode, Map<string, TypeRecord>>();
   let step = selection.next();
@@ -1006,16 +1027,25 @@ export function* SelectExplicitCase(
           if (annotation) resolved.set(annotation, Q(yield* TypeNodeToTypeRecord(annotation.Type)));
         }
         const parameters = CaseParameters(candidate.Declaration, (annotation) => resolved.get(annotation) ?? anyType);
-        const args = namedArguments ? PlaceCaseArguments(parameters, namedArguments, typeOf, Value.undefined) : values;
+        let args = values;
+        if (namedArguments) {
+          const occurrences = namedArguments.map((item, i) => ({ ...item, value: i }));
+          const placed = BindNamedArguments(parameters, occurrences, (slots, indices) =>
+            assignArguments(slots, indices.map((i) => typeOf(namedArguments[i].value))));
+          if (placed.error) return false;
+          args = placed.groups.flatMap((g, i) => !g.length && !parameters[i].Rest ? [Value.undefined] : g.map((index) => namedArguments[index].value));
+          SetCasePlacement(args, { items: namedArguments, groups: placed.groups });
+        }
         if (!args || !CaseArgumentsAdmit(parameters, args.map(typeOf), args.map((v) => v instanceof ReferenceValue))) return false;
         placedArguments.set(candidate.Declaration, args);
+        if (inherited) parameterLists.set(candidate.Declaration, parameters);
       }
       return yield* CaseFilterHolds(fn, frame, classFrame);
     }));
     step = selection.next(accepted);
   }
   const choice = step.value;
-  if (choice.Kind === 'error') return Throw.TypeError('$1', Value(choice.Message));
+  if (choice.Kind === 'error') return inherited && choice.noMatch ? undefined : Throw.TypeError('$1', Value(choice.Message));
   // #sec-callable-overload-contracts: an owner's `where` clauses are part of
   // the contract its attached declarations keep, so an application is held
   // to them whichever declaration it selects.
@@ -1060,10 +1090,10 @@ export function* SelectExplicitCase(
     const bound = boundOwners.get(choice.Declaration)!;
     const params = (choice.Declaration as Declaration).TypeParameters?.TypeParameterList ?? [];
     const frame = Q(yield* TypedFrameOfBindings(choice.Declaration, params.map((p, i) => ({ Capture: { Name: p.BindingIdentifier.name }, Value: bound[i]! }))));
-    return { fn: fnOf(choice.Declaration), frame, owner: true, arguments: placedArguments.get(choice.Declaration) };
+    return { fn: fnOf(choice.Declaration), frame, owner: true, arguments: placedArguments.get(choice.Declaration), parameters: parameterLists.get(choice.Declaration) };
   }
   const frame = candidateFrames.get(choice.Declaration)!;
-  return { fn: fnOf(choice.Declaration), frame, arguments: placedArguments.get(choice.Declaration) };
+  return { fn: fnOf(choice.Declaration), frame, arguments: placedArguments.get(choice.Declaration), parameters: parameterLists.get(choice.Declaration) };
 }
 
 void builtinTypeRecord;

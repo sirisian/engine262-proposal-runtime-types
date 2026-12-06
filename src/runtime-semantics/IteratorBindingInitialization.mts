@@ -373,7 +373,7 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
     const locations: ReferenceRecord[] = [];
     const borrowed: ReferenceValue[] = [];
     while (true) {
-      const position = prefix?.positions.get(prefix.next);
+      const position = prefix?.currentPosition();
       const next = Q(yield* BindingStepValue(iteratorRecord, position));
       if (next === 'done') {
         break;
@@ -420,7 +420,7 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
     let n = 0;
     // 4. Repeat,
     while (true) {
-      const position = prefix?.positions.get(prefix.next);
+      const position = prefix?.currentPosition();
       let next: 'done' | Value = 'done';
       let nextResult;
       // a. If iteratorRecord.[[Done]] is false, then

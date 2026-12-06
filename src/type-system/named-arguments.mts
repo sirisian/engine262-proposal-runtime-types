@@ -61,7 +61,6 @@ export function FixedResultBindingsCompatible<P extends { Name: string, Optional
   old: readonly P[], next: readonly P[], required: number,
   sameReceivingType: (a: P, b: P) => boolean, accepts: (base: P, selected: P) => boolean,
 ): boolean {
-  if (old.length > next.length) return false;
   if (old.length === required) return EveryFixedArgumentPair(old, next.slice(0, required), accepts);
   // With at most one trailing slot, a shared call supplies it on both sides
   // or leaves just that slot unfilled. Completing the pair gives the same
@@ -88,9 +87,8 @@ export function FixedResultBindingsCompatible<P extends { Name: string, Optional
   return allPairs(baseTail, selectedTail);
 }
 
-/** Both fixed placements retain the same supplied occurrences. For a source no
- * wider than the selected signature there is a selected omission for each old
- * omission. This operation neither fills holes nor replays argument binding. */
+/** Pair supplied occurrences, then omissions in order. A remaining old hole
+ * has no selected local and keeps its declaring omission binding. */
 export function FixedResultPositions(selected: readonly (readonly number[])[]) {
   const slots = new Map<number, number>();
   const omitted: number[] = [];
@@ -100,7 +98,7 @@ export function FixedResultPositions(selected: readonly (readonly number[])[]) {
   });
   return (old: readonly (readonly number[])[]): number[] => {
     let missing = 0;
-    return old.map((group) => group.length ? slots.get(group[0])! : omitted[missing++]);
+    return old.map((group) => group.length ? slots.get(group[0])! : omitted[missing++] ?? -1);
   };
 }
 

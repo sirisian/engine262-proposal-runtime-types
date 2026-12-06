@@ -93,8 +93,7 @@ export function ContractPatternLayout(declaration: ParseNode): Layout {
           if (fallback === nonliteral) {
             let source: ParseNode = element.Initializer;
             while (source.type === 'ParenthesizedExpression') source = source.Expression;
-            // An executable lookup beneath an iterator can depend on its close.
-            if (source.type !== 'IdentifierReference' || subject.iteratorRoot !== undefined) return;
+            if (source.type !== 'IdentifierReference') return;
             subject.fallbackName = source;
           } else subject.fallback = fallback;
         }
@@ -167,6 +166,54 @@ export function ContractPatternLayout(declaration: ParseNode): Layout {
   }
   layouts.set(declaration, layout);
   return layout;
+}
+
+export interface DeclaringPattern {
+  position: number;
+  pattern: ParseNode.BindingPattern;
+  rest?: { name: string, start: number };
+  leaf?: ContractPatternSubject;
+  names: readonly string[];
+}
+
+function byValuePattern(pattern: ParseNode.BindingPattern): boolean {
+  const elements = pattern.type === 'ArrayBindingPattern'
+    ? [...pattern.BindingElementList, pattern.BindingRestElement]
+    : [...pattern.BindingPropertyList.map((p) => p.type === 'BindingProperty' ? p.BindingElement : p), pattern.BindingRestProperty];
+  return elements.every((element) => !element || element.type === 'Elision' ||
+    (!('Ref' in element && element.Ref) && !('TypeAnnotation' in element && element.TypeAnnotation)
+      && !('TypedInitializer' in element && element.TypedInitializer)
+      && (!('BindingPattern' in element) || !element.BindingPattern || byValuePattern(element.BindingPattern))));
+}
+
+const declaringPatterns = new WeakMap<ParseNode.WhereClause, readonly DeclaringPattern[]>();
+export function DeclaringPatternsOf(clause: ParseNode.WhereClause): readonly DeclaringPattern[] {
+  const known = declaringPatterns.get(clause);
+  if (known) return known;
+  const declaration = clause.parent as ParseNode;
+  const layout = ContractPatternLayout(declaration);
+  const result: DeclaringPattern[] = [];
+  if (layout.boundNames.length > layout.names.size) {
+    const used = new Set(LexicalFreeReferences(clause.RefinementPredicate).filter((ref) =>
+      ResolveBindingDeclaration(ref, ref.name)?.node === declaration).map((ref) => ref.name));
+    ContractFormals(declaration).forEach((formal, position) => {
+      if (!('BindingPattern' in formal) || !formal.BindingPattern) return;
+      const pattern = formal.BindingPattern;
+      const names = BoundNames(pattern).map((key) => key.stringValue());
+      const missing = names.filter((name) => used.has(name) && !layout.names.has(name));
+      if (!missing.length || !byValuePattern(pattern)) return;
+      const tail = pattern.type === 'ArrayBindingPattern' && pattern.BindingRestElement;
+      const rest = tail && !tail.TypeAnnotation && !(tail as { Ref?: boolean }).Ref
+        && missing.length === 1 && tail.BindingIdentifier?.name === missing[0]
+        ? { name: missing[0], start: pattern.BindingElementList.length } : undefined;
+      const paths = layout.formals.get(formal);
+      const leaf = pattern.type === 'ObjectBindingPattern' && !pattern.BindingRestProperty && pattern.BindingPropertyList.length === 1
+        && paths?.size === 1 ? paths.values().next().value : undefined;
+      result.push({ position, pattern, names, rest, leaf: leaf?.element.type === 'SingleNameBinding' && !leaf.element.Ref && !leaf.element.TypeAnnotation ? leaf : undefined });
+    });
+  }
+  declaringPatterns.set(clause, result);
+  return result;
 }
 
 const clauseSubjects = new WeakMap<ParseNode.WhereClause, readonly ContractPatternSubject[]>();

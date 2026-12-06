@@ -12,10 +12,12 @@ import { GetIteratorForDestructuring } from './runtime-types.mts';
 
 type PendingObservation =
   | { from: ContractIteratorPosition, key: string, into: ContractIteratorPosition }
-  | { from: ContractIteratorPosition };
+  | { from: ContractIteratorPosition }
+  | { observe: () => PlainEvaluator };
 
 export type ContractIteratorPosition = {
   capture?: boolean;
+  tail?: Value[];
   value?: Value;
   input?: Value;
   nested?: ContractIteratorPrefix;
@@ -31,8 +33,20 @@ export class ContractIteratorPrefix {
   last = -1;
   readonly positions = new Map<number, ContractIteratorPosition>();
 
+  tail?: { start: number, values: Value[] };
+
+  currentPosition() {
+    const position = this.positions.get(this.next);
+    if (!this.tail || this.next < this.tail.start) return position;
+    const current = position ?? {};
+    current.tail = this.tail.values;
+    return current;
+  }
+
   takePosition() {
-    return this.positions.get(this.next++);
+    const position = this.currentPosition();
+    this.next++;
+    return position;
   }
 }
 
@@ -92,6 +106,10 @@ function* captureBindingValue(record: IteratorRecord, position: ContractIterator
   }
   const value = Q(yield* DecayReferenceValue(result.Value));
   Q(yield* RecordContractInput(position, value));
+  if (position.tail) {
+    const copied = position.value ?? Q(yield* CopyValueClassInstance(value));
+    position.tail.push(copied);
+  }
   // Keep the original completion and its argument/construction evidence for
   // the selected element's own default, conversion or reference binding.
   return result;
@@ -117,7 +135,8 @@ export function SkipBindingElement(record: IteratorRecord, position?: ContractIt
 export function* FinishContractPosition(position: ContractIteratorPosition): PlainEvaluator {
   if (position.pending) {
     for (const action of position.pending) {
-      if ('key' in action) {
+      if ('observe' in action) Q(yield* action.observe());
+      else if ('key' in action) {
         if (action.into.input === undefined) {
           const raw = Q(yield* GetV(action.from.input ?? Value.undefined, Value(action.key)));
           Q(yield* RecordContractInput(action.into, raw));
@@ -137,7 +156,7 @@ export function* FinishContractPosition(position: ContractIteratorPosition): Pla
 }
 
 export function* FinishContractIterator(record: IteratorRecord, prefix: ContractIteratorPrefix): PlainEvaluator {
-  while (record.Done === Value.false && prefix.next <= prefix.last) {
+  while (record.Done === Value.false && (prefix.tail || prefix.next <= prefix.last)) {
     const position = prefix.takePosition();
     Q(yield* SkipBindingElement(record, position));
     if (position) Q(yield* FinishContractPosition(position));

@@ -1,6 +1,8 @@
 import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
-import { ContractSubjectsOf, ContractPatternLayout, CorrespondingContractName, PotentialContractSubjects, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
+import { BindingInitialization } from '../runtime-semantics/BindingInitialization.mts';
+import { BoundNames } from '../static-semantics/BoundNames.mts';
+import { DeclaringPatternsOf, type DeclaringPattern, ContractSubjectsOf, ContractPatternLayout, CorrespondingContractName, PotentialContractSubjects, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
 import { FixedResultPositions } from '../type-system/named-arguments.mts';
 import { classResultPrefix, resultParameterSubtype } from '../type-system/inherited-method-contracts.mts';
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
@@ -73,10 +75,10 @@ import { IsCheckedCode } from '../type-system/checked-code.mts';
 import { FunctionCallSlot, isECMAScriptFunctionObject, type FunctionObject } from './function-operations.mts';
 import { Construct, IsCallable, IsConstructor, PrivateFieldAdd, PrivateMethodOrAccessorAdd, RecordClassConstructors, SealTypedInstance, ToLength, SameValue } from './all.mts';
 import { CopyValueClassInstance, DeclaredReadonlyFieldsOf, ValueAggregateOf, exactNumericValue, exactNumericEquals } from './testing-comparison.mts';
-import { IsSelectedInvocation, DispatchCaseGroup, MatchInheritedCallableList, OrderedCallableInputs } from './callable-selection.mts';
+import { IsSelectedInvocation, DispatchCaseGroup, SelectInheritedCase, MatchInheritedCallableList, OrderedCallableInputs } from './callable-selection.mts';
 import { ArraySpanBackingOf, ArrayViewBackingOf, MakeArraySpan, StampTypedArray, ReadonlyElementTargetOf } from './array-view.mts';
 import { MaterializeGenericCallable } from './generic-callable-boundary.mts';
-import { AbstractMethodCallOf, CheckedNumberViewOf, NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
+import { AbstractMethodCallOf, CheckedNumberViewOf, CasePlacementOf, NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
 import {
   PlanOrdinaryNominalConversion, OrdinaryRestsOf, ScalarRestsAccept, ScalarRestShape, ScalarRestValues, type ScalarRestStorage, type ScalarRestPattern, type ScalarRestType, ConvertScalarRestItems,
   wellKnownSymbols, InstantiateReturnDependency, RetainCheckedResult, InstantiateCheckedBindings, NormalizeInferredClassArguments,
@@ -6227,20 +6229,23 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
       if (scope(reading)) Q(yield* PrepareContractSubjects(fn, invocation, clauses, reading));
       const attempt = EnsureCompletion(yield* VerifyContractClauses(fn, clauses, result, args, 'entry', scope(reading)));
       invocation.projection?.iteratorSubjects?.delete(entry);
+      invocation.projection?.iteratorRests?.delete(entry);
       if (attempt.Type !== 'throw') { refusal = undefined; break; }
       refusal ??= attempt as ThrowCompletion;
     }
     if (refusal) return refusal;
     // An unopened position no longer needs subjects of bypassed alternatives.
-    if (invocation.projection?.iteratorSubjects) {
-      for (const entry of invocation.entries) invocation.projection.iteratorSubjects.delete(entry);
+    for (const entry of invocation.entries) {
+      invocation.projection?.iteratorSubjects?.delete(entry);
+      invocation.projection?.iteratorRests?.delete(entry);
     }
     // A projected result operand is a parameter binding. Capture it on entry,
     // even when fulfillment or final iterator completion is much later.
     for (const { clauses, reading } of invocation.results) {
       if (scope(reading)) Q(yield* PrepareContractSubjects(fn, invocation, clauses, reading));
     }
-    if (invocation.projection?.iteratorSubjects) {
+    if (invocation.projection) {
+      invocation.projection.iteratorRests = undefined;
       invocation.projection.iteratorSubjects = undefined;
       invocation.projection.iterators = undefined;
     }
@@ -6259,6 +6264,8 @@ type ContractReading = {
   positions?: readonly number[],
   projectedFormals?: readonly ParseNode[],
   projectedBindings?: ResultBindings,
+  omissions?: OmittedContractParameters,
+  patternPrograms?: Map<number, DeclaringPattern>,
   selectorBindings?: ReadonlyMap<string, TypeRecord>,
   application?: Extract<TypeRecord, { Kind: 'nominal' }>,
   captured?: CapturedTypeContext,
@@ -6271,6 +6278,12 @@ type ContractOrigin = { declaration: ParseNode, method: object, through?: readon
 type ReadContract = { method: object, through?: readonly MethodSource[], reading: ContractReading, clauses: readonly ParseNode.WhereClause[] };
 type MethodContracts = { entries: readonly ContractOrigin[], results: readonly ContractOrigin[], stating: readonly ParseNode[] | null, revision: symbol };
 const methodContracts = new WeakMap<object, MethodContracts>();
+const inheritedCaseGroups = new WeakMap<object, readonly Value[]>();
+export function HasInheritedCaseGroup(method: Value): boolean { return inheritedCaseGroups.has(method); }
+export function SetInheritedCaseGroup(method: Value, group: readonly Value[]): void {
+  inheritedCaseGroups.set(method, group);
+}
+
 
 /** A cached specialization can keep its identity across compatible publications. */
 export function MethodContractRevision(fn: object): symbol | undefined {
@@ -6347,6 +6360,62 @@ function readOrigins(fn: object, phase: 'entries' | 'results', atCall: boolean):
   return readings;
 }
 
+type ContractOrigins = { entries: ReadContract[], results: ReadContract[] };
+type ContractPositions = Pick<ContractReading, 'positions' | 'omissions'>;
+
+function displacedBindings(method: Value, types: readonly ParameterRecord[], slots: readonly number[] | undefined, allocate: () => number): ContractPositions {
+  if (!slots?.includes(-1)) return { positions: slots };
+  const positions = slots.map((slot) => slot < 0 ? allocate() : slot);
+  const owner = (method as { ECMAScriptCode?: { parent?: ParseNode } }).ECMAScriptCode!.parent!;
+  const source = ContractApplications(method, owner, true)[0];
+  const omissions: OmittedContractParameters = { source, types, values: new Map() };
+  Object.assign(source, { positions, omissions });
+  return { positions, omissions };
+}
+
+function* caseContractOrigins(fn: object, inputs: readonly TypeRecord[], args: readonly (Value | undefined)[]): PlainEvaluator<ContractOrigins> {
+  const declarationOf = (method: object) => (method as MethodSource).ECMAScriptCode!.parent!;
+  const root = ContractFormals(declarationOf(fn));
+  const placement = CasePlacementOf(args as Value[]);
+  const items = placement?.items ?? NamedCallItemsOf(args as Value[]) ?? args.map((v) => ({ value: v ?? Value.undefined }));
+  const positional = (width: number) => Array.from({ length: width }, (_, i) => i < items.length ? [i] : []);
+  const pair = FixedResultPositions(placement?.groups ?? positional(root.length));
+  let virtual = root.length;
+  function* visit(method: object, positions?: ContractPositions, frame?: ReadonlyMap<string, TypeRecord>): PlainEvaluator<ContractOrigins> {
+    const group = inheritedCaseGroups.get(method), declaration = declarationOf(method);
+    const local = (phase: 'entries' | 'results') => {
+      const origins = readOrigins(method, phase, true).filter(({ reading }) =>
+        !group || reading.declaration === declaration || enclosingContractOwner(reading.declaration)?.type === 'InterfaceDeclaration');
+      const clauses = ContractPartsOf(declaration)[phase];
+      if (clauses.length && !origins.some((origin) => origin.reading.declaration === declaration)) {
+        origins.unshift({ method, reading: ContractApplications(method, declaration, true)[0], clauses });
+      }
+      for (const origin of origins) {
+        if (positions) Object.assign(origin.reading, positions);
+        if (frame && origin.method === method && origin.reading.declaration === declaration) origin.reading.selectorBindings = frame;
+      }
+      return origins;
+    };
+    const entries = local('entries'), results = local('results');
+    if (!group) return { entries, results };
+    const old = Q(yield* SelectInheritedCase(group, inputs, items));
+    if (!old) return { entries, results };
+    let bindings: ContractPositions | undefined;
+    if (old.parameters && old.parameters.every((p) => !p.Rest) && root.every((p) => p.type !== 'BindingRestElement')) {
+      const oldPlacement = old.arguments && CasePlacementOf(old.arguments);
+      const slots = pair(oldPlacement?.groups ?? positional(old.parameters.length));
+      if (slots.length !== root.length || slots.some((slot, i) => slot !== i)) {
+        bindings = displacedBindings(old.fn, old.parameters, slots, () => virtual++);
+      }
+    }
+    const inherited = Q(yield* visit(old.fn, bindings, old.frame));
+    results.push(...inherited.results);
+    if (ContractPartsOf(declaration).entries.length) return { entries, results };
+    return { entries: [...inherited.entries, ...entries.filter((entry) => entry.clauses.length)], results };
+  }
+  return yield* visit(fn);
+}
+
 // Matching a declaring selector depends on its evaluated scope and on the
 // complete selected inputs. A saved application can encounter a new partial.
 type SelectorBindings = Map<string, TypeRecord> | false;
@@ -6362,6 +6431,10 @@ function contractInputs(fn: object, origins: readonly ReadContract[], additional
     return origin.through?.length || list && list.ListKind !== 'parameters';
   };
   if (!origins.some(isSelector) && !additional.some(isSelector)) return undefined;
+  return methodTypeInputs(fn, actualFrame);
+}
+
+function methodTypeInputs(fn: object, actualFrame?: ReadonlyMap<string, TypeRecord>): readonly TypeRecord[] | undefined {
   const parameters = functionTypeParameters(fn);
   const own = TypeParameterBindingsFor(parameters ?? [], actualFrame ?? currentTypeParameterFrame());
   if (!parameters?.length || !parameters.every((p) => own.has(p.BindingIdentifier.name))) return undefined;
@@ -6405,7 +6478,7 @@ function* applyContractSelectors(fn: object, origins: ReadContract[], inputs: re
     if (!reachable) continue;
     const { reading } = origin;
     const list = (reading.declaration as { TypeParameters?: ParseNode.TypeParameters }).TypeParameters;
-    if (!list || reading.captured === fn && reading.declaration === implementation
+    if (reading.selectorBindings || !list || reading.captured === fn && reading.declaration === implementation
         || list.ListKind === 'parameters' && selected?.ListKind === 'parameters') {
       active.push(origin);
       continue;
@@ -6541,7 +6614,12 @@ export function ContractApplications(fn: object, declaration: ParseNode, atCall:
       ? (method.HomeObject && LookupClassType(method.HomeObject) ? ctor : ctor.properties.get(Value('prototype'))?.Value) : undefined;
     return { declaration, application, captured, home: home instanceof ObjectValue ? home : undefined };
   };
-  return reached.length ? reached.map(reading) : [reading()];
+  if (reached.length) return reached.map(reading);
+  // A subclass can claim an interface with an inherited function. That claim
+  // reaches invocations on the subclass, while the declaring home's own
+  // applications continue to apply when its function is borrowed.
+  if (atCall && type && owner.type === 'InterfaceDeclaration') return [];
+  return [reading()];
 }
 
 type ContractLocal = Value | NonNullable<ReturnType<DeclarativeEnvironmentRecord['bindings']['get']>>;
@@ -6556,6 +6634,7 @@ type ObservedSlot = {
 type ContractProjection = {
   implementation: ReturnType<typeof ContractPatternLayout>,
   iteratorSubjects?: Map<ReadContract, Set<ContractPatternSubject>>,
+  iteratorRests?: Map<ReadContract, DeclaringPattern[]>,
   iterators?: Map<ParseNode | number, Map<string, ContractIteratorPlan>>,
   diverted?: Set<ParseNode>,
   slots: Map<ParseNode | number, ObservedSlot>,
@@ -6563,6 +6642,7 @@ type ContractProjection = {
 };
 
 type ContractActivation = {
+  fn: object,
   entries: readonly ReadContract[],
   results: readonly ReadContract[],
   environment: DeclarativeEnvironmentRecord,
@@ -6577,7 +6657,12 @@ type ContractActivation = {
 };
 const contractActivations = new WeakMap<EnvironmentRecord, ContractActivation>();
 // Only the fresh argument list delivered to the winning call carries its sources.
-type DisplacedResultSource = { method: Value, positions?: readonly number[] };
+type OmittedContractParameters = {
+  source: ContractReading;
+  types: readonly ParameterRecord[];
+  values: Map<number, Value>;
+};
+type DisplacedResultSource = { method: Value, positions?: readonly number[], types: readonly ParameterRecord[] };
 const displacedResults = new WeakMap<readonly (Value | undefined)[], { target: Value, sources: readonly DisplacedResultSource[] }>();
 
 /** Keep only activations that must supply an inherited contract. In
@@ -6586,12 +6671,19 @@ export function* RetainContractActivation(fn: object, declaration: ParseNode, en
   const displaced = displacedResults.get(args);
   const sources = displaced?.target === fn ? displaced.sources : undefined;
   if (sources) displacedResults.delete(args);
-  if ((sources || methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length) && environment instanceof DeclarativeEnvironmentRecord) {
-    const entryOrigins = readOrigins(fn, 'entries', true);
-    const resultOrigins = readOrigins(fn, 'results', true);
-    for (const { method, positions } of sources ?? []) {
+  if ((sources || inheritedCaseGroups.has(fn) || methodContracts.has(fn) || DirectWhereDeclarationsOf(declaration).length)
+      && environment instanceof DeclarativeEnvironmentRecord) {
+    const groupInputs = inheritedCaseGroups.has(fn) && (CallableCaseInputs(fn) ?? methodTypeInputs(fn));
+    const selected = groupInputs ? Q(yield* caseContractOrigins(fn, groupInputs, args)) : undefined;
+    const entryOrigins = selected?.entries ?? readOrigins(fn, 'entries', true);
+    const resultOrigins = selected?.results ?? readOrigins(fn, 'results', true);
+    // Unique virtual positions give distinct omitted bindings distinct identities
+    // when comparing predicates from different displaced winners.
+    let virtual = ContractFormals(declaration).length;
+    for (const { method, positions, types } of sources ?? []) {
       const origins = readOrigins(method, 'results', true);
-      for (const origin of origins) origin.reading.positions = positions;
+      const projected = displacedBindings(method, types, positions, () => virtual++);
+      for (const { reading } of origins) Object.assign(reading, projected);
       resultOrigins.push(...origins);
     }
     const inputs = contractInputs(fn, entryOrigins, resultOrigins);
@@ -6610,8 +6702,21 @@ export function* RetainContractActivation(fn: object, declaration: ParseNode, en
       if (!reading.positions && reading.captured === fn && reading.declaration === declaration) continue;
       for (const clause of clauses) {
         const subjects = PotentialContractSubjects(clause);
-        if (!subjects.length) continue;
+        const programs = DeclaringPatternsOf(clause);
+        for (const program of programs) if (!program.rest) {
+          (reading.patternPrograms ??= new Map()).set(program.position, program);
+          if (program.leaf) {
+            const slot = reading.positions?.[program.position] ?? program.position;
+            const observed = ContractPatternLayout(declaration).formals.get(formals[slot])?.get(program.leaf.path);
+            if (observed) patterns.set(observed.element, undefined);
+          }
+        }
+        if (!subjects.length && !programs.length) continue;
         projection ??= { implementation: ContractPatternLayout(declaration), slots: new Map(), names: new Map() };
+        for (const program of programs) if (program.rest) {
+          const rests = projection.iteratorRests ??= new Map();
+          rests.set(source, [...rests.get(source) ?? [], program]);
+        }
         for (const subject of subjects) {
           if (subject.iteratorRoot === undefined) continue;
           const sources = projection.iteratorSubjects ??= new Map();
@@ -6627,11 +6732,14 @@ export function* RetainContractActivation(fn: object, declaration: ParseNode, en
       // initialized fallback. Two factory evaluations of one AST do not.
       for (const result of results) {
         const entry = entries.find((item) => sameReading(item, result.method, result.reading));
-        if (entry) result.reading = entry.reading;
+        if (entry) {
+          for (const [position, program] of result.reading.patternPrograms ?? []) (entry.reading.patternPrograms ??= new Map()).set(position, program);
+          result.reading = entry.reading;
+        }
       }
     }
     const runs = fixedView ? new Map<ParseNode, readonly Value[]>(rests.map((p) => [p, []])) : undefined;
-    contractActivations.set(environment, { environment, formals, args, patterns, projection, runs, entries, results });
+    contractActivations.set(environment, { fn, environment, formals, args, patterns, projection, runs, entries, results });
   }
 }
 
@@ -6800,16 +6908,44 @@ function contractSlotId(formal: ContractSlot | undefined, position: number): Par
  * run. Only preceding runs have to be initialized to locate that formal. */
 function beginContractIterator(activation: ContractActivation, id: ParseNode | number, rootPath: string, initialized: boolean): ContractIteratorPlan | undefined {
   const projection = activation.projection;
-  if (!projection?.iteratorSubjects?.size) return undefined;
+  if (!projection?.iteratorSubjects?.size && !projection?.iteratorRests?.size) return undefined;
   const actual = typeof id === 'number' ? undefined : projection.implementation.formals.get(id);
   let plan: ContractIteratorPlan | undefined;
-  for (const [source, subjects] of projection.iteratorSubjects) {
+  for (const [source, subjects] of projection.iteratorSubjects ?? []) {
     const slots = contractSlots(activation, source.reading, initialized);
     for (const subject of subjects) {
       if (contractSlotId(slots[subject.position], subject.position) !== id
           || (subject.iteratorRoot?.path ?? '') !== rootPath || CorrespondingContractName(actual?.get(subject.path), subject)) continue;
+      if (source.reading.patternPrograms?.has(subject.position)) continue;
       plan ??= new ContractIteratorPlan(rootPath);
-      plan.require(subject).capture = true;
+      const observation = plan.require(subject);
+      observation.capture = true;
+      if (subject.fallbackName) {
+        const reading = source.reading;
+        const owner = observation.owner ?? observation;
+        (owner.pending ??= []).push({ observe: function* () {
+          let names = projection.names.get(reading);
+          if (!names) projection.names.set(reading, names = new Map());
+          if (!names.has(subject.name!) && (observation.value ?? Value.undefined) === Value.undefined) {
+            if (subject.earlierBinding) {
+              Q(yield* prepareContractSubject(activation.fn, activation, reading, slots, names, subject.earlierBinding));
+            }
+            const value = Q(yield* readContractDefaultName(activation.fn, reading, subject.fallbackName!, subject.beforeInitialization, activation));
+            names.set(subject.name!, Q(yield* CopyValueClassInstance(value)));
+          }
+          return undefined;
+        } });
+      }
+    }
+  }
+  if (!rootPath) for (const [source, programs] of projection.iteratorRests ?? []) {
+    const slots = contractSlots(activation, source.reading, initialized);
+    for (const program of programs) {
+      const formal = slots[program.position], start = program.rest!.start;
+      if (contractSlotId(formal, program.position) !== id || matchingRest(formal, start)) continue;
+      plan ??= new ContractIteratorPlan(rootPath);
+      const prior = plan.root.tail;
+      if (!prior || start < prior.start) plan.root.tail = { start, values: [] };
     }
   }
   if (plan) {
@@ -6823,7 +6959,7 @@ function beginContractIterator(activation: ContractActivation, id: ParseNode | n
 
 export function SelectedContractIterator(environment: EnvironmentRecord | UndefinedValue, pattern: ParseNode.ArrayBindingPattern) {
   const activation = environment instanceof DeclarativeEnvironmentRecord && contractActivations.get(environment);
-  if (!activation || !activation.projection?.iteratorSubjects) return undefined;
+  if (!activation || !activation.projection || !activation.projection.iteratorSubjects && !activation.projection.iteratorRests) return undefined;
   const leading = activation.projection.implementation.leadingArrays.get(pattern);
   if (!leading || divertedContractPath(activation.projection, leading.container)) return undefined;
   return beginContractIterator(activation, leading.formal, leading.container?.path ?? '', false)?.root;
@@ -6870,8 +7006,91 @@ function* PrepareContractSubjects(fn: object, activation: ContractActivation, cl
   let names = projection.names.get(reading);
   if (!names) projection.names.set(reading, names = new Map());
   for (const clause of clauses) {
+    for (const program of DeclaringPatternsOf(clause)) {
+      Q(yield* prepareDeclaringPattern(fn, activation, reading, slots, names, program));
+    }
     for (const property of ContractSubjectsOf(clause)) {
-      Q(yield* prepareContractSubject(fn, activation, reading, slots, names, property));
+      const program = reading.patternPrograms?.get(property.position);
+      if (program) Q(yield* prepareDeclaringPattern(fn, activation, reading, slots, names, program));
+      else Q(yield* prepareContractSubject(fn, activation, reading, slots, names, property));
+    }
+  }
+  return Value.undefined;
+}
+
+function matchingRest(formal: ContractSlot, start: number) {
+  const pattern = formal && !(formal instanceof Value) && 'BindingPattern' in formal && formal.BindingPattern;
+  const rest = pattern && pattern.type === 'ArrayBindingPattern' && pattern.BindingElementList.length === start && pattern.BindingRestElement;
+  return rest && !rest.TypeAnnotation && !(rest as { Ref?: boolean }).Ref && rest.BindingIdentifier?.name;
+}
+
+// A general initializer or computed key is a binding program in its own
+// declaring closure. Run it once on an admitted whole input. A selected
+// destructuring traversal cannot be restarted to manufacture a second input.
+function* prepareDeclaringPattern(fn: object, activation: ContractActivation, reading: ContractReading, slots: readonly ContractSlot[],
+  names: Map<string, ContractLocal>, program: DeclaringPattern): ValueEvaluator {
+  const formal = slots[program.position];
+  if (program.rest) {
+    const { name, start } = program.rest;
+    if (names.has(name)) return Value.undefined;
+    const actual = matchingRest(formal, start);
+    const binding = actual && activation.environment.bindings.get(Value(actual));
+    if (binding) { names.set(name, binding); return Value.undefined; }
+    const id = contractSlotId(formal, program.position);
+    let plan = activation.projection?.iterators?.get(id)?.get('');
+    if (!plan) {
+      plan = beginContractIterator(activation, id, '', true);
+      Assert(plan?.root.tail !== undefined);
+      const input = Q(yield* readContractProperty(activation, { formal, position: program.position, raw: new Map(), copies: new Map() }));
+      Q(yield* ObserveContractIterator(input, plan.root));
+    }
+    const tail = plan.root.tail!;
+    const length = Math.max(0, tail.values.length - (start - tail.start));
+    const array = X(ArrayCreate(length));
+    for (let i = 0; i < length; i++) {
+      X(CreateDataPropertyOrThrow(array, Value(String(i)), tail.values[i + start - tail.start]));
+    }
+    names.set(name, array);
+    return Value.undefined;
+  }
+  if (program.names.every((name) => names.has(name))) return Value.undefined;
+  const id = contractSlotId(formal, program.position);
+  const projection = activation.projection!;
+  let slot = projection.slots.get(id);
+  if (!slot) {
+    slot = { formal, position: program.position, actual: typeof id === 'number' ? undefined : projection.implementation.formals.get(id), raw: new Map(), copies: new Map() };
+    projection.slots.set(id, slot);
+  }
+  let input: Value;
+  if (formal && !(formal instanceof Value) && 'BindingPattern' in formal && formal.BindingPattern) {
+    if (!program.leaf || typeof program.leaf.key !== 'string') {
+      return Throw.TypeError('$1', Value('the selected binding does not supply the inherited pattern without a second traversal'));
+    }
+    // Reuse the observed property. The carrier cannot escape a single fixed
+    // by-value leaf. The old initializer still sees the original arguments.
+    const raw = Q(yield* readContractProperty(activation, slot, program.leaf));
+    const carrier = OrdinaryObjectCreate(Value.null);
+    X(CreateDataPropertyOrThrow(carrier, Value(program.leaf.key), raw));
+    input = carrier;
+  } else input = Q(yield* readContractProperty(activation, slot));
+  const inherited = inheritContractScope(fn, reading, activation.environment, activation, program.position);
+  const scope = inherited.environment;
+  Assert(scope instanceof InheritedContractEnvironment);
+  // The ordinary binding algorithm initializes these cells in source order.
+  for (const name of program.names) {
+    scope.bindings.delete(Value(name));
+    Q(yield* scope.CreateMutableBinding(Value(name), Value.false));
+  }
+  const captured = { ...reading.captured!, Environment: scope };
+  Q(yield* InCapturedTypeContext(captured, () => BindingInitialization(program.pattern, input, scope), inherited.frame));
+  for (const name of program.names) names.set(name, scope.bindings.get(Value(name))!);
+  // A closure created in an initializer may read a later parameter after
+  // initialization. Direct reads during the program have already met the TDZ.
+  const complete = inheritContractScope(fn, reading, activation.environment, activation).environment;
+  if (complete instanceof InheritedContractEnvironment) {
+    scope.readOmitted = complete.readOmitted;
+    for (const [key, binding] of complete.bindings) {
+      if (!program.names.includes(key.stringValue())) scope.bindings.set(key, binding);
     }
   }
   return Value.undefined;
@@ -6911,6 +7130,7 @@ function* prepareContractSubject(fn: object, activation: ContractActivation, rea
         const input = Q(yield* readContractProperty(activation, slot, property.iteratorRoot ?? undefined));
         Q(yield* ObserveContractIterator(input, plan.root));
       }
+      if (names.has(property.name!)) return Value.undefined;
       value = plan.positions.get(property.path)?.value ?? Value.undefined;
     } else {
       const raw = Q(yield* readContractProperty(activation, slot, property));
@@ -6936,10 +7156,10 @@ function* prepareContractSubject(fn: object, activation: ContractActivation, rea
   return Value.undefined;
 }
 
-function* readContractDefaultName(fn: object, reading: ContractReading, reference: ParseNode.IdentifierReference, beforeInitialization = false): ValueEvaluator {
+function* readContractDefaultName(fn: object, reading: ContractReading, reference: ParseNode.IdentifierReference, beforeInitialization = false, activation?: ContractActivation): ValueEvaluator {
   const context = surroundingAgent.runningExecutionContext;
   const prior = context.LexicalEnvironment;
-  const inherited = inheritContractScope(fn, reading, prior);
+  const inherited = inheritContractScope(fn, reading, prior, activation ?? contractActivation(prior));
   const privateEnvironment = context.PrivateEnvironment;
   const realm = context.Realm;
   const script = context.ScriptOrModule;
@@ -6962,13 +7182,13 @@ function* readContractDefaultName(fn: object, reading: ContractReading, referenc
   }
 }
 
-function inheritContractScope(fn: object, reading: ContractReading, prior: EnvironmentRecord) {
+function inheritContractScope(fn: object, reading: ContractReading, prior: EnvironmentRecord,
+  activation = contractActivation(prior), initializing?: number) {
   const call = GetThisEnvironment();
   const source = reading.captured?.Environment ?? (fn as MethodSource).Environment;
   const typeScope = contractTypeScope(fn, reading, source, currentTypeParameterFrame());
   if (!(call instanceof FunctionEnvironmentRecord)) return typeScope;
   const scope = new InheritedContractEnvironment(call, typeScope.environment, reading.home);
-  const activation = contractActivation(prior);
   const impl = (fn as MethodSource).ECMAScriptCode?.parent;
   if (activation && impl) {
     const sourceFormals = ContractFormals(reading.declaration);
@@ -6976,6 +7196,15 @@ function inheritContractScope(fn: object, reading: ContractReading, prior: Envir
     sourceFormals.forEach((formal, i) => {
       const name = ContractFormalName(formal);
       if (!name) return;
+      const key = Value(name);
+      if (initializing !== undefined && i >= initializing) {
+        scope.CreateImmutableBinding(key, Value.true);
+        return;
+      }
+      if (reading.omissions && reading.positions![i] >= activation.formals.length) {
+        scope.CreateImmutableBinding(key, Value.true);
+        return;
+      }
       const counterpart = slots[i];
       if (counterpart instanceof ReferenceValue) {
         CreateRefBinding(scope, Value(name), counterpart.Location, true);
@@ -6994,9 +7223,19 @@ function inheritContractScope(fn: object, reading: ContractReading, prior: Envir
         X(scope.InitializeBinding(Value(name), activation.patterns.get(counterpart) ?? activation.args[i] ?? Value.undefined));
       }
     });
+    if (reading.omissions) {
+      const omitted = reading.omissions;
+      scope.readOmitted = (key) => {
+        const index = sourceFormals.findIndex((formal) => ContractFormalName(formal) === key.stringValue());
+        if (index < 0 || reading.positions![index] < activation.formals.length || (initializing !== undefined && index >= initializing)) return undefined;
+        return readOmittedContractParameter(fn, activation, omitted, index);
+      };
+    }
+    const later = initializing === undefined ? undefined : new Set(sourceFormals.slice(initializing).flatMap((p) =>
+      'BindingPattern' in p && p.BindingPattern ? BoundNames(p.BindingPattern).map((v) => v.stringValue()) : []));
     const projected = activation.projection?.names.get(reading);
     for (const name of ContractPatternLayout(reading.declaration).boundNames) {
-      const key = Value(name), local = projected?.get(name);
+      const key = Value(name), local = !later?.has(name) ? projected?.get(name) : undefined;
       if (local && !(local instanceof Value)) scope.bindings.set(key, local);
       else {
         // Even an unavailable pattern local shadows names in the outer scope.
@@ -7004,10 +7243,45 @@ function inheritContractScope(fn: object, reading: ContractReading, prior: Envir
         if (local) X(scope.InitializeBinding(key, local));
       }
     }
+    if (initializing !== undefined && activation.projection) {
+      const omitted = scope.readOmitted;
+      const layout = ContractPatternLayout(reading.declaration);
+      scope.readOmitted = (key) => {
+        const name = key.stringValue(), subject = layout.names.get(name);
+        if (!subject || subject.position >= initializing || scope.bindings.get(key)?.initialized) return omitted?.(key);
+        return (function* (): ValueEvaluator {
+          const projection = activation.projection!;
+          let names = projection.names.get(reading);
+          if (!names) projection.names.set(reading, names = new Map());
+          Q(yield* prepareContractSubject(fn, activation, reading, slots, names, subject));
+          const binding = names.get(name)!;
+          if (binding instanceof Value) return binding;
+          scope.bindings.set(key, binding);
+          return yield* DeclarativeEnvironmentRecord.prototype.GetBindingValue.call(scope, key, Value.true);
+        })();
+      };
+    }
     const argsBinding = activation.environment.bindings.get(Value('arguments'));
     if (argsBinding && !scope.bindings.has(Value('arguments'))) scope.bindings.set(Value('arguments'), argsBinding);
   }
   return { environment: scope, frame: typeScope.frame };
+}
+
+function* readOmittedContractParameter(fn: object, activation: ContractActivation, omitted: OmittedContractParameters, index: number): ValueEvaluator {
+  const known = omitted.values.get(index);
+  if (known !== undefined) return known;
+  const formal = ContractFormals(omitted.source.declaration)[index];
+  let value: Value = Value.undefined;
+  if (formal.type === 'SingleNameBinding' && formal.Initializer) {
+    const inherited = inheritContractScope(fn, omitted.source, activation.environment, activation, index);
+    const captured = { ...omitted.source.captured!, Environment: inherited.environment };
+    value = Q(yield* InCapturedTypeContext(captured, function* () {
+      const raw = Q(yield* GetValue(Q(yield* Evaluate(formal.Initializer!))));
+      return yield* CheckedConvertValue(raw, omitted.types[index].Type);
+    }, inherited.frame));
+  }
+  omitted.values.set(index, value);
+  return value;
 }
 
 function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null, result: Value, args: readonly Value[], phase: 'entry' | 'result' | 'all',
@@ -7897,16 +8171,18 @@ function displacedClassResults(winner: PlacedOverload, previous: readonly Placed
   const sources: DisplacedResultSource[] = [];
   for (const old of previous) {
     const base = old.Signature;
-    if (base.Parameters.length > chosen.Parameters.length || SameParameterTypes(chosen, base) || !hasDisplacedClassResult(base)) continue;
+    if (SameParameterTypes(chosen, base) || !hasDisplacedClassResult(base)) continue;
     let positions = old.Groups && pairPositions?.(old.Groups);
-    const incompatible = base.Parameters.find((p, i) => !resultParameterSubtype(p, chosen.Parameters[positions?.[i] ?? i]));
-    if (incompatible) return Throw.TypeError('incompatible binding for inherited result parameter $1', Value(incompatible.Name));
-    if (base.Parameters.length !== chosen.Parameters.length) {
-      positions ??= base.Parameters.map((_, i) => i);
-    } else if (positions?.every((slot, i) => slot === i)) {
-      positions = undefined;
+    if (!positions && base.Parameters.length !== chosen.Parameters.length) {
+      positions = base.Parameters.map((_, i) => i < chosen.Parameters.length ? i : -1);
     }
-    sources.push({ method: base.Function, positions });
+    const incompatible = base.Parameters.find((p, i) => {
+      const slot = positions?.[i] ?? i;
+      return slot >= 0 && !resultParameterSubtype(p, chosen.Parameters[slot]);
+    });
+    if (incompatible) return Throw.TypeError('incompatible binding for inherited result parameter $1', Value(incompatible.Name));
+    if (positions?.length === chosen.Parameters.length && positions.every((slot, i) => slot === i)) positions = undefined;
+    sources.push({ method: base.Function, positions, types: base.Parameters });
   }
   return sources;
 }

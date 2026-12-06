@@ -1,21 +1,26 @@
+import type { EnvironmentRecord } from '../execution-context/Environment.mts';
+import type { Realm } from '../execution-context/Realm.mts';
+import { HasIntrinsicAssignability } from './where-predicates.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ObjectValue, Value, type SymbolValue } from '../value.mts';
-import { ContractApplications, EnableInheritedMethod, InheritMethodContracts } from '../abstract-ops/runtime-types.mts';
+import { ContractApplications, EnableInheritedMethod, InheritMethodContracts, HasInheritedCaseGroup, SetInheritedCaseGroup } from '../abstract-ops/runtime-types.mts';
 import { DirectWhereDeclarationsOf, InheritedWhereDeclarationsOf } from './check.mts';
-import { ContractTypeParameters } from './predicate-implication.mts';
+import { ContractClauses, ContractTypeParameters } from './predicate-implication.mts';
 import { DescribeEntryContract, EntryContractImplied, UnrestrictedMethodEntry, type EntryPredicate, type PredicateContext } from './entry-predicate-contracts.mts';
 import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector, MethodSelectorCovers } from './method-selectors.mts';
+import { ContractReadsCall } from './contract-parameters.mts';
+import { AreDisjoint } from './relations.mts';
 import { declaredFamilyMethod, type MemberContract } from './member-contracts.mts';
 import { MethodContractDeclaration, type SignatureRecord, type TypeRecord } from './records.mts';
 import { RegisteredNominalConversion } from './ordinary-conversions.mts';
-import { IsSubtype } from './relations.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
 import { currentTypeParameterFrame } from './runtime.mts';
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
-import { requiredClassParameter, changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
+import { preservesClassEntries, changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { ClassFamilyIdentityOf, ClassFamilyOf, ClassTypeEnvironmentOf, GenericClassDeclarationOf, isTypeObject, LookupClassType, Throw } from '#self';
 
 type Key = string | SymbolValue;
+const methodScopes = new WeakMap<SignatureRecord, { realm: WeakRef<Realm>, environment: WeakRef<EnvironmentRecord> }>();
 type Side = 'instance' | 'static';
 type Arms = readonly SignatureRecord[];
 // null is a declaration that ends ordinary overload inheritance for this key.
@@ -49,7 +54,9 @@ const families = new WeakMap<object, Family>();
 let partialEpoch: object | undefined;
 
 function familyMethodArms(member: MemberContract, evaluatedPartial = false): Arms | null {
-  return member.kind === 'method' && !member.abstract && member.type?.Kind === 'function' && !member.mixedMethodGroup && declaredFamilyMethod(member.Declaration, evaluatedPartial)
+  return member.kind === 'method' && !member.abstract && member.type?.Kind === 'function' && (!member.mixedMethodGroup
+    || member.type.Signatures.every((arm) => declaredFamilyMethod(arm[MethodContractDeclaration], evaluatedPartial)))
+    && declaredFamilyMethod(member.Declaration, evaluatedPartial)
     ? member.type.Signatures : null;
 }
 
@@ -75,7 +82,11 @@ function conflict(own: Arms, inherited: Arms): 'contract' | 'ambiguous' | undefi
         resolveOverloadByTypes(choices, types, undefined, types, undefined, undefined, undefined, (index, target) => {
           const conversion = RegisteredNominalConversion(types[index], target);
           return usableOnly ? conversion === 'found' : conversion !== 'none';
-        }));
+        }), (arm) => {
+          const scope = methodScopes.get(arm);
+          const realm = scope?.realm.deref(), environment = scope?.environment.deref();
+          return !!realm && !!environment && HasIntrinsicAssignability(realm, environment);
+        });
       if (result) return result.kind === 'ambiguous' ? 'ambiguous' : 'contract';
     }
   }
@@ -169,6 +180,8 @@ function methodArmsFrom(signatures: Arms, group?: Value): MethodArm[] {
   return signatures.map((signature) => {
     const source = signature[MethodContractDeclaration];
     const method = source && functions.find((fn) => (fn as { ECMAScriptCode?: { parent?: ParseNode } }).ECMAScriptCode?.parent === source);
+    const context = method as { Realm?: Realm, Environment?: EnvironmentRecord } | undefined;
+    if (context?.Realm && context.Environment) methodScopes.set(signature, { realm: new WeakRef(context.Realm), environment: new WeakRef(context.Environment) });
     return { signature, method };
   });
 }
@@ -208,13 +221,30 @@ function entryArms(signatures: Arms, group?: Value, context?: PredicateContext, 
 
 interface EntryView { signature: SignatureRecord; effective: readonly EntryPredicate[]; coverage?: readonly ParseNode.TypeParameters[] }
 
+// At publication a conditional filter cannot establish that another arm is
+// shadowed. A strictly narrower, unconditional selector with the same value
+// parameters can cover all the applications made by a restricted child.
+function possibleCaseEntries(child: EntryArm, prior: readonly EntryView[]): EntryView[] {
+  const next = selector(child.signature);
+  const candidates = prior.filter(({ signature }) => !disjoint(child.signature, signature)
+    && !(child.signature.Parameters.length === 1 && signature.Parameters.length === 1
+      && !child.signature.Parameters[0].Optional && !signature.Parameters[0].Optional
+      && AreDisjoint(child.signature.Parameters[0].Type, signature.Parameters[0].Type)));
+  return candidates.filter((base) => !candidates.some((other) => {
+    if (base === other || !next || !sameParameterTypes(other.signature, base.signature)) return false;
+    const domain = selector(other.signature), broad = selector(base.signature);
+    return !!domain && MethodSelectorCovers(domain, next) && (!broad || MethodSelectorCovers(broad, domain) && !MethodSelectorCovers(domain, broad))
+      && ContractClauses(other.signature[MethodContractDeclaration]!).every(ContractReadsCall);
+  }));
+}
+
 // Project a publication through this key without changing the installed family.
 // Reverse slots retain the proof even when the descendant function is collected.
 function checkEntryChange(family: Family, side: Side, key: Key, own: EntryArm[], branch: Slot | undefined,
   joiningBranch = false, install = false): boolean {
   const inherited: EntryView[] = [];
   for (const slot of ancestorSlots(family, side, key)) for (const arm of slot.entries ?? []) {
-    if (!inherited.some((near) => sameParameterTypes(near.signature, arm.signature))) inherited.push(arm);
+    if (selector(arm.signature) || !inherited.some((near) => sameParameterTypes(near.signature, arm.signature))) inherited.push(arm);
   }
   const project = (arm: EntryArm, parent?: EntryView): EntryView | undefined => {
     if (parent && disjoint(arm.signature, parent.signature)) parent = undefined;
@@ -234,21 +264,13 @@ function checkEntryChange(family: Family, side: Side, key: Key, own: EntryArm[],
     if (install) { arm.effective = effective; arm.coverage = coverage; }
     return { signature: arm.signature, effective, coverage };
   };
-  // With one declaration on each side a positional value of the strict subclass
-  // was admitted by the base and selects the more specific declaration. Distinct
-  // labels cannot remove this witness. Other overloads can change its old winner.
-  if (own.length === 1 && inherited.length === 1 && own[0].stated) {
-    const derived = own[0].signature;
-    const base = inherited[0].signature;
-    const narrow = requiredClassParameter(derived.Parameters, derived[MethodContractDeclaration]);
-    const broad = requiredClassParameter(base.Parameters, base[MethodContractDeclaration]);
-    if (narrow && broad && !(narrow.Declaration as ParseNode.ClassDeclaration).ClassModifiers?.includes('abstract')
-        && IsSubtype(narrow, broad, []) && !IsSubtype(broad, narrow, [])
-        && inherited[0].effective.some((entry) => !EntryContractImplied(entry, own[0].stated!))) return false;
-  }
+  if (!preservesClassEntries(own, inherited)) return false;
   const next: EntryView[] = [];
   for (const arm of own) {
-    const view = project(arm, inherited.find((base) => sameParameterTypes(arm.signature, base.signature)));
+    const group = inherited.length > 1 && inherited.some((base) => selector(base.signature));
+    const candidates = group ? possibleCaseEntries(arm, inherited) : undefined;
+    if (arm.stated && candidates?.some((base) => base.effective.some((entry) => !EntryContractImplied(entry, arm.stated!)))) return false;
+    const view = project(arm, candidates ? candidates[0] : inherited.find((base) => sameParameterTypes(arm.signature, base.signature)));
     if (!view) return false;
     next.push(view);
   }
@@ -257,6 +279,13 @@ function checkEntryChange(family: Family, side: Side, key: Key, own: EntryArm[],
   while (pending.length) {
     const { slot, incoming } = pending.pop()!;
     if (slot.own === null) continue;
+    if (slot.entries && !preservesClassEntries(slot.entries, incoming)) return false;
+    if (incoming.length > 1 && incoming.some((view) => selector(view.signature))) {
+      for (const arm of slot.entries ?? []) {
+        if (arm.stated && possibleCaseEntries(arm, incoming).some((base) =>
+          base.effective.some((entry) => !EntryContractImplied(entry, arm.stated!)))) return false;
+      }
+    }
     const passing: EntryView[] = [];
     for (const parent of incoming) {
       const arm = slot.entries?.find((a) => sameParameterTypes(a.signature, parent.signature));
@@ -282,10 +311,23 @@ function* ancestorSlots(family: Family, side: Side, key: Key): Generator<Slot> {
   }
 }
 
+/** A competing selector publishes the winner for the same application and
+ * ordinary call. Keep the group available through the nearest forwarding arm. */
+function linkCaseGroup(own: readonly MethodArm[], inherited: readonly MethodArm[]): boolean {
+  if (!own.some((arm) => HasMethodTypeInputs(arm.signature[MethodContractDeclaration]))) return false;
+  if (!inherited.some((arm) => selector(arm.signature) || arm.method && HasInheritedCaseGroup(arm.method))) return false;
+  const members = inherited.flatMap((arm) => arm.method ? [arm.method] : []);
+  if (members.length !== inherited.length || members.length === 1 && !HasInheritedCaseGroup(members[0])
+      && own.every((arm) => sameParameterTypes(arm.signature, inherited[0].signature))) return false;
+  for (const arm of own) if (arm.method) SetInheritedCaseGroup(arm.method, members);
+  return true;
+}
+
 function inheritFromAbove(family: Family, side: Side, key: Key, slot: Slot): void {
   let pending = methodArms(slot);
   for (const above of ancestorSlots(family, side, key)) {
     const candidates = methodArms(above);
+    if (linkCaseGroup(pending, candidates)) break;
     pending = pending.filter((own) => {
       const base = candidates.find((candidate) => sameParameterTypes(own.signature, candidate.signature));
       if (base?.method && own.method) InheritMethodContracts(own.method, base.method, !disjoint(own.signature, base.signature));
@@ -298,6 +340,7 @@ function inheritFromAbove(family: Family, side: Side, key: Key, slot: Slot): voi
 // Each nearer equal arm becomes the contract source for the next descendant.
 function forwardContracts(slot: Slot, incoming: readonly MethodArm[]): MethodArm[] {
   const arms = methodArms(slot);
+  if (linkCaseGroup(arms, incoming)) return arms;
   return incoming.flatMap((base): MethodArm[] => {
     const own = arms.find((arm) => sameParameterTypes(arm.signature, base.signature));
     if (!own) return replacesGroup(slot.own ?? [], [base.signature]) ? [] : [base];
@@ -384,7 +427,7 @@ export function PublishClassMethodFamily(ctor: object) {
     const added: SignatureRecord[] = [];
     for (const parent of parents) {
       for (const arm of methodArms(parent)) {
-        if (inherited.some((nearer) => sameParameterTypes(nearer.signature, arm.signature))) continue;
+        if (!selector(arm.signature) && inherited.some((nearer) => sameParameterTypes(nearer.signature, arm.signature))) continue;
         inherited.push(arm);
         if (parent.partial) added.push(arm.signature);
       }
@@ -435,9 +478,9 @@ export function CheckPartialFamilyMethod(ctor: object, method: FamilyMethod) {
   }
   if (!method.arms) return undefined;
   const slot = family[side].get(method.key);
+  const entries = entryArms(method.arms, method.group, method.context, method.provisional);
   const conflict = above(family, side, method.key, method.arms, true) ?? below(slot, method.key, method.arms);
   if (conflict) return conflict;
-  const entries = entryArms(method.arms, method.group, method.context, method.provisional);
   return checkEntryChange(family, side, method.key, entries, slot) ? undefined : error(method.key, 'contract');
 }
 

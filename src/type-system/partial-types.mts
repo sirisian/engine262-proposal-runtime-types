@@ -1,3 +1,4 @@
+import { DescribeEntryContract } from './entry-predicate-contracts.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value, type SymbolValue } from '../value.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
@@ -11,7 +12,7 @@ import { declaredFamilyMethod } from './member-contracts.mts';
 import { InheritedResultDeclarationsOf, InheritedWhereDeclarationOf } from './check.mts';
 import { ContractClauses, ContractPartsOf } from './predicate-implication.mts';
 import { FixedResultBindingsCompatible } from './named-arguments.mts';
-import { classResultPrefix, resultParameterSubtype, sameParameterTypes } from './inherited-method-contracts.mts';
+import { classResultPrefix, preservesClassEntries, resultParameterSubtype, sameParameterTypes } from './inherited-method-contracts.mts';
 import { HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 
@@ -159,15 +160,29 @@ function hasPlainOverloadContract(arm: SignatureRecord): boolean {
 // A result-only overlap has a second proof: the selected body supplies a
 // binding that every potentially displaced result declaration can read.
 function projectsClassResults(own: readonly SignatureRecord[], inherited: readonly SignatureRecord[]): boolean {
+  let entries = false;
   const widths = new Map<SignatureRecord, number>();
   for (const arm of [...own, ...inherited]) {
     const declaration = arm[MethodContractDeclaration];
     const result = arm.Return ?? arm.InferredReturn;
     if (!declaration || !result || result.Kind === 'any' || mentionsTypeParameter(result)
-        || arm.Narrows?.length || ContractPartsOf(declaration).entries.length || InheritedWhereDeclarationOf(declaration)) return false;
+        || arm.Narrows?.length || InheritedWhereDeclarationOf(declaration)) return false;
+    if (ContractPartsOf(declaration).entries.length) entries = true;
     const width = classResultPrefix(arm.Parameters, declaration);
     if (!width) return false;
     widths.set(arm, width);
+  }
+  if (entries) {
+    if ([...own, ...inherited].some((arm) => {
+      const type = arm.Parameters[0]?.Type;
+      return arm.Parameters.length !== 1 || widths.get(arm) !== 1 || type?.Kind !== 'nominal'
+        || (type.Declaration as ParseNode.ClassDeclaration).ClassModifiers?.includes('abstract');
+    })) return false;
+    const describe = (signature: SignatureRecord) => {
+      const entry = DescribeEntryContract(signature[MethodContractDeclaration]!, signature, {}, true);
+      return { signature, stated: entry.conditions.length ? entry : undefined, effective: [entry] };
+    };
+    if (!preservesClassEntries(own.map(describe), inherited.map(describe))) return false;
   }
   const promisesResult = (arm: SignatureRecord) => {
     const source = arm[MethodContractDeclaration]!;

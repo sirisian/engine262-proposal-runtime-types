@@ -1,3 +1,5 @@
+import { EntryContractImplied, type EntryPredicate } from './entry-predicate-contracts.mts';
+import { RegisteredNominalConversion } from './ordinary-conversions.mts';
 import { Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { directInferenceEvidence, directOverloadBindings } from './direct-overload-inference.mts';
@@ -51,6 +53,39 @@ export function resultParameterSubtype(base: ParameterRecord, next: ParameterRec
 export function requiredClassParameter(parameters: SignatureRecord['Parameters'], declaration?: ParseNode): Extract<TypeRecord, { Kind: 'nominal' }> | undefined {
   const type = parameters[0]?.Type;
   return parameters.length === 1 && type?.Kind === 'nominal' && classResultPrefix(parameters, declaration) === 1 ? type : undefined;
+}
+
+// Rank a concrete class witness in both complete fixed groups. A shadowed
+// broad arm cannot establish a strengthening. Named calls can expose an old
+// winner which the positional route hides.
+export function preservesClassEntries(
+  own: readonly { signature: SignatureRecord, effective: readonly EntryPredicate[], stated?: EntryPredicate }[],
+  inherited: readonly { signature: SignatureRecord, effective: readonly EntryPredicate[] }[],
+): boolean {
+  if (!inherited.length || !own.some((arm) => arm.stated)) return true;
+  const all = [...own, ...inherited];
+  if (all.some(({signature: s}) => s.Untyped || HasMethodTypeInputs(s[MethodContractDeclaration])
+      || s.Parameters.some((p) => p.Ref || p.Rest || !p.Type))) return true;
+  const group = (rows: readonly {signature: SignatureRecord}[]) => rows.map(({signature}, i): OverloadSignature => ({
+    Function: Value(i), Parameters: signature.Parameters, ReturnType: signature.Return ?? undefined,
+  }));
+  const effective = [...own, ...inherited.filter((old) => !own.some((arm) => sameParameterTypes(arm.signature, old.signature)))];
+  const before = group(inherited), after = group(effective);
+  for (const {signature} of all) {
+    const witness = requiredClassParameter(signature.Parameters, signature[MethodContractDeclaration]);
+    if (!witness || (witness.Declaration as ParseNode.ClassDeclaration).ClassModifiers?.includes('abstract')) continue;
+    for (const name of new Set([undefined, ...all.map((arm) => arm.signature.Parameters[0]?.Name)])) {
+      const choose = (candidates: OverloadSignature[]) => resolveOverloadByTypes(candidates, [witness], undefined, [witness], undefined,
+        name === undefined ? undefined : [{name}], undefined, (_, target) => RegisteredNominalConversion(witness, target) === 'found');
+      const prior = choose(before), now = choose(after);
+      if (prior.Kind !== 'resolved' || now.Kind !== 'resolved') continue;
+      const base = inherited[before.indexOf(prior.Signature)];
+      const child = own[after.indexOf(now.Signature)];
+      if (child?.stated && !sameParameterTypes(base.signature, child.signature)
+          && base.effective.some((entry) => !EntryContractImplied(entry, child.stated!))) return false;
+    }
+  }
+  return true;
 }
 
 export const ambiguousOnOmittedTail = (a: readonly ParameterRecord[], b: readonly ParameterRecord[]): boolean => {
@@ -109,7 +144,7 @@ type Conflict = { kind: 'ambiguous' } | { kind: 'result', derivedWins: boolean, 
 
 /** A literal verdict or identity of two known Type Objects needs no call to
  * the predicate. Anything else must establish its own applicability. */
-function admitsGenericWitness(arm: SignatureRecord, bindings: ReadonlyMap<string, TypeRecord>): boolean {
+function admitsGenericWitness(arm: SignatureRecord, bindings: ReadonlyMap<string, TypeRecord>, intrinsic?: (arm: SignatureRecord) => boolean): boolean {
   const source = arm[MethodContractDeclaration] as { WhereClauses?: readonly ParseNode.WhereClause[] } | undefined;
   const unwrap = (node: ParseNode): ParseNode => {
     while (node.type === 'ParenthesizedExpression') node = node.Expression;
@@ -127,6 +162,14 @@ function admitsGenericWitness(arm: SignatureRecord, bindings: ReadonlyMap<string
     if (ContractReadsCall(clause)) return true;
     const condition = unwrap(clause.RefinementPredicate as ParseNode);
     if (condition.type === 'BooleanLiteral') return condition.value;
+    if (condition.type === 'CallExpression' && condition.Arguments.length === 2) {
+      const callee = unwrap(condition.CallExpression);
+      if (callee.type !== 'MemberExpression' || callee.MemberExpression?.type !== 'IdentifierReference'
+          || callee.MemberExpression.name !== 'Reflect' || callee.IdentifierName?.name !== 'isAssignable'
+          || ResolveBindingDeclaration(callee, 'Reflect') || !intrinsic?.(arm)) return false;
+      const left = typeOf(condition.Arguments[0]), right = typeOf(condition.Arguments[1]);
+      return !!left && !!right && IsAssignable(left, right);
+    }
     if (condition.type !== 'EqualityExpression' || (condition.operator !== '===' && condition.operator !== '!==')) return false;
     const left = typeOf(condition.EqualityExpression), right = typeOf(condition.RelationalExpression);
     return !!left && !!right && SameType(left, right) === (condition.operator === '===');
@@ -136,7 +179,7 @@ function admitsGenericWitness(arm: SignatureRecord, bindings: ReadonlyMap<string
 /** A concrete call domain of either independently callable arm can witness a
  * change of winner. Close each generic from the same supplied types before
  * comparing results. A specialization filter can exclude that binding. */
-function directGenericConflict(mine: SignatureRecord, theirs: SignatureRecord, select: Selection): Conflict | undefined {
+function directGenericConflict(mine: SignatureRecord, theirs: SignatureRecord, select: Selection, intrinsic?: (arm: SignatureRecord) => boolean): Conflict | undefined {
   const arms = [mine, theirs];
   if (arms.some((arm) => arm.Untyped || arm.Narrows?.length
       || arm.Parameters.some((p) => !p.Type || p.Optional || p.Rest || p.Ref || p.Initial !== undefined))) return undefined;
@@ -149,7 +192,7 @@ function directGenericConflict(mine: SignatureRecord, theirs: SignatureRecord, s
       if (!result || result.Kind === 'any') return undefined;
       if (!arm.TypeParameters?.length) return mentionsTypeParameter(result) ? undefined : result;
       const bindings = directOverloadBindings(arm.TypeParameters, arm.Parameters.map((p) => p.Type), witness);
-      if (!bindings || !admitsGenericWitness(arm, bindings)) return undefined;
+      if (!bindings || !admitsGenericWitness(arm, bindings, intrinsic)) return undefined;
       const type = substituteFreeTypeParameters(result, bindings, arm.TypeParameters.map((p) => p.Declaration));
       return type && !mentionsTypeParameter(type) ? type : undefined;
     });
@@ -166,7 +209,7 @@ function directGenericConflict(mine: SignatureRecord, theirs: SignatureRecord, s
 
 /** Compare both winners using the language's ordinary overload ranking. */
 export function inheritedArmConflict(mine: SignatureRecord, theirs: SignatureRecord,
-  select: Selection = (choices, types) => resolveOverloadByTypes(choices, types)): Conflict | undefined {
+  select: Selection = (choices, types) => resolveOverloadByTypes(choices, types), intrinsic?: (arm: SignatureRecord) => boolean): Conflict | undefined {
   if (theirs[AbstractMethodDeclaration] && mine[ImplementedAbstractMethods]?.includes(theirs[AbstractMethodDeclaration])) return undefined;
   if (!mine.Untyped && !theirs.Untyped
       && !mine.TypeParameters?.length && !theirs.TypeParameters?.length
@@ -175,7 +218,7 @@ export function inheritedArmConflict(mine: SignatureRecord, theirs: SignatureRec
       && ambiguousOnOmittedTail(mine.Parameters, theirs.Parameters)) {
     return { kind: 'ambiguous' };
   }
-  if (mine.TypeParameters?.length || theirs.TypeParameters?.length) return directGenericConflict(mine, theirs, select);
+  if (mine.TypeParameters?.length || theirs.TypeParameters?.length) return directGenericConflict(mine, theirs, select, intrinsic);
   if (!plain(mine) || !plain(theirs)) return undefined;
   const a = mine.Parameters as readonly ParameterRecord[];
   const b = theirs.Parameters as readonly ParameterRecord[];

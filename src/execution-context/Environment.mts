@@ -627,6 +627,14 @@ export class FunctionEnvironmentRecord extends DeclarativeEnvironmentRecord {
  * receiver. A concrete source's super lookup starts at its own home object. */
 export class InheritedContractEnvironment extends FunctionEnvironmentRecord {
   override TypeParameterList = [];
+  // A displaced, omitted formal is initialized only if its contract reads it.
+  readOmitted?: (name: JSStringValue) => ValueEvaluator | undefined;
+
+  override* GetBindingValue(name: JSStringValue, strict: BooleanValue): ValueEvaluator {
+    const read = this.readOmitted?.(name);
+    return yield* (read ?? super.GetBindingValue(name, strict));
+  }
+
   constructor(call: FunctionEnvironmentRecord, outer: EnvironmentRecord, private readonly home?: ObjectValue) {
     super(call.FunctionObject, call.NewTarget, outer);
     this.BindThisValue(X(call.GetThisBinding()));

@@ -2,7 +2,7 @@ import { ObjectValue, Value } from '../value.mts';
 import { Q, EnsureCompletion } from '../completion.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { ResolveInitializedBinding } from '../execution-context/Environment.mts';
+import { DeclarativeEnvironmentRecord, ResolveInitializedBinding } from '../execution-context/Environment.mts';
 import type { Realm } from '../execution-context/Realm.mts';
 import { isECMAScriptFunctionObject, type ECMAScriptFunctionObject } from '../abstract-ops/function-operations.mts';
 import { IsMetadataAtom } from '../abstract-ops/runtime-types.mts';
@@ -32,11 +32,28 @@ const sourcePredicates = new WeakSet<ObjectValue>();
 const sourceClauses = new WeakMap<ObjectValue, ParseNode.WhereClause>();
 const active = new WeakMap<object, Admission[]>();
 const libraries = new WeakMap<Realm, Set<Value>>();
+const assignabilityIntrinsics = new WeakSet<Value>();
+export function HasIntrinsicAssignability(realm: Realm, environment: EnvironmentRecord): boolean {
+  const name = Value('Reflect');
+  let at: EnvironmentRecord | null = environment;
+  while (at && at !== realm.GlobalEnv) {
+    if (!(at instanceof DeclarativeEnvironmentRecord) || at.bindings.has(name)) return false;
+    at = at.OuterEnv;
+  }
+  if (at !== realm.GlobalEnv) return false;
+  const reflect = realm.Intrinsics['%Reflect%'];
+  const f = reflect?.properties.get(Value('isAssignable'))?.Value;
+  return !!f && assignabilityIntrinsics.has(f)
+    && !realm.GlobalEnv.DeclarativeRecord.bindings.has(Value('Reflect'))
+    && realm.GlobalObject.properties.get(Value('Reflect'))?.Value === reflect;
+}
 const namespaces = new WeakMap<Realm, Set<Value>>();
 const receiverMethods = new WeakMap<Realm, Map<string, Value>>();
 
 /** Capture the closed library enumeration before program code can replace it. */
 export function RememberWhereLibrary(realm: Realm): void {
+  const relation = realm.Intrinsics['%Reflect%']?.properties.get(Value('isAssignable'))?.Value;
+  if (relation) assignabilityIntrinsics.add(relation);
   const allowed = new Set<Value>();
   const namespaceObjects = new Set<Value>();
   const groups: Record<string, readonly string[]> = {
