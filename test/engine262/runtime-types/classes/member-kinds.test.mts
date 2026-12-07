@@ -145,7 +145,7 @@ test('a callable getter preserves its receiver, arguments, result and write capa
     .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-inherited-contract' } });
 });
 
-test('class arguments discharge a method replacement’s inherited getter contract', () => {
+test('class arguments discharge a method replacementâ€™s inherited getter contract', () => {
   const base = 'type API = {f(x: string): string}; type Fn = (x: string) => string; '
     + 'class B<T: type> {get f(): T {throw 0;}} ';
   const derived = 'class D<U: type> extends B.<U> {f(x: string): string {return x;}} ';

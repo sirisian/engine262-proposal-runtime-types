@@ -9,7 +9,7 @@ function rewrite(input: string | Buffer, goal: '--script' | '--module') {
 
 test('quotes only the legacy type member, including nested and generic declarations', () => {
   const source = [
-    'const marker = "??";',
+    'const marker = "\u{1F408}";',
     'class C { new() {} } const o = { new() {} }; o.new();',
     'interface M { new /*trivia*/ <T: type>(x: T): T; "new"(): object; new?(): object }',
     'type N = { ["new"](): object; nested: { new() }; n\\u0065w(): object; new: object };',
@@ -23,7 +23,7 @@ test('quotes only the legacy type member, including nested and generic declarati
 });
 
 test('accepts modules and preserves their line endings, byte order mark and trailing trivia', () => {
-  const source = '\uFEFFexport interface Old {\r\n  new(): object\r\n}\r\n// ü';
+  const source = '\uFEFFexport interface Old {\r\n  new(): object\r\n}\r\n// \u00fc';
   expect(rewrite(source, '--module')).toMatchObject({ status: 0, stdout: source.replace('new()', '"new"()'), stderr: '' });
   expect(rewrite(source, '--script')).toMatchObject({ status: 1, stdout: '' });
 });

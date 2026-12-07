@@ -104,7 +104,7 @@ test('instantiated matches precede written specificity across direct, erased and
     + 'const f:any=p;f(true,true);')).toBe('C');
 });
 
-test('a contextual result uses each candidate’s own binding and crossing written positions retain a tie', () => {
+test('a contextual result uses each candidateâ€™s own binding and crossing written positions retain a tie', () => {
   const pair = 'function p<T:type>(a:T,b:boolean):T {return a;} function p<U:type>(a:boolean,b:U):string {return "R";}';
   expect(evaluated(pair + 'const x:boolean=p(true,true);const y:string=p(true,true);String(x)+y;')).toBe('trueR');
   const tie = observeScript(pair + 'const f:any=p;f(true,true);');

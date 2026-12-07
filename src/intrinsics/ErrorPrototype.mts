@@ -47,7 +47,7 @@ function* ErrorProto_toString(_args: Arguments, { thisValue }: FunctionCallConte
   } else {
     msg = Q(yield* ToString(msg));
   }
-  // 7–9. Join nonempty name and message.
+  // 7 through 9. Join nonempty name and message.
   return Value(formatErrorHeading(name.stringValue(), msg.stringValue()));
 }
 
