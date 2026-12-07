@@ -10,7 +10,7 @@ test.each(['new K("bad")', 'new K()', 'new K(x: "bad")'])(
 test('constructor origins retain ref, generic and conditional contracts', () => {
   expectStaticTypeError('class C { constructor(ref x: uint8) {} } const K = C; function unused() { new K(1); }');
   expectStaticTypeError('class C<T: type> { constructor(x: T) {} } const K = C; function unused() { new K.<uint8>("bad"); }');
-  expectStaticTypeError('class A { constructor(x: uint8) {} } class B { constructor(x: uint8) {} } function unused(b: boolean) { new (b ? A : B)("bad"); }');
+  expectStaticTypeError('class A { constructor(x: uint8) {} } class B { constructor(x: uint8) {} } function build(b: boolean) { new (b ? A : B)("bad"); } build(true);');
   expectStaticTypeError('const K = class { constructor(x: uint8) {} }; function unused() { new K("bad"); }');
   expect(ok('class C { constructor(x: uint8) {} } const K = C; new K(1);')).toBe(true);
   expect(ok('class C { constructor(x: uint8) {} } let K = C; K = class { constructor(x: string) {} }; new K("s");')).toBe(true);

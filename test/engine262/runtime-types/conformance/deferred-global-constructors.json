@@ -495,6 +495,355 @@
         "bodyEntries": 1,
         "value": "true"
       }
+    },
+    {
+      "name": "new: uninvoked function leaves the constructor open",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){return new C(\"s\");}\"declared\";",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "declared"
+      }
+    },
+    {
+      "name": "new: known invocation establishes the original parameter",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){return new C(\"s\");}build();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: known direct read before a later write",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}new C(\"s\");C=class{constructor(x:string){log+=\"R\";}};",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: known direct read selects the replacement parameter",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}C=class{constructor(x:string){log+=\"R\";}};new C(1);",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a preceding assignment supplies the invoked constructor",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){return new C(\"s\");}C=class{constructor(x:string){log+=\"R\";}};build();log;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "R"
+      }
+    },
+    {
+      "name": "new: an indirect eval may replace the constructor",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){return new C(\"s\");}globalThis.eval('C=class{constructor(x:string){log+=\"R\";}};');build();log;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 2,
+        "value": "R"
+      }
+    },
+    {
+      "name": "new: immutable capture before a write retains the parameter",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}const Saved=C;function build(){new Saved(\"s\");}C=class{constructor(x:string){log+=\"R\";}};",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: class self binding in an unused method",
+      "source": "class C{constructor(x:uint8){} static make(){return new C(\"s\");}}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a capture in an open body reads at invocation",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){const Saved=C;return new Saved(\"s\");}C=class{constructor(x:string){log+=\"R\";}};build();log;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "R"
+      }
+    },
+    {
+      "name": "new: an erased capture uses the actual boundary",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){const Saved:any=C;return new Saved(\"s\");}C=class{constructor(x:string){log+=\"R\";}};build();log;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "R"
+      }
+    },
+    {
+      "name": "new: written construct signature retains its obligation",
+      "source": "function build(k:new(x:uint8)=>object){return new k(\"s\");}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: explicit class arguments leave an unestablished family open",
+      "source": "class C<T:type>{constructor(x:T){}}function build(){return new C.<uint8>(\"s\");}\"declared\";",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "declared"
+      }
+    },
+    {
+      "name": "new: implicit source constructor cannot require zero arguments",
+      "source": "class C{tag:uint8=1;}function build(){return new C(\"s\");}C=class{constructor(x:string){this.tag=x;}};build().tag;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "s"
+      }
+    },
+    {
+      "name": "new: inherited array constructor may be replaced",
+      "source": "value class C extends [2].<uint8>{}function build(){return new C(1,2);}C=class{constructor(a,b){this.tag=\"replaced\";}};build().tag;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "replaced"
+      }
+    },
+    {
+      "name": "new: the next read sees a write made by an argument",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}new C((globalThis.eval('C=class{constructor(x:string){log+=\"R\";}};'),1));new C(\"s\");log;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 2,
+        "value": "OR"
+      }
+    },
+    {
+      "name": "new: an open arm prevents recovering a conditional contract",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}const Saved=C;function build(b){return new (b?C:Saved)(\"s\");}C=class{constructor(x:string){log+=\"R\";}};build(true);log;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "R"
+      }
+    },
+    {
+      "name": "new: conditional arms retain independently captured classes",
+      "source": "class A{constructor(x:uint8){}}class B{constructor(x:string){}}const Left=A,Right=B;function build(b){new (b?Left:Right)(\"s\");}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: abstractness follows a concrete replacement",
+      "source": "abstract class C{}function build(){return new (C)();}C=class{};build();\"ok\";",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "ok"
+      }
+    },
+    {
+      "name": "new: an assignment establishes an abstract constructor",
+      "source": "class A{} abstract class B{}let C=A;C=B;new C();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ABSTRACT_CONSTRUCTION",
+          "rule": "rt-abstract-construction",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: inferred result follows the constructor read",
+      "source": "class C{tag:uint8=1;}function build(){return new C();}C=class{tag:string=\"replacement\";};build().tag;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "replacement"
+      }
+    },
+    {
+      "name": "new: inferred local member follows a replacement",
+      "source": "class C{tag:uint8=1;}function build(){const item=new C();const t:string=item.tag;return t;}C=class{tag:string=\"replacement\";};build();",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "replacement"
+      }
+    },
+    {
+      "name": "new: a ref parameter can be introduced by a replacement",
+      "source": "class C{constructor(x:any){}}let n:uint8=1;function build(){return new C(ref n);}C=class{constructor(ref x:uint8){x=3;}};build();String(n);",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "3"
+      }
+    },
+    {
+      "name": "new: abstract construction through any reaches runtime",
+      "source": "abstract class A{}const K:any=A;new K();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 1,
+        "errorClass": "TypeError"
+      }
+    },
+    {
+      "name": "new: write after the only known invocation preserves its early error",
+      "source": "class C{constructor(x:uint8){}}function build(){return new C(\"s\");}build();C=class{constructor(x:string){}};",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: argument captures the constructor before a direct write",
+      "source": "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}const R=class{constructor(x:string){log+=\"R\";}};new C((C=R,1));new C(\"s\");log;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "OR"
+      }
+    },
+    {
+      "name": "new: the initial parameter applies across an argument write",
+      "source": "class C{constructor(x:uint8){}}const R=class{constructor(x:string){}};new C((C=R,\"s\"));",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: the type alias keeps its written nominal denotation",
+      "source": "class C{tag:uint8=1;}type Alias=C;function build(){return new Alias();}C=class{tag:string=\"r\";};String(build().tag);",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "1"
+      }
+    },
+    {
+      "name": "new: a known invocation checks the written receiving type",
+      "source": "class C{x:uint8=1;}class Other{}function build(){const k:Other=new C();}build();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a known invocation checks the written return",
+      "source": "class C{x:uint8=1;}class Other{}function build():Other{return new C();}build();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a known invocation binds required bare generic arguments",
+      "source": "class G<T:type>{tag:uint8=0;}function build(){return new G();}build();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_GENERIC_ARGUMENT",
+          "rule": "rt-generic-argument",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a local mutable alias retains both captured alternatives",
+      "source": "class A{constructor(x:uint8){}}class B{constructor(x:uint8){}}function build(b){let K=b?A:B;new K(\"s\");}build(true);",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
     }
   ],
   "sequences": [
@@ -571,6 +920,215 @@
           "completion": "normal",
           "bodyEntries": 1,
           "value": "true"
+        }
+      ]
+    },
+    {
+      "name": "new: another Script supplies the first constructor",
+      "sources": [
+        "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){return new C(\"s\");}\"declared\";",
+        "C=class{constructor(x:string){log+=\"R\";}};build();log;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "declared"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "R"
+        }
+      ]
+    },
+    {
+      "name": "new: the first call meets the original runtime boundary",
+      "sources": [
+        "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){return new C(\"s\");}\"declared\";",
+        "build();"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "declared"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        }
+      ]
+    },
+    {
+      "name": "new: a mutable constructor alias is read again",
+      "sources": [
+        "class C{constructor(x:uint8){}}let K=C;function build(){return new K(\"s\");}\"declared\";",
+        "K=class{constructor(x:string){this.tag=x;}};build().tag;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "declared"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "s"
+        }
+      ]
+    },
+    {
+      "name": "new: a conditional initializer does not freeze a mutable alias",
+      "sources": [
+        "class A{constructor(x:uint8){}}class B{constructor(x:uint8){}}let K=true?A:B;function build(){return new K(\"s\");}\"declared\";",
+        "K=class{constructor(x:string){this.tag=x;}};build().tag;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "declared"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "s"
+        }
+      ]
+    },
+    {
+      "name": "new: written nominal result still checks the actual instance",
+      "sources": [
+        "class C{x:uint8=1;}function build():C{return new C();}\"declared\";",
+        "C=class{};build();"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "declared"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        }
+      ]
+    },
+    {
+      "name": "new: constructor capability is determined at execution",
+      "sources": [
+        "let log=\"\";class C{constructor(x:uint8){log+=\"O\";}}function build(){return new C(1);}\"declared\";",
+        "C=(()=>{});build();"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "declared"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        }
+      ]
+    },
+    {
+      "name": "new: a first invocation cannot freeze the inferred return",
+      "sources": [
+        "class C{tag:uint8=1;}function build(){return new C();}String(build().tag);",
+        "C=class{tag:string=\"r\";};build().tag;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "1"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "r"
+        }
+      ]
+    },
+    {
+      "name": "new: an inferred local capture is fresh on every invocation",
+      "sources": [
+        "class C{tag:uint8=1;}function build(){const ctor=C;const item=new ctor();return item.tag;}String(build());",
+        "C=class{tag:string=\"r\";};build();"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "1"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "r"
+        }
+      ]
+    },
+    {
+      "name": "new: a stored generic application is fresh on every invocation",
+      "sources": [
+        "class C<T:type>{tag:uint8=1;}function build(){const K=C.<uint8>;return new K();}String(build().tag);",
+        "C=class<T:type>{tag:string=\"r\";};build().tag;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "1"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "r"
+        }
+      ]
+    },
+    {
+      "name": "new: an explicit generic family read is fresh on every invocation",
+      "sources": [
+        "class C<T:type>{tag:uint8=1;}function build(){return new C.<uint8>();}String(build().tag);",
+        "C=class<T:type>{tag:string=\"r\";};build().tag;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "1"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "r"
+        }
+      ]
+    },
+    {
+      "name": "new: distinct arms of an open mutable global alias can be replaced",
+      "sources": [
+        "class A{constructor(x:uint8){}}class B{constructor(x:uint8){}}let flag=true;let K=flag?A:B;function build(){return new K(\"s\");}\"declared\";",
+        "K=class{constructor(x:string){this.tag=x;}};build().tag;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "declared"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "s"
         }
       ]
     }

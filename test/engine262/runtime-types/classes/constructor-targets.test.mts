@@ -6,20 +6,20 @@ test.each(['super("bad")', 'super()'])('known base signatures check %s before in
 });
 
 test('implicit derived constructors forward the base contract', () => {
-  expectStaticTypeError('class B { constructor(x: uint8) {} } class D extends B {} function f() { new D("bad"); }');
-  expectStaticTypeError('class B { constructor(x: uint8) {} } class D extends B {} function f() { new D(); }');
+  expectStaticTypeError('class B { constructor(x: uint8) {} } class D extends B {} function f() { new D("bad"); } f();');
+  expectStaticTypeError('class B { constructor(x: uint8) {} } class D extends B {} function f() { new D(); } f();');
   expect(evaluated('value class B { x: uint8; constructor(x: uint8) { this.x = x; } } value class D extends B {} String(new D(1).x);')).toBe('1');
 });
 
 test.each(['new (A)()', 'new A.<uint8>()', 'new (A.<uint8>)()'])(
   'abstractness survives wrapping and specialization: %s', (expression) => {
-    expectStaticTypeError(`abstract class A<T: type = uint8> {} function f() { ${expression}; }`);
+    expectStaticTypeError(`abstract class A<T: type = uint8> {} function f() { ${expression}; } f();`);
   },
 );
 
 test('specialized constructor arguments and type arity survive parentheses', () => {
-  expectStaticTypeError('class Box<T: type> { constructor(x: T) {} } function f() { new (Box.<uint8>)("bad"); }');
-  expectStaticTypeError('class Box<T: type> {} function f() { new (Box.<uint8, string>)(); }');
+  expectStaticTypeError('class Box<T: type> { constructor(x: T) {} } function f() { new (Box.<uint8>)("bad"); } f();');
+  expectStaticTypeError('class Box<T: type> {} function f() { new (Box.<uint8, string>)(); } f();');
   expect(ok('class Box<T: type> { constructor(x: T) {} } new (Box.<uint8>)(1);')).toBe(true);
 });
 

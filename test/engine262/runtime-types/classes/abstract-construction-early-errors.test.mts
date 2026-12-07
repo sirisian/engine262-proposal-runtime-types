@@ -3,8 +3,8 @@ import { expectStaticTypeError, expectThrownKind, ok } from '../harness.mts';
 
 test.each([
   [
-    "immutable alias unused",
-    "abstract class A{m():uint8;} function f(){const K=A;new K();}"
+    "immutable alias captured before function entry",
+    "abstract class A{m():uint8;} const K=A;function f(){new K();}"
   ],
   [
     "immutable alias executed",
@@ -27,8 +27,8 @@ test.each([
     "function f(){const K=abstract class{m():uint8;};new K();}f();"
   ],
   [
-    "direct already rejects",
-    "abstract class A{m():uint8;} function f(){new A();}"
+    "direct known invocation",
+    "abstract class A{m():uint8;} function f(){new A();}f();"
   ]
 ])('rejects before evaluation: %s', (_name, source) => {
   expectStaticTypeError(source);
@@ -84,7 +84,7 @@ test.each([
   ],
   [
     "block alias",
-    "abstract class A{m():uint8;}function f(){const K=A;{const Alias=K;new Alias();}}"
+    "{abstract class A{m():uint8;}function f(){const K=A;{const Alias=K;new Alias();}}}"
   ]
 ])('rejects a proved edge case: %s', (_name, source) => {
   expectStaticTypeError(source);

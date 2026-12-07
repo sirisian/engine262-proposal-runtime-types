@@ -32,7 +32,7 @@ test("heritage alias method", () => {
 });
 
 test("heritage alias constructor", () => {
-  expectStaticTypeError("class B {constructor(x:uint8){}} const Alias=B; class C extends Alias {} function unused(){new C(\"s\");}");
+  expectStaticTypeError("class B {constructor(x:uint8){}} const Alias=B; class C extends Alias {} function build(){new C(\"s\");}build();");
 });
 
 test("heritage alias override", () => {
@@ -72,7 +72,7 @@ test("defers an unknown mixin result", () => {
 });
 
 test("substitutes a closed alias in the default constructor", () => {
-  expectStaticTypeError("class B<T:type>{constructor(x:T){}}const A=B.<uint8>;class C extends A{}function f(){new C(\"s\");}");
+  expectStaticTypeError("class B<T:type>{constructor(x:T){}}const A=B.<uint8>;class C extends A{}function f(){new C(\"s\");}f();");
 });
 
 test("preserves specialized library heritage", () => {

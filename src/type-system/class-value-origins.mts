@@ -7,6 +7,8 @@ interface Origin {
   source: ParseNode;
   arguments?: ParseNode.TypeArguments;
   deferredGlobal?: boolean;
+  /** This read is established only at the known invocation sites of a deferred body. */
+  invocationOnly?: boolean;
   /** Kept across an operation only by its footprint: optional deeper analysis (#sec-class-value-origin-order), so it may remove an error but not establish one. */
   deeper?: boolean;
 }
@@ -36,12 +38,15 @@ const unwrap = (value: unknown): Node | undefined => {
 const children = (node: Node): Node[] => Object.entries(node).flatMap(([key, value]) =>
   ignored.has(key) ? [] : (Array.isArray(value) ? value : [value]).filter(isNode));
 const same = (a: Origin | undefined, b: Origin | undefined): boolean => a?.source === b?.source
-  && a?.arguments === b?.arguments && a?.deferredGlobal === b?.deferredGlobal && a?.deeper === b?.deeper;
+  && a?.arguments === b?.arguments && a?.deferredGlobal === b?.deferredGlobal
+  && a?.invocationOnly === b?.invocationOnly && a?.deeper === b?.deeper;
 const copy = (state: State): State => ({ values: new Map(state.values), live: state.live });
-/** Two origins that differ only in how they were kept merge to the weaker, footprint-kept one. */
+/** A join keeps the limitations of either proof of the same constructor. */
 const merged = (a: Origin | undefined, b: Origin | undefined): Origin | undefined => {
   if (same(a, b)) return a;
-  if (a && b && same({ ...a, deeper: undefined }, { ...b, deeper: undefined })) return { ...a, deeper: true };
+  if (a && b && a.source === b.source && a.arguments === b.arguments && a.deferredGlobal === b.deferredGlobal) {
+    return { ...a, deeper: a.deeper || b.deeper, invocationOnly: a.invocationOnly || b.invocationOnly };
+  }
   return undefined;
 };
 const join = (into: State, a: State, b: State): void => {
@@ -61,6 +66,7 @@ const join = (into: State, a: State, b: State): void => {
           */
 export function ClassValueOrigins(root: ParseNode,
   globalBindingIsStable: (read: ParseNode.IdentifierReference) => boolean,
+  mayPrecede: (operation: ParseNode, observation: ParseNode) => boolean,
   transparentlyConstructed: (node: ParseNode.ClassDeclaration) => boolean,
   inertErrorConstruction: (site: ParseNode.NewExpression, selected: ParseNode, sourceOf: (node: ParseNode) => ParseNode | undefined) => boolean,
   casesOf: (node: ParseNode) => readonly ParseNode[], intrinsic: (type: ParseNode.Type) => string | undefined) {
@@ -70,6 +76,7 @@ export function ClassValueOrigins(root: ParseNode,
   const bindings = new Map<ParseNode, Map<string, Binding>>();
   const written = new Set<Binding>();
   const captured = new Set<Binding>();
+  const globalWrites = new Map<Binding, ParseNode[]>();
   const directEvals: Node[] = [];
   const deferred: { node: Node, state: State }[] = [];
   const ownerOf = (node: ParseNode): ParseNode => {
@@ -138,6 +145,11 @@ export function ClassValueOrigins(root: ParseNode,
       const binding = bindingAt(place, name);
       if (binding) {
         written.add(binding);
+        if (binding.global) {
+          const sites = globalWrites.get(binding);
+          if (sites) sites.push(node);
+          else globalWrites.set(binding, [node]);
+        }
         if (ownerOf(place) !== binding.owner) captured.add(binding);
         for (let at = place.parent; at && at !== binding.owner; at = at.parent) {
           if ((at.type === 'ClassDeclaration' || at.type === 'ClassExpression') && (at.TypeParameters || at.ClassModifiers?.includes('partial'))) captured.add(binding);
@@ -460,21 +472,23 @@ export function ClassValueOrigins(root: ParseNode,
     // activation. Keeping its declaration-entry candidate is conditional on
     // the shared global-effect proof at this actual read, not a snapshot of
     // the global cell when the function was declared.
-    const value = binding && state.values.get(binding);
+    if (!binding) return undefined;
+    const value = state.values.get(binding);
     // A class declaration that is not a Script global, and that nothing in
     // the source writes, holds its class at every read that succeeds; a read
     // before initialization throws. So a deferred body sees that class
     // whatever its entry state (#sec-class-value-origin-order: facts that
     // remain valid at entry). A Script global can be replaced by a later
     // Script, so its deferred reads keep the rule below.
-    if (!value && binding?.declaration.kind === 'class' && !binding.global && !written.has(binding)) {
+    if (!value && binding.declaration.kind === 'class' && !binding.global && !written.has(binding)) {
       return { source: binding.declaration.node };
     }
     if (!value?.deferredGlobal) return value;
-    if (!globalBindingIsStable(node as ParseNode.IdentifierReference)) return undefined;
+    if (!globalBindingIsStable(node as ParseNode.IdentifierReference)
+      || (globalWrites.get(binding) ?? []).some((write) => mayPrecede(write, node))) return undefined;
     // This expression has now captured the value. A later alias is not a
     // promise to reread the original global cell.
-    return { source: value.source, arguments: value.arguments, ...(value.deeper ? { deeper: true } : {}) };
+    return { ...value, deferredGlobal: undefined, invocationOnly: true };
   };
   const store = (target: unknown, value: Origin | undefined, state: State): void => {
     targets(target, (node, name) => {
@@ -496,7 +510,10 @@ export function ClassValueOrigins(root: ParseNode,
     const entry = copy(state);
     entry.live = true;
     for (const binding of entry.values.keys()) {
-      if (!binding.immutable && (written.has(binding) || classInitialization && binding.global)) entry.values.delete(binding);
+      // A direct Script write after every known call cannot change an earlier
+      // read. Escaped writes and direct eval still withdraw the entry candidate.
+      const orderedGlobalWrites = binding.global && globalWrites.has(binding) && !captured.has(binding) && !directEvals.length;
+      if (!binding.immutable && (written.has(binding) && !orderedGlobalWrites || classInitialization && binding.global)) entry.values.delete(binding);
       else if (!binding.immutable && binding.global) {
         entry.values.set(binding, { ...entry.values.get(binding)!, deferredGlobal: true });
       }
@@ -721,7 +738,12 @@ export function ClassValueOrigins(root: ParseNode,
           const chosen = selected ? a : b;
           state.values = chosen.values; state.live = chosen.live;
         } else join(state, a, b);
-        return observe(node, selected === true ? av : selected === false ? bv : same(av, bv) ? av : undefined);
+        // A saved conditional can preserve both class alternatives without
+        // establishing a single declaration. Store its source at the selection.
+        const alternatives = node.type === 'ConditionalExpression' && av && bv
+          ? { source: node, invocationOnly: av.invocationOnly || bv.invocationOnly, deeper: av.deeper || bv.deeper } : undefined;
+        const common = merged(av, bv);
+        return observe(node, selected === true ? av : selected === false ? bv : common ?? alternatives);
       }
       case 'LogicalANDExpression': case 'LogicalORExpression': case 'CoalesceExpression': {
         const left = node.type === 'LogicalANDExpression' ? node.LogicalANDExpression

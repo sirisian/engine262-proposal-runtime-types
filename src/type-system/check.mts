@@ -11838,7 +11838,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     ClassTail?: { ClassBody?: readonly ParseNode[] | null } | null,
   }).ClassTail?.ClassBody ?? [];
   type ClassOrigin = ImportedConstructorOrigin;
-  const { observations: classValueOrigins, containsPartial } = ClassValueOrigins(root, (read) => globalBindingMutations.bindingIsStableAtKnownInvocations(read),
+  const { observations: classValueOrigins, containsPartial } = ClassValueOrigins(root, globalBindingMutations.bindingIsStableAtKnownInvocations, globalBindingMutations.mayPrecede,
     globalBindingMutations.transparentlyConstructed, globalBindingMutations.inertErrorConstruction, classCasesOf, globalBindingMutations.intrinsicAdmission);
   const constructorSelections = new WeakMap<ParseNode, ConstructorSelection>();
   // Contribution queries can reach a const before its ordinary source walk.
@@ -25341,6 +25341,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // of `staticType` reads it back off the node exactly as the call arm does.
     if (node.type === 'NewExpression' && contextual) {
       setNodeContext(node, contextual);
+      // The receiving obligation can be checked at the known invocation. Its
+      // result is not an inferred contract for other activations.
+      if (classValueOrigins.get(node.MemberExpression)?.invocationOnly) return staticType(node, true);
     }
     if (node.type === 'CallExpression') {
       // proposal-runtime-types #sec-overloading-on-return-type: "the contextual
@@ -28471,7 +28474,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  const staticType = (node: ParseNode): Known => {
+  const staticType = (node: ParseNode, atKnownInvocation = false): Known => {
     if (memberInference.has(node)) return memberInference.get(node)!;
     // Infer long ordinary dot chains from the receiver outward. The temporary
     // answers belong to this one query and are discarded before any later
@@ -28493,7 +28496,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     return withPatternScope(node, () => {
-      let type = aggregateValue(withPartialStructure(inferStaticType(node)));
+      let type = aggregateValue(withPartialStructure(inferStaticType(node, atKnownInvocation)));
       if (node.type === 'NewExpression' && constructionMayReplaceInstance(type)) return null;
       if ((!type || type.Kind === 'any') && (node.type === 'IdentifierReference' || node.type === 'MemberExpression'
         || node.type === 'LogicalANDExpression' || node.type === 'LogicalORExpression' || node.type === 'CoalesceExpression')
@@ -28586,7 +28589,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return resolved.result;
   };
 
-  const inferStaticType = (node: ParseNode): Known => {
+  const inferStaticType = (node: ParseNode, atKnownInvocation = false): Known => {
     if (expressionViewTypes.has(node)) {
       return expressionViewTypes.get(node)!;
     }
@@ -30601,19 +30604,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           });
           if (results.length) return results.length === 1 ? results[0] : CanonicalizeType({ Kind: 'union', Members: results });
         }
+        // A known invocation can diagnose its constructor arguments. It cannot
+        // publish an inferred instance contract for subsequent activations.
+        if (!atKnownInvocation && target && classValueOrigins.get(target)?.invocationOnly) return null;
         const origin = target ? stableClassOrigin(target) : undefined;
         // An unapplied immutable constructor alias retains its lexical class
         // declaration. Application bindings still belong to their source use.
         const application = target?.type === 'TypeArgumentsExpression' ? target : undefined;
         if (origin?.arguments && !application) return retainPackConstruction(node, selectedConstructorInstance(origin));
-        // A class expression written inline where it is constructed is an
-        // established class, and `new` of it has its instance type
-        // (#sec-typed-classes).
-        if (target?.type === 'ClassExpression'
-            && !((target as { TypeParameters?: { TypeParameterList?: readonly unknown[] } | null }).TypeParameters?.TypeParameterList?.length)) {
-          return instanceTypeOf(target);
-        }
-        if (target?.type === 'MemberExpression' && origin && !application && !origin.arguments) {
+        // A result belongs to the constructor captured at this read, including
+        // a replacement selected before this expression. An open value binding
+        // supplies no inferred instance through its declaration's type name.
+        if (origin && !application) {
           const declared = instanceTypeOf(origin.declaration);
           return ownBodyConstruction(node, declared) ?? constructedType(node, declared);
         }
@@ -30621,15 +30623,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const targetName = (target as { name: string }).name;
           // Question AI, AI1: `new` of a type alias of a class constructs the
           // class, an application of a generic one included.
-          const aliased = !origin && ResolveBindingDeclaration(target, targetName)?.kind === 'type' ? calleeClassType(target, null) : null;
+          const aliased = ResolveBindingDeclaration(target, targetName)?.kind === 'type' ? calleeClassType(target, null) : null;
           if (aliased) return aliased;
-          const declared = origin && !origin.arguments ? instanceTypeOf(origin.declaration) : lexicalClassType(target);
-          if (declared) {
-            // A GENERIC class constructed bare yields the specialization its
-            // context, arguments and defaults name (constructionArguments); a
-            // non-generic one is its own type.
-            return ownBodyConstruction(node, declared) ?? constructedType(node, declared);
-          }
           // A BUILTIN constructor, where the
           // call determines its own answer. `classTypeOf` knows only declared
           // classes, so `new WeakRef(_k_)` and `new Error("x")` were ~any~.
@@ -44404,7 +44399,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         case 'MemberExpression': enqueue(node.MemberExpression); break;
         case 'NewExpression':
-          if (node.MemberExpression && invocationFact(node.MemberExpression, next.scope)?.typed === true) return true;
+          if (node.MemberExpression && invocationFact(node.MemberExpression, false, next.scope)?.typed === true) return true;
           break;
         case 'ThisExpression': case 'SuperProperty':
           if (staticType(node) !== null) return true;
@@ -48515,9 +48510,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return members.every((m) => m.Kind === 'literal' || m.Kind === 'primitive')
       ? { callable: false, constructible: false, typed: true } : null;
   };
-  const invocationFact = (expression: ParseNode, scope = frames.length - 1, seen = new Set<InvocationOrigin>(), budget = { remaining: 256 }): InvocationFact | null => {
+  const appliedInvocationFact = (fact: InvocationFact | null, args?: ParseNode.TypeArguments): InvocationFact | null =>
+    fact && args ? { ...fact, classTargets: fact.classTargets?.map((target) => ({ ...target, arguments: args })) } : fact;
+  const invocationFact = (expression: ParseNode, construct = false, scope = frames.length - 1,
+    seen = new Set<InvocationOrigin>(), budget = { remaining: 256 }): InvocationFact | null => {
     if (budget.remaining-- <= 0) return null;
     const node = patternExpression(expression)!;
+    // #sec-class-value-origin-order: use the captured value for a direct new,
+    // including applications, reassignments and operands with side effects.
+    if (construct && node.type !== 'ClassDeclaration' && node.type !== 'ClassExpression') {
+      const selected = stableClassOrigin(node);
+      if (selected) {
+        const fact = invocationFact(selected.declaration, construct, scope, seen, budget);
+        return fact && { ...fact, classTargets: [selected] };
+      }
+      const captured = classValueOrigins.get(node);
+      if (captured && !captured.deeper && captured.source !== node && captured.source.type === 'ConditionalExpression') {
+        return appliedInvocationFact(invocationFact(captured.source, construct, scope, seen, budget), captured.arguments);
+      }
+    }
     // #sec-function-types: a conditional selection is a `?:`, `||`, `&&` or
     // `??` expression, and its possible origins are the operands it can yield.
     // Each logical operator yields one of its operands unchanged,
@@ -48535,9 +48546,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // contributes nothing.
       const left = node.type === 'LogicalANDExpression'
         ? falsyAlternativeFact(a as ParseNode)
-          ?? (invocationFact(a as ParseNode, scope, new Set(seen), budget) ? { callable: false, constructible: false, typed: true } : null)
-        : invocationFact(a as ParseNode, scope, new Set(seen), budget);
-      const right = invocationFact(b as ParseNode, scope, new Set(seen), budget);
+          ?? (invocationFact(a as ParseNode, construct, scope, new Set(seen), budget) ? { callable: false, constructible: false, typed: true } : null)
+        : invocationFact(a as ParseNode, construct, scope, new Set(seen), budget);
+      const right = invocationFact(b as ParseNode, construct, scope, new Set(seen), budget);
       if (!left || !right) return null;
       return { callable: left.callable || right.callable, constructible: left.constructible || right.constructible,
         typed: left.typed && right.typed,
@@ -48556,6 +48567,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const frame = frames[i];
         const origin = invocationOrigins.get(frame)?.get(node.name);
         if (origin) {
+          // An unestablished read cannot recover its class from the declaration.
+          if (construct && origin.node.type === 'ClassDeclaration') return null;
           if (seen.has(origin) || frame.bindings.get(node.name)?.Kind === 'any'
             || (origin.annotated && !frame.bindings.has(node.name))
             || (!origin.immutable && (assignedNames.has(node.name) || assignedGlobalProperties.has(node.name) || hasDirectEval))) return null;
@@ -48569,7 +48582,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             && intrinsicOrigin(init.MemberExpression, declared.LibraryName as 'Map' | 'Set' | 'WeakMap' | 'WeakSet', i)) {
             return { callable: false, constructible: false, typed: true, ordinaryObject: true };
           }
-          const fact = invocationFact(origin.node, i, seen, budget);
+          const fact = invocationFact(origin.node, construct, i, seen, budget);
+          // An immutable alias can capture several established conditional arms.
+          // A mutable or converted binding needs evidence at its own value read.
+          if (construct && fact?.classTargets && (!origin.immutable || origin.annotated)) return null;
           // A conversion can replace an ordinary object. Plain structural storage
           // and the fresh instance's own closed, nongeneric type preserve this evidence.
           if (fact?.ordinaryObject && origin.annotated && declared?.Kind !== 'object'
@@ -48585,8 +48601,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return null;
     }
     if (node.type === 'TypeArgumentsExpression') {
-      const fact = invocationFact(node.Expression, scope, seen, budget);
-      return fact ? { ...fact, classTargets: fact.classTargets?.map((target) => ({ ...target, arguments: node.TypeArguments })) } : null;
+      return appliedInvocationFact(invocationFact(node.Expression, construct, scope, seen, budget), node.TypeArguments);
     }
     if (node.type === 'ObjectLiteral') return { callable: false, constructible: false, typed: false, ordinaryObject: true };
     if (node.type === 'NewExpression' && !node.PlacementArguments) {
@@ -52595,9 +52610,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           bareTarget = bareTarget.Expression;
         }
         const origin = target ? stableClassOrigin(target) : undefined;
-        const namedInstance = target?.type !== 'TypeArgumentsExpression' && bareTarget?.type === 'IdentifierReference'
-          ? lexicalClassType(bareTarget) : null;
-        if (target && !ne.PlacementArguments) checkInvocation(target, true);
+        const invocation = target ? invocationFact(origin?.declaration ?? target, true) : null;
+        if (target && !ne.PlacementArguments) checkInvocation(target, true, target, invocation);
         if (target) checkUndeclaredMemberCall(target, n as ParseNode, 'constructed');
         // The argument of an array type's constructor, written on the type or
         // on a class over one that declares no constructor of its own.
@@ -52606,18 +52620,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const constructed = staticType(n);
             if (constructed?.Kind === 'array') checkArrayConstruction(constructed, ne.Arguments ?? [], n as ParseNode, displayType(constructed));
           } else {
-            const declaration = origin?.declaration ?? (namedInstance?.Kind === 'nominal' ? namedInstance.Declaration as ParseNode | undefined : undefined);
+            const declaration = origin?.declaration;
+            const instance = declaration ? instanceTypeOf(declaration) : null;
             const array = inheritedArrayConstructorOf(declaration);
-            if (array) checkArrayConstruction(array, ne.Arguments ?? [], n as ParseNode, namedInstance ? displayType(namedInstance) : displayType(array));
-            else checkImplicitConstruction(namedInstance ?? (origin ? instanceTypeOf(origin.declaration) : null), declaration, ne.Arguments ?? [], n as ParseNode);
+            if (array) checkArrayConstruction(array, ne.Arguments ?? [], n, displayType(instance ?? array));
+            else checkImplicitConstruction(instance, declaration, ne.Arguments ?? [], n);
           }
         }
         // An unused bare generic construction still has to bind its parameters.
-        if (origin && !origin.arguments && origin.declaration.TypeParameters) staticType(n);
+        if (origin && !origin.arguments && origin.declaration.TypeParameters) staticType(n, true);
         // A class name may be a bare generic. Its construction handles specialization
         // above without asking for its value type. Elsewhere a structural annotation
         // describes properties on either a constructor or an ordinary object.
-        if (target && !namedInstance && !origin) {
+        if (target && !origin) {
           const constructee = staticType(target);
           if (constructee && typeExcludesConstructor(constructee)) {
             reportType('rt-constructor-required', node, 'a value of $1 is not a constructor', Value(displayType(constructee)));
@@ -52626,7 +52641,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // Abstract identity follows the same guarded origins as invocation
         // capability, but it is a separate restriction on direct new. An
         // abstract base remains constructible for extends and super().
-        const abstractClass = target ? invocationFact(target)?.abstractClass : undefined;
+        const abstractClass = invocation?.abstractClass;
         if (abstractClass) reportType('rt-abstract-construction', (node as ParseNode), '$1 is an abstract class and cannot be instantiated', Value(abstractClass));
         // A CONSTRUCTION's written type arguments are counted against the
         // class's parameters, as a call's are against the function's.
@@ -52654,7 +52669,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // and this is what makes `new Proxy.<P>(target, handler)` refuse a handler
         // that `ProxyHandler.<P>` refuses at an annotation - the inline spelling,
         // which is how a handler is almost always written.
-        if (target && !namedInstance && Array.isArray(ne.Arguments)
+        if (target && !origin && Array.isArray(ne.Arguments)
             && bareTarget?.type === 'IdentifierReference') {
           let libraryName = (bareTarget as { name: string }).name;
           if (!['Promise', 'Proxy', 'WeakRef', 'FinalizationRegistry'].includes(libraryName)) {
@@ -52690,11 +52705,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         // #sec-type-errors: an origin-preserving alias keeps the constructor
         // contract. Conditional alternatives are checked independently.
-        const constructorTargets = namedInstance ? [{ instance: namedInstance, arguments: undefined as ParseNode.TypeArguments | undefined, selection: undefined as ConstructorSelection | undefined }]
-          : origin ? [{ instance: instanceTypeOf(origin.declaration), arguments: origin.arguments, selection: constructorSelectionOf(origin) }]
-          : (target ? invocationFact(target)?.classTargets ?? [] : []).map((origin) => ({
-            instance: instanceTypeOf(origin.declaration), arguments: origin.arguments, selection: constructorSelectionOf(origin),
-          }));
+        const constructorTargets = (origin ? [origin] : invocation?.classTargets ?? []).map((selected) => ({
+          instance: instanceTypeOf(selected.declaration), arguments: selected.arguments, selection: constructorSelectionOf(selected),
+        }));
         for (const constructorTarget of constructorTargets) {
           if (!target || !constructorTarget.instance || !Array.isArray(ne.Arguments)) continue;
           const instance = constructorTarget.instance;
@@ -52703,7 +52716,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             : null;
           const sigList = decl ? constructSignatures.get(decl) : undefined;
           if (sigList && sigList.length > 0) {
-            const specialized = target.type === 'TypeArgumentsExpression' ? staticType(n) : null;
+            const specialized = target.type === 'TypeArgumentsExpression' ? staticType(n, true) : null;
             const own = specialized ? null : ownBodyConstruction(n, instance);
             const explicitBindings = new Map<string, TypeRecord>();
             const parameters = (decl as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList ?? [];
