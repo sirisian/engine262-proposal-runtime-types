@@ -38,7 +38,7 @@ import {
 } from '#self';
 import { ReferenceRecord } from '#self';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
-import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame } from './ConstructView.mts';
+import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame, type ConstructResultContract } from './ConstructView.mts';
 
 /** https://tc39.es/ecma262/#sec-evaluatenew */
 function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: undefined | ParseNode.Arguments, placementArgs?: readonly ParseNode.AssignmentExpressionOrHigher[] | null, newExpression?: ParseNode.NewExpression) {
@@ -115,7 +115,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     }
   }
   let argList;
-  let resultContract: TypeRecord | undefined;
+  let resultContract: ConstructResultContract | undefined;
   // 5. If arguments is empty, let argList be a new empty List.
   if (view) {
     const sole = view[0][0].Signatures.length === 1 ? view[0][0].Signatures[0] : undefined;

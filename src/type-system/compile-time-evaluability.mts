@@ -263,6 +263,13 @@ function resolveBindingDeclarationWalk(reference: ParseNode, name: string,
         if (found) return found;
       }
     }
+    // Only a signature's predicate has value-parameter bindings. Parameter
+    // and result type annotations still resolve names in the enclosing type scope.
+    if (at.type === 'MethodSignature' && child?.type === 'WhereClause'
+        && (at.FunctionTypeParameterList.some((formal) => formal.BindingIdentifier?.name === name)
+          || (name === 'arguments' && at.parent?.type === 'TypeMember' && at.parent.Construct))) {
+      return { kind: 'parameter', node: at };
+    }
     const typeList = at.TypeParameters as { TypeParameterList?: readonly AnyNode[], Captures?: readonly AnyNode[] } | null | undefined;
     // Specialization captures bind in the same declaration scope as ordinary
     // parameters; a same-spelled outer type cannot replace a capture reference.

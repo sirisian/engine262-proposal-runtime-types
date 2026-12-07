@@ -8,6 +8,8 @@ import type { ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord }
 import { IsFamilyRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { IsPlainData, IsValueType, SubclassAddsStorageOver } from './layout.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
+import { DescribeEntryContract, EntryContractImplied, ResultPredicateBindings, SameResultPredicate, UnrestrictedMethodEntry } from './entry-predicate-contracts.mts';
+import { ContractPartsOf } from './predicate-implication.mts';
 import { fitsNumericType, SubstituteTypeArguments } from './runtime.mts';
 import {
   parameterArgumentType, restElementType, makePrimitive,
@@ -706,7 +708,8 @@ export function SameTypeWithAssumptions(s: TypeRecord, t: TypeRecord, assumption
             return false;
           }
           const nextG = identified;
-          return g.Parameters.length === tf.Signatures[i].Parameters.length
+          return g.ConstructContract === tf.Signatures[i].ConstructContract
+          && g.Parameters.length === tf.Signatures[i].Parameters.length
           && g.Parameters.every((p, j) => {
             // Rest and Optional are part of a
             // signature's identity, not decoration on the type.
@@ -2299,6 +2302,25 @@ export function IsCallableContractSubtype(source: Extract<TypeRecord, { Kind: 'f
   return target.Signatures.every((wanted) => source.Signatures.some((actual) => IsSignatureSubtypeGeneric(actual, wanted, [], true)));
 }
 
+/** The view's entry must imply the implementation's entry. A promised result
+ * clause needs an actual result clause over the same inputs and captures. */
+function constructEntriesCover(actual: SignatureRecord, wanted: SignatureRecord): boolean {
+  const a = actual.ConstructContract, w = wanted.ConstructContract;
+  if (!a || a === w || !ContractPartsOf(a.Declaration).entries.length) return true;
+  const entry = w ? DescribeEntryContract(w.Declaration, wanted, w.Context ?? {}) : UnrestrictedMethodEntry;
+  return EntryContractImplied(entry, DescribeEntryContract(a.Declaration, actual, a.Context ?? {}));
+}
+
+function constructResultsCover(actual: SignatureRecord, wanted: SignatureRecord): boolean {
+  const w = wanted.ConstructContract, a = actual.ConstructContract;
+  if (!w || a === w || !ContractPartsOf(w.Declaration).results.length) return true;
+  if (!a) return false;
+  const promised = ResultPredicateBindings(w.Declaration, w.Context ?? {});
+  const supplied = ResultPredicateBindings(a.Declaration, a.Context ?? {});
+  return ContractPartsOf(w.Declaration).results.every((clause) => ContractPartsOf(a.Declaration).results
+    .some((other) => SameResultPredicate(clause, promised, other, supplied)));
+}
+
 /** Every exposed input needs coverage. A narrower winning overload can
  * invalidate the result a broader covering declaration advertises. */
 export function IsConstructViewSubtype(actual: readonly SignatureRecord[], promised: readonly SignatureRecord[], assumptions: readonly Assumption[] = []): boolean {
@@ -2308,6 +2330,7 @@ export function IsConstructViewSubtype(actual: readonly SignatureRecord[], promi
     !p.Name || !a.Parameters.some((q, j) => q.Name === p.Name && i !== j));
   const covered = (wanted: SignatureRecord): boolean => {
     const covers = actual.filter((candidate) => labels(candidate, wanted) && inputs(candidate, wanted)
+      && constructEntriesCover(candidate, wanted) && constructResultsCover(candidate, wanted)
       && IsConstructorSignatureSubtype(candidate, wanted, assumptions));
     if (!covers.length) {
       // Several overloads may jointly cover one promised union parameter.
@@ -2318,7 +2341,8 @@ export function IsConstructViewSubtype(actual: readonly SignatureRecord[], promi
         Parameters: wanted.Parameters.map((p, j) => j === i ? { ...p, Type: member } : p) }));
     }
     return actual.every((candidate) => {
-      if (covers.includes(candidate) || !wanted.Return || !candidate.Return || IsSubtype(candidate.Return, wanted.Return, assumptions)) return true;
+      if (covers.includes(candidate) || (constructEntriesCover(candidate, wanted) && constructResultsCover(candidate, wanted)
+          && (!wanted.Return || !candidate.Return || IsSubtype(candidate.Return, wanted.Return, assumptions)))) return true;
       if (covers.some((cover) => inputs(candidate, cover) && !inputs(cover, candidate))) return true;
       const fixed = (s: SignatureRecord) => s.Parameters.every((p) => !p.Optional && !p.Rest && !p.DeclaredDefault);
       if (!fixed(candidate) || !fixed(wanted)) return false;

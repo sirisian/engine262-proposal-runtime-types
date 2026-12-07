@@ -2,6 +2,7 @@ import { ConversionSourceGraph, ConversionProvidersIn, InboundConversionDeclarat
 import { OrdinaryClassPrototype } from './nominal-prototype.mts';
 import { OrdinaryConstructors, OwnOrdinaryConversions } from './ordinary-conversions.mts';
 import { SameContractSubject } from './contract-patterns.mts';
+import { ConstructContractOf } from './runtime.mts';
 import { ContractClauses, ContractPartsOf, ContractTypeParameters, DescribePredicates, PredicatesImplied } from './predicate-implication.mts';
 import { ModuleRequestsKeyEqual } from '../static-semantics/ModuleRequests.mts';
 import { decodeFloat16, encodeFloat16 } from '../host-defined/ieee754.mts';
@@ -17542,10 +17543,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * rule, and is skipped here so it is reported once.
    */
   const sweptTypePositions = new WeakSet<object>();
-  const withinDefault = (reference: ParseNode, root: ParseNode): boolean => {
+  const checkedSeparately = (reference: ParseNode, root: ParseNode): boolean => {
     for (let at: ParseNode | undefined = reference; at && at !== root; at = at.parent as ParseNode | undefined) {
       const parent = at.parent as { Initializer?: unknown } | undefined;
       if (parent && parent.Initializer === at) return true;
+      // Forming a construct signature captures its clauses. The predicate's
+      // own sweep judges its reads in the scope in which the clause runs.
+      if (at.type === 'WhereClause' && at.parent?.type === 'MethodSignature' && at.parent.parent?.type === 'TypeMember'
+          && at.parent.parent.Construct) return true;
     }
     return false;
   };
@@ -17553,7 +17558,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (sweptTypePositions.has(root)) return;
     sweptTypePositions.add(root);
     for (const reference of FreeReferences(root)) {
-      if (withinDefault(reference, root)) continue;
+      if (checkedSeparately(reference, root)) continue;
       const declaration = ResolveBindingDeclaration(reference, reference.name);
       if (!declaration || !['let', 'var', 'const', 'function'].includes(declaration.kind)) continue;
       const outside = evaluabilityViolation(reference);
@@ -18326,7 +18331,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const result = omitted ? makePrimitive('object') : constructResult(signature.Return!);
     if (!result) reportType('rt-type-required', at, '$1', Value('a construct signature requires an object result'));
     return { Kind: 'function', Signatures: [{ ...signature, Return: result ?? neverType,
-      ...(at.type === 'MethodSignature' ? { [MethodContractDeclaration]: at } : {}) }] };
+      ...(at.type === 'MethodSignature' ? { [MethodContractDeclaration]: at, ConstructContract: ConstructContractOf(at) } : {}) }] };
   };
   const operationSlotsOf = (members: readonly ParseNode[]): OperationSlots => {
     const slots: OperationSlots = {};
@@ -37518,6 +37523,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const walkSignatureClauses = (signature: ParseNode): void => {
     const clauses = (signature as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
     if (clauses.length === 0) return;
+    const construct = signature.type === 'MethodSignature' && signature.parent?.type === 'TypeMember' && signature.parent.Construct;
     const parameters = ((signature as { FunctionTypeParameterList?: readonly ParseNode[] }).FunctionTypeParameterList
       ?? (signature as { UniqueFormalParameters?: readonly ParseNode[] }).UniqueFormalParameters
       ?? (signature as { FormalParameters?: readonly ParseNode[] }).FormalParameters ?? []);
@@ -37537,7 +37543,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (!name) continue;
         const annotation = (parameter as { TypeAnnotation?: ParseNode.TypeAnnotation | null }).TypeAnnotation;
         const typeNode = annotation?.Type ?? (parameter as { Type?: ParseNode | null }).Type;
-        declare(name, (typeNode ? resolveType(typeNode as ParseNode.Type) ?? anyTypeRecord : anyTypeRecord) as Known);
+        const declared = (typeNode ? resolveType(typeNode as ParseNode.Type) : null) ?? anyTypeRecord;
+        const omittable = construct && parameter.type === 'FunctionTypeParameter' && !parameter.Rest && (parameter.Optional || parameter.Initializer);
+        declare(name, omittable ? { Kind: 'union', Members: [declared, undefinedType] } : declared);
         formals.add(name);
       }
       const resultAnnotation = (signature as { TypeAnnotation?: ParseNode.TypeAnnotation | null }).TypeAnnotation;
@@ -37548,7 +37556,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const enclosing = enclosingGenericPremises(signature, clauses[0]!.RefinementPredicate as ParseNode);
       walkEnclosingPremises(enclosing.clauses);
       walkDeclarationClauses(signature, clauses, { formals, valueParameters: new Set([...valueTypeParameterNames(signature), ...enclosing.valueParameters]), returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result : null, thisType: declaredReceiverOf(signature) });
-      if (signature.type === 'MethodSignature') recordDefaultWhereChecks(signature, clauses, parameters);
+      // Only the real constructor runs its defaults. A view's initializer
+      // grants omission and cannot supply a known argument to its predicate.
+      if (signature.type === 'MethodSignature' && !construct) recordDefaultWhereChecks(signature, clauses, parameters);
     } finally {
       frames.pop();
       if (pushedScope) typeParameterScopes.pop();

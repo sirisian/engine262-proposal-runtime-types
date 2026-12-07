@@ -86,7 +86,7 @@ import { ClassBodySelfOwner, MergePartialStructures, RuntimePartialContributions
 import { wrapToType } from './arithmetic.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { unifyTypeParameters, mentionsParameterNamed, substituteParametersNamed } from './unify.mts';
-import { beginResolvingAlias, endResolvingAlias, resolvingAlias, tieAliasKnot, resolvedAliasContext, resolvedNamespaceAliasContext } from './resolving-aliases.mts';
+import { beginResolvingAlias, endResolvingAlias, resolvingAlias, tieAliasKnot, resolvedAliasContext, resolvedNamespaceAliasContext, resolvedDeclaration, declarationModuleEnvironment } from './resolving-aliases.mts';
 import { PublishedClassDenotation, NamespaceClassDenotation } from './class-denotation.mts';
 import { TypeResultContextOf } from './type-result-context.mts';
 import { ReflectionContextRecordOf } from './reflection-contexts.mts';
@@ -107,7 +107,7 @@ import {
   Call, Get, GetValue, HasProperty, IsCallable, IsConstructor, IsDataDescriptor, OrdinaryFunctionCreate, R, ResolveBinding, SameValue, surroundingAgent, Throw, ToBoolean, SymbolKeyDependencyOf,
   NormalCompletion, RetainCheckedResult,
 } from '#self';
-import { MethodContractDeclaration, operationBody, appendOperations, constructResult, type OperationSlots, type FunctionRecord } from './records.mts';
+import { MethodContractDeclaration, operationBody, appendOperations, constructAlternatives, constructResult, type OperationSlots, type FunctionRecord, type ConstructContract } from './records.mts';
 
 /**
  * proposal-runtime-types #sec-isoftype
@@ -3447,7 +3447,7 @@ function* AdmitsConstructOperation(value: ObjectValue, view: FunctionRecord): Pl
       }
       return [{ ...actual, Return: null, InferredReturn: null }];
     });
-    return IsConstructViewSubtype(candidates, [{ ...wanted, Return: null, InferredReturn: null }]);
+    return IsConstructViewSubtype(candidates, [{ ...wanted, Return: null, InferredReturn: null, ConstructContract: undefined }]);
   });
 }
 
@@ -8303,6 +8303,57 @@ export function fitsNumericType(v: number | bigint, name: string, args: readonly
   return false;
 }
 
+const constructContracts = new WeakMap<EnvironmentRecord, WeakMap<ParseNode.MethodSignature, ConstructContract[]>>();
+const staticConstructContracts = new WeakMap<ParseNode.MethodSignature, ConstructContract>();
+
+/** Resolve a symbolic checking record through the actual alias/interface
+ * binding. A different activation of the same syntax cannot supply its scope. */
+export function PublishedConstructContract(contract: ConstructContract, environment: EnvironmentRecord): ConstructContract | undefined {
+  if (contract.Context) return contract;
+  let owner: ParseNode | undefined = contract.Declaration.parent;
+  while (owner && owner.type !== 'TypeAliasDeclaration' && owner.type !== 'InterfaceDeclaration') owner = owner.parent;
+  if (!owner) return undefined;
+  let record = resolvedDeclaration(environment, owner);
+  if (!record) {
+    const source = declarationModuleEnvironment(environment, owner);
+    if (source) record = resolvedDeclaration(source, owner);
+  }
+  return constructAlternatives(record)?.flat(2).flatMap((family) => family.Signatures)
+    .find((signature) => signature.ConstructContract?.Declaration === contract.Declaration)?.ConstructContract;
+}
+
+export function ConstructContractOf(declaration: ParseNode.MethodSignature, context?: CapturedTypeContext): ConstructContract | undefined {
+  if (!declaration.WhereClauses?.length) return undefined;
+  if (!context) {
+    let contract = staticConstructContracts.get(declaration);
+    if (!contract) staticConstructContracts.set(declaration, contract = { Declaration: declaration });
+    return contract;
+  }
+  // Generic application records are fresh on each evaluation. Their outer
+  // activation and closed frame identify the contract; retain the actual
+  // application environment to evaluate it.
+  let activation = context.Environment;
+  while (activation instanceof DeclarativeEnvironmentRecord && activation.OuterEnv && !activation.bindings.size
+      && Object.getPrototypeOf(activation) === DeclarativeEnvironmentRecord.prototype && environmentTypeParameters.has(activation)) {
+    activation = activation.OuterEnv;
+  }
+  let sites = constructContracts.get(activation);
+  if (!sites) constructContracts.set(activation, sites = new WeakMap());
+  let applications = sites.get(declaration);
+  if (!applications) sites.set(declaration, applications = []);
+  const frame = context.TypeParameterFrame;
+  const found = applications.find(({ Context }) => Context!.PrivateEnvironment === context.PrivateEnvironment
+    && (Context!.TypeParameterFrame?.size ?? 0) === (frame?.size ?? 0)
+    && [...frame ?? []].every(([name, arg]) => {
+      const previous = Context!.TypeParameterFrame?.get(name);
+      return previous !== undefined && SameTypeStructural(previous, arg);
+    }));
+  if (found) return found;
+  const contract = { Declaration: declaration, Context: context };
+  applications.push(contract);
+  return contract;
+}
+
 /** Operation members have no property key. Ordinary methods retain their receiver. */
 export function* operationSlotsFromMembers(members: readonly ParseNode[]): PlainEvaluator<OperationSlots> {
   const slots: OperationSlots = {};
@@ -8317,8 +8368,14 @@ export function* operationSlotsFromMembers(members: readonly ParseNode[]): Plain
     const signature = fn.Signatures[0];
     const result = sig.TypeAnnotation ? constructResult(signature.Return!) : makePrimitive('object');
     if (!result) return Throw.TypeError('$1', Value('a construct signature requires an object result'));
+    const context = surroundingAgent.runningExecutionContext;
+    const contract = sig.WhereClauses?.length && ConstructContractOf(sig, {
+      Environment: context.LexicalEnvironment, PrivateEnvironment: context.PrivateEnvironment,
+      Realm: context.Realm, ScriptOrModule: context.ScriptOrModule, TypeParameterFrame: currentTypeParameterFrame(),
+    });
     appendOperations(slots, { Kind: 'object', Properties: [], IndexSignatures: [],
-      Construct: { Kind: 'function', Signatures: [{ ...signature, Return: result, [MethodContractDeclaration]: sig }] } });
+      Construct: { Kind: 'function', Signatures: [{ ...signature, Return: result, [MethodContractDeclaration]: sig,
+        ...(contract && { ConstructContract: contract }) }] } });
   }
   return slots;
 }

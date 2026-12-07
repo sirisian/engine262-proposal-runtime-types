@@ -1,5 +1,6 @@
 import { SameType } from './relations.mts';
-import type { TypeRecord } from './records.mts';
+import { PublishedConstructContract } from './runtime.mts';
+import type { FunctionRecord, TypeRecord } from './records.mts';
 import { resolvedDeclaration, declarationModuleEnvironment } from './resolving-aliases.mts';
 import {
   type EnvironmentRecord, LexicalClassFamily, ClassFamilyIdentityOf, ClassTypeEnvironmentOf,
@@ -114,6 +115,9 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
         copy.Base = walk(copy.Base, context);
         break;
       case 'object':
+        if (copy.Construct) copy.Construct = walk(copy.Construct, context) as FunctionRecord;
+        if (copy.ConstructFamilies) copy.ConstructFamilies = copy.ConstructFamilies.map((family) => walk(family, context) as FunctionRecord);
+        if (copy.Call) copy.Call = walk(copy.Call, context) as FunctionRecord;
         copy.Properties = copy.Properties.map((property) => {
           // An initialized lexical key is independent of callable/result
           // evidence. Complete it inside signatures and type arguments too,
@@ -130,6 +134,7 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
         break;
       case 'function':
         copy.Signatures = copy.Signatures.map((signature) => ({ ...signature,
+          ...(signature.ConstructContract && { ConstructContract: PublishedConstructContract(signature.ConstructContract, context) ?? signature.ConstructContract }),
           ...(signature.TypeParameters ? { TypeParameters: signature.TypeParameters.map((parameter) => ({ ...parameter,
             Constraint: parameter.Constraint && walk(parameter.Constraint, context) })) } : {}),
           Parameters: signature.Parameters.map((parameter) => ({ ...parameter, Type: walk(parameter.Type, context) })),

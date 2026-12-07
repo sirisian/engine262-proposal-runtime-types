@@ -21,7 +21,7 @@ import { operationBody, constructResult, makePrimitive, type FunctionRecord, typ
 import { RuntimeTypeOf } from '../type-system/runtime.mts';
 import { invalidTupleRest } from '../type-system/tuple-rests.mts';
 import { bindLibraryTypeArguments, libraryTypeParameters } from '../type-system/library-type-arguments.mts';
-import { IsAssignable, SameType } from '../type-system/relations.mts';
+import { IsAssignable, SameTypeStructural } from '../type-system/relations.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import type {
   IndexSignatureRecord, PropertyTypeRecord, SignatureRecord, TupleElementRecord, TypeRecord,
@@ -413,6 +413,7 @@ function isCanonicalMetadata(record: unknown): boolean {
 // them into concrete types. It is an opaque, per-description capability.
 const reflectedFamilyDefaults = new WeakMap<ObjectValue, TypeRecord>();
 const reflectedParameterContexts = new WeakMap<ObjectValue, TypeParameterRecord>();
+const reflectedConstructContracts = new WeakMap<ObjectValue, SignatureRecord>();
 
 function reflectionRecord(fields: Record<string, Value>, realm = surroundingAgent.currentRealmRecord): ObjectValue {
   const result = OrdinaryObjectCreate(realm.Intrinsics['%Object.prototype%']);
@@ -495,7 +496,7 @@ function* readFamilyPattern(node: ObjectValue): PlainEvaluator<TypeRecord> {
   return finishFamilyPattern(template, [...holes].sort((a, b) => a - b).map((i) => `#family${i}`));
 }
 
-function* nodeToTypeRecord(node: Value): PlainEvaluator<TypeRecord> {
+function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<TypeRecord> {
   const type = TypeObjectOfDenotation(node);
   if (type !== undefined) return type.TypeRecord;
   if (!(node instanceof ObjectValue)) {
@@ -683,7 +684,7 @@ function* nodeToTypeRecord(node: Value): PlainEvaluator<TypeRecord> {
       for (const [key, slot] of [['call', 'Call'], ['construct', 'Construct']] as const) {
         const value = Q(yield* Get(obj, Value(key)));
         if (value === Value.undefined) continue;
-        const fn = Q(yield* nodeToTypeRecord(value));
+        const fn = Q(yield* nodeToTypeRecord(value, slot === 'Construct'));
         if (fn.Kind !== 'function') return Throw.TypeError('$1 must describe signatures', Value(key));
         if (slot === 'Construct') {
           const signatures: SignatureRecord[] = [];
@@ -701,12 +702,12 @@ function* nodeToTypeRecord(node: Value): PlainEvaluator<TypeRecord> {
         const forms = Q(yield* CreateListFromArrayLike(families));
         const records: FunctionRecord[] = [];
         for (const form of forms) {
-          const record = Q(yield* nodeToTypeRecord(form));
+          const record = Q(yield* nodeToTypeRecord(form, true));
           if (record.Kind !== 'function') return Throw.TypeError('invalid construct family');
           records.push(record);
         }
         const combined: FunctionRecord = { Kind: 'function', Signatures: records.flatMap((family) => family.Signatures) };
-        if (records.length < 2 || !SameType(combined, slots.Construct)) return Throw.TypeError('inconsistent construct families');
+        if (records.length < 2 || !SameTypeStructural(combined, slots.Construct)) return Throw.TypeError('inconsistent construct families');
         slots.ConstructFamilies = records;
       }
       return operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots });
@@ -733,11 +734,19 @@ function* nodeToTypeRecord(node: Value): PlainEvaluator<TypeRecord> {
             const restV = Q(yield* Get(p, Value('rest')));
             const optionalV = Q(yield* Get(p, Value('optional')));
             const nameV = Q(yield* Get(p, Value('name')));
-            Parameters.push(parameter(Q(yield* nodeToTypeRecord(Q(yield* Get(p, Value('type'))))), {
+            const type = Q(yield* nodeToTypeRecord(Q(yield* Get(p, Value('type')))));
+            const input = parameter(type, {
               Name: nameV instanceof JSStringValue ? nameV.stringValue() : '',
               Rest: restV === Value.true,
               Optional: optionalV === Value.true,
-            }));
+            });
+            if (constructSlot) {
+              const ref = Q(yield* Get(p, Value('ref')));
+              const hasDefault = Q(yield* Get(p, Value('hasDefault')));
+              const initial = Q(yield* Get(p, Value('initial')));
+              Parameters.push({ ...input, Ref: ref === Value.true, DeclaredDefault: hasDefault === Value.true,
+                Initial: initial !== Value.undefined || hasDefault === Value.true ? initial : undefined });
+            } else Parameters.push(input);
           }
         }
         const returnV = Q(yield* Get(sig, Value('return')));
@@ -813,7 +822,17 @@ function* nodeToTypeRecord(node: Value): PlainEvaluator<TypeRecord> {
             TypeParameters.push({ ...original, Constraint });
           }
         }
-        Signatures.push({ Parameters, Return, ThisType, Narrows, ...(TypeParameters.length ? { TypeParameters } : {}) });
+        const signature: SignatureRecord = { Parameters, Return, ThisType, Narrows, ...(TypeParameters.length ? { TypeParameters } : {}) };
+        const token = constructSlot ? Q(yield* Get(sig, Value('constructContract'))) : Value.undefined;
+        if (token === Value.undefined) Signatures.push(signature);
+        else {
+          const source = token instanceof ObjectValue ? reflectedConstructContracts.get(token) : undefined;
+          if (!source || !SameTypeStructural({ Kind: 'function', Signatures: [{ ...source, ConstructContract: undefined }] },
+            { Kind: 'function', Signatures: [signature] }) || !Parameters.every((p, i) => p.Name === source.Parameters[i].Name)) {
+            return Throw.TypeError('invalid construct signature contract');
+          }
+          Signatures.push({ ...signature, ConstructContract: source.ConstructContract });
+        }
       }
       return { Kind: 'function', Signatures };
     }
@@ -887,7 +906,7 @@ export function TypeStructureReflection(t: TypeRecord, realm: Realm): ObjectValu
   return recordToNode(t, realm);
 }
 
-function recordToNode(t: TypeRecord, realm: Realm): ObjectValue {
+function recordToNode(t: TypeRecord, realm: Realm, constructSlot = false): ObjectValue {
   const node = OrdinaryObjectCreate(realm.Intrinsics['%Object.prototype%']);
   const set = (key: string, value: Value): void => {
     X(CreateDataProperty(node, Value(key), value));
@@ -1041,8 +1060,8 @@ function recordToNode(t: TypeRecord, realm: Realm): ObjectValue {
       });
       set('indexSignatures', CreateArrayFromList(indexSignatures));
       if (t.Call) set('call', typeObj(t.Call));
-      if (t.Construct) set('construct', recordToNode(t.Construct, realm));
-      if (t.ConstructFamilies) set('constructFamilies', CreateArrayFromList(t.ConstructFamilies.map((family) => recordToNode(family, realm))));
+      if (t.Construct) set('construct', recordToNode(t.Construct, realm, true));
+      if (t.ConstructFamilies) set('constructFamilies', CreateArrayFromList(t.ConstructFamilies.map((family) => recordToNode(family, realm, true))));
       break;
     }
     case 'function': {
@@ -1057,12 +1076,22 @@ function recordToNode(t: TypeRecord, realm: Realm): ObjectValue {
           // node model needs and which the parameter record makes available to report.
           X(CreateDataProperty(p, Value('rest'), pr.Rest ? Value.true : Value.false));
           X(CreateDataProperty(p, Value('optional'), pr.Optional ? Value.true : Value.false));
+          if (constructSlot) {
+            X(CreateDataProperty(p, Value('ref'), Value(!!pr.Ref)));
+            X(CreateDataProperty(p, Value('hasDefault'), Value(!!pr.DeclaredDefault || pr.Initial !== undefined)));
+            X(CreateDataProperty(p, Value('initial'), pr.Initial ?? Value.undefined));
+          }
           if (pr.Name) {
             X(CreateDataProperty(p, Value('name'), Value(pr.Name)));
           }
           return p as Value;
         });
         X(CreateDataProperty(sr, Value('parameters'), CreateArrayFromList(params)));
+        if (constructSlot && sig.ConstructContract) {
+          const token = OrdinaryObjectCreate(Value.null);
+          reflectedConstructContracts.set(token, sig);
+          X(CreateDataProperty(sr, Value('constructContract'), token));
+        }
         // spec.emu reflection: a GENERIC signature reflects its type parameters - the
         // declared data of the Type Parameter Record, in declaration order -
         // which is what lets a tool complete a named type argument at an

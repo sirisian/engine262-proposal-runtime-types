@@ -85,3 +85,16 @@ test('exported class denotations survive replacement and type-valued stores rema
   expect(root('C')).toMatchObject({ Kind: 'nominal', nominal: { name: 'C', source: 'main.mts' } });
   expect(root('current')).toMatchObject({ Kind: 'primitive', Name: 'type' });
 });
+
+test('predicate-bearing construct signatures and enclosing shapes retain their live source dependency', async () => {
+  const artifact = ProduceArtifact(await evaluateGraph({
+    main: `
+      const limit = 2;
+      export type Make = { new(n: number): object where n > limit };
+      export type API = { create: Make };
+      export type Plain = new(n: number) => object;
+    `,
+  }, 'main'))!;
+  expect(Object.keys(artifact.table.exports)).toEqual(['Plain']);
+  expect(Object.keys(artifact.skipped).sort()).toEqual(['API', 'Make']);
+});

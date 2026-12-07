@@ -152,7 +152,8 @@ function carriesWherePredicate(root: unknown): boolean {
     if (isTypeObject(node)) return walk(node.TypeRecord);
     if (node instanceof Value) return false;
     if (Array.isArray(node)) return node.some(walk);
-    const record = node as { Kind?: string, Metadata?: object, Arguments?: unknown };
+    const record = node as { Kind?: string, Metadata?: object, Arguments?: unknown, ConstructContract?: object };
+    if (record.ConstructContract) return true;
     if (record.Kind === 'parameterized' && record.Metadata && Object.hasOwn(record.Metadata, 'where')) return true;
     if (record.Kind === 'nominal') return walk(record.Arguments);
     if (Object.getPrototypeOf(node) !== Object.prototype && Object.getPrototypeOf(node) !== null) return false;

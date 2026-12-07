@@ -6193,7 +6193,7 @@ function calleeIsReflectIsAssignable(call: object): boolean {
  * is written. A `match` that is a whole predicate or a whole branch carries
  * the implicit `default: false`.
  */
-function* EvaluateContractPredicate(predicate: ParseNode): ValueEvaluator {
+export function* EvaluateContractPredicate(predicate: ParseNode): ValueEvaluator {
   if (predicate.type === 'ConditionalRefinement') {
     const test = Q(yield* GetValue(Q(yield* Evaluate(predicate.Test as never))));
     if (ToBoolean(test) === Value.true) return Q(yield* EvaluateContractPredicate(predicate.Consequent as ParseNode));

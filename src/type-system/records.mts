@@ -378,7 +378,13 @@ export function fixedAbstractMethod(signature: SignatureRecord): ParseNode.Abstr
   const declaration = signature[AbstractMethodDeclaration];
   return declaration && !signature.Parameters.some((p) => p.Ref || p.Rest) ? declaration : undefined;
 }
+export interface ConstructContract {
+  readonly Declaration: ParseNode.MethodSignature;
+  /** A static view retains its source until its declaration is evaluated. */
+  readonly Context?: CapturedTypeContext;
+}
 export interface SignatureRecord {
+  readonly ConstructContract?: ConstructContract;
   /** An ordinary JavaScript invocation admits extra or omitted positional arguments. */
   readonly Untyped?: boolean;
   readonly [MethodContractDeclaration]?: ParseNode;
@@ -1677,7 +1683,7 @@ function orderKeyFields(t: TypeRecord, seen: readonly TypeRecord[]): string {
     // part of a signature's identity, so they belong in the canonical order key.
     // Without them `(...a: [].<uint8>) => void` and `(a: [].<uint8>) => void`
     // produce the same key and intern as ONE Type Object.
-    case 'function': return `function:${t.Signatures.map((g) => `${g.ThisType ? `this:${orderKey(g.ThisType)};` : ''}${g.Narrows?.length ? `narrows:${g.Narrows.map((nw) => `${nw.Target}=${orderKey(nw.Type)}`).join('+')};` : ''}(${g.Parameters.map((p) => `${p.Ref ? 'ref ' : ''}${p.Rest ? '...' : ''}${p.Optional ? '?' : ''}${orderKey(p.Type)}`).join(',')})=>${g.Return ? orderKey(g.Return) : ''}`).join('|')}`;
+    case 'function': return `function:${t.Signatures.map((g) => `${g.ConstructContract ? `where:${metadataFunctionIdentity(g.ConstructContract)};` : ''}${g.ThisType ? `this:${orderKey(g.ThisType)};` : ''}${g.Narrows?.length ? `narrows:${g.Narrows.map((nw) => `${nw.Target}=${orderKey(nw.Type)}`).join('+')};` : ''}(${g.Parameters.map((p) => `${p.Ref ? 'ref ' : ''}${p.Rest ? '...' : ''}${p.Optional ? '?' : ''}${orderKey(p.Type)}`).join(',')})=>${g.Return ? orderKey(g.Return) : ''}`).join('|')}`;
     default: return 'unknown';
   }
 }
@@ -1908,9 +1914,12 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
         parts.push(`[${displayType(s.Key)}]: ${displayType(s.Value)}`);
       }
       const format = (s: SignatureRecord): string => displayType({ Kind: 'function', Signatures: [s] });
-      if (t.Construct?.Signatures.length === 1 && !parts.length && !t.Call) return `new ${format(t.Construct.Signatures[0])}`;
+      if (t.Construct?.Signatures.length === 1 && !t.Construct.Signatures[0].ConstructContract && !parts.length && !t.Call) return `new ${format(t.Construct.Signatures[0])}`;
       for (const sig of t.Call?.Signatures ?? []) parts.push(format(sig).replace(') => ', '): '));
-      for (const sig of t.Construct?.Signatures ?? []) parts.push(`new ${format(sig).replace(') => ', '): ')}`);
+      for (const sig of t.Construct?.Signatures ?? []) {
+        const clauses = sig.ConstructContract?.Declaration.WhereClauses?.map((clause) => clause.sourceText) ?? [];
+        parts.push([`new ${format(sig).replace(') => ', '): ')}`, ...clauses].join(' '));
+      }
       return parts.length === 0 ? '{}' : `{ ${parts.join(', ')} }`;
     }
     case 'function': {
