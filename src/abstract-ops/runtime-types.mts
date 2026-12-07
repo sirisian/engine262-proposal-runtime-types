@@ -8068,7 +8068,7 @@ function* DispatchOrdinaryOverload(overloaded: Value, receiver: Value, args: rea
   }
   const promisedViews = views?.filter((view) => view.some(hasDisplacedClassResult)).reverse();
   let resolution = Q(yield* resolveOverloadChecked(signatures, args, callContext, NamedCallItemsOf(args), undefined,
-    CheckedNumberViewOf(args, overloaded), promisedViews));
+    { checkedView: CheckedNumberViewOf(args, overloaded), inheritedViews: promisedViews }));
   if (resolution.Kind === 'none') resolution = abstractCallImplementation(overloaded, signatures, args, callContext);
   if (resolution.Kind === 'none') {
     return Throw.TypeError('no overload of $1 matches these arguments', name);

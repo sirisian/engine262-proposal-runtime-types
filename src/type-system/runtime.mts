@@ -4878,22 +4878,31 @@ export function OrdinaryDataReadSupported(object: ObjectValue): boolean {
   return true;
 }
 
-function ordinaryDataObservation(object: ObjectValue, key: PropertyKeyValue): OrdinaryDataObservation | undefined {
-  const path: ObjectValue[] = [];
+/** Inspect ordinary slots only. An accessor or exotic step has an unknown
+ * answer. Missing and present-undefined are distinct. A receiving observation
+ * additionally retains the traversed path for subsequent data validation. */
+export function OrdinaryMemberEvidence(object: ObjectValue, key: PropertyKeyValue,
+  path?: ObjectValue[]): Value | 'missing' | 'unknown' {
   const seen = new Set<ObjectValue>();
   let current: ObjectValue = object;
   while (!seen.has(current)) {
     seen.add(current);
-    if (!OrdinaryDataReadSupported(current)) return undefined;
-    path.push(current);
+    if (!OrdinaryDataReadSupported(current)) return 'unknown';
+    path?.push(current);
     const own = current.properties.get(key);
-    if (own) return IsDataDescriptor(own) ? { path, value: own.Value! } : undefined;
-    if (current.GetPrototypeOf !== ObjectValue.prototype.GetPrototypeOf) return undefined;
+    if (own) return IsDataDescriptor(own) ? own.Value! : 'unknown';
+    if (current.GetPrototypeOf !== ObjectValue.prototype.GetPrototypeOf) return 'unknown';
     const parent = (current as { Prototype?: Value }).Prototype;
-    if (!(parent instanceof ObjectValue)) return undefined;
+    if (!(parent instanceof ObjectValue)) return 'missing';
     current = parent;
   }
-  return undefined;
+  return 'unknown';
+}
+
+function ordinaryDataObservation(object: ObjectValue, key: PropertyKeyValue): OrdinaryDataObservation | undefined {
+  const path: ObjectValue[] = [];
+  const value = OrdinaryMemberEvidence(object, key, path);
+  return value instanceof Value ? { path, value } : undefined;
 }
 
 /** Read only ordinary data descriptors, including inherited ones. */

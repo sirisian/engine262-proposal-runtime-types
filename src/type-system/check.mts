@@ -30571,13 +30571,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const result = substituteTypeParameters(signature.Return, bindings);
             return result && !mentionsTypeParameter(result) ? result : makePrimitive('object');
           };
-          const arguments_ = (node.Arguments ?? []).map((arg) => argumentStaticType(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg) ?? anyTypeRecord);
+          const arguments_ = (node.Arguments ?? []).map((arg) => {
+            const expression = arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg;
+            const type = argumentStaticType(expression) ?? anyTypeRecord;
+            if (type.Kind !== 'object') return type;
+            const operand = commaFinalOperand(expression);
+            const binding = operand.type === 'IdentifierReference' ? ResolveBindingDeclaration(operand, operand.name) : null;
+            const origin = operand.type === 'ObjectLiteral' ? operand : objectLiteralOfType.get(type)
+              ?? (binding?.kind === 'const' && binding.initializer ? commaFinalOperand(binding.initializer) : null);
+            const data = WithoutFreshAccessors(type, origin);
+            // A saved accessor may now be a data descriptor. Its apparent return
+            // cannot pin the result of a dispatch that still depends on runtime evidence.
+            return origin !== operand && data !== type ? anyTypeRecord : data;
+          });
+          const knownInputs = arguments_.every((a) => a.Kind !== 'any' && !mentionsTypeParameter(a))
+            && !(node.Arguments ?? []).some((arg) => arg.type === 'AssignmentRestElement');
+          const names = node.Arguments?.map((arg) => ({ name: arg.type === 'NamedArgument' ? arg.Name : undefined }));
           const results = alternatives.map((families): TypeRecord => {
             const promises = families.flatMap((group) => {
               const candidates = group.Signatures.map((signature) => ({ Parameters: signature.Parameters, Function: Value.undefined, signature }));
-              const match = resolveOverloadByTypes(candidates, arguments_);
-              if (match.Kind === 'resolved') return [resultOf((match.Signature as typeof candidates[number]).signature)];
-              if (match.Kind === 'none' && families.length > 1 && arguments_.every((a) => a.Kind !== 'any')) return [];
+              const match = knownInputs ? resolveOverloadByTypes(candidates, arguments_, undefined, arguments_, undefined, names) : undefined;
+              if (match?.Kind === 'resolved') return [resultOf((match.Signature as typeof candidates[number]).signature)];
+              if (match?.Kind === 'none' && families.length > 1) return [];
               const possible = group.Signatures.map(resultOf);
               return [possible.length === 1 ? possible[0] : CanonicalizeType({ Kind: 'union', Members: possible })];
             });

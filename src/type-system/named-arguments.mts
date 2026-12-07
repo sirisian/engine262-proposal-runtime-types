@@ -13,6 +13,11 @@ export interface ArgumentItem<T> {
   referenceRun?: boolean;
 }
 
+/** Argument indices are in binding order within each parameter. */
+export function SameArgumentPlacement(a: readonly number[][], b: readonly number[][]): boolean {
+  return a.length === b.length && a.every((row, k) => row.length === b[k].length && row.every((index, i) => index === b[k][i]));
+}
+
 export interface NamedBindingPlan<T, P extends NamedSlot> {
   groups: T[][];
   error?: 'unknown-name' | 'position-after-name' | 'unmatched';

@@ -54,6 +54,7 @@ export function SequenceAssignment(
   slots: readonly Slot[], n: number, admits: Admits,
   admitsRun?: (start: number, count: number, slotIndex: number) => boolean,
   emptyOccurrences?: { boundaries: readonly number[], admits: (slotIndex: number) => boolean },
+  shortestFirst = false,
 ): number[] | 'unmatched' {
   // A state is (k, i): the slots from k onward against the items from i to n.
   // The result depends on nothing else, since `slots`, `n`, and `admits` are
@@ -82,7 +83,9 @@ export function SequenceAssignment(
     }
     const least = (slot.Rest || slot.Optional || (i === n && slot.OmitAtEnd)) ? 0 : 1;
     let result: number[] | null = null;
-    for (let m = limit; m >= least; m -= 1) {
+    // The opposite extreme lets a caller prove that placement is unique.
+    for (let step = 0; step <= limit - least; step += 1) {
+      const m = shortestFirst ? least + step : limit - step;
       // A collected contract can constrain a whole run (tuple positions or
       // extent); rejecting one length must still allow the greedy giveback.
       if (admitsRun && !admitsRun(i, m, k)) continue;

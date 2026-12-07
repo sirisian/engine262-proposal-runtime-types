@@ -473,3 +473,235 @@ test('a result getter throwing TypeError escapes unchanged even when another uni
     [use(Body), calls, reads].join(",");
   `)).toBe('true,1,1');
 });
+
+for (const [path, construct] of [
+  ['new', (args: string) => `new k(${args})`],
+  ['Reflect.construct', (args: string) => `Reflect.construct(k, [${args}])`],
+] as const) {
+  test(`${path} checks a selected structural input once before entry and preserves the thrown object`, () => {
+    expect(evaluated(`
+      interface Label { readonly label: string }
+      type Make = { new(p: Label, enabled: boolean): object where enabled };
+      let reads = 0, calls = 0;
+      const sentinel = new TypeError("from the getter");
+      function Body(p) { calls++; this.input = p; }
+      function use(k: Make, x, enabled) { return ${construct('x, enabled')}; }
+      const good = Object.create({ get label() { reads++; return "ok"; } });
+      const wrong = { get label() { reads++; return 7; } };
+      const abrupt = { get label() { reads++; throw sentinel; } };
+      const out = [use(Body, good, true).input === good];
+      for (const input of [wrong, abrupt]) {
+        try { use(Body, input, true); } catch (e) { out.push(e === sentinel ? "sentinel" : e.name); }
+      }
+      try { use(Body, good, false); } catch (e) { out.push(e.name); }
+      out.push(reads, calls); out.join(",");
+    `)).toBe('true,TypeError,sentinel,TypeError,4,1');
+  });
+
+  test(`${path} keeps getters and Proxy traps out of overload ranking in either order`, () => {
+    const label = 'new(p: { x: string }): { picked: string }';
+    const broad = 'new(p: any): object';
+    const disjoint = 'new(p: { y: string }): object';
+    for (const flip of [false, true]) {
+      const pair = (a: string, b: string) => (flip ? [b, a] : [a, b]).join(';');
+      expect(evaluated(`
+        type Fallback = { ${pair(label, broad)} };
+        type Competing = { ${pair(label, disjoint)} };
+        type Only = new(p: { x: string }) => object;
+        let log = "";
+        function Body() { log += "b"; return {}; }
+        const getter = { get x() { log += "x"; return "ok"; }, get y() { log += "y"; return "ok"; } };
+        const proxy = new Proxy(getter, {
+          has(t, key) { log += "h"; return key in t; },
+          get(t, key) { log += "g"; return t[key]; },
+          getPrototypeOf(t) { log += "p"; return Reflect.getPrototypeOf(t); }
+        });
+        function fallback(k: Fallback, x) { return ${construct('x')}; }
+        function competing(k: Competing, x) { return ${construct('x')}; }
+        function only(k: Only, x) { return ${construct('x')}; }
+        for (const x of [getter, proxy]) {
+          fallback(Body, x);
+          try { competing(Body, x); } catch(e) { log += e.name; }
+        }
+        only(Body, proxy);
+        try { fallback(Body, {x:"ordinary data"}); } catch(e) { log += e.name; }
+        log;
+      `)).toBe('bTypeErrorbTypeErrorhgxbbTypeError');
+    }
+  });
+
+  test(`${path} can establish a structural receiver by a separate argument`, () => {
+    for (const flip of [false, true]) {
+      const signatures = ['new(tag: "take", p: { x: string }): object',
+        'new(tag: "skip", p: { y: string }): object'];
+      if (flip) signatures.reverse();
+      expect(evaluated(`
+        type Make = { ${signatures.join(';')} };
+        let trace = "";
+        function Body(tag, p) { trace += tag; }
+        function run(k: Make, tag, x) { return ${construct('tag, x')}; }
+        const value = { get x() { trace += "x"; return "ok"; }, get y() { trace += "y"; return "ok"; } };
+        run(Body, "take", value); run(Body, "skip", value);
+        try { run(Body, "neither", value); } catch(e) { trace += e.name; }
+        trace;
+      `)).toBe('xtakeyskipTypeError');
+    }
+  });
+
+  test(`${path} checks each argument occurrence and shares a joint check across union targets`, () => {
+    expect(evaluated(`
+      type A = new(p: {x: string}) => {left: boolean};
+      type B = new(p: {x: string | boolean}) => {right: boolean};
+      type Fail = new(p: boolean) => object;
+      type Pair = new(a: {x: string}, b: {x: string}) => object;
+      let reads = 0, calls = 0;
+      function Body() { calls++; return {right:true}; }
+      function either(k: A | B, x) { return ${construct('x')}; }
+      function impossible(k: A | Fail, x) { return ${construct('x')}; }
+      function pair(k: Pair, x) { return ${construct('x, x')}; }
+      const value = { get x() { reads++; return reads < 3 ? "ok" : 7; } };
+      const out = [either(Body, value) instanceof Object, reads, calls];
+      try { impossible(Body, value); } catch(e) { out.push(e.name, reads, calls); }
+      try { pair(Body, value); } catch(e) { out.push(e.name, reads, calls); }
+      out.join(",");
+    `)).toBe('true,1,1,TypeError,1,1,TypeError,3,1');
+  });
+
+  test(`${path} retains the structural leaf of a collected tuple and refuses competing rest placements`, () => {
+    expect(evaluated(`
+      type Row = new(...rest: [string, ...[].<{ x: string }>, boolean]) => object;
+      type Split = new(...a: [].<{ x: string }>, ...b: [].<{ y: string }>) => object;
+      let log = "";
+      function Body() { log += "b" + arguments.length; }
+      function row(k: Row, tag, x, end) { return ${construct('tag, x, end')}; }
+      function split(k: Split, x) { return ${construct('x')}; }
+      const obj = { get x() { log += "x"; return "s"; }, get y() { log += "y"; return "s"; } };
+      row(Body, "a", obj, true);
+      try { row(Body, "a", obj, "end"); } catch(e) { log += e.name; }
+      try { split(Body, obj); } catch(e) { log += e.name; }
+      log;
+    `)).toBe('xb3TypeErrorTypeError');
+  });
+}
+
+test('construct argument expressions run in source order and the selected getters run in parameter order', () => {
+  expect(evaluated(`
+    type Pair = new(a: {x: string}, b: {x: string}) => object;
+    let log = "";
+    function arg(tag) { log += tag; return {get x() { log += tag.toUpperCase(); return tag; }}; }
+    function Body(a,b) { log += "!"; }
+    function pair(k: Pair) { return new k(b: arg("b"), a: arg("a")); }
+    pair(Body); log;
+  `)).toBe('baAB!');
+});
+
+test('a selected getter that invalidates a borrowed element prevents the constructor from running', () => {
+  expect(evaluated(`
+    let xs: [].<uint8> = [1, 2]; xs.reserve(10);
+    type Make = new(p: {x: string}, ref n: uint8) => object;
+    let reads = 0, calls = 0;
+    class Body { constructor(p, ref n: uint8) { calls++; n++; } }
+    function run(k: Make, x, ref n: uint8) { return new k(x, ref n); }
+    const obj = { get x() { reads++; xs.pop(); xs.push(7); return "ok"; } };
+    let why; try { run(Body, obj, ref xs[1]); } catch(e) { why = e.name; }
+    [why, reads, calls, xs[1]].join(",");
+  `)).toBe('TypeError,1,0,7');
+});
+
+test('independent construct families share an identical deferred input and retain both results', () => {
+  expect(evaluated(`
+    type L = new(v: {x: string}) => {left: string};
+    type R = new(v: {x: string}) => {right: string};
+    type Other = new(v: {y: string}) => object;
+    type Broad = new(v: any) => object;
+    let log = "", result = {left:"l",right:"r"};
+    function Body() { log += "!"; return result; }
+    const value = {get x() { log += "x"; return "s"; }, get y() { log += "y"; return "s"; }};
+    function same(k: L & R, p) { return new k(p); }
+    function different(k: L & Other, p) { return new k(p); }
+    function broad(k: L & Broad, p) { return Reflect.construct(k, [p]); }
+    same(Body, value); result = {right:"r"};
+    try { same(Body, value); } catch(e) { log += e.name; }
+    try { different(Body, value); } catch(e) { log += e.name; }
+    broad(Body, value); log;
+  `)).toBe('x!x!TypeErrorTypeError!');
+});
+
+test('a later target with incompatible named routing preempts earlier construct input observations', () => {
+  expect(evaluated(`
+    type A = new(a: {x: string}, b: boolean) => object;
+    type B = new(b: boolean, a: {x: string}) => object;
+    let log = ""; const input = { get x() { log += "x"; return "ok"; } };
+    function Body(a,b) { log += "!"; }
+    function use(k: A | B, value) { return new k(b: true, a: value); }
+    try { use(Body, input); } catch (e) { log += e.name; } log;
+  `)).toBe('TypeError');
+});
+
+test('ordinary data can exclude a competing deferred receiver without executing its getters', () => {
+  expect(evaluated(`
+    type Make = { new(p: {tag: "a", x: string}): object; new(p: {tag: "b", y: string}): object };
+    let log = ""; function Body(p) { log += "!"; }
+    function run(k: Make, p) { return new k(p); }
+    run(Body, {tag: "a", get x() { log += "x"; return "s"; }, get y() { throw 0; }});
+    try { run(Body, {tag: "c", get x() { throw 0; }, get y() { throw 0; }}); } catch(e) { log += e.name; }
+    log;
+  `)).toBe('x!TypeError');
+});
+
+test('fresh and saved accessor inputs retain the possible results of checked construction', () => {
+  expect(evaluated(`
+    type K = { new(p:{x:string}): {n:string}; new(p:any): object };
+    let log = "";
+    function Body(p) { log += "b"; return {}; }
+    const k: K = Body;
+    const v = {get x():string { throw "unselected"; }};
+    const fresh = new k({get x():string { throw "unselected"; }});
+    const saved = new k(v);
+    Object.defineProperty(v, "x", {value:"data", enumerable:true, writable:true});
+    try { new k(v); } catch(e) { log += e.name; }
+    log;
+  `)).toBe('bbbTypeError');
+});
+
+test('reflective construct validates newTarget and reads its list before structural argument admission', () => {
+  expect(evaluated(`
+    type K = new(v: {x: string}) => object;
+    let log = "";
+    const value = { get x() { log += "x"; return "s"; } };
+    const list = {get length() { log += "l"; return 1; }, get 0() { log += "i"; return value; }};
+    function Body(p) { log += "b"; } function Other() {}
+    function run(k: K, newTarget) { return Reflect.construct(k, list, newTarget); }
+    try { run(Body, {}); } catch(e) { log += e.name; }
+    const valid = run(Body, Other) instanceof Other; log + valid;
+  `)).toBe('TypeErrorlixbtrue');
+});
+
+test('a middle tuple-rest partition cannot use a getter to separate two equivalent outer partitions', () => {
+  expect(evaluated(`
+    type Make = new(...parts: [...[].<{x: string}>, ...[].<{y: string}>, ...[].<{x: string}>]) => object;
+    let log = "";
+    function Body(p) { log += "!"; }
+    function use(k: Make, p) { return new k(p); }
+    const value = {get x() { log += "x"; return "s"; }, get y() { log += "y"; return "s"; }};
+    try { use(Body, value); } catch(e) { log += e.name; }
+    log;
+  `)).toBe('TypeError');
+});
+
+test('an optional or indexed accessor cannot qualify a constructor overload by looking like an absent property', () => {
+  for (const shape of ['{x?: string}', '{[key: string]: string}', '{child: {x?: string}}']) {
+    const nested = shape.includes('child');
+    expect(evaluated(`
+      type Group = {new(p: ${shape}): object; new(p: any): object};
+      type Only = new(p: ${shape}) => object;
+      let log = "";
+      function Body() {log += "b";}
+      const child = {get x() {log += "g"; return "ok";}};
+      const input = ${nested ? '{child}' : 'child'};
+      function choose(k: Group, v) { return new k(v); }
+      function receive(k: Only, v) { return Reflect.construct(k, [v]); }
+      choose(Body, input); receive(Body, input); log;
+    `)).toBe('bgb');
+  }
+});

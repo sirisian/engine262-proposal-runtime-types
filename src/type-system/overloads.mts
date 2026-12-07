@@ -8,8 +8,8 @@
 // overload-resolution and literal-overload-ranking clauses.
 
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { NumberValue, ObjectValue, ReferenceValue, Value } from '../value.mts';
-import { SameValue } from '../abstract-ops/testing-comparison.mts';
+import { JSStringValue, NumberValue, ObjectValue, ReferenceValue, Value } from '../value.mts';
+import { IsCallable, IsConstructor, SameValue } from '../abstract-ops/testing-comparison.mts';
 import { GetValue } from '../abstract-ops/reference-operations.mts';
 import { PlanOrdinaryNominalConversion } from '../abstract-ops/scalar-rest-storage.mts';
 import { DecimalFromDouble, DecimalPartsInRange } from '../intrinsics/Decimal.mts';
@@ -21,15 +21,16 @@ import { OrdinaryConversionSource } from './ordinary-conversions.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } from './template-argument.mts';
 import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
-import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, substituteFreeTypeParameters } from './records.mts';
+import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
 import { decimalWidthOf, hasNumberMember } from './literal-fit.mts';
 import { directOverloadBindings, nominalClass } from './direct-overload-inference.mts';
+import { TupleStorageShapeOf } from './tuple-storage.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
-import { BindNamedArguments, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
+import { BindNamedArguments, SameArgumentPlacement, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
 import { ArrayWithMembers, ClassImplements, ClassValueFitsInterface, InterfaceExtends, IsAssignable, IsSubtype, SameType } from './relations.mts';
-import { RuntimeTypeOf, ConstraintAdmits, fitsNumericType, IsOfType } from './runtime.mts';
+import { RuntimeTypeOf, ConstraintAdmits, fitsNumericType, IsOfType, OrdinaryMemberEvidence, OrdinaryDataReadSupported } from './runtime.mts';
 
 /**
  * One parameter of a signature, as overload resolution reads it.
@@ -254,6 +255,8 @@ const enum Tier {
   DeclaredConversion = 4.5,
   // The parameter is the `any` type: an untyped catch-all that accepts anything.
   CatchAll = 5,
+  // Used only to place a potential construct receiver, never compared as a rank.
+  DeferredStructure = 6,
 }
 
 /**
@@ -552,12 +555,99 @@ function receivingTier(source: TypeRecord, valueType: TypeRecord, target: TypeRe
   return argumentTier(valueType, target, describe);
 }
 
-function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission, establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission, describe?: DescribeStructure): RankedSignature | null {
+type ConstructMemberEvidence = 'known' | 'pending' | 'refuted';
+type ConstructEvidenceLookup = (index: number, target: TypeRecord) => ConstructMemberEvidence;
+
+/** Inspect member evidence without invoking ECMAScript code. Only ordinary
+ * ranking awards a match rank. A pending check can discharge a bound input. */
+function constructMemberEvidence(value: Value, source: TypeRecord, target: TypeRecord,
+  visiting = new Map<ObjectValue, Set<TypeRecord>>()): ConstructMemberEvidence {
+  const ordinary = () => argumentTier(source, target) !== null ? 'known' : 'refuted';
+  if (!(value instanceof ObjectValue)) {
+    if (target.Kind === 'literal') return SameValue(value, target.Value) ? 'known' : 'refuted';
+    if (target.Kind === 'union') return target.Members.some((m) => constructMemberEvidence(value, source, m, visiting) === 'known') ? 'known' : 'refuted';
+    return ordinary();
+  }
+  if (target.Kind === 'union' || target.Kind === 'intersection') {
+    const union = target.Kind === 'union';
+    let pending = false;
+    for (const member of target.Members) {
+      const evidence = constructMemberEvidence(value, source, member, visiting);
+      if (union && evidence === 'known') return 'known';
+      if (!union && evidence === 'refuted') return 'refuted';
+      if (evidence === 'pending') pending = true;
+    }
+    return pending ? 'pending' : union ? 'refuted' : 'known';
+  }
+  if (target.Kind === 'nominal' && !target.LibraryName && target.Declaration.type === 'InterfaceDeclaration' && target.Structure) {
+    return constructMemberEvidence(value, source, target.Structure, visiting);
+  }
+  if (target.Kind !== 'object' || (!target.Properties.length && !target.IndexSignatures.length)) return ordinary();
+  if ((target.Call && !IsCallable(value)) || (target.Construct && !IsConstructor(value))) return 'refuted';
+  // A declared class member or an explicitly carried contract can support
+  // comparison even where the eventual read has an observable Get.
+  if (source.Kind === 'nominal' || (value as { RuntimeType?: TypeRecord }).RuntimeType) {
+    if (ordinary() === 'known') return 'known';
+  }
+  const active = visiting.get(value) ?? new Set<TypeRecord>();
+  if (active.has(target)) return 'known';
+  visiting.set(value, active);
+  active.add(target);
+  try {
+    let pending = false;
+    for (const member of target.Properties) {
+      const key = propertyKeyValue(member.key);
+      const input = OrdinaryMemberEvidence(value, key);
+      if (input === 'unknown') { pending = true; continue; }
+      if (input === 'missing') {
+        if (!member.optional) return 'refuted';
+        continue;
+      }
+      const actual = runtimeArgumentType(input);
+      const child = constructMemberEvidence(input, actual, member.type, visiting);
+      if (child === 'refuted') return 'refuted';
+      if (child === 'pending' || value.properties.get(key)?.Enumerable !== Value.true
+          || (member.type.Kind === 'literal' && argumentTier(actual, member.type) === null)) pending = true;
+    }
+    if (target.IndexSignatures.length) {
+      if (!OrdinaryDataReadSupported(value)) return 'pending';
+      for (const [key, descriptor] of value.properties) {
+        if (!(key instanceof JSStringValue) || descriptor.Enumerable !== Value.true
+            || target.Properties.some((m) => m.key === key.stringValue())) continue;
+        for (const index of target.IndexSignatures) {
+          if (constructMemberEvidence(key, runtimeArgumentType(key), index.Key, visiting) === 'refuted') continue;
+          const input = OrdinaryMemberEvidence(value, key);
+          if (input === 'unknown') { pending = true; continue; }
+          if (input === 'missing') continue;
+          const child = constructMemberEvidence(input, runtimeArgumentType(input), index.Value, visiting);
+          if (child === 'refuted') return 'refuted';
+          if (child === 'pending') pending = true;
+        }
+      }
+    }
+    return pending ? 'pending' : ordinary();
+  } finally { active.delete(target); }
+}
+
+interface ConstructPlacement {
+  evidence: ConstructEvidenceLookup;
+  allowPending?: boolean;
+  shortestFirst?: boolean;
+  excludeLeaf?: { index: number, type: TypeRecord };
+}
+
+function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[], referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission, establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission, describe?: DescribeStructure, construct?: ConstructPlacement): RankedSignature | null {
   const tierAt = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
     if (!ref && argTypes[i].Kind !== 'reference' && establishedMember?.(i, target)) return Tier.Exact;
     const tier = receivingTier(argTypes[i], valueTypes[i], target, ref, optional, describe);
     if (ref || target.Kind === 'reference') return tier;
     if (tier === null && conversionAdmits?.(i, target)) return Tier.DeclaredConversion;
+    if (construct && (valueTypes[i].Kind === 'object' || valueTypes[i] === opaqueObjectArgument || tier === null)
+        && (target.Kind === 'object' || target.Kind === 'nominal' || target.Kind === 'union' || target.Kind === 'intersection')) {
+      const state = construct.evidence(i, target);
+      if (state === 'pending') return construct.allowPending ? Tier.DeferredStructure : null;
+      if (state === 'refuted' && tier !== null) return null;
+    }
     if (argTypes[i].Kind === 'reference') return tier;
     if (tier === null && target.Kind === 'union' && numericArgumentAdmits?.(i, target)) return Tier.Assignable;
     if (tier === Tier.Literal && isNumericValueType(target) && numericArgumentAdmits?.(i, target) === false) return null;
@@ -567,16 +657,22 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
     if ((ref || target.Kind === 'reference') && referenceAdmits && !referenceAdmits(i, target)) return false;
     return tierAt(i, target, ref, optional) !== null;
   };
+  const placementFor = (indices?: readonly number[]) => {
+    if (!construct) return undefined;
+    const exclude = construct.excludeLeaf;
+    return { valueRestContracts: true, shortestFirst: construct.shortestFirst,
+      excludeLeaf: exclude && indices ? { ...exclude, index: indices.indexOf(exclude.index) } : exclude };
+  };
   if (items?.some((item) => item.name !== undefined)) {
     const parameters = sig.Parameters.map((p) => ({ ...p, Optional: p.Optional || p.Initial !== undefined }));
     const placed = BindNamedArguments(parameters, items.map((item, i) => ({ ...item, value: i })),
-      (remaining, indices) => PlanReferenceArguments(remaining).assign(indices.length,
+      (remaining, indices) => PlanReferenceArguments(remaining, 'named', placementFor(indices)).assign(indices.length,
         (i, target, ref, optional) => admits(indices[i], target, ref, optional), PositionalReferenceRuns(items)));
     if (placed.error || !ReferenceRunsAdmitted(parameters, items, placed.groups)) return null;
     const positions: { index: number, tier: Tier, receiver: Receiver[number] }[] = [];
     for (let k = 0; k < parameters.length; k += 1) {
       const indices = placed.groups[k];
-      const matched = PlanReferenceArguments([parameters[k]]).match(indices.length,
+      const matched = PlanReferenceArguments([parameters[k]], 'named', placementFor(indices)).match(indices.length,
         (i, target, ref, optional) => admits(indices[i], target, ref, optional));
       if (!matched) return null;
       for (let i = 0; i < indices.length; i += 1) {
@@ -594,7 +690,7 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
   if (sig.Untyped && (!items || (!items.some((item) => item.referenceRun) && !EmptyReferenceRunsOf(items).length))) {
     return { sig, tiers: argTypes.map(() => Tier.CatchAll), receivers: [], indices: argTypes.map((_, i) => i) };
   }
-  const matched = PlanReferenceArguments(sig.Parameters, 'positional').match(argTypes.length, admits,
+  const matched = PlanReferenceArguments(sig.Parameters, 'positional', placementFor()).match(argTypes.length, admits,
     items ? PositionalReferenceRuns(items) : undefined);
   if (matched === null) return null;
   const tiers = matched.receivers.map(({ type, byReference, parameter }, i) => sig.Untyped ? Tier.CatchAll
@@ -812,17 +908,25 @@ function compareWrittenPositions(a: RankedSignature, b: RankedSignature): number
   return Number(bBetter) - Number(aBetter);
 }
 
+export interface ConstructInput {
+  type: TypeRecord;
+  byReference: boolean;
+}
+
 /** Groups index each formal's supplied occurrences before any binding or conversion. */
 export interface PlacedOverload {
   readonly Signature: OverloadSignature;
   readonly Groups?: readonly number[][];
+  /** Selected construction receives these leaf contracts at the original argument occurrences. */
+  readonly Inputs?: ReadonlyMap<number, ConstructInput>;
+  readonly Deferred?: boolean;
 }
 
 /** The outcome of resolving a call against a set of signatures. */
 export type OverloadResolution =
   | ({ readonly Kind: 'resolved', readonly Displaced?: readonly PlacedOverload[] } & PlacedOverload)
   | { readonly Kind: 'none' }
-  | { readonly Kind: 'ambiguous' };
+  | { readonly Kind: 'ambiguous', readonly Deferred?: boolean };
 
 /**
  * Resolves a call of `argValues` against `signatures`. Collects the viable
@@ -1035,7 +1139,9 @@ export function operatorTableKey(e: ParseNode.OperatorDefinition): string {
 
 
 /** Runtime viability evaluates defaults before ranking, preserving abrupt failures. */
-export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, source?: NumericSource, checkedView?: SignatureRecord, inheritedViews?: readonly (readonly OverloadSignature[])[]): PlainEvaluator<OverloadResolution> {
+export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, source?: NumericSource,
+  options?: { checkedView?: SignatureRecord, inheritedViews?: readonly (readonly OverloadSignature[])[], construct?: boolean }): PlainEvaluator<OverloadResolution> {
+  const { checkedView, inheritedViews, construct } = options ?? {};
   const args: TypeRecord[] = [];
   const valueTypes: TypeRecord[] = [];
   const referents: Value[] = [];
@@ -1063,7 +1169,9 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
         if (admitted[i].has(type)) continue;
         let yes = false;
         if (args[i].Kind === 'reference') {
-          if (mentionsTypeParameter(wanted)) yes = true;
+          // For construction, location evidence can establish the route. Its
+          // Object member check belongs to the selected reference boundary.
+          if (mentionsTypeParameter(wanted) || (construct && referents[i] instanceof ObjectValue)) yes = true;
           else yes = Q(yield* IsOfType(referents[i], wanted));
         }
         admitted[i].set(type, yes);
@@ -1169,13 +1277,19 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     pending.push({ index, target });
     return true;
   };
-  for (const signature of candidates) {
-    let admits = true;
-    const numericAdmission: NumericArgumentAdmission = source
-      ? (i, target) => source.admits(i, target) ?? numericArgumentAdmits(i, target) : numericArgumentAdmits;
+  // An evaluated string, Boolean or Symbol can establish a singleton tag
+  // without observing the Object supplied at a different parameter.
+  const singleton = construct ? (i: number, target: TypeRecord) => {
+    const value = referents[i];
+    if (value instanceof ObjectValue || value instanceof NumberValue) return false;
+    return target.Kind === 'literal' && SameValue(value, target.Value);
+  } : undefined;
+  const numericAdmission: NumericArgumentAdmission = source
+    ? (i, target) => source.admits(i, target) ?? numericArgumentAdmits(i, target) : numericArgumentAdmits;
+  function* place(signature: OverloadSignature, placement?: ConstructPlacement): PlainEvaluator<RankedSignature | null> {
     let ranked: RankedSignature | null;
     for (;;) {
-      ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission, undefined, conversionAdmits);
+      ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission, singleton, conversionAdmits, undefined, placement);
       if (!pending.length) break;
       for (const { index, target } of pending) {
         const plan = Q(yield* PlanOrdinaryNominalConversion(referents[index], target, sources.get(index)));
@@ -1183,20 +1297,66 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
       }
       pending.length = 0;
     }
-    if (!ranked) continue;
+    if (!ranked) return null;
     for (let at = 0; at < ranked.receivers.length; at += 1) {
       const i = ranked.indices[at];
       const parameter = ranked.receivers[at].type;
       if (parameter?.Kind === 'parameter' && parameter.Constraint?.Kind === 'family-pattern') {
         const yes = Q(yield* ConstraintAdmits(args[i].Kind === 'reference' ? args[i].Target : args[i], parameter.Constraint));
-        if (!yes) {
-          admits = false; break;
-        }
+        if (!yes) return null;
       }
     }
-    if (admits) viable.push(ranked);
+    return ranked;
+  }
+  const memberEvidence = construct ? values.map(() => new Map<TypeRecord, ConstructMemberEvidence>()) : undefined;
+  const evidence: ConstructEvidenceLookup = (i, type) => {
+    const row = memberEvidence![i];
+    const cached = row.get(type);
+    if (cached) return cached;
+    const state = constructMemberEvidence(referents[i], valueTypes[i], type);
+    row.set(type, state);
+    return state;
+  };
+  for (const signature of candidates) {
+    const ranked = Q(yield* place(signature, construct ? { evidence } : undefined));
+    if (ranked) viable.push(ranked);
   }
   const select = (rows: RankedSignature[]) => selectRankedOverloads(rankDirectBindings(rows, valueTypes, contextualType, source), contextualType);
+  if (construct) {
+    // A proved winner (including a fallback) always wins on ordinary evidence.
+    // With no such winner, membership may be owed at a uniquely placed arm.
+    let selected: RankedSignature | undefined;
+    if (viable.length) {
+      const winner = select(viable);
+      if (winner.Kind !== 'resolved') return winner;
+      selected = viable.find((row) => row.sig === winner.Signature)!;
+    } else {
+      for (const signature of candidates) {
+        const row = Q(yield* place(signature, { evidence, allowPending: true }));
+        if (!row) continue;
+        if (selected) return { Kind: 'ambiguous', Deferred: true };
+        if (signature.Parameters.some((p, i) => p.Rest || (i + 1 < signature.Parameters.length && (p.Optional || p.Initial !== undefined)))) {
+          const other = Q(yield* place(signature, { evidence, allowPending: true, shortestFirst: true }));
+          if (!other || !SameArgumentPlacement(row.groups!, other.groups!)
+              || row.receivers.some((r, i) => !SameType(r.type, other.receivers[i].type))) return { Kind: 'ambiguous', Deferred: true };
+          // Equal outer counts do not prove unique nested tuple leaves. For
+          // competing runs, rule out each chosen destination and ask the same
+          // binder whether an intermediate partition can receive that occurrence.
+          for (const [i, receiver] of row.receivers.entries()) {
+            const collected = receiver.parameter.Type;
+            if (!receiver.parameter.Rest || collected.Kind !== 'tuple' || TupleStorageShapeOf(collected)) continue;
+            const alternate = Q(yield* place(signature, { evidence, allowPending: true, excludeLeaf: { index: row.indices[i], type: receiver.type } }));
+            if (alternate) return { Kind: 'ambiguous', Deferred: true };
+          }
+        }
+        selected = row;
+      }
+      if (!selected) return { Kind: 'none' };
+    }
+    const inputs = new Map(selected.receivers.map((r, i) => [selected.indices[i],
+      { type: r.type, byReference: r.byReference }]));
+    return { Kind: 'resolved', Signature: selected.sig, Groups: selected.groups, Inputs: inputs, Deferred: !viable.length };
+  }
   if (!current) return select(viable);
   const winner = select(viable.filter(({ sig }) => current.has(sig)));
   if (winner.Kind !== 'resolved') return winner;
