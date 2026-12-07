@@ -1,3 +1,4 @@
+import { ConstructViewOfResult, RetainReadConstructView } from '../type-system/result-dependencies.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import {
   UndefinedValue, NullValue, ObjectValue, Value,
@@ -6,7 +7,7 @@ import {
   JSStringValue,
 } from '../value.mts';
 import {
-  Q, X,
+  Q, X, NormalCompletion, EnsureCompletion,
   type ValueCompletion,
 } from '../completion.mts';
 import { __ts_cast__ } from '../utils/language.mts';
@@ -449,9 +450,11 @@ const InternalMethods = {
     const target = O.ProxyTarget as ObjectValue;
     const trap = Q(yield* GetMethod(handler, Value('get')));
     if (trap === Value.undefined) {
-      return Q(yield* target.Get(P, Receiver));
+      return yield* target.Get(P, Receiver);
     }
-    const trapResult = Q(yield* Call(trap, handler, [target, P, Receiver]));
+    const read = EnsureCompletion(yield* Call(trap, handler, [target, P, Receiver]));
+    if (read.Type !== 'normal') return read;
+    const trapResult = read.Value;
     const targetDesc = Q(yield* target.GetOwnProperty(P));
     if (!(targetDesc instanceof UndefinedValue) && targetDesc.Configurable === Value.false) {
       if (IsDataDescriptor(targetDesc) === true && targetDesc.Writable === Value.false) {
@@ -474,6 +477,9 @@ const InternalMethods = {
       if (declared !== undefined) {
         Q(yield* RequireType(trapResult, declared as never));
       }
+      const result = NormalCompletion(trapResult);
+      RetainReadConstructView(result, declared ?? ConstructViewOfResult(read));
+      return result;
     }
     return trapResult;
   },

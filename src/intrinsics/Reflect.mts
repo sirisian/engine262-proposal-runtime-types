@@ -57,21 +57,23 @@ import {
   type FunctionObject,
   surroundingAgent,
 } from '#self';
+import { CallArgumentItems } from '../abstract-ops/named-call.mts';
 import { ArgumentResultOf, ConstructViewOfResult } from '../type-system/result-dependencies.mts';
 import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame } from '../runtime-semantics/ConstructView.mts';
 
 /** https://tc39.es/ecma262/#sec-reflect.apply */
-function* Reflect_apply([target = Value.undefined, thisArgument = Value.undefined, argumentsList = Value.undefined]: Arguments) {
+export function* Reflect_apply(inputs: Arguments) {
+  const [target = Value.undefined, thisArgument = Value.undefined, argumentsList = Value.undefined] = inputs;
   // 1. If IsCallable(target) is false, throw a TypeError exception.
   if (!IsCallable(target)) {
     return Throw.TypeError('$1 is not a function', target);
   }
   // 2. Let args be ? CreateListFromArrayLike(argumentsList).
-  const args = Q(yield* CreateListFromArrayLike(argumentsList));
+  const args = Q(yield* CreateListFromArrayLike(argumentsList, 'arguments', ArgumentResultOf(inputs, 2)));
   // 3. Perform PrepareForTailCall().
   PrepareForTailCall();
   // 4. Return ? Call(target, thisArgument, args).
-  return Q(yield* Call(target, thisArgument, args));
+  return yield* Call(target, thisArgument, args);
 }
 
 /** https://tc39.es/ecma262/#sec-reflect.construct */
@@ -91,10 +93,10 @@ function* Reflect_construct(inputs: Arguments) {
     if (!IsConstructor(newTarget)) return Throw.TypeError('$1 is not a constructor', newTarget);
   }
   // 4. Let args be ? CreateListFromArrayLike(argumentsList).
-  const args = Q(yield* CreateListFromArrayLike(argumentsList));
+  const args = Q(yield* CreateListFromArrayLike(argumentsList, 'arguments', ArgumentResultOf(inputs, 1)));
   // 5. Return ? Construct(target, args, newTarget).
   if (!view) return Q(yield* Construct(target, args, newTarget as FunctionObject));
-  const contract = Q(yield* BindConstructView(view, target, args.map((value) => ({ value }))));
+  const contract = Q(yield* BindConstructView(view, target, CallArgumentItems(args)));
   const result = Q(yield* Construct(target, contract.args, newTarget as FunctionObject));
   if (target === newTarget) return Q(yield* CheckConstructResult(result, contract.result));
   return result;

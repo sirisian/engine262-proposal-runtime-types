@@ -1,6 +1,7 @@
 import { GetTypeObject } from '../type-system/intern.mts';
 import type { StoreAdmission } from '../type-system/store-admission.mts';
-import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
+import { DeclaredPropertyLocationType } from './argument-distribution.mts';
+import { RetainReadConstructView, PreserveLiteralPropertySource, ForgetLiteralPropertySource, type ConstructionSelections } from '../type-system/result-dependencies.mts';
 import {
   Descriptor,
   ObjectValue,
@@ -269,7 +270,9 @@ export function ValidateAndApplyPropertyDescriptor(O: ObjectValue | UndefinedVal
     if (previous && committed && previous !== committed && Desc.Value === undefined
         && IsDataDescriptor(previous) && IsDataDescriptor(committed)) {
       TransferResultDependency(previous, committed);
+      PreserveLiteralPropertySource(previous, committed);
     } else if (committed && Desc.Value !== undefined) {
+      ForgetLiteralPropertySource(committed);
       TransferResultDependency(Desc, committed);
     }
   }
@@ -436,14 +439,23 @@ export function* OrdinaryGet(O: ObjectValue, P: PropertyKeyValue, Receiver: Valu
     return yield* parent.Get(P, Receiver);
   }
   if (IsDataDescriptor(desc)) {
-    return TransferResultDependency(desc, NormalCompletion(desc.Value));
+    const result = TransferResultDependency(desc, NormalCompletion(desc.Value));
+    if (O !== Receiver && surroundingAgent.feature('runtime-types')) {
+      const declared = DeclaredPropertyLocationType(O, P);
+      if (declared) RetainReadConstructView(result, declared);
+    }
+    return result;
   }
   Assert(IsAccessorDescriptor(desc));
   const getter = desc.Getter;
   if (getter instanceof UndefinedValue) {
     return Value.undefined;
   }
-  return yield* Call(getter, Receiver);
+  const result = yield* Call(getter, Receiver);
+  if (result instanceof NormalCompletion && surroundingAgent.feature('runtime-types')) {
+    RetainReadConstructView(result, DeclaredPropertyLocationType(O, P));
+  }
+  return result;
 }
 
 // 9.1.9.1 OrdinarySet

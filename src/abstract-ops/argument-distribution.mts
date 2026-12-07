@@ -43,21 +43,26 @@ export function DeclaredReferenceLocationType(location: ReferenceRecord, scalarR
       return scalarRestOnly ? undefined : binding?.declaredType as TypeRecord | undefined;
     }
     if (location.Base instanceof ObjectValue && (location.ReferencedName instanceof JSStringValue || location.ReferencedName instanceof SymbolValue)) {
-      const key = location.ReferencedName instanceof JSStringValue ? location.ReferencedName.stringValue() : location.ReferencedName;
-      const owner = ScalarRestOwner(location.Base);
-      if (scalarRestOnly && !owner.ScalarRestGuards?.length) return undefined;
-      const base = (owner.ScalarRestGuards?.length ? owner : location.Base) as ObjectValue & {
-        TypedProperties?: Map<string | SymbolValue, { TypeRecord: TypeRecord }>, TypedElement?: TypeRecord,
-        TypedTuple?: TupleStorageShape,
-      };
-      const index = typeof key === 'string' ? Number(key) : NaN;
-      const indexed = String(index) === key && Number.isInteger(index) && index >= 0 && index < 0xFFFFFFFF;
-      return base.TypedProperties?.get(key)?.TypeRecord
-        ?? (indexed ? (base.TypedTuple ? TupleStorageTypeAt(base.TypedTuple, index, TupleBackingLength(base)) : undefined) ?? base.TypedElement : undefined);
+      return DeclaredPropertyLocationType(location.Base, location.ReferencedName, scalarRestOnly);
     }
     break;
   }
   return undefined;
+}
+
+/** Inspect the storage that owns the slot without performing a property operation. */
+export function DeclaredPropertyLocationType(object: ObjectValue, property: JSStringValue | SymbolValue, scalarRestOnly = false): TypeRecord | undefined {
+  const owner = ScalarRestOwner(object);
+  if (scalarRestOnly && !owner.ScalarRestGuards?.length) return undefined;
+  const base = (owner.ScalarRestGuards?.length ? owner : object) as ObjectValue & {
+    TypedProperties?: Map<string | SymbolValue, { TypeRecord: TypeRecord }>, TypedElement?: TypeRecord,
+    TypedTuple?: TupleStorageShape,
+  };
+  const key = property instanceof JSStringValue ? property.stringValue() : property;
+  const index = typeof key === 'string' ? Number(key) : NaN;
+  const indexed = String(index) === key && Number.isInteger(index) && index >= 0 && index < 0xFFFFFFFF;
+  return base.TypedProperties?.get(key)?.TypeRecord
+    ?? (indexed ? (base.TypedTuple ? TupleStorageTypeAt(base.TypedTuple, index, TupleBackingLength(base)) : undefined) ?? base.TypedElement : undefined);
 }
 
 /**

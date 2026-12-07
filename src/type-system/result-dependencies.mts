@@ -6,7 +6,7 @@ import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBind
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
   ClassFamilyOf, NumberValue, isTypedNumber, Value as MakeValue } from '#self';
 import { ConstructOperandView } from './check.mts';
-import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
+import { DeclaredPropertyLocationType, DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 
 // These keys are internal completions, immutable bindings or data descriptors, never returned values,
 // function values or shared syntax. A forwarded dependency is only a candidate
@@ -14,6 +14,19 @@ import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribu
 const constructViews = new WeakMap<object, TypeRecord>();
 export function ConstructViewOfResult(result: object | undefined): TypeRecord | undefined {
   return result && constructViews.get(result);
+}
+
+export function ForwardConstructView(from: object, to: object): void {
+  const view = constructViews.get(from);
+  if (view) constructViews.set(to, view);
+}
+
+// The supplying slot or admitted accessor/trap result belongs to this Get. A plain data descriptor's
+// initializer does not, by itself, declare an array-like argument slot.
+const readConstructViews = new WeakMap<object, TypeRecord>();
+export function RetainReadConstructView(result: object, declared = ConstructViewOfResult(result)): void {
+  if (declared && constructGroups(declared)) readConstructViews.set(result, declared);
+  else readConstructViews.delete(result);
 }
 
 const accepted = new WeakMap<object, TypeRecord>();
@@ -34,9 +47,22 @@ export type ConstructionSelection = {
 };
 export type ConstructionSelections = readonly ConstructionSelection[];
 const constructionSelections = new WeakMap<object, ConstructionSelections>();
-const aggregateSelections = new WeakMap<ObjectValue, Map<string | SymbolValue, {
-  key: PropertyKeyValue, descriptor: object, value: Value, selections: ConstructionSelections,
-}>>();
+type AggregateEntry = {
+  key: PropertyKeyValue, descriptor: object, value: Value, selections?: ConstructionSelections, argument?: object,
+};
+const aggregateSelections = new WeakMap<ObjectValue, Map<string | SymbolValue, AggregateEntry>>();
+// A literal element is the same contribution across attribute-only changes.
+// A new value definition, even for SameValue, starts another contribution.
+const literalPropertySources = new WeakMap<object, object>();
+export function PreserveLiteralPropertySource(previous: object, committed: object): void {
+  const source = literalPropertySources.get(previous);
+  if (source) literalPropertySources.set(committed, source);
+}
+export function ForgetLiteralPropertySource(committed: object): void {
+  literalPropertySources.delete(committed);
+}
+// A fresh list's evidence travels only with the result of its evaluation.
+const literalArguments = new WeakMap<object, { owner: ObjectValue, entries: Map<string | SymbolValue, AggregateEntry> }>();
 export function ConstructionSelectionsOf(result: object | undefined): ConstructionSelections | undefined {
   return result && constructionSelections.get(result);
 }
@@ -59,15 +85,21 @@ export function EndConstructionSelections(object: ObjectValue): void {
 export function CompleteConstructionSelections<T extends object>(object: ObjectValue, result: T,
   own?: ConstructionSelection): T {
   const selections: ConstructionSelection[] = own ? [own] : [];
+  let args: Map<string | SymbolValue, AggregateEntry> | undefined;
   for (const entry of aggregateSelections.get(object)?.values() ?? []) {
     const current = object.properties.get(entry.key);
     // Ordinary replacement/deletion or a decorator cannot attach a child
     // construction's choice to a different receiving descriptor/value.
-    if (current === entry.descriptor && IsDataDescriptor(current) && current.Value === entry.value) {
+    if (!current || !IsDataDescriptor(current) || current.Value !== entry.value) continue;
+    if (entry.argument && literalPropertySources.get(current) === entry.descriptor) {
+      (args ??= new Map()).set(propertyIdentity(entry.key), entry);
+    }
+    if (entry.selections && current === entry.descriptor) {
       const step = { object, key: entry.key, descriptor: entry.descriptor, value: entry.value };
       selections.push(...entry.selections.map((selection) => ({ ...selection, path: [...(selection.path ?? []), step] })));
     }
   }
+  if (args) literalArguments.set(result, { owner: object, entries: args });
   if (selections.length) constructionSelections.set(result, selections);
   return result;
 }
@@ -115,7 +147,7 @@ const parameterResults = new WeakMap<object, { value: Value | undefined, result:
 
 export function RetainArgumentResult(args: readonly (Value | undefined)[], index: number, result: object | undefined): void {
   const value = args[index];
-  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result))) return;
+  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result) && !literalArguments.has(result))) return;
   let entries = argumentResults.get(args);
   if (!entries) argumentResults.set(args, entries = new Map());
   entries.set(index, { value, result });
@@ -126,12 +158,52 @@ export function ArgumentResultOf(args: readonly (Value | undefined)[], index: nu
 }
 export function CopyArgumentResults<T extends readonly (Value | undefined)[]>(from: readonly (Value | undefined)[], to: T,
   indices?: readonly number[]): T {
+  if (!indices) {
+    ForwardArgumentResults(from, to, 0);
+    return to;
+  }
   for (let index = 0; index < to.length; index += 1) {
-    const source = indices?.[index] ?? index;
+    const source = indices[index] ?? index;
     if (source >= 0 && from[source] === to[index]) RetainArgumentResult(to, index, ArgumentResultOf(from, source));
   }
   return to;
 }
+/** A native forwarding operation copies occurrences by position. Its newly
+ * built list may have dropped the receiver or prepended a bound prefix. */
+export function ForwardArgumentResults(from: readonly (Value | undefined)[], to: readonly (Value | undefined)[], offset: number): void {
+  const entries = argumentResults.get(from);
+  if (!entries) return;
+  for (const [index, entry] of entries) {
+    const dest = index + offset;
+    if (dest >= 0 && from[index] === entry.value && to[dest] === entry.value) RetainArgumentResult(to, dest, entry.result);
+  }
+}
+
+/** Capture the one indexed Get after it succeeds. A stored list needs a
+ * declared slot or an admitted getter return. A fresh list can also supply
+ * the evaluated occurrence for a still-current own data property. */
+export function RetainArrayLikeArgument(args: Value[], index: number, object: ObjectValue, key: JSStringValue,
+  read: object, source?: object): void {
+  const declared = DeclaredPropertyLocationType(object, key);
+  if (!declared) {
+    const literal = source && literalArguments.get(source);
+    const entry = literal?.owner === object ? literal.entries.get(key.stringValue()) : undefined;
+    if (entry?.argument && entry.value === args[index]) {
+      const current = object.properties.get(key);
+      if (current && literalPropertySources.get(current) === entry.descriptor) {
+        RetainArgumentResult(args, index, entry.argument);
+        return;
+      }
+    }
+  }
+  const view = declared ? (constructGroups(declared) ? declared : undefined) : readConstructViews.get(read);
+  if (view) {
+    const occurrence = {};
+    constructViews.set(occurrence, view);
+    RetainArgumentResult(args, index, occurrence);
+  }
+}
+
 export function RetainIteratorArgument(record: object, result: object | undefined): void {
   if (result) iteratorResults.set(record, result);
   else iteratorResults.delete(record);
@@ -432,6 +504,7 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
 export function RetainCheckedResult(completion: object | undefined, type: TypeRecord): void {
   if (!completion) return;
   constructionSelections.delete(completion);
+  literalArguments.delete(completion);
   if (constructGroups(type)) constructViews.set(completion, type);
   else constructViews.delete(completion);
   if (type.Kind === 'object' || type.Kind === 'function' || (sourceNominal(type) && type.Constructor instanceof ObjectValue)) accepted.set(completion, type);
@@ -444,6 +517,9 @@ export function TransferResultDependency<T extends object>(from: object, to: T, 
   const view = constructViews.get(from);
   if (view) constructViews.set(to, view);
   else constructViews.delete(to);
+  const args = construction && literalArguments.get(from);
+  if (args) literalArguments.set(to, args);
+  else literalArguments.delete(to);
   const selections = construction && constructionSelections.get(from);
   if (selections) constructionSelections.set(to, selections);
   else constructionSelections.delete(to);
@@ -462,8 +538,12 @@ export function RetainPropertyResult(object: ObjectValue, key: PropertyKeyValue,
     TransferResultDependency(completion, descriptor, false);
     const selections = constructionSelections.get(completion);
     const pending = aggregateSelections.get(object);
-    if (selections?.length) pending?.set(propertyIdentity(key), { key, descriptor, value: descriptor.Value!, selections });
-    else pending?.delete(propertyIdentity(key));
+    if (pending) {
+      const argument = constructViews.has(completion) || literalArguments.has(completion) ? completion : undefined;
+      if (argument) literalPropertySources.set(descriptor, descriptor);
+      if (selections?.length || argument) pending.set(propertyIdentity(key), { key, descriptor, value: descriptor.Value!, selections, argument });
+      else pending.delete(propertyIdentity(key));
+    }
     const construction = constructions.get(object);
     const type = accepted.get(completion);
     const identity = propertyIdentity(key);

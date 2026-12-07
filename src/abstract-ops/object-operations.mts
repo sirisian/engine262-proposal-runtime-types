@@ -24,6 +24,7 @@ import { isBoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { NamedCallItemsOf } from './named-call.mts';
 import { RetainPropertyResult, ProjectResultDependency, RetainCopiedPropertyKey } from '#self';
+import { RetainArrayLikeArgument } from '../type-system/result-dependencies.mts';
 import {
   surroundingAgent,
 } from '#self';
@@ -385,9 +386,10 @@ export function* LengthOfArrayLike(obj: ObjectValue): PlainEvaluator<number> {
 }
 
 /** https://tc39.es/ecma262/#sec-createlistfromarraylike */
-export function CreateListFromArrayLike(obj: Value, validElementTypes?: undefined | 'all'): PlainEvaluator<Value[]>
-export function CreateListFromArrayLike(obj: Value, validElementTypes: 'property-key'): PlainEvaluator<PropertyKeyValue[]>
-export function* CreateListFromArrayLike(obj: Value, validElementTypes: 'all' | 'property-key' = 'all'): PlainEvaluator<Value[]> {
+export function CreateListFromArrayLike(obj: Value, listKind?: undefined | 'all'): PlainEvaluator<Value[]>
+export function CreateListFromArrayLike(obj: Value, listKind: 'arguments', source: object | undefined): PlainEvaluator<Value[]>
+export function CreateListFromArrayLike(obj: Value, listKind: 'property-key'): PlainEvaluator<PropertyKeyValue[]>
+export function* CreateListFromArrayLike(obj: Value, listKind: 'all' | 'arguments' | 'property-key' = 'all', source?: object): PlainEvaluator<Value[]> {
   // 2. If Type(obj) is not Object, throw a TypeError exception.
   if (!(obj instanceof ObjectValue)) {
     return Throw.TypeError('$1 is not an object', obj);
@@ -396,6 +398,7 @@ export function* CreateListFromArrayLike(obj: Value, validElementTypes: 'all' | 
   const len = Q(yield* LengthOfArrayLike(obj));
   // 4. Let list be a new empty List.
   const list = [];
+  const forward = listKind === 'arguments' && surroundingAgent.feature('runtime-types');
   // 5. Let index be 0.
   let index = 0;
   // 6. Repeat, while index < len,
@@ -403,13 +406,16 @@ export function* CreateListFromArrayLike(obj: Value, validElementTypes: 'all' | 
     // a. Let indexName be ! ToString(𝔽(index)).
     const indexName = X(ToString(toNumberValue(index)));
     // b. Let next be ? Get(obj, indexName).
-    const next = Q(yield* Get(obj, indexName));
+    const read = EnsureCompletion(yield* Get(obj, indexName));
+    if (read.Type !== 'normal') return read;
+    const next = read.Value;
     // c. If Type(next) is not an element of elementTypes, throw a TypeError exception.
-    if (validElementTypes === 'property-key' && !IsPropertyKey(next)) {
+    if (listKind === 'property-key' && !IsPropertyKey(next)) {
       return Throw.TypeError('$1 is not a valid property name', next);
     }
     // d. Append next as the last element of list.
     list.push(next);
+    if (forward) RetainArrayLikeArgument(list, index, obj, indexName, read, source);
     // e. Set index to index + 1.
     index += 1;
   }

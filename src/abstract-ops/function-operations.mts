@@ -38,7 +38,9 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { DefaultValueOf, IsOfType, SpecializedFunctionSignatureOf } from '../type-system/runtime.mts';
 import { substituteTypeParameters, type TypeRecord } from '../type-system/records.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
-import { FunctionProto_toString, type BoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
+import { ForwardArgumentResults, ForwardConstructView } from '../type-system/result-dependencies.mts';
+import { Reflect_apply } from '../intrinsics/Reflect.mts';
+import { FunctionProto_apply, FunctionProto_call, FunctionProto_toString, type BoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
 import {
   currentTypeParameterFrame, copyTypeParameterFrame, pushTypeParameterFrame, popTypeParameterFrame,
   pushContextualType, popContextualType, contextualTypeFor, SubstituteTypeArguments, TakePendingCalleeContext, SetPendingCalleeContext, SetBodyContext, TakeBodyContext,
@@ -1166,6 +1168,7 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
     }
   }
   if (decayed !== null) {
+    ForwardArgumentResults(argumentsList, decayed, 0);
     argumentsList = decayed as Arguments;
   }
   if (F.Async) {
@@ -1197,8 +1200,11 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
     // Dispatch/specialization wrappers forward the selected invocation's
     // checked result. The built-in call frame is not another value boundary.
     if (forwardsArguments || SelectionOfValue(F) !== undefined) return TransferResultDependency(completion, returned);
-    // Reflective calls can forward a type-producing completion without
-    // forwarding an ordinary value's admitted contract or reference rights.
+    // A genuine call adapter returns the target's checked constructor view.
+    // This result grants no reference permission and carries no fresh literal.
+    if (F.nativeFunction === FunctionProto_call || F.nativeFunction === FunctionProto_apply || F.nativeFunction === Reflect_apply) {
+      ForwardConstructView(completion, returned);
+    }
     TransferTypeResultContext(completion, returned);
     return returned;
   }

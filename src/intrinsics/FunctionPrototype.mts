@@ -16,6 +16,7 @@ import {
 } from '../completion.mts';
 import { __ts_cast__, type Mutable } from '../utils/language.mts';
 import { FunctionProto_callThread } from '../runtime-semantics/CallThread.mts';
+import { ArgumentResultOf, ForwardArgumentResults } from '../type-system/result-dependencies.mts';
 import { assignProps } from './bootstrap.mts';
 import {
   Assert,
@@ -57,7 +58,8 @@ function FunctionProto() {
 }
 
 /** https://tc39.es/ecma262/#sec-function.prototype.apply */
-function* FunctionProto_apply([thisArg = Value.undefined, argArray = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+export function* FunctionProto_apply(inputs: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  const [thisArg = Value.undefined, argArray = Value.undefined] = inputs;
   // 1. Let func be the this value.
   const func = thisValue;
   // 2. If IsCallable(func) is false, throw a TypeError exception.
@@ -69,14 +71,14 @@ function* FunctionProto_apply([thisArg = Value.undefined, argArray = Value.undef
     // a. Perform PrepareForTailCall().
     PrepareForTailCall();
     // b. Return ? Call(func, thisArg).
-    return Q(yield* Call(func, thisArg));
+    return yield* Call(func, thisArg);
   }
   // 4. Let argList be ? CreateListFromArrayLike(argArray).
-  const argList = Q(yield* CreateListFromArrayLike(argArray));
+  const argList = Q(yield* CreateListFromArrayLike(argArray, 'arguments', ArgumentResultOf(inputs, 1)));
   // 5. Perform PrepareForTailCall().
   PrepareForTailCall();
   // 6. Return ? Call(func, thisArg, argList).
-  return Q(yield* Call(func, thisArg, argList));
+  return yield* Call(func, thisArg, argList);
 }
 
 function* BoundFunctionExoticObjectCall(this: BoundFunctionObject, _thisArgument: ObjectValue, argumentsList: Arguments): ValueEvaluator {
@@ -86,7 +88,9 @@ function* BoundFunctionExoticObjectCall(this: BoundFunctionObject, _thisArgument
   const boundThis = F.BoundThis;
   const boundArgs = F.BoundArguments;
   const args = [...boundArgs.values(), ...argumentsList.values()];
-  return Q(yield* Call(target, boundThis, args));
+  ForwardArgumentResults(boundArgs, args, 0);
+  ForwardArgumentResults(argumentsList, args, boundArgs.length);
+  return yield* Call(target, boundThis, args);
 }
 
 function* BoundFunctionExoticObjectConstruct(this: BoundFunctionObject, argumentsList: Arguments, newTarget: FunctionObject | UndefinedValue): ValueEvaluator<ObjectValue> {
@@ -96,6 +100,8 @@ function* BoundFunctionExoticObjectConstruct(this: BoundFunctionObject, argument
   Assert(IsConstructor(target));
   const boundArgs = F.BoundArguments;
   const args = [...boundArgs.values(), ...argumentsList.values()];
+  ForwardArgumentResults(boundArgs, args, 0);
+  ForwardArgumentResults(argumentsList, args, boundArgs.length);
   if (SameValue(F, newTarget)) {
     newTarget = target;
   }
@@ -138,7 +144,8 @@ function* BoundFunctionCreate(targetFunction: ObjectValue, boundThis: Value, bou
 }
 
 /** https://tc39.es/ecma262/#sec-function.prototype.bind */
-function* FunctionProto_bind([thisArg = Value.undefined, ...args]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+function* FunctionProto_bind(inputs: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  const [thisArg = Value.undefined, ...args] = inputs;
   // 1. Let Target be the this value.
   const Target = thisValue;
   // 2. If IsCallable(Target) is false, throw a TypeError exception.
@@ -147,29 +154,27 @@ function* FunctionProto_bind([thisArg = Value.undefined, ...args]: Arguments, { 
   }
   __ts_cast__<ObjectValue>(Target);
   // 3. Let F be ? BoundFunctionCreate(Target, thisArg, args).
+  ForwardArgumentResults(inputs, args, -1);
   const F = Q(yield* BoundFunctionCreate(Target, thisArg, args as Arguments));
   Q(yield* CopyNameAndLength(F, Target, 'bound', args.length));
   return F;
 }
 
 /** https://tc39.es/ecma262/#sec-function.prototype.call */
-function* FunctionProto_call([thisArg = Value.undefined, ...args]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+export function* FunctionProto_call(inputs: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  const [thisArg = Value.undefined, ...argList] = inputs;
   // 1. Let func be the this value.
   const func = thisValue;
   // 2. If IsCallable(func) is false, throw a TypeError exception.
   if (!IsCallable(func)) {
     return Throw.TypeError("Expected 'this' value to be a function but got $1", func);
   }
-  // 3. Let argList be a new empty List.
-  const argList: Value[] = [];
-  // 4. If this method was called with more than one argument, then in left to right order, starting with the second argument, append each argument as the last element of argList.
-  for (const arg of args) {
-    argList.push(arg!);
-  }
+  // Steps 3–4 forward the argument occurrences following the receiver.
+  ForwardArgumentResults(inputs, argList, -1);
   // 5. Perform PrepareForTailCall().
   PrepareForTailCall();
   // 6. Return ? Call(func, thisArg, argList).
-  return Q(yield* Call(func, thisArg, argList));
+  return yield* Call(func, thisArg, argList as Arguments);
 }
 
 /** https://tc39.es/ecma262/#sec-function.prototype.tostring */
