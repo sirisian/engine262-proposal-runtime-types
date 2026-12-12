@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, ok } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectStaticTypeError, ok } from '../harness.mts';
 
 test.each([
   [
@@ -35,8 +35,12 @@ test.each([
     "function take(x:uint8){}function f(a:[2].<string>){take(ref a[0]);}"
   ],
   [
-    "reference constructor argument",
-    "class C{constructor(x:uint8){}}function f(x:string){new C(ref x);}"
+    "reference argument to a captured constructor",
+    "class C{constructor(x:uint8){}}const Saved=C;function f(x:string){new Saved(ref x);}"
+  ],
+  [
+    "reference constructor argument at a known invocation",
+    "class C{constructor(x:uint8){}}function f(x:string){new C(ref x);}f('s');"
   ],
   [
     "reference rest argument",
@@ -91,6 +95,15 @@ test("ref overload invalid is rejected before evaluation", () => {
 
 test("ref overload valid preserves behavior", () => {
   expect(evaluated("function take(x:uint8):uint8{return x;}function take(x:string):string{return x;}let x:uint8=1;String(take(ref x));")).toBe("1");
+});
+
+test("a later Script selects the constructor that receives the reference argument", () => {
+  expect(evaluatedSequence([
+    "class C{constructor(x:uint8){}}function f(x:string){new C(ref x);}",
+    `let log = ""; try { f("s"); } catch (e) { log += e.name; }
+     C = class { constructor(x:string) { log += "," + x; } };
+     f("s"); log;`,
+  ])).toBe("TypeError,s");
 });
 
 test("ref generic constructor preserves behavior", () => {

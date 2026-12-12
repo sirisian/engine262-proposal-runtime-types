@@ -4048,11 +4048,13 @@ export function RecheckAfterTypeEvaluation(root: ParseNode.Script | ParseNode.Mo
 }
 
 const inferredConstTypes = new WeakMap<object, TypeRecord>();
-// A computed construction contributes its checked argument expressions to the
-// result. Only these sites need an evaluation-specific specialization receipt.
+// The static contract of a particular operand read. Its value is obtained
+// separately, with the ordinary reference and liveness checks.
 const constructOperandViews = new WeakMap<ParseNode, TypeRecord>();
 export const ConstructOperandView = (node: ParseNode) => constructOperandViews.get(node);
 
+// A computed construction contributes its checked argument expressions to the
+// result. Only these sites need an evaluation-specific specialization receipt.
 const computedConstructions = new WeakMap<ParseNode.NewExpression, Extract<TypeRecord, { Kind: 'nominal' }>>();
 export function ComputedConstructionOf(node: ParseNode.NewExpression) {
   return computedConstructions.get(node);
@@ -6788,7 +6790,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   /** Drop any narrowing of a name, which an assignment to it invalidates. */
-  const invalidateNarrowing = (name: string, completedWidening = false, owner?: Frame) => {
+  const invalidateNarrowing = (name: string, completedWidening = false, owner?: Frame,
+    beforeInvocation?: Map<string, TypeRecord>) => {
     typeRevision += 1;
     // A PREFIX SWEEP, not an exact match: a narrowing is keyed by place, so
     // assigning `b` unseats `b.a` and `b.a.c` with it. Assigning `b.a.c` leaves
@@ -6807,6 +6810,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (f.narrowed) {
         for (const key of [...f.narrowed]) {
           if (key === name || key.startsWith(prefix)) {
+            // A call checks arguments against widened contracts. Remember
+            // the innermost pre-invocation fact for the ordered operand walk.
+            if (beforeInvocation && !beforeInvocation.has(key)) beforeInvocation.set(key, f.bindings.get(key)!);
             const original = narrowedDeclarations.get(f)?.get(key);
             if (original) f.bindings.set(key, original);
             else f.bindings.delete(key);
@@ -7262,6 +7268,35 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return domains;
   };
+  // Read an existing fact without forcing a deferred declaration. Even an
+  // untyped local or an object environment shadows an outer constructor.
+  const currentBindingType = (name: string): Known => {
+    for (let i = frames.length - 1; i >= 0; i -= 1) {
+      const frame = frames[i];
+      const type = frame.bindings.get(name);
+      if (type) return completedFlowType(type);
+      if (frame.declaredNames.has(name) || frame.dynamicBindings) break;
+    }
+    return null;
+  };
+
+  // Specialization may itself provide the construct signature, including
+  // through a union or intersection. This is not static signature evidence.
+  const openConstructOperand = (type: TypeRecord): boolean => type.Kind === 'parameter'
+    || ((type.Kind === 'union' || type.Kind === 'intersection') && mentionsTypeParameter(type));
+
+  // #sec-construct-signatures: a read can supply a constructor to any
+  // argument position, including through a bound or aliased adapter. Record
+  // only the view available at the read. Asking for the Static Type of an
+  // unrelated argument here would make a pending store an input to the call.
+  const recordConstructRead = (node: ParseNode, type: Known): void => {
+    while (node.parent?.type === 'ParenthesizedExpression') node = node.parent;
+    // A direct new expression records its own selected operand judgment.
+    if (node.parent?.type === 'NewExpression' && node.parent.MemberExpression === node) return;
+    if (type && (constructGroups(type) || openConstructOperand(type))) journalSet(constructOperandViews, node, type);
+    else if (constructOperandViews.has(node)) journalDelete(constructOperandViews, node);
+  };
+
   const captureFlow = (): FlowFacts => {
     const result: FlowFacts = new Map();
     aggregateValuesOf.set(result, new Map(aggregateValues));
@@ -35415,11 +35450,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (core.operator === '===' || core.operator === '!==') {
             const left = unparenthesized(core.EqualityExpression);
             const right = unparenthesized(core.RelationalExpression);
+            // Only the component walk has the facts established by earlier
+            // operands. A composite key must not type a guarded member read
+            // before the receiver has been narrowed.
+            if (core !== root && (left.type === 'MemberExpression' || right.type === 'MemberExpression')) return null;
             for (const [subject, operand] of [[left, right], [right, left]] as const) {
               const place = narrowableName(subject);
               if (place === null || !isNumericConstantExpression(operand)) continue;
               const type = lookup(place) ?? staticType(subject);
               if (!type || !mayCompareAsDecimal(type)) continue;
+              // An unannotated literal can have no declaration type and an
+              // ~any~ remainder after the first exclusion. If its binding
+              // cannot change, both tests still compare a plain Number.
+              if (type.Kind === 'any' && subject.type === 'IdentifierReference') {
+                const origin = invocationOrigins.get(flowOwner(place))?.get(place);
+                if (origin && !origin.annotated && literalOperand(origin.node)
+                  && lexicalUnassigned(subject, place) === true) continue;
+              }
               if (!dataValuePlace(subject)
                   || declaredOperator(type, core.operator) || primitiveBlockDeclares(core.operator, type)) return null;
               const value = decimalEqualityKey(operand, decimalWidthOf(type));
@@ -37226,18 +37273,29 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return { value, pending };
   };
 
-  const switchSelectionEdge = (facts: FlowFacts | undefined, pending: boolean): FlowFacts | undefined => {
-    if (!facts || !pending) return facts;
-    // Selected, failed and fallthrough edges have different provenance even
-    // when their current value facts happen to be identical.
+  // Splitting a control-flow edge gives it an identity of its own. The
+  // values, locations and proofs established before the split survive on
+  // both alternatives, including facts independent of an unfinished test.
+  const copyFlowEdge = (facts: FlowFacts): FlowFacts => {
     const edge = new Map([...facts].map(([owner, entries]) => [owner, new Map(entries)]));
+    aggregateValuesOf.set(edge, new Map(aggregateValuesOf.get(facts)));
     referenceOriginsOf.set(edge, copyReferenceOrigins(referenceOriginsOf.get(facts) ?? new Map()));
-    incompleteFlows.add(edge);
+    if (incompleteFlows.has(facts)) incompleteFlows.add(edge);
+    pendingTestEdgesOf.set(edge, new Set(pendingTestEdgesOf.get(facts)));
     const independent = independentFactsOf.get(facts);
     const domains = independentDomainsOf.get(facts);
     if (independent) independentFactsOf.set(edge, independent);
     if (domains) independentDomainsOf.set(edge, domains);
-    pendingTestEdgesOf.set(edge, new Set([...pendingTestEdgesOf.get(facts) ?? [], {}]));
+    return edge;
+  };
+
+  const switchSelectionEdge = (facts: FlowFacts | undefined, pending: boolean): FlowFacts | undefined => {
+    if (!facts || !pending) return facts;
+    // Selected, failed and fallthrough edges have different provenance even
+    // when their current value facts happen to be identical.
+    const edge = copyFlowEdge(facts);
+    incompleteFlows.add(edge);
+    pendingTestEdgesOf.get(edge)!.add({});
     return edge;
   };
 
@@ -37308,10 +37366,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if ((pending || reads.incomplete) && result.whenTrue && result.whenTrue === result.whenFalse) {
       // Equal fact maps do not identify an unfinished test's alternatives.
       // Their bodies can later establish different independent domains.
-      const other = new Map([...result.whenTrue].map(([owner, entries]) => [owner, new Map(entries)]));
-      referenceOriginsOf.set(other, copyReferenceOrigins(referenceOriginsOf.get(result.whenTrue) ?? new Map()));
-      pendingTestEdgesOf.set(other, new Set(pendingTestEdgesOf.get(result.whenTrue)));
-      result = { whenTrue: result.whenTrue, whenFalse: other };
+      result = { whenTrue: result.whenTrue, whenFalse: copyFlowEdge(result.whenTrue) };
     }
     for (const edge of [result.whenTrue, result.whenFalse]) if (edge) {
       if (incomplete || flowNeedsReplay) incompleteFlows.add(edge);
@@ -40457,7 +40512,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (!type || subjectName === null || !subjectStable || flowOwner(subjectName) !== subjectOwner) return;
           const current = lookup(subjectName);
           const narrowed = current ? narrowToTested(current, type) : type;
-          if (narrowed !== empty) declareNarrowed(subjectName, narrowed);
+          // A wildcard (or another test preserving the entire domain) must
+          // not turn an independent input into a fact conditional on the guard.
+          if (narrowed !== empty && (!current || !SameType(current, narrowed))) declareNarrowed(subjectName, narrowed);
         };
         let missed: FlowFacts | undefined = captureFlow();
         if (clause.Pattern === null || (patternFlow?.miss === empty && patternFlow.missStable)) missed = undefined;
@@ -50778,6 +50835,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       case 'IdentifierReference':
         checkPatternBindingReference(n);
+        recordConstructRead(n, currentBindingType(n.name));
         return;
       // proposal-runtime-types (spec, narrowing): it is a type error to apply a
       // narrowing form whose test can never succeed or can never fail, those being
@@ -52368,11 +52426,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       }
       case 'CallExpression': {
-        const first = n.Arguments?.[0];
-        if (first && first.type !== 'AssignmentRestElement' && first.type !== 'NamedArgument') {
-          const view = staticType(first);
-          if (view && constructGroups(view)) journalSet(constructOperandViews, first, view);
-        }
         const neverReturns = establishedNeverCall(n);
         neverCallResults.set(n, neverReturns);
         recordTrialObligation(n as ParseNode.CallExpression);
@@ -52399,9 +52452,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // by `if (v !== null) { clob(); v.x; }` typechecked and failed at run
         // time - the loop back-edge hole reached through a call instead of an
         // iteration. Exposed mapped arguments can also change parameter cells.
-        for (const name of capturedMutationNames()) {
-          invalidateNarrowing(name, true);
-        }
+        const captured = capturedMutationNames();
+        const beforeCall = captured.length ? new Map<string, TypeRecord>() : undefined;
+        for (const name of captured) invalidateNarrowing(name, true, undefined, beforeCall);
         checkTypedParseTarget(n as ParseNode.CallExpression);
         // Question AE, AE1: a call on a typed class with one argument is the
         // explicit conversion `argument := C` (#sec-explicit-conversion), so its
@@ -52639,6 +52692,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             contextualParameterTypes.set(target, ctx.types);
           }
         }
+        // Only the operand's constructor view is needed before invocation.
+        // The callee or an earlier argument can still invalidate it. Restoring
+        // the whole flow here would undo independent completed widenings.
+        if (beforeCall) for (const [key, type] of beforeCall) {
+          if (constructGroups(type) || openConstructOperand(type)) declareNarrowed(key, type);
+        }
         walk(c.CallExpression);
         walk(c.Arguments);
         for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
@@ -52684,8 +52743,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const operand = n.MemberExpression.type === 'TypeArgumentsExpression' ? n.MemberExpression.Expression : n.MemberExpression;
         const view = staticType(operand);
         const families = constructGroups(view);
-        if (view && families) {
-          journalSet(constructOperandViews, n.MemberExpression, view);
+        if (view && (families || openConstructOperand(view))) journalSet(constructOperandViews, n.MemberExpression, view);
+        else if (constructOperandViews.has(n.MemberExpression)) journalDelete(constructOperandViews, n.MemberExpression);
+        if (families) {
           for (const alternative of constructAlternatives(view)!) {
             const signatures = alternative.flatMap((family) => family.Signatures);
             if (alternative.length === 1 && signatures.every((s) => !s.TypeParameters?.length)) {
@@ -53933,7 +53993,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'MemberExpression': {
         checkProtectedAccess(n);
         if (n.parent?.type !== 'MemberExpression' || n.parent.MemberExpression !== n) {
-          staticType(n);
+          recordConstructRead(n, staticType(n));
         }
         // AND WALK THE BASE. `break` leaves the switch, and the generic child
         // recursion lives in `default:` - so a member expression's own subtree

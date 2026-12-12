@@ -44,6 +44,18 @@ test('the forms that were always accepted are unchanged', () => {
   accepted('value class P { x: uint8 = 4; } function f(p: P | undefined): string { const ok = p !== undefined && p.x === 4; return String(ok); } f(new P());', 'true');
 });
 
+test('comparison keys use the receiver narrowed on the evaluated logical edge', () => {
+  const prefix = 'value class P { x: uint8 = 4; } ';
+  for (const expr of ['p !== undefined && 4 === p.x', 'p === undefined || p.x === 4']) {
+    accepted(`${prefix}function f(p: P | undefined) { const ok = ${expr}; return String(ok); } f(new P());`, 'true');
+  }
+  for (const expr of ['p === undefined && p.x === 4', 'p !== undefined || 4 === p.x']) {
+    expect(observeScript(`${prefix}function f(p: P | undefined) { const ok = ${expr}; }`)).toMatchObject({
+      bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-property-receiver' },
+    });
+  }
+});
+
 test('an arm that the test does not narrow is still refused', () => {
   expect(observeScript('function f(s: string | undefined, c: boolean): string { const n = c ? s.length : 0; return String(n); }')).toMatchObject({
     bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-undeclared-member' },

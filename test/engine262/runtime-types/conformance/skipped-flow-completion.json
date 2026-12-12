@@ -1241,6 +1241,79 @@
         "completion": "normal",
         "bodyEntered": true
       }
+    },
+    {
+      "name": "unfinished guard on the later selector, String consumer",
+      "source": "function outer(flag:boolean) {match(flag) { when _ if(f()): 0; default: 1; };const q:string = f();function f() { return x; }let a:string|number = \"s\";if (flag && mark(a)) {}const x = a;function mark(v:string|number) { a = 1; return true; }}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
+    },
+    {
+      "name": "unfinished guard on the later selector, Number consumer",
+      "source": "function outer(flag:boolean) {match(flag) { when _ if(f()): 0; default: 1; };const q:number = f();function f() { return x; }let a:string|number = \"s\";if (flag && mark(a)) {}const x = a;function mark(v:string|number) { a = 1; return true; }}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
+    },
+    {
+      "name": "unfinished guard on the later selector, union consumer",
+      "source": "function outer(flag:boolean) {match(flag) { when _ if(f()): 0; default: 1; };const q:string|number = f();function f() { return x; }let a:string|number = \"s\";if (flag && mark(a)) {}const x = a;function mark(v:string|number) { a = 1; return true; }}",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true
+      }
+    },
+    {
+      "name": "unfinished guard on the later selector, comma expression reads the selected value",
+      "source": "function outer(flag:boolean) {match(flag) { when _ if(f()): 0; default: 1; };const q:string = f();function f() { return x; }let a:string|number = \"s\";if (flag && mark((0,a))) {}const x = a;function mark(v:string|number) { a = 1; return true; }}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
+    },
+    {
+      "name": "unfinished guard on the later selector, both outcomes execute in declaration order",
+      "source": "function outer(flag:boolean) {let a:string|number=\"s\"; function mark(v:string|number){a=1;return true;}if(flag&&mark(a)){} const x=a;function f(){return x;}match(flag){when _ if(f()):0;default:1;};const q:string|number=f();return q;}[outer(false),outer(true)].join(\",\");",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "value": "s,1"
+      }
+    },
+    {
+      "name": "unfinished guard on the later selector, narrow consumer in declaration order",
+      "source": "function outer(flag:boolean) {let a:string|number=\"s\"; function mark(v:string|number){a=1;return true;}if(flag&&mark(a)){} const x=a;function f(){return x;}match(flag){when _ if(f()):0;default:1;};const q:string=f();return q;}[outer(false),outer(true)].join(\",\");",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
     }
   ]
 }

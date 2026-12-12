@@ -615,6 +615,21 @@
         "bodyEntered": false,
         "errorClass": "StaticTypeError",
         "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "rule": "rt-return-contract",
+          "phase": "static",
+          "errorClass": "StaticTypeError"
+        }
+      }
+    },
+    {
+      "name": "arrow guarded capture with declared String result, Number consumer",
+      "source": "function outer(){const f=(x:string|number):string=>{if(typeof x!==\"string\")return \"s\";const s=x;return g();function g(){return s;}};const q:number=f(\"s\");}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
           "code": "RT_ASSIGNABILITY",
           "rule": "rt-assignability",
           "phase": "static",
@@ -633,6 +648,21 @@
     {
       "name": "function expression guarded capture: number",
       "source": "function outer(){const f=function(x:string|number){if(typeof x!==\"string\")return \"s\";const s=x;return g();function g(){return s;}};const q:number=f(\"s\");}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "rule": "rt-return-contract",
+          "phase": "static",
+          "errorClass": "StaticTypeError"
+        }
+      }
+    },
+    {
+      "name": "function expression guarded capture with declared String result, Number consumer",
+      "source": "function outer(){const f=function(x:string|number):string{if(typeof x!==\"string\")return \"s\";const s=x;return g();function g(){return s;}};const q:number=f(\"s\");}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,

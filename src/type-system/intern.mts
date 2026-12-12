@@ -16,6 +16,7 @@ import type { TypeRecord } from './records.mts';
 import { neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
 import { CountTypeConstructionRequest } from './budget.mts';
 import { AreDisjoint, IsSubtype, SameTypeStructural } from './relations.mts';
+import { ConversionResult } from './result-dependencies.mts';
 import { OrdinaryObjectCreate, surroundingAgent, ConvertValue, SameValue, Throw, Value, R, X } from '#self';
 import { RequireType } from '#self';
 import { appendOperations, type OperationSlots } from './records.mts';
@@ -830,7 +831,7 @@ export function GetTypeObject(t: TypeRecord, realm?: { readonly Intrinsics: { re
         : significand / (10n ** BigInt(-exponent));
       return Q(yield* ConvertValue(Value(truncated), record));
     }
-    return Q(yield* ConvertValue(arg, record));
+    return ConversionResult(Q(yield* ConvertValue(arg, record)), record);
   };
   table.push(obj);
   X(InstallTypeLayoutProperties(obj, canonical));

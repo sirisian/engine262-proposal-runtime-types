@@ -107,7 +107,7 @@ import {
 } from './runtime-semantics/all.mts';
 import { Evaluate_PrimitiveOperatorDeclaration } from './runtime-semantics/PrimitiveOperatorDeclaration.mts';
 import { avoid_using_children } from './parser/utils.mts';
-import { ObjectValue, R, surroundingAgent } from '#self';
+import { ObjectValue, surroundingAgent } from '#self';
 import {
   type AbruptCompletion, Assert, type ReferenceRecord, type ReturnCompletion, Value,
   type ValueCompletion,
@@ -154,7 +154,9 @@ export function* Evaluate(source: ParseNode): Evaluator<unknown> {
   if (!(value instanceof NumberValue)) return result;
   const member = ContextualNumericConstantMember(node);
   if (!member) return result;
-  const typed = new TypedNumberValue(wrapToType(R(value), member), member);
+  // A floating-point destination preserves the sign of zero. R maps both
+  // zeros to the mathematical zero. Integer destinations normalize in wrapToType.
+  const typed = new TypedNumberValue(wrapToType(value.value, member), member);
   return result instanceof NormalCompletion ? TransferResultDependency(result, NormalCompletion(typed)) : typed;
 }
 

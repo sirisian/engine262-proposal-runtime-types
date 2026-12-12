@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectThrown } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * A subclass may not be stored where a base VALUE TYPE CLASS is declared: the
@@ -70,10 +70,21 @@ const PR = 'value class P { x: uint32 = 1; } value class R extends P { y: uint32
 
 test('a wider subclass is refused where no store would take it either', () => {
   expectThrown(`${PR}let p: P = new R();`, 'is not assignable to');
-  expectThrown(`${PR}function f(): P { return new R(); }`, 'is not assignable to');
+  // The return alone establishes the mismatch when the constructor is fixed.
+  expect(observeScript(`${PR}const Saved = R; function f(): P { return new Saved(); }`)).toMatchObject({
+    bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { code: 'RT_ASSIGNABILITY', phase: 'static' },
+  });
   expectThrown(`${PR}function f(v: P): uint32 { return v.x; } f(new R());`, 'is not assignable to');
   expectThrown(`${PR}class H { t(v: P): uint32 { return v.x; } } new H().t(new R());`,
     'is not assignable to');
+});
+
+test('a later Script can replace the constructor before a base-typed return', () => {
+  expect(evaluatedSequence([
+    `${PR}function f(): P { return new R(); }`,
+    `let log = ""; try { f(); } catch (e) { log += e.name; }
+     R = Q; log + "," + f().x;`,
+  ])).toBe('TypeError,1');
 });
 
 test('a subclass adding no storage is accepted in those positions too', () => {

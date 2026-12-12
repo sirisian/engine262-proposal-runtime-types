@@ -47,6 +47,7 @@ import { TypedNumberValue } from '../value.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
 import { EnsureCompletion, NormalCompletion, Q, X, type PlainCompletion } from '../completion.mts';
 import { PrivateEnvironmentRecord } from '../execution-context/PrivateEnvironment.mts';
+import { ConversionResult } from '../type-system/result-dependencies.mts';
 import { RetainTypeResultContext } from '../type-system/type-result-context.mts';
 import { StringValue } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
@@ -1660,7 +1661,7 @@ export function* Evaluate_TypedConversionExpression({ Expression, Type }: ParseN
   const record = comparisonForm ?? Q(yield* TypeNodeToTypeRecord(Type));
   // #sec-object-literal-conversion: an object literal converted to a class
   // that declares no constructor fills the class's fields.
-  return Q(yield* ConvertOperandValue(Expression as ParseNode, value, record));
+  return ConversionResult(Q(yield* ConvertOperandValue(Expression as ParseNode, value, record)), record);
 }
 
 export function* Evaluate_TypeOperatorExpression({ Type }: ParseNode.TypeOperatorExpression): ValueEvaluator {

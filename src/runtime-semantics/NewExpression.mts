@@ -71,7 +71,8 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
   if (operand.Type !== 'normal') return operand;
   const ref = operand.Value;
   const view = surroundingAgent.feature('runtime-types')
-    ? ConstructGroupsInFrame((ref instanceof ReferenceRecord ? DeclaredReferenceLocationType(ref) : ConstructViewOfResult(operand)) ?? ConstructOperandView(constructExpr))
+    ? ConstructGroupsInFrame(ref instanceof ReferenceRecord ? DeclaredReferenceLocationType(ref) : ConstructViewOfResult(operand))
+      ?? ConstructGroupsInFrame(ConstructOperandView(constructExpr))
     : undefined;
   // 4. Let constructor be ? GetValue(ref).
   let constructor = Q(yield* GetValue(ref as never));

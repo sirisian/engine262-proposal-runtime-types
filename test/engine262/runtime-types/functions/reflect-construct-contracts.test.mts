@@ -70,6 +70,126 @@ test.each(forwarding)('%s preserves entry and result checks at their operation b
   `)).toBe('li:TypeError|libr:TypeError|libr');
 });
 
+// A declared slot is only one way to supply a view. An argument can also
+// acquire one at the read, or by converting the value it actually selected.
+test.each([
+  ['alias', '', 'r((k := Make), [])'],
+  ['call', '', 'r.call(null, (k := Make), [])'],
+  ['type object', '', 'r.call(null, Make(k), [])'],
+  ['bound conversion', '', 'r.bind(null, (type Make)(k))([])'],
+  ['fresh argument list', '', 'Reflect.apply(r, null, [(k := Make), []])'],
+  ['selected conversion', '', 'r.call(null, flag ? (k := Make) : k, [])'],
+  ['assignment result', 'let slot: any;', 'r.call(null, (slot = k := Make), [])'],
+  ['logical assignment', 'let slot: any;', 'r.call(null, (slot ||= k := Make), [])'],
+  ['guarded read', 'if (!(k is Make)) return "skip";', 'r.call(null, ((k)), [])'],
+  ['guarded new', 'if (!(k is Make)) return "skip";', 'new k()'],
+  ['guarded member', 'if (!(pair.k is Make)) return "skip";', 'r.bind(null, pair.k)([])'],
+  ['guarded element', 'if (!(k is Make)) return "skip";', 'r.apply(null, [(0, k), []])'],
+])('%s checks the result of the constructor exactly once', (_path, setup, invoke) => {
+  expect(evaluated(`
+    class R {} type Make = new () => R;
+    const r = Reflect.construct; let calls = 0;
+    function Body() { calls++; return {}; }
+    function run(k: any, pair: any, flag: boolean) {
+      ${setup}
+      try { ${invoke}; return "ok"; } catch (e) { return e.name; }
+    }
+    [run(Body, {k: Body}, true), calls].join(",");
+  `)).toBe('TypeError,1');
+});
+
+test('a selected conversion leaves the same function through erased paths unconstrained', () => {
+  expect(evaluated(`
+    class R {} type Make = new () => R;
+    const r = Reflect.construct; let calls = 0;
+    function Body() { calls++; return {}; }
+    function run(k: any, flag: boolean) {
+      let slot: any; let log = "";
+      try { r.call(null, flag ? (slot = k := Make) : (slot = k), []); } catch (e) { log += e.name; }
+      r(slot, []); r(((k := Make) := any), []);
+      const list: any = [k := Make, []]; Reflect.apply(r, null, list);
+      return log + (slot === k);
+    }
+    [run(Body, true), run(Body, false), calls].join(",");
+  `)).toBe('TypeErrortrue,true,8');
+});
+
+test('the captured view belongs to the read between callee and later argument effects', () => {
+  expect(evaluated(`
+    class R {} type Make = new () => R;
+    const r = Reflect.construct; let log = "";
+    function Body() { log += "b"; return {}; }
+    function run(k: any, pair: any) {
+      function reset() { log += "r"; k = Body; pair = {k: Body}; return []; }
+      if (k is Make) {
+        try { r(k, reset()); } catch (e) { log += e.name; }
+      }
+      if (pair.k is Make) {
+        try { r(pair.k, reset()); } catch (e) { log += e.name; }
+      }
+      if (k is Make) (reset(), r)(k, []);
+      if (k is Make) r((reset(), k), []);
+      return log;
+    }
+    run(Body, {k: Body});
+  `)).toBe('rbTypeErrorrbTypeErrorrbrb');
+});
+
+test('a getter replacing a captured binding runs before the constructor argument is read', () => {
+  expect(evaluated(`
+    class R {} type Make = new () => R;
+    const r = Reflect.construct; let log = "";
+    function First() { log += "f"; return {}; }
+    function Other() { log += "o"; return {}; }
+    function run(k: any) {
+      const box = { get construct() { log += "g"; k = Other; return r; } };
+      if (!(k is Make)) return;
+      const saved: Make = k;
+      box.construct(k, []);
+      try { box.construct(saved, []); } catch (e) { log += e.name; }
+      try { box.construct(k := Make, []); } catch (e) { log += e.name; }
+    }
+    run(First); log;
+  `)).toBe('gogfTypeErrorgoTypeError');
+});
+
+test.each([
+  ['T', 'Make'],
+  ['T & object', 'Make'],
+  ['Make | T', 'Make'],
+  ['new () => T', 'R'],
+])('a guard using %s closes the selected view at each read', (guard, tight) => {
+  expect(evaluated(`
+    class R {} type Make = new () => R;
+    const r = Reflect.construct; let calls = 0; let log = "";
+    function Body() { calls++; return {}; }
+    function capture<T: type>(k: any) {
+      if (!(k is ${guard})) return;
+      try { new k(); } catch (e) { log += e.name; }
+      return r.bind(null, k);
+    }
+    const check = capture.<${tight}>(Body);
+    const allow = capture.<object>(Body);
+    function invoke<T: type>(f: any) {
+      try { f([]); log += "ok"; } catch (e) { log += e.name; }
+    }
+    invoke.<R>(allow); invoke.<object>(check); invoke.<R>(allow);
+    [log, calls].join(",");
+  `)).toBe('TypeErrorokTypeErrorok,5');
+});
+
+test('a converted bound argument closes the generic contract before the frame exits', () => {
+  expect(evaluated(`
+    class R {} type Make = new () => R;
+    const r = Reflect.construct; let calls = 0;
+    function Body() { calls++; return {}; }
+    function capture<T: type>(k: any) { return r.bind(null, k := T); }
+    const construct = capture.<Make>(Body);
+    let result = "ok"; try { construct([]); } catch (e) { result = e.name; }
+    [result, calls].join(",");
+  `)).toBe('TypeError,1');
+});
+
 const resultProbe = (setup: string, expression: string): string => evaluated(`
   class R {} type Make = new () => R;
   let calls = 0; const r = Reflect.construct;

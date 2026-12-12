@@ -1,6 +1,7 @@
 import { constructGroups, anyType, makePrimitive, mentionsTypeParameter, type TypeRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
 import { SameArgumentList, SameType } from './relations.mts';
 import { ReadTypeResultContext, TransferTypeResultContext } from './type-result-context.mts';
+import { currentTypeParameterFrame, instantiateTypeInFrame } from './runtime.mts';
 import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBindingHolder,
   surroundingAgent, EnsureCompletion, Evaluate, GetValue, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
@@ -500,6 +501,15 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
   return complete(type, dependency);
 }
 
+/** Both spellings of explicit conversion establish the target's constructor
+ * view on this result alone. An erased conversion starts with no view. */
+export function ConversionResult(value: Value, type: TypeRecord): Value | NormalCompletion<Value> {
+  if (!(value instanceof ObjectValue) || !constructGroups(type)) return value;
+  const result = NormalCompletion(value);
+  constructViews.set(result, type);
+  return result;
+}
+
 /** Called after the ordinary boundary check, with that boundary's target. */
 export function RetainCheckedResult(completion: object | undefined, type: TypeRecord): void {
   if (!completion) return;
@@ -657,9 +667,15 @@ export function* EvaluateResultValue(node: ParseNode.AssignmentExpressionOrHighe
   const result = EnsureCompletion(yield* Evaluate(node));
   if (result.Type !== 'normal') return result;
   const value = EnsureCompletion(yield* GetResultValue(result));
-  if (value.Type === 'normal' && !constructViews.has(value)) {
+  if (value.Type === 'normal' && value.Value instanceof ObjectValue && !constructViews.has(value)) {
     const view = ConstructOperandView(node);
-    if (view) constructViews.set(value, view);
+    if (view) {
+      // A bound argument can outlive the frame that narrowed it. Close free
+      // parameters now, preserving a constructor's own generic binders.
+      const frame = currentTypeParameterFrame();
+      const closed = frame ? instantiateTypeInFrame(view, frame) : view;
+      if (constructGroups(closed)) constructViews.set(value, closed);
+    }
   }
   return value;
 }

@@ -1336,6 +1336,107 @@
           "checked": true
         }
       }
+    },
+    {
+      "name": "two captures across guarded calls, String consumer",
+      "source": "function outer(flag:boolean) {const q:string = f();function f() { return x; }function g() { return y; }let a:string|number = g();if (flag && mark(a)) {}const x = a;let b:string|number = \"s\";if (flag && mark(b)) {}const y = b;function mark(v:string|number) { a = 1; b = 1; return v; }}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
+    },
+    {
+      "name": "two captures across guarded calls, Number consumer",
+      "source": "function outer(flag:boolean) {const q:number = f();function f() { return x; }function g() { return y; }let a:string|number = g();if (flag && mark(a)) {}const x = a;let b:string|number = \"s\";if (flag && mark(b)) {}const y = b;function mark(v:string|number) { a = 1; b = 1; return v; }}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
+    },
+    {
+      "name": "two captures across guarded calls, union consumer",
+      "source": "function outer(flag:boolean) {const q:string|number = f();function f() { return x; }function g() { return y; }let a:string|number = g();if (flag && mark(a)) {}const x = a;let b:string|number = \"s\";if (flag && mark(b)) {}const y = b;function mark(v:string|number) { a = 1; b = 1; return v; }}",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true
+      }
+    },
+    {
+      "name": "two captures across guarded calls, parenthesized read",
+      "source": "function outer(flag:boolean) {const q:string = f();function f() { return x; }function g() { return y; }let a:string|number = g();if (flag && mark(((a)))) {}const x = a;let b:string|number = \"s\";if (flag && mark(b)) {}const y = b;function mark(v:string|number) { a = 1; b = 1; return v; }}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
+    },
+    {
+      "name": "two captures across guarded calls, value conversion before the effect",
+      "source": "function outer(flag:boolean) {const q:string = f();function f() { return x; }function g() { return y; }let a:string|number = g();if (flag && mark((a:=string|number))) {}const x = a;let b:string|number = \"s\";if (flag && mark(b)) {}const y = b;function mark(v:string|number) { a = 1; b = 1; return v; }}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
+    },
+    {
+      "name": "two captures across guarded calls, selected read before the effect",
+      "source": "function outer(flag:boolean,other:boolean) {const q:string = f();function f() { return x; }function g() { return y; }let a:string|number = g();if (flag && mark(other?a:a)) {}const x = a;let b:string|number = \"s\";if (flag && mark(b)) {}const y = b;function mark(v:string|number) { a = 1; b = 1; return v; }}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
+    },
+    {
+      "name": "two captures across guarded calls, both outcomes execute in declaration order",
+      "source": "function outer(flag:boolean) {let a:string|number=\"s\";let b:string|number=\"s\";function mark(v:string|number){a=1;b=1;return v;}if(flag&&mark(b)){} const y=b;function g(){return y;}a=g(); if(flag&&mark(a)){} const x=a;function f(){return x;}const q:string|number=f();return q;}[outer(false),outer(true)].join(\",\");",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "value": "s,1"
+      }
+    },
+    {
+      "name": "two captures across guarded calls, narrow consumer in declaration order",
+      "source": "function outer(flag:boolean) {let a:string|number=\"s\";let b:string|number=\"s\";function mark(v:string|number){a=1;b=1;return v;}if(flag&&mark(b)){} const y=b;function g(){return y;}a=g(); if(flag&&mark(a)){} const x=a;function f(){return x;}const q:string=f();return q;}[outer(false),outer(true)].join(\",\");",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static",
+          "checked": true
+        }
+      }
     }
   ]
 }

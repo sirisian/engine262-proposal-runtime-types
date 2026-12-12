@@ -15,7 +15,7 @@ import {
 import { Evaluate, type ValueEvaluator } from '../evaluator.mts';
 import { OutOfRange } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { ConstructionSelectionsOf, EvaluateResultValue, GetResultValue } from '../type-system/result-dependencies.mts';
+import { ConstructionSelectionsOf, EvaluateResultValue, ForwardConstructView, GetResultValue } from '../type-system/result-dependencies.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
 import { TupleBackingLength, TupleStorageTypeAt, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { isArrayIndex } from '../abstract-ops/all.mts';
@@ -305,6 +305,14 @@ function* assignmentResult(target: unknown, left: ParseNode, right: ParseNode.As
   }
 }
 
+// The expression yields the selected value. Its constructor view belongs
+// to that result alone, never to a subsequent read of the destination.
+function selectedAssignmentResult(from: NormalCompletion<Value>, value: Value) {
+  const result = TransferTypeResultContext(from, NormalCompletion(value));
+  if (from.Value === value) ForwardConstructView(from, result);
+  return result;
+}
+
 export function* Evaluate_AssignmentExpression({
   LeftHandSideExpression, AssignmentOperator, AssignmentExpression,
 }: ParseNode.AssignmentExpression): ValueEvaluator {
@@ -352,7 +360,7 @@ export function* Evaluate_AssignmentExpression({
       // f. Return rval.
       // The expression produces the selected RHS; the stored slot itself
       // acquires no alias provenance or additional admitted-value contract.
-      return TransferTypeResultContext(result, NormalCompletion(rval));
+      return selectedAssignmentResult(result, rval);
     }
     // 2. Let assignmentPattern be the AssignmentPattern that is covered by LeftHandSideExpression.
     const assignmentPattern = refineLeftHandSideExpression(LeftHandSideExpression);
@@ -363,7 +371,7 @@ export function* Evaluate_AssignmentExpression({
     // 4. Perform ? DestructuringAssignmentEvaluation of assignmentPattern using rval as the argument.
     Q(yield* DestructuringAssignmentEvaluation(assignmentPattern as ParseNode.ObjectAssignmentPattern | ParseNode.ArrayAssignmentPattern, rval));
     // 5. Return rval.
-    return TransferTypeResultContext(result, NormalCompletion(rval));
+    return selectedAssignmentResult(result, rval);
   } else if (AssignmentOperator === '&&=') {
     // 1. Let lref be the result of evaluating LeftHandSideExpression.
     const lref = Q(LocationOfAssignmentTarget(LeftHandSideExpression, Q(yield* Evaluate(LeftHandSideExpression))));
@@ -375,7 +383,7 @@ export function* Evaluate_AssignmentExpression({
     const lbool = X(ToBoolean(lval));
     // 4. If lbool is false, return lval.
     if (lbool === Value.false) {
-      return TransferTypeResultContext(left, NormalCompletion(lval));
+      return selectedAssignmentResult(left, lval);
     }
     const result = EnsureCompletion(yield* assignmentResult(lref, LeftHandSideExpression, AssignmentExpression));
     if (result.Type !== 'normal') return result;
@@ -383,7 +391,7 @@ export function* Evaluate_AssignmentExpression({
     // Admission remains at the ordinary store, after the selected RHS.
     Q(yield* PutValue(lref, rval, ConstructionSelectionsOf(result)));
     // 8. Return rval.
-    return TransferTypeResultContext(result, NormalCompletion(rval));
+    return selectedAssignmentResult(result, rval);
   } else if (AssignmentOperator === '||=') {
     // 1. Let lref be the result of evaluating LeftHandSideExpression.
     const lref = Q(LocationOfAssignmentTarget(LeftHandSideExpression, Q(yield* Evaluate(LeftHandSideExpression))));
@@ -395,7 +403,7 @@ export function* Evaluate_AssignmentExpression({
     const lbool = X(ToBoolean(lval));
     // 4. If lbool is true, return lval.
     if (lbool === Value.true) {
-      return TransferTypeResultContext(left, NormalCompletion(lval));
+      return selectedAssignmentResult(left, lval);
     }
     const result = EnsureCompletion(yield* assignmentResult(lref, LeftHandSideExpression, AssignmentExpression));
     if (result.Type !== 'normal') return result;
@@ -403,7 +411,7 @@ export function* Evaluate_AssignmentExpression({
     // Admission remains at the ordinary store, after the selected RHS.
     Q(yield* PutValue(lref, rval, ConstructionSelectionsOf(result)));
     // 8. Return rval.
-    return TransferTypeResultContext(result, NormalCompletion(rval));
+    return selectedAssignmentResult(result, rval);
   } else if (AssignmentOperator === '??=') {
     // 1.Let lref be the result of evaluating LeftHandSideExpression.
     const lref = Q(LocationOfAssignmentTarget(LeftHandSideExpression, Q(yield* Evaluate(LeftHandSideExpression))));
@@ -413,7 +421,7 @@ export function* Evaluate_AssignmentExpression({
     const lval = left.Value;
     // 3. If lval is not undefined nor null, return lval.
     if (lval !== Value.undefined && lval !== Value.null) {
-      return TransferTypeResultContext(left, NormalCompletion(lval));
+      return selectedAssignmentResult(left, lval);
     }
     const result = EnsureCompletion(yield* assignmentResult(lref, LeftHandSideExpression, AssignmentExpression));
     if (result.Type !== 'normal') return result;
@@ -421,7 +429,7 @@ export function* Evaluate_AssignmentExpression({
     // Admission remains at the ordinary store, after the selected RHS.
     Q(yield* PutValue(lref, rval, ConstructionSelectionsOf(result)));
     // 7. Return rval.
-    return TransferTypeResultContext(result, NormalCompletion(rval));
+    return selectedAssignmentResult(result, rval);
   } else {
     // 1. Let lref be the result of evaluating LeftHandSideExpression.
     const lref = Q(LocationOfAssignmentTarget(LeftHandSideExpression, Q(yield* Evaluate(LeftHandSideExpression))));

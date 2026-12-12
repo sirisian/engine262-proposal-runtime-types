@@ -211,6 +211,20 @@ test('numeric types: a float16 value is rounded at its own width, not at float32
   expect(evaluated('let x = (0.1 := float64); String(Number(x) - 0.1);')).toBe('0');
 });
 
+test.each(['float16', 'float32', 'float64'])('constant arguments keep both signs of zero at %s', (type) => {
+  expect(evaluated(`
+    function sign(x: ${type}) { return String(1 / Number(x)); }
+    [sign(-0), sign(+0), sign((1, -0)), sign(0 * -1)].join(",");
+  `)).toBe('-Infinity,Infinity,-Infinity,-Infinity');
+});
+
+test.each(['int8', 'uint8'])('constant arguments lose the sign of zero at %s', (type) => {
+  expect(evaluated(`
+    function sign(x: ${type}) { return String(1 / Number(x)); }
+    [sign(-0), sign(+0)].join(",");
+  `)).toBe('Infinity,Infinity');
+});
+
 test('numeric types: a typed float keeps a negative zero', () => {
   // A float type has a signed zero and the specification makes the distinction
   // observable through SameValue, so a conversion must hand the value back as it
