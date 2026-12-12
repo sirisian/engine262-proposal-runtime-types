@@ -3,7 +3,7 @@
   "cases": [
     {
       "name": "field before method: compatible",
-      "source": "value class C{x:string=\"s\";m(a:number){return this.x;}}function unused(){const q:string=new C().m(1);}",
+      "source": "value class C{x:string=\"s\";m(a:number){return this.x;}}const Saved=C;function unused(){const q:string=new Saved().m(1);}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -11,7 +11,7 @@
     },
     {
       "name": "field before method: incompatible",
-      "source": "value class C{x:string=\"s\";m(a:number){return this.x;}}function unused(){const q:number=new C().m(1);}",
+      "source": "value class C{x:string=\"s\";m(a:number){return this.x;}}const Saved=C;function unused(){const q:number=new Saved().m(1);}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -26,7 +26,7 @@
     },
     {
       "name": "field after method: compatible",
-      "source": "value class C{m(){return this.x;}x:string=\"s\";}function unused(){const q:string=new C().m();}",
+      "source": "value class C{m(){return this.x;}x:string=\"s\";}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -34,7 +34,7 @@
     },
     {
       "name": "field after method: incompatible",
-      "source": "value class C{m(){return this.x;}x:string=\"s\";}function unused(){const q:number=new C().m();}",
+      "source": "value class C{m(){return this.x;}x:string=\"s\";}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -49,7 +49,7 @@
     },
     {
       "name": "forward sibling: compatible",
-      "source": "value class C{m(){return this.f();}f(){return this.x;}x:string=\"s\";}function unused(){const q:string=new C().m();}",
+      "source": "value class C{m(){return this.f();}f(){return this.x;}x:string=\"s\";}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -57,7 +57,7 @@
     },
     {
       "name": "forward sibling: incompatible",
-      "source": "value class C{m(){return this.f();}f(){return this.x;}x:string=\"s\";}function unused(){const q:number=new C().m();}",
+      "source": "value class C{m(){return this.f();}f(){return this.x;}x:string=\"s\";}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -72,7 +72,7 @@
     },
     {
       "name": "backward sibling: compatible",
-      "source": "value class C{x:string=\"s\";f(){return this.x;}m(){return this.f();}}function unused(){const q:string=new C().m();}",
+      "source": "value class C{x:string=\"s\";f(){return this.x;}m(){return this.f();}}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -80,7 +80,7 @@
     },
     {
       "name": "backward sibling: incompatible",
-      "source": "value class C{x:string=\"s\";f(){return this.x;}m(){return this.f();}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";f(){return this.x;}m(){return this.f();}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -95,7 +95,7 @@
     },
     {
       "name": "static receiver: compatible",
-      "source": "class C{static m(){return this.f();}static f(){return this.x;}static x:string=\"s\";}function unused(){const q:string=C.m();}",
+      "source": "{class C{static m(){return this.f();}static f(){return this.x;}static x:string=\"s\";}function unused(){const q:string=C.m();}}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -118,7 +118,7 @@
     },
     {
       "name": "static separate namespace: compatible",
-      "source": "value class C{x:number=1;static x:string=\"s\";static m(){return this.x;}}function unused(){const q:string=C.m();}",
+      "source": "{value class C{x:number=1;static x:string=\"s\";static m(){return this.x;}}function unused(){const q:string=C.m();}}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -141,7 +141,7 @@
     },
     {
       "name": "instance separate namespace: compatible",
-      "source": "value class C{static x:number=1;x:string=\"s\";m(){return this.x;}}function unused(){const q:string=new C().m();}",
+      "source": "value class C{static x:number=1;x:string=\"s\";m(){return this.x;}}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -149,7 +149,7 @@
     },
     {
       "name": "instance separate namespace: incompatible",
-      "source": "value class C{static x:number=1;x:string=\"s\";m(){return this.x;}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{static x:number=1;x:string=\"s\";m(){return this.x;}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -164,7 +164,7 @@
     },
     {
       "name": "private field: compatible",
-      "source": "value class C{m(){return this.#x;}#x:string=\"s\";}function unused(){const q:string=new C().m();}",
+      "source": "value class C{m(){return this.#x;}#x:string=\"s\";}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -172,7 +172,7 @@
     },
     {
       "name": "private field: incompatible",
-      "source": "value class C{m(){return this.#x;}#x:string=\"s\";}function unused(){const q:number=new C().m();}",
+      "source": "value class C{m(){return this.#x;}#x:string=\"s\";}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -187,7 +187,7 @@
     },
     {
       "name": "private method: compatible",
-      "source": "value class C{m(){return this.#f();}#f(){return this.#x;}#x:string=\"s\";}function unused(){const q:string=new C().m();}",
+      "source": "value class C{m(){return this.#f();}#f(){return this.#x;}#x:string=\"s\";}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -195,7 +195,7 @@
     },
     {
       "name": "private method: incompatible",
-      "source": "value class C{m(){return this.#f();}#f(){return this.#x;}#x:string=\"s\";}function unused(){const q:number=new C().m();}",
+      "source": "value class C{m(){return this.#f();}#f(){return this.#x;}#x:string=\"s\";}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -210,7 +210,7 @@
     },
     {
       "name": "static private method: compatible",
-      "source": "class C{static m(){return this.#f();}static #f(){return this.#x;}static #x:string=\"s\";}function unused(){const q:string=C.m();}",
+      "source": "{class C{static m(){return this.#f();}static #f(){return this.#x;}static #x:string=\"s\";}function unused(){const q:string=C.m();}}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -233,7 +233,7 @@
     },
     {
       "name": "lexical arrow: compatible",
-      "source": "value class C{x:string=\"s\";m(){return (()=>this.x)();}}function unused(){const q:string=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){return (()=>this.x)();}}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -241,7 +241,7 @@
     },
     {
       "name": "lexical arrow: incompatible",
-      "source": "value class C{x:string=\"s\";m(){return (()=>this.x)();}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){return (()=>this.x)();}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -256,7 +256,7 @@
     },
     {
       "name": "lexical arrow block: compatible",
-      "source": "value class C{x:string=\"s\";m(){return (()=>{return this.x;})();}}function unused(){const q:string=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){return (()=>{return this.x;})();}}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -264,7 +264,7 @@
     },
     {
       "name": "lexical arrow block: incompatible",
-      "source": "value class C{x:string=\"s\";m(){return (()=>{return this.x;})();}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){return (()=>{return this.x;})();}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -279,7 +279,7 @@
     },
     {
       "name": "local constant: compatible",
-      "source": "value class C{x:string=\"s\";m(){const value=this.x;return value;}}function unused(){const q:string=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){const value=this.x;return value;}}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -287,7 +287,7 @@
     },
     {
       "name": "local constant: incompatible",
-      "source": "value class C{x:string=\"s\";m(){const value=this.x;return value;}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){const value=this.x;return value;}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -302,7 +302,7 @@
     },
     {
       "name": "local helper capture: compatible",
-      "source": "value class C{x:string=\"s\";m(){const value=this.x;return f();function f(){return value;}}}function unused(){const q:string=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){const value=this.x;return f();function f(){return value;}}}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -310,7 +310,7 @@
     },
     {
       "name": "local helper capture: incompatible",
-      "source": "value class C{x:string=\"s\";m(){const value=this.x;return f();function f(){return value;}}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){const value=this.x;return f();function f(){return value;}}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -325,7 +325,7 @@
     },
     {
       "name": "overload preserves selected result: compatible",
-      "source": "value class C{x:string=\"s\";m(a:string){return this.x;}m(a:number){return a;}}function unused(){const q:string=new C().m(\"s\");}",
+      "source": "value class C{x:string=\"s\";m(a:string){return this.x;}m(a:number){return a;}}const Saved=C;function unused(){const q:string=new Saved().m(\"s\");}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -333,7 +333,7 @@
     },
     {
       "name": "overload preserves selected result: incompatible",
-      "source": "value class C{x:string=\"s\";m(a:string){return this.x;}m(a:number){return a;}}function unused(){const q:number=new C().m(\"s\");}",
+      "source": "value class C{x:string=\"s\";m(a:string){return this.x;}m(a:number){return a;}}const Saved=C;function unused(){const q:number=new Saved().m(\"s\");}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -348,7 +348,7 @@
     },
     {
       "name": "inherited field: compatible",
-      "source": "value class B{x:string=\"s\";}value class C extends B{m(){return this.x;}}function unused(){const q:string=new C().m();}",
+      "source": "value class B{x:string=\"s\";}value class C extends B{m(){return this.x;}}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -356,7 +356,7 @@
     },
     {
       "name": "inherited field: incompatible",
-      "source": "value class B{x:string=\"s\";}value class C extends B{m(){return this.x;}}function unused(){const q:number=new C().m();}",
+      "source": "value class B{x:string=\"s\";}value class C extends B{m(){return this.x;}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -371,7 +371,7 @@
     },
     {
       "name": "inherited method: compatible",
-      "source": "value class B{x:string=\"s\";m(){return this.x;}}value class C extends B{}function unused(){const q:string=new C().m();}",
+      "source": "value class B{x:string=\"s\";m(){return this.x;}}value class C extends B{}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -379,7 +379,7 @@
     },
     {
       "name": "inherited method: incompatible",
-      "source": "value class B{x:string=\"s\";m(){return this.x;}}value class C extends B{}function unused(){const q:number=new C().m();}",
+      "source": "value class B{x:string=\"s\";m(){return this.x;}}value class C extends B{}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -532,7 +532,7 @@
     },
     {
       "name": "async method: compatible",
-      "source": "value class C{x:string=\"s\";async m(){return this.x;}}function unused(){const q:Promise.<string>=new C().m();}",
+      "source": "value class C{x:string=\"s\";async m(){return this.x;}}const Saved=C;function unused(){const q:Promise.<string>=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -540,7 +540,7 @@
     },
     {
       "name": "async method: incompatible",
-      "source": "value class C{x:string=\"s\";async m(){return this.x;}}function unused(){const q:Promise.<number>=new C().m();}",
+      "source": "value class C{x:string=\"s\";async m(){return this.x;}}const Saved=C;function unused(){const q:Promise.<number>=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -555,7 +555,7 @@
     },
     {
       "name": "generator method: compatible",
-      "source": "value class C{x:string=\"s\";*m(){yield this.x;}}function unused(){const q:Generator.<string,undefined,void>=new C().m();}",
+      "source": "value class C{x:string=\"s\";*m(){yield this.x;}}const Saved=C;function unused(){const q:Generator.<string,undefined,void>=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -563,7 +563,7 @@
     },
     {
       "name": "generator method: incompatible",
-      "source": "value class C{x:string=\"s\";*m(){yield this.x;}}function unused(){const q:Generator.<number,undefined,void>=new C().m();}",
+      "source": "value class C{x:string=\"s\";*m(){yield this.x;}}const Saved=C;function unused(){const q:Generator.<number,undefined,void>=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -578,7 +578,7 @@
     },
     {
       "name": "async generator method: compatible",
-      "source": "value class C{x:string=\"s\";async *m(){yield this.x;}}function unused(){const q:AsyncGenerator.<string,undefined,void>=new C().m();}",
+      "source": "value class C{x:string=\"s\";async *m(){yield this.x;}}const Saved=C;function unused(){const q:AsyncGenerator.<string,undefined,void>=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -586,7 +586,7 @@
     },
     {
       "name": "async generator method: incompatible",
-      "source": "value class C{x:string=\"s\";async *m(){yield this.x;}}function unused(){const q:AsyncGenerator.<number,undefined,void>=new C().m();}",
+      "source": "value class C{x:string=\"s\";async *m(){yield this.x;}}const Saved=C;function unused(){const q:AsyncGenerator.<number,undefined,void>=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -624,7 +624,7 @@
     },
     {
       "name": "mutable field contract: compatible",
-      "source": "value class C{x:string|number=\"s\";m(){return this.x;}}function unused(){const q:string|number=new C().m();}",
+      "source": "value class C{x:string|number=\"s\";m(){return this.x;}}const Saved=C;function unused(){const q:string|number=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -632,7 +632,7 @@
     },
     {
       "name": "mutable field contract: incompatible",
-      "source": "value class C{x:string|number=\"s\";m(){return this.x;}}function unused(){const q:string=new C().m();}",
+      "source": "value class C{x:string|number=\"s\";m(){return this.x;}}const Saved=C;function unused(){const q:string=new Saved().m();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -647,7 +647,7 @@
     },
     {
       "name": "ordinary nested function has own receiver",
-      "source": "value class C{x:string=\"s\";m(){function f(){return this.x;}return f();}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){function f(){return this.x;}return f();}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -655,7 +655,7 @@
     },
     {
       "name": "ordinary function expression has own receiver",
-      "source": "value class C{x:string=\"s\";m(){return (function(){return this.x;})();}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){return (function(){return this.x;})();}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -663,7 +663,7 @@
     },
     {
       "name": "unknown receiver member",
-      "source": "class C{x:any;m(){return this.x;}}function unused(){const q:number=new C().m();}",
+      "source": "class C{x:any;m(){return this.x;}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -671,7 +671,7 @@
     },
     {
       "name": "untyped literal does not publish",
-      "source": "class C{m(){return \"s\";}}function unused(){const q:number=new C().m();}",
+      "source": "class C{m(){return \"s\";}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -679,7 +679,7 @@
     },
     {
       "name": "explicit result wins",
-      "source": "value class C{x:string=\"s\";m():any{return this.x;}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";m():any{return this.x;}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -687,7 +687,7 @@
     },
     {
       "name": "duplicate untyped later member wins",
-      "source": "value class C{x:string=\"s\";m(){return this.x;}m(){return 1;}}function unused(){const q:number=new C().m();}",
+      "source": "value class C{x:string=\"s\";m(){return this.x;}m(){return 1;}}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -695,7 +695,7 @@
     },
     {
       "name": "instance field shadows method",
-      "source": "class C{x:string=\"s\";m(){return this.x;}m:()=>number=()=>1;}function unused(){const q:number=new C().m();}",
+      "source": "class C{x:string=\"s\";m(){return this.x;}m:()=>number=()=>1;}const Saved=C;function unused(){const q:number=new Saved().m();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -756,7 +756,7 @@
     },
     {
       "name": "long forward dependency chain: compatible",
-      "source": "value class C{m0(){return this.m1();}m1(){return this.m2();}m2(){return this.m3();}m3(){return this.m4();}m4(){return this.m5();}m5(){return this.m6();}m6(){return this.m7();}m7(){return this.m8();}m8(){return this.m9();}m9(){return this.m10();}m10(){return this.m11();}m11(){return this.m12();}m12(){return this.x;}x:string=\"s\";}function unused(){const q:string=new C().m0();}",
+      "source": "value class C{m0(){return this.m1();}m1(){return this.m2();}m2(){return this.m3();}m3(){return this.m4();}m4(){return this.m5();}m5(){return this.m6();}m6(){return this.m7();}m7(){return this.m8();}m8(){return this.m9();}m9(){return this.m10();}m10(){return this.m11();}m11(){return this.m12();}m12(){return this.x;}x:string=\"s\";}const Saved=C;function unused(){const q:string=new Saved().m0();}",
       "expected": {
         "completion": "normal",
         "bodyEntered": true
@@ -764,7 +764,7 @@
     },
     {
       "name": "long forward dependency chain: incompatible",
-      "source": "value class C{m0(){return this.m1();}m1(){return this.m2();}m2(){return this.m3();}m3(){return this.m4();}m4(){return this.m5();}m5(){return this.m6();}m6(){return this.m7();}m7(){return this.m8();}m8(){return this.m9();}m9(){return this.m10();}m10(){return this.m11();}m11(){return this.m12();}m12(){return this.x;}x:string=\"s\";}function unused(){const q:number=new C().m0();}",
+      "source": "value class C{m0(){return this.m1();}m1(){return this.m2();}m2(){return this.m3();}m3(){return this.m4();}m4(){return this.m5();}m5(){return this.m6();}m6(){return this.m7();}m7(){return this.m8();}m8(){return this.m9();}m9(){return this.m10();}m10(){return this.m11();}m11(){return this.m12();}m12(){return this.x;}x:string=\"s\";}const Saved=C;function unused(){const q:number=new Saved().m0();}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -815,7 +815,7 @@
     },
     {
       "name": "alwaysTrue",
-      "source": "value class C{x:string=\"s\";m(){return this.x;}}function unused(){const x=new C().m();if(x is string){}}",
+      "source": "value class C{x:string=\"s\";m(){return this.x;}}const Saved=C;function unused(){const x=new Saved().m();if(x is string){}}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,
@@ -830,7 +830,7 @@
     },
     {
       "name": "alwaysFalse",
-      "source": "value class C{x:string=\"s\";m(){return this.x;}}function unused(){const x=new C().m();if(x is number){}}",
+      "source": "value class C{x:string=\"s\";m(){return this.x;}}const Saved=C;function unused(){const x=new Saved().m();if(x is number){}}",
       "expected": {
         "completion": "throw",
         "bodyEntered": false,

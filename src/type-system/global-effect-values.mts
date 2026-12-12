@@ -7,6 +7,7 @@ import { isIntrinsicPrototypeGetter } from './intrinsic-effect-origin.mts';
 import { OrdinaryDataReadSupported } from './runtime.mts';
 import { ScalarRestOwner } from './scalar-rests.mts';
 import { CompletionPaths } from './completion-values.mts';
+import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 
 type Node = ParseNode & Record<string, unknown>;
 type AdmissionProof = (source: ParseNode | undefined, target: ParseNode.Type, admitted?: ParseNode.Type) => boolean;
@@ -635,7 +636,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       }
     });
   };
-  const binding = (node: Node, name: string): Flow => {
+  const binding = (node: ParseNode, name: string): Flow => {
     const owner = options.binding(node, name);
     let found = bindings.get(owner);
     if (found) return found;
@@ -1400,6 +1401,20 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     indexAccess(initialPrototype(object), operands, result, site, written, receiver, next);
     observePrototypes(object, site, (change) => indexAccess(change.source, operands, result, site, written, receiver, next));
   });
+  // #sec-function-types: a reference rest checks locations without converting
+  // or collecting their values into an array. Checking ordinary lexical cells
+  // against a primitive element type cannot invoke user code. A property,
+  // alias, packed argument or unresolved type retains the admission barrier.
+  const plainReferenceRun = (parameter: ParseNode.BindingRestElement, args: readonly ParseNode[], start: number): boolean => {
+    const type = parameter.TypeAnnotation?.Type;
+    if (type?.type !== 'ArrayType' || type.ArrayExtent || type.TypeArguments?.TypeArgumentList.length !== 1
+      || !options.intrinsicAdmission(type.TypeArguments.TypeArgumentList[0])) return false;
+    return args.slice(start).every((arg) => {
+      if (arg.type !== 'RefExpression' || arg.Expression.type !== 'IdentifierReference') return false;
+      const declaration = ResolveBindingDeclaration(arg.Expression, arg.Expression.name);
+      return declaration?.node.type === 'LexicalBinding' && !!declaration.node.BindingIdentifier && !declaration.node.Ref;
+    });
+  };
   const invoke = (callee: Flow, args: readonly Flow[], receiver: Flow, result: Flow, packed?: Flow, site?: ParseNode, argumentNodes?: readonly ParseNode[], absent = false): void => {
     if (site) {
       pendingInvocations.push({ source: callee, result, site, absent });
@@ -1554,6 +1569,13 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       if (site) value.sites.add(site);
       value.parameters.forEach((parameter, index) => {
         if (parameter.type === 'BindingRestElement') {
+          if (parameter.Ref && parameter.BindingIdentifier && !packed && argumentNodes?.length === args.length
+            && index === value.parameters.length - 1 && !value.parameters.slice(0, index).some((p) => p.type === 'BindingRestElement')
+            && plainReferenceRun(parameter, argumentNodes, index)) {
+            // Only entry is transparent. Later uses still read live storage.
+            add(binding(parameter.BindingIdentifier, parameter.BindingIdentifier.name), 'opaque-value');
+            return;
+          }
           const rest = aggregate(true), flow = newFlow(); rest.prototype = options.arrayPrototype; add(flow, rest);
           if (packed) recordDataWrite(rest, undefined, project(packed, undefined, site), site);
           else args.slice(index).forEach((argument, offset) => recordDataWrite(rest, String(offset), argument, site));

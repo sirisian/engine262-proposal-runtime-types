@@ -844,6 +844,108 @@
           "phase": "static"
         }
       }
+    },
+    {
+      "name": "new: a known call checks the inferred method result",
+      "source": "value class C{x:string=\"s\";m(){return this.x;}}function read(){const q:number=new C().m();return q;}read();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a known call checks a field in a written return",
+      "source": "value class C{x:string=\"s\";m(){return this.x;}}function read():number{return new C().x;}read();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a computed callee uses the captured receiver",
+      "source": "value class C{x:string=\"s\";m(){return this.x;}}function read():number{return (new C())[\"m\"]();}read();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: an applied method keeps the known receiver",
+      "source": "value class C{x:string=\"s\";m<T:type>(a:T){return this.x;}}function read(){const q:number=new C().m.<number>(1);}read();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a known call checks a fixed parameter spread",
+      "source": "class C{constructor(n:uint8){}}function f(){new C(...[\"s\"]);}f();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_CALL_ARGUMENT",
+          "rule": "rt-call-argument",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a known call checks reference run routing",
+      "source": "class C{constructor(first:string,ref ...ys:[].<uint8>){}}function f(ref ...xs:[].<uint8>){new C(...xs,\"L\");}f();",
+      "expected": {
+        "completion": "throw",
+        "bodyEntries": 0,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_REFERENCE_PERMISSION",
+          "rule": "rt-reference-permission",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "new: a reference property read can change the selected constructor",
+      "source": "class C{constructor(...ys:[].<uint8>){}}function f(ref ...xs:[].<uint8>){new C(...xs);}let a:uint8=1;const o={get x(){C=class{constructor(ref ...ys:[].<uint8>){ys[0]=8;}};return a;},set x(v){a=v;}};f(ref o.x);String(a);",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "8"
+      }
+    },
+    {
+      "name": "new: a default can change the reference convention",
+      "source": "class C{constructor(...ys:[].<uint8>){}}function f(x=(C=class{constructor(ref ...ys:[].<uint8>){ys[0]=6;}}),ref ...xs:[].<uint8>){new C(...xs);}let a:uint8=1;f(undefined,ref a);String(a);",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "6"
+      }
     }
   ],
   "sequences": [
@@ -1129,6 +1231,137 @@
           "completion": "normal",
           "bodyEntries": 1,
           "value": "s"
+        }
+      ]
+    },
+    {
+      "name": "new: a deferred method result is checked on the selected receiver",
+      "sources": [
+        "value class C{x:string=\"s\";m(){return this.x;}}function read(){const q:number=new C().m();return q;}\"ready\";",
+        "read();",
+        "C=class{x:number=42;m(){return this.x;}};String(read());"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "ready"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "42"
+        }
+      ]
+    },
+    {
+      "name": "new: known method results do not freeze inferred locals or returns",
+      "sources": [
+        "value class C{x:string=\"s\";m(){return this.x;}}function read(){const q=new C().m();return q;}read();",
+        "C=class{x:number=42;m(){return this.x;}};typeof read();"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "s"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "number"
+        }
+      ]
+    },
+    {
+      "name": "new: a successful call does not discharge a future receiving check",
+      "sources": [
+        "value class C{x:number=42;m(){return this.x;}}function read(){const q:number=new C().m();return q;}String(read());",
+        "C=class{x:string=\"s\";m(){return this.x;}};read();"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "42"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        }
+      ]
+    },
+    {
+      "name": "new: a later constructor selects the forwarding convention for empty and nonempty runs",
+      "sources": [
+        "let entered=0;class C{constructor(...ys:[].<uint8>){entered++;}}function f(ref ...xs:[].<uint8>){new C(...xs);}let a:uint8=1;\"ready\";",
+        "f();",
+        "f(ref a);",
+        "entered+\"/\"+a;",
+        "C=class{constructor(ref ...ys:[].<uint8>){entered++;if(ys.length)ys[0]=7;}};f();f(ref a);entered+\"/\"+a;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "ready"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "0/1"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "2/7"
+        }
+      ]
+    },
+    {
+      "name": "new: a first compatible run does not authorize a later value rest",
+      "sources": [
+        "let entered=0;class C{constructor(ref ...ys:[].<uint8>){entered++;ys[0]=7;}}function f(ref ...xs:[].<uint8>){new C(...xs);}let a:uint8=1;f(ref a);entered+\"/\"+a;",
+        "C=class{constructor(...ys:[].<uint8>){entered++;}};f();",
+        "f(ref a);",
+        "entered+\"/\"+a;"
+      ],
+      "expected": [
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "1/7"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        },
+        {
+          "completion": "throw",
+          "bodyEntries": 1,
+          "errorClass": "TypeError"
+        },
+        {
+          "completion": "normal",
+          "bodyEntries": 1,
+          "value": "1/7"
         }
       ]
     }

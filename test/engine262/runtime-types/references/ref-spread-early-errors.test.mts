@@ -14,7 +14,7 @@ test('a known prefix before a spread checks the invariant referent type', () => 
 
 test('methods and constructors share reference-prefix checking', () => {
   expectStaticTypeError('class C { m(ref x: uint8, ...rest: [].<uint8>) {} } function unused(c: C, x: uint8, xs: Iterable.<uint8>) { c.m(x, ...xs); }');
-  expectStaticTypeError('class C { constructor(ref x: uint8, ...rest: [].<uint8>) {} } function unused(x: uint8, xs: Iterable.<uint8>) { new C(x, ...xs); }');
+  expectStaticTypeError('function unused(x: uint8, xs: Iterable.<uint8>) { class C { constructor(ref x: uint8, ...rest: [].<uint8>) {} } new C(x, ...xs); }');
 });
 
 test('correct references, decay, and iterator effects are preserved', () => {

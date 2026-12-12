@@ -44,7 +44,7 @@ test("overloaded constructor", () => {
 });
 
 test("overloaded constructor closed", () => {
-  expectStaticTypeError("class B<T:type>{constructor(v:T){}constructor(v:T,w:T){}}function unused(){new B.<uint8>((1:=uint16));}");
+  expectStaticTypeError("class B<T:type>{constructor(v:T){}constructor(v:T,w:T){}}const Saved=B;function unused(){new Saved.<uint8>((1:=uint16));}");
 });
 
 

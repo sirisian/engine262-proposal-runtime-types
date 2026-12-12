@@ -1,6 +1,7 @@
 import { JSStringValue, NumberValue, ObjectValue, ReferenceRecord, TypedNumberValue, Value } from '../value.mts';
 import { CheckedConvertValue } from '../abstract-ops/runtime-types.mts';
 import { pushContextualType, popContextualType, contextualTypeFor, SetPendingCalleeContext } from '../type-system/runtime.mts';
+import { HasStoreConstants } from '../type-system/check.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { displayType, UnderlyingOf } from '../type-system/records.mts';
 import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, ObjectEnvironmentRecord } from '../execution-context/Environment.mts';
@@ -290,7 +291,10 @@ function declaredTypeOfTarget(lref: unknown, seen = new Set<unknown>()): TypeRec
 
 /** Capture the producing completion without admitting before PutValue. */
 function* assignmentResult(target: unknown, left: ParseNode, right: ParseNode.AssignmentExpressionOrHigher): ValueEvaluator {
-  if (surroundingAgent.feature('runtime-types')) pushContextualType(declaredTypeOfTarget(target), right);
+  if (surroundingAgent.feature('runtime-types')) {
+    const storeType = HasStoreConstants(right) ? () => declaredTypeOfTarget(target) : undefined;
+    pushContextualType(declaredTypeOfTarget(target), right, storeType);
+  }
   try {
     if (IsAnonymousFunctionDefinition(right) && IsIdentifierRef(left)) {
       return yield* NamedEvaluation(right as FunctionDeclaration, (target as ReferenceRecord).ReferencedName as JSStringValue);

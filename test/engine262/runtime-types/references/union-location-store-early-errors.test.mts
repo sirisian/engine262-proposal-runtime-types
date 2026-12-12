@@ -129,6 +129,54 @@ test("numeric literals use each destination context", () => {
   expect(evaluated("let a:uint8=1;let b:uint16=1;function x():ref uint8{return ref a;}function y():ref uint16{return ref b;}function f(g:(()=>ref uint8)|(()=>ref uint16)){let ref p=g();p=2;}f(x);f(y);String(a)+\",\"+String(b);")).toBe("2,2");
 });
 
+const numericLocations = `
+  let a:uint8=1; let b:uint16=1;
+  function x():ref uint8{return ref a;}
+  function y():ref uint16{return ref b;}
+  function f(g:(()=>ref uint8)|(()=>ref uint16), c:boolean){let ref p=g();`;
+const both = '} f(y,true); f(x,false); String(a)+","+String(b);';
+
+test('only the selected numeric producer runs, at the current location', () => {
+  expect(evaluated(numericLocations + 'p = c ? 2 : 1 + 2;' + both)).toBe('3,2');
+  expect(evaluated('const K=3;' + numericLocations + 'p = do { const K=4; K; };' + both)).toBe('4,4');
+  expect(evaluated('let n=0;' + numericLocations + 'p &&= (n++, c ? 2 : 3);'
+    + '} a=0; f(y,true); f(x,false); String(a)+","+String(b)+"/"+String(n);')).toBe('0,2/1');
+  expectStaticTypeError(numericLocations + 'p = uint8(2);' + both);
+});
+
+test('a reference follows rebinding before and during the right operand', () => {
+  expect(evaluated(numericLocations + 'ref p=b; p=2;' + both)).toBe('1,2');
+  expect(evaluated(numericLocations + 'function redirect(){ref p=b;} p=(redirect(),2);' + both)).toBe('1,2');
+  expect(evaluated('let n:uint8|uint16=uint16(1);let ref p=n;p=2;String(n is uint8);')).toBe('true');
+});
+
+test.each(['p', 'g()'])('wide constants keep their digits and assignment result through %s', (target) => {
+  expect(evaluated(`
+    let a:uint64=1; let b:uint128=1;
+    function x():ref uint64{return ref a;}
+    function y():ref uint128{return ref b;}
+    function f(g:(()=>ref uint64)|(()=>ref uint128)){
+      let ref p=g(); const result=(${target}=9007199254740993+1); return String(result);
+    }
+    [f(y),f(x),String(a),String(b)].join("/");`)).toBe(Array(4).fill('9007199254740994').join('/'));
+});
+
+test('alternative typed fields select their own numeric reading', () => {
+  expect(evaluated(`
+    class A{x:uint64=1;} class B{x:uint128=1;}
+    function f(o:A|B){o.x=9007199254740993;}
+    let a=new A();let b=new B();f(a);f(b);String(a.x)+","+String(b.x);`)).toBe('9007199254740993,9007199254740993');
+});
+
+test('choosing a literal representation does not revive a removed element', () => {
+  expect(evaluated(`
+    let a:[].<uint8>=[1]; let b:uint16=1;
+    function x():ref uint8{return ref a[0];}
+    function f(g:(()=>ref uint8)|(()=>ref uint16)){let ref p=g();p=(a.pop(),a.push(7),2);}
+    let err=""; try{f(x);}catch(e){err=e.name;}
+    err+"/"+String(a[0])+","+String(b);`)).toBe('TypeError/7,1');
+});
+
 test("literal exceeds one destination", () => {
   expectStaticTypeError("function f(g:(()=>ref uint8)|(()=>ref uint16)){let ref p=g();p=300;}");
 });

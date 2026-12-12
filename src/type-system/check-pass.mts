@@ -464,7 +464,11 @@ export function* EvaluateGenericSource(check: Pick<GenericDefaultCheck, 'node' |
         if (binding?.kind === 'function' && binding.node.type === 'FunctionDeclaration') {
           const declarations = functionsOf(binding.node);
           for (const member of declarations) {
-            if (!functions.has(member) && !Q(yield* prepare(member))) return undefined;
+            // Q is expanded before its containing statement. Keep the cache
+            // guard separate so a recursive edge never prepares the helper again.
+            if (functions.has(member)) continue;
+            const prepared = Q(yield* prepare(member));
+            if (!prepared) return undefined;
           }
           const first = declarations[0]!;
           if (declarations.length > 1 && !overloads.has(first)) {

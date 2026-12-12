@@ -25,12 +25,25 @@ test("several elements executed", () => {
   expectStaticTypeError("function take(n:uint8):void{globalThis.hookRan=true;}function f(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){take(...s);}function* words():Generator.<string,void,void>{yield \"bad\";yield \"worse\";}f({[Symbol.iterator]:words});");
 });
 
+// The iterable's structural admission may itself invoke a getter. Capture
+// the constructor independently so both tests isolate the spread judgment.
+const constructorSpread = 'class C{constructor(n:uint8){globalThis.hookRan=true;}}const Saved=C;'
+  + 'function f(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){new Saved(...s);}'
+  + 'function* words():Generator.<string,void,void>{yield "bad";}';
+
 test("constructor unused", () => {
-  expectStaticTypeError("class C{constructor(n:uint8){globalThis.hookRan=true;}}function f(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){new C(...s);}function* words():Generator.<string,void,void>{yield \"bad\";}");
+  expectStaticTypeError(constructorSpread);
 });
 
 test("constructor executed", () => {
-  expectStaticTypeError("class C{constructor(n:uint8){globalThis.hookRan=true;}}function f(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){new C(...s);}function* words():Generator.<string,void,void>{yield \"bad\";}f({[Symbol.iterator]:words});");
+  expectStaticTypeError(constructorSpread + 'f({[Symbol.iterator]:words});');
+});
+
+test('a mutable constructor is read after admitting the iterable', () => {
+  expect(evaluated('let result="";class C{constructor(n:uint8){}}'
+    + 'function f(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){new C(...s);}'
+    + 'function* words():Generator.<string,void,void>{yield "s";}'
+    + 'f({get [Symbol.iterator](){C=class{constructor(s:string){result=s;}};return words;}});result;')).toBe('s');
 });
 
 test("optional permits empty", () => {

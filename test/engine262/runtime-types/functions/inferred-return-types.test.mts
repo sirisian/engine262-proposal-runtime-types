@@ -525,14 +525,13 @@ test('a method NAMED `constructor` on an object literal does infer', () => {
 });
 
 test('inference through a factory yields the class', () => {
-  // `new K()` has static type `K`, and that is true rather than assumed: no
-  // typed class can return anything else.
-  // So an unannotated factory infers the class, seeded by the construction.
-  expect(value('value class K { x: uint8 = 1; } function make() { return new K(); }'
+  // The factory captures a constructor that cannot change between Scripts.
+  const factory = 'value class K { x: uint8 = 1; } const Saved = K; function make() { return new Saved(); }';
+  expect(value(factory
     + ' const s = Reflect.getReflection(Reflect.typeOf(make)).signatures[0];'
     + ' String(s.return.type === type K);')).toBe('true');
   // and the inferred type is usable at a boundary, which is the point
-  expect(value('value class K { x: uint8 = 1; } function make() { return new K(); }'
+  expect(value(factory
     + ' const k: K = make(); String(k.x);')).toBe('1');
 });
 

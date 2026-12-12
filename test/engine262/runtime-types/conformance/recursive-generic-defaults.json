@@ -453,7 +453,7 @@
       "name": "class new default",
       "steps": [
         {
-          "source": "type R<T:type=R.<> >=T;class C<T:type=R.<> >{x:T;}function unused(){new C.<>();}\"bad\";",
+          "source": "type R<T:type=R.<> >=T;class C<T:type=R.<> >{x:T;}const Saved=C;function unused(){new Saved.<>();}\"bad\";",
           "expected": {
             "completion": "throw",
             "bodyEntered": false,
@@ -463,6 +463,29 @@
               "code": "RT_TYPE_EVALUATION_LIMIT",
               "phase": "pre-evaluation"
             }
+          }
+        }
+      ]
+    },
+    {
+      "name": "a later Script can replace a class before its recursive default is used",
+      "steps": [
+        {
+          "source": "type R<T:type=R.<> >=T;class C<T:type=R.<> >{x:T;}function unused(){new C.<>();}\"ok\";",
+          "expected": {
+            "completion": "normal",
+            "bodyEntered": true,
+            "scriptBodies": 1,
+            "value": "ok"
+          }
+        },
+        {
+          "source": "C=class<T:type=uint8>{};unused();\"ok\";",
+          "expected": {
+            "completion": "normal",
+            "bodyEntered": true,
+            "scriptBodies": 1,
+            "value": "ok"
           }
         }
       ]

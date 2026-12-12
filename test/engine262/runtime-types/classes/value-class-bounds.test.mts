@@ -23,13 +23,13 @@ test('a parameter a field is written in is bounded by value', () => {
   expect(evaluated(`${B}function f() { const a = new Box.<uint8>(3); const b = a; b.v = 4; return String(a.v) + String(b.v); } f();`)).toBe('34');
   expect(evaluated(`${B}String(new Box.<string>('s').v);`)).toBe('s');
   // An argument that is not a value type is refused where the class is applied, before it runs.
-  expect(observeScript(`${N}${B}function f() { return new Box.<N>(new N()); }`)).toMatchObject(refused);
+  expect(observeScript(`${N}${B}const Saved = Box; function f() { return new Saved.<N>(new N()); }`)).toMatchObject(refused);
   expectThrown(`${N}${B}new Box.<N>(new N());`, '"N" is not assignable to "value", the constraint of "T"');
   // Wherever in the field's type the parameter is written.
   expect(evaluated('value class Buf<T: type> { v: [4].<T>; } String((type Buf.<uint16>).byteLength);')).toBe('8');
-  expect(observeScript(`${N}value class Buf<T: type> { v: [4].<T | null>; } function f() { return new Buf.<N>(); }`)).toMatchObject(refused);
+  expect(observeScript(`${N}value class Buf<T: type> { v: [4].<T | null>; } const Saved = Buf; function f() { return new Saved.<N>(); }`)).toMatchObject(refused);
   expect(evaluated('value class Opt<T: type> { v: T | null = null; } String(new Opt.<uint8>().v);')).toBe('null');
-  expect(observeScript(`${N}value class Opt<T: type> { v: T | null = null; } function f() { return new Opt.<N>(); }`)).toMatchObject(refused);
+  expect(observeScript(`${N}value class Opt<T: type> { v: T | null = null; } const Saved = Opt; function f() { return new Saved.<N>(); }`)).toMatchObject(refused);
   expect(evaluated('value class Pair<A: type, B: type> { t: [A, B]; constructor(t: [A, B]) { this.t = t; } } String(new Pair.<uint8, string>([1, "x"]).t[1]);')).toBe('x');
   // The body may rely on it: a default, and an argument to another class that asks for a value.
   expect(evaluated(`${B}value class Zero<T: type> { v: T; constructor(v: T) { this.v = v; } zero(): T { let t: T; return t; } } String(new Zero.<uint8>(3).zero());`)).toBe('0');
@@ -39,7 +39,7 @@ test('a parameter a field is written in is bounded by value', () => {
 test('the heritage counts as a field does', () => {
   const B = 'value class Box<T: type> { v: T; constructor(v: T) { this.v = v; } } ';
   expect(evaluated(`${B}value class D<T: type> extends Box.<T> { constructor(v: T) { super(v); } } String(new D.<uint8>(6).v);`)).toBe('6');
-  expect(observeScript(`${N}${B}value class D<T: type> extends Box.<T> { constructor(v: T) { super(v); } } function f() { return new D.<N>(new N()); }`)).toMatchObject(refused);
+  expect(observeScript(`${N}${B}value class D<T: type> extends Box.<T> { constructor(v: T) { super(v); } } const Saved = D; function f() { return new Saved.<N>(new N()); }`)).toMatchObject(refused);
   expect(evaluated('value class V<T: type> extends [2].<T> { } String((type V.<uint16>).byteLength);')).toBe('4');
 });
 
@@ -67,14 +67,14 @@ test('a bound that is written is the bound', () => {
   expectThrown('interface Named { name: string; } value class V<T: type extends Named> { v: T; constructor(v: T) { this.v = v; } }', 'whose bound "Named" is not a value type');
   // `extends any` on a parameter that is only passed on keeps it unbounded.
   expect(evaluated(`${N}value class Handle<T: type> { index: uint32 = 0; } value class W<T: type extends any> { h: Handle.<T>; } String(new W.<N>().h.index);`)).toBe('0');
-  expect(observeScript(`${N}value class Handle<T: type> { index: uint32 = 0; } value class W<T: type> { h: Handle.<T>; } function f() { return new W.<N>(); }`)).toMatchObject(refused);
+  expect(observeScript(`${N}value class Handle<T: type> { index: uint32 = 0; } value class W<T: type> { h: Handle.<T>; } const Saved = W; function f() { return new Saved.<N>(); }`)).toMatchObject(refused);
 });
 
 test('the implied bound is the type, which no binding hides', () => {
   const B = 'value class Box<T: type> { v: T; constructor(v: T) { this.v = v; } }';
   expect(evaluated(`const value = 1; ${B} String(new Box.<uint8>(value).v);`)).toBe('1');
   expect(evaluated(`function f(value: uint8) { ${B} return String(new Box.<uint8>(value).v); } f(7);`)).toBe('7');
-  expect(observeScript(`${N}const value = 1; ${B} function g() { return new Box.<N>(new N()); }`)).toMatchObject(refused);
+  expect(observeScript(`${N}const value = 1; ${B} const Saved = Box; function g() { return new Saved.<N>(new N()); }`)).toMatchObject(refused);
   // The written name is still a name, and the diagnostic for a hidden one still says so.
   expectThrown('const value = 1; value class Box<T: type extends value> { v: T; constructor(v: T) { this.v = v; } }', 'a binding of that name in scope hides it');
 });

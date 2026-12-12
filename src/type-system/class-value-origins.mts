@@ -1,6 +1,7 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ClassApplicationEffects, isClassCase } from './class-application-effects.mts';
 import { ResolveBindingDeclaration, type BindingDeclaration } from './compile-time-evaluability.mts';
+import type { GlobalBindingMutations } from './global-binding-mutations.mts';
 
 type Node = ParseNode & Record<string, unknown>;
 interface Origin {
@@ -64,13 +65,11 @@ const join = (into: State, a: State, b: State): void => {
       * effect cannot rewrite a value already captured by a heritage or new operand.
         * Unsupported effects withdraw evidence; declaration contracts remain separate.
           */
-export function ClassValueOrigins(root: ParseNode,
-  globalBindingIsStable: (read: ParseNode.IdentifierReference) => boolean,
-  mayPrecede: (operation: ParseNode, observation: ParseNode) => boolean,
-  transparentlyConstructed: (node: ParseNode.ClassDeclaration) => boolean,
-  inertErrorConstruction: (site: ParseNode.NewExpression, selected: ParseNode, sourceOf: (node: ParseNode) => ParseNode | undefined) => boolean,
-  casesOf: (node: ParseNode) => readonly ParseNode[], intrinsic: (type: ParseNode.Type) => string | undefined) {
-  const applications = ClassApplicationEffects(casesOf, intrinsic);
+export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof GlobalBindingMutations>,
+  casesOf: (node: ParseNode) => readonly ParseNode[]) {
+  const { bindingIsStableAtKnownInvocations: globalBindingIsStable, mayPrecede, transparentlyConstructed,
+    inertErrorConstruction, intrinsicAdmission: intrinsic } = mutations;
+  const applications = ClassApplicationEffects(casesOf, intrinsic, mutations.affects);
   const observations = new WeakMap<ParseNode, Origin | undefined>();
   const containsPartial = new WeakSet<ParseNode>();
   const bindings = new Map<ParseNode, Map<string, Binding>>();
@@ -474,6 +473,8 @@ export function ClassValueOrigins(root: ParseNode,
     // the global cell when the function was declared.
     if (!binding) return undefined;
     const value = state.values.get(binding);
+    // The interface binding is tracked solely for type formation below.
+    if (value?.source.type === 'InterfaceDeclaration') return undefined;
     // A class declaration that is not a Script global, and that nothing in
     // the source writes, holds its class at every read that succeeds; a read
     // before initialization throws. So a deferred body sees that class
@@ -539,6 +540,19 @@ export function ClassValueOrigins(root: ParseNode,
     const before = !plan.cold && plan.writes.length ? copy(state) : undefined;
     for (const write of plan.writes) store(write.target, read(write.source as Node, state), state);
     if (before) join(state, before, copy(state));
+  };
+  // Applying an already initialized interface with plain type parameters
+  // substitutes into its existing record. Unlike a class specialization,
+  // this does not evaluate a body. The binding can have been replaced, and
+  // defaults, constraints and the arguments themselves can run user code.
+  const inertInterfaceApplication = (type: ParseNode.TypeReference, state: State): boolean => {
+    if (!type.TypeArguments || type.TypeName.MemberNames.length) return false;
+    const id = type.TypeName.IdentifierReference;
+    const binding = bindingAt(id, id.name);
+    if (binding?.declaration.node.type !== 'InterfaceDeclaration') return false;
+    const current = state.values.get(binding);
+    return current?.source === binding.declaration.node && !current.deferredGlobal && !current.deeper
+      && applications.inertArguments(type.TypeArguments);
   };
   const typeEffects = (value: unknown, state: State): void => {
     if (Array.isArray(value)) {
@@ -671,12 +685,15 @@ export function ClassValueOrigins(root: ParseNode,
       }
       case 'CommaOperator': return observe(node, visit(node.ExpressionList, state));
       case 'LexicalBinding': case 'VariableDeclaration': {
-        typeEffects(node.TypeAnnotation, state);
+        const type = node.TypeAnnotation?.Type;
+        const appliedInterface = type?.type === 'TypeReference' && inertInterfaceApplication(type, state);
+        if (!appliedInterface) typeEffects(node.TypeAnnotation, state);
         const initial = visit(node.Initializer, state);
-        if (node.BindingPattern) {
-          effect(state, node);
-          store(node.BindingPattern, undefined, state);
-        } else store(node.BindingIdentifier, initial, state);
+        // Structural admission can invoke a getter after the initializer
+        // has captured its constructor and before the next binding reads it.
+        if (appliedInterface || node.BindingPattern) effect(state, node);
+        if (node.BindingPattern) store(node.BindingPattern, undefined, state);
+        else store(node.BindingIdentifier, initial, state);
         return undefined;
       }
       case 'AssignmentExpression': {
@@ -821,8 +838,26 @@ export function ClassValueOrigins(root: ParseNode,
         return undefined;
       case 'ArrayLiteral': visit(node.ElementList, state); return undefined;
       case 'SpreadElement': visit(node.AssignmentExpression, state); effect(state, node); return undefined;
-      case 'TypeAliasDeclaration': case 'InterfaceDeclaration': case 'TypeAnnotation': case 'TypeOperatorExpression':
+      case 'InterfaceDeclaration': {
         typeEffects(node, state);
+        const params = node.TypeParameters;
+        if (!node.Partial && params?.ListKind === 'parameters' && !casesOf(node).length
+          && params.TypeParameterList.every((p) => !p.IsValueParameter && !p.Arity && !p.IsVariadic
+            && !p.TypeParameterDefault && !p.TypeParameterConstraint)) {
+          store(node.BindingIdentifier, { source: node }, state);
+        }
+        return undefined;
+      }
+      case 'TypeAliasDeclaration': case 'TypeAnnotation': case 'TypeOperatorExpression':
+        typeEffects(node, state);
+        return undefined;
+      case 'BindingRestElement':
+        // A plain rest binding has no pattern or default to execute. Its
+        // admission effects are checked at the actual invocation.
+        if (node.BindingPattern) {
+          effect(state, node, true, true);
+          suppress(node.BindingPattern);
+        }
         return undefined;
       case 'ExportDeclaration':
         visit(node.VariableStatement ?? node.Declaration ?? node.HoistableDeclaration ?? node.ClassDeclaration ?? node.AssignmentExpression, state);

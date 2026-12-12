@@ -4,7 +4,8 @@ import { Throw } from './host-defined/error-messages.mts';
 import { PatternEnvironmentFor } from './runtime-semantics/PatternEnvironment.mts';
 import { InTypeComputation, CurrentTypeComputationSubject, ConsumeEvaluationSteps, IsBudgetExhausted } from './type-system/budget.mts';
 import { CurrentContractReturn } from './abstract-ops/runtime-types.mts';
-import { FoldedConstantOf, FoldedDecimalOf, FoldedRationalOf, FoldedFloat128Of, NamedConstantUseCopy, ContextualNumericConstantMember } from './type-system/check.mts';
+import { FoldedConstantOf, FoldedDecimalOf, FoldedRationalOf, FoldedFloat128Of, NamedConstantUseCopy, StoreConstantCopy, ContextualNumericConstantMember } from './type-system/check.mts';
+import { currentStoreType } from './type-system/runtime.mts';
 import { wrapToType } from './type-system/arithmetic.mts';
 import { TransferResultDependency } from './type-system/result-dependencies.mts';
 import { NumberValue, TypedNumberValue } from './value.mts';
@@ -130,9 +131,11 @@ export function Evaluate(node: ParseNode.Module | ParseNode.ScriptBody): ValueEv
 // return operand evaluates like an expression, to a reference value.
 export function Evaluate(node: ParseNode.Expression | ParseNode.RefExpression): ExpressionEvaluator
 export function Evaluate(node: ParseNode): StatementEvaluator
-export function* Evaluate(node: ParseNode): Evaluator<unknown> {
+export function* Evaluate(source: ParseNode): Evaluator<unknown> {
   const context = surroundingAgent.runningExecutionContext;
   const checked = surroundingAgent.feature('runtime-types');
+  const storeType = checked && currentStoreType();
+  const node = storeType ? StoreConstantCopy(source, storeType) ?? source : source;
   const environment = checked ? PatternEnvironmentFor(node, context) : undefined;
   let result: unknown;
   if (environment) {

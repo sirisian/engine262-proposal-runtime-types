@@ -669,16 +669,17 @@
       ]
     },
     {
-      "name": "constructor",
+      "name": "local constructor",
       "steps": [
         {
-          "source": "class C{constructor(first:string,ref ...ys:[].<uint8>){}}function unused(ref ...xs:[].<uint8>){new C(...xs,\"L\");} \"accepted\";",
+          "source": "function unused(ref ...xs:[].<uint8>){class C{constructor(first:string,ref ...ys:[].<uint8>){}}new C(...xs,\"L\");} \"accepted\";",
           "expected": {
             "completion": "throw",
             "bodyEntered": false,
             "scriptBodies": 0,
             "errorClass": "StaticTypeError",
             "diagnostic": {
+              "code": "RT_REFERENCE_PERMISSION",
               "rule": "rt-reference-permission",
               "phase": "static"
             }

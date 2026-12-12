@@ -261,5 +261,5 @@ test('abstract accessors preserve member kinds and read/write contracts', () => 
 test('dependent field contracts are checked when their types close', () => {
   expect(ok('value class C<T: type extends value> { x: T; x: uint8; }')).toBe(true);
   expect(ok('value class C<T: type extends value> { x: T; x: uint8; } new C.<uint8>();')).toBe(true);
-  expectStaticTypeError('value class C<T: type extends value> { x: T; x: uint8; } function unused() { new C.<string>(); }');
+  expectStaticTypeError('value class C<T: type extends value> { x: T; x: uint8; } const Saved = C; function unused() { new Saved.<string>(); }');
 });

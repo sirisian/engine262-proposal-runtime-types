@@ -41,7 +41,14 @@ test('an object type of call signatures is the function type they form', () => {
   expect(evaluated('let g: { (uint32): uint32 } = (x: uint32): uint32 => x; String(g(2));')).toBe('2');
   expect(evaluated('type Two = { (uint32): uint32; (string): string }; "ok";')).toBe('ok');
   expect(evaluated('type Gen = { <T: type>(x: T): T }; "ok";')).toBe('ok');
-  expectThrown('type Mixed = { (uint32): uint32; name: string };', 'do not mix');
+});
+
+test('a call signature and a property require both contracts', () => {
+  const head = 'type Mixed = { (uint32): uint32; name: string }; function id(x: uint32): uint32 { return x; } ';
+  expect(evaluated(head + 'const f: Mixed = id; f.name + "/" + f(2);')).toBe('id/2');
+  expect(evaluated(head + 'type Labeled = { (uint32): uint32; label: string }; '
+    + 'function other(x: string): string { return x; } '
+    + '[id is Mixed, id is Labeled, other is Mixed, {name: "id"} is Mixed].join("/");')).toBe('true/false/false/false');
 });
 
 test('`ref` distributes over a rest in function types and declarations', () => {

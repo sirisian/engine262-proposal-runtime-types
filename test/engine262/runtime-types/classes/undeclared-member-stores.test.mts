@@ -29,7 +29,7 @@ test.each(heads)('a misspelled member is refused wherever it is written: %s', (h
   expect(observeScript(`${head} Counter { count: uint32 = 0; get twice(): uint32 { this.cnt = 1; return 2; } }`)).toMatchObject(refused);
   // A parameter, a `const` the type is inferred for, and a field of a field.
   expect(observeScript(`${D} function f(c: ${T}) { c.cnt = 1; }`)).toMatchObject(refused);
-  expect(observeScript(`${D} function f() { const c = new ${T}(); c.cnt = 1; }`)).toMatchObject(refused);
+  expect(observeScript(`${D} const Saved = ${T}; function f() { const c = new Saved(); c.cnt = 1; }`)).toMatchObject(refused);
   expect(observeScript(`${D} class Holder { c: ${T} = new ${T}(); } function f(h: Holder) { h.c.cnt = 1; }`)).toMatchObject(refused);
   // Every form of store: compound, logical, update, a constant computed key, and a destructuring,
   // `for`-`of` target.

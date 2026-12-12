@@ -23,12 +23,17 @@ export function isClassCase(node: Class): boolean {
  * statements of this Script or Module. An unaccounted operation can populate a
  * cache or register a partial through an alias, including from another Script. */
 export function ClassApplicationEffects(casesOf: (node: Class) => readonly ParseNode[],
-  intrinsic: (type: ParseNode.Type) => string | undefined) {
+  intrinsic: (type: ParseNode.Type) => string | undefined, affects: (reference: ParseNode) => boolean) {
   const families = new Map<Class, { cold: boolean, writes?: Write[], completed?: Set<string> }>();
   const applications = new WeakMap<ParseNode.TypeArguments, Application>();
   const coldPartials = new WeakSet<ParseNode.ClassDeclaration>();
   const inertPartials = new WeakSet<ParseNode.ClassDeclaration>();
   const simpleType = (type: ParseNode.Type | undefined | null) => !type || type.type === 'LiteralType' || !!intrinsic(type);
+  // A getter installed on the global object can change a later constructor
+  // read even if it returns the expected intrinsic Type Object.
+  const inertArguments = (args: ParseNode.TypeArguments) => args.TypeArgumentList.every((arg) =>
+    !('IsSpread' in arg && arg.IsSpread) && simpleType(arg)
+      && (arg.type !== 'TypeReference' || !affects(arg.TypeName.IdentifierReference)));
   const simpleSelector = (cls: Class) => !cls.ClassTail.WhereClauses?.length
     && (cls.TypeParameters?.SpecializationEntryList ?? []).every(({ Pattern: p }) =>
       p.type === 'LiteralType' || p.type === 'TypeReference' && !p.TypeArguments
@@ -114,7 +119,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
   const freshFamily = (cls: Class) => {
     const parameters = cls.TypeParameters?.TypeParameterList;
     if (!parameters?.length || cls.TypeParameters?.ListKind !== 'parameters' || cls.ClassModifiers?.length
-      || cls.ClassTail.ClassHeritage || !simpleMembers(cls, 'publish', cls)) return false;
+      || !simpleMembers(cls, 'publish', cls)) return false;
     return parameters.every((p) => !p.Arity && !p.IsVariadic && !p.TypeParameterDefault
       && (p.IsValueParameter ? !!p.TypeParameterConstraint && !!intrinsic(p.TypeParameterConstraint) : !p.TypeParameterConstraint));
   };
@@ -124,12 +129,24 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     const origin = read(operand);
     return origin && !origin.deeper ? origin : undefined;
   };
-  const recordApplication = (primary: Class, argsNode: ParseNode.TypeArguments): boolean => {
+  const ordinaryBase = (base: ParseNode, read: Read): boolean => {
+    const origin = reference(base, read);
+    const source = origin?.source;
+    // A generic used as bare heritage can implicitly apply its defaults.
+    return !!source && (source.type === 'ClassDeclaration' || source.type === 'ClassExpression')
+      && !source.Decorators?.length && !(source.parent?.type === 'ExportDeclaration' && source.parent.Decorators?.length)
+      && (!source.TypeParameters || !!origin?.arguments);
+  };
+  const recordApplication = (primary: Class, argsNode: ParseNode.TypeArguments, read: Read): boolean => {
     const family = families.get(primary);
     if (!family?.writes) return false;
+    // A generic class evaluates its heritage at specialization. Even a
+    // plain identifier can have acquired a different base since publication.
+    const base = primary.ClassTail.ClassHeritage;
+    if (base && !ordinaryBase(base, read)) return false;
     const params = primary.TypeParameters!.TypeParameterList;
     const args = argsNode.TypeArgumentList;
-    if (!args.every((t) => !('IsSpread' in t && t.IsSpread) && simpleType(t))) return false;
+    if (!inertArguments(argsNode)) return false;
     const ordered = assignTypeArguments(params.map((p) => ({
       Name: p.BindingIdentifier.name, Variadic: false, HasDefault: false,
     })), args, args.map(typeArgumentNameOf), () => true);
@@ -165,9 +182,9 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     const origin = reference(node.Expression, read);
     const source = origin?.source;
     return !origin?.arguments && (source?.type === 'ClassDeclaration' || source?.type === 'ClassExpression')
-      && recordApplication(source, node.TypeArguments);
+      && recordApplication(source, node.TypeArguments, read);
   };
-  const annotation = (type: ParseNode.Type): boolean => {
+  const annotation = (type: ParseNode.Type, read: Read): boolean => {
     if (simpleType(type)) return true;
     if (type.type !== 'TypeReference' || type.TypeName.MemberNames.length || !type.TypeArguments) return false;
     // In a type position the lexical declaration denotes its family, even if
@@ -176,7 +193,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     const declaration = ResolveBindingDeclaration(id, id.name);
     const primary = declaration?.node;
     return declaration?.kind === 'class' && primary?.type === 'ClassDeclaration'
-      && recordApplication(primary, type.TypeArguments);
+      && recordApplication(primary, type.TypeArguments, read);
   };
   const registrationPrimary = (cls: ParseNode.ClassDeclaration, read: Read): Class | undefined => {
     const origin = cls.BindingIdentifier && reference(cls.BindingIdentifier, read);
@@ -226,12 +243,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     while (base?.type === 'ParenthesizedExpression') base = base.Expression;
     if (!base) return true;
     if (base.type === 'TypeArgumentsExpression') return application(base, read);
-    const origin = reference(base, read);
-    const source = origin?.source;
-    // A generic used as bare heritage can implicitly apply its defaults.
-    return !!source && (source.type === 'ClassDeclaration' || source.type === 'ClassExpression')
-      && !source.Decorators?.length && !(source.parent?.type === 'ExportDeclaration' && source.parent.Decorators?.length)
-      && (!source.TypeParameters || !!origin?.arguments);
+    return ordinaryBase(base, read);
   };
   const expression = (node: ParseNode | null, read: Read): boolean => {
     if (!node) return true;
@@ -256,11 +268,16 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     if (node.type === 'ExpressionStatement') return expression(node.Expression, read);
     if (node.type !== 'LexicalDeclaration' || node.Decorators?.length || node.LetOrConst === 'using' || node.BindingList.length !== 1) return false;
     const [binding] = node.BindingList;
-    return !!binding.BindingIdentifier && !binding.Ref && (!binding.TypeAnnotation || annotation(binding.TypeAnnotation.Type))
-      && !binding.TypedInitializer && expression(binding.Initializer, read);
+    if (!binding.BindingIdentifier || binding.Ref || binding.TypedInitializer) return false;
+    const type = binding.TypeAnnotation?.Type;
+    if (type && !annotation(type, read)) return false;
+    // Both plans would read the pre-statement state. A specialization in
+    // the annotation could replace a constructor or base in the initializer.
+    if (binding.Initializer && type?.type === 'TypeReference' && type.TypeArguments && applications.get(type.TypeArguments)?.writes.length) return false;
+    return expression(binding.Initializer, read);
   };
   const beforeStatement = (node: ParseNode, read: Read): void => {
     if (!accounted(node, read)) families.clear();
   };
-  return { applications, coldPartials, inertRegistration, beforeStatement };
+  return { applications, coldPartials, inertRegistration, inertArguments, beforeStatement };
 }

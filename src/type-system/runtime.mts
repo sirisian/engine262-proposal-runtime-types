@@ -134,7 +134,7 @@ const typeParameterFrames: Map<string, TypeRecord>[] = [];
  * Modelled on typeParameterFrames above, which solves the same shape of
  * problem for generic parameters.
  */
-const contextualTypes: { type: TypeRecord | null, node: object | undefined }[] = [];
+const contextualTypes: { type: TypeRecord | null, node: object | undefined, storeType?: () => TypeRecord | null }[] = [];
 
 /**
  * Bracket an evaluation whose position requires _t_, or nothing where it does
@@ -147,8 +147,13 @@ const contextualTypes: { type: TypeRecord | null, node: object | undefined }[] =
  * as its own and refused the String. A push with no node keeps the older,
  * leaky reading for the consumers that still use currentContextualType.
  */
-export function pushContextualType(t: TypeRecord | null, node?: object): void {
-  contextualTypes.push({ type: t, node });
+export function pushContextualType(t: TypeRecord | null, node?: object, storeType?: () => TypeRecord | null): void {
+  contextualTypes.push({ type: t, node, storeType });
+}
+
+/** A reference can be rebound before a selected constant is evaluated. */
+export function currentStoreType(): (() => TypeRecord | null) | undefined {
+  return contextualTypes[contextualTypes.length - 1]?.storeType;
 }
 
 export function popContextualType(): void {

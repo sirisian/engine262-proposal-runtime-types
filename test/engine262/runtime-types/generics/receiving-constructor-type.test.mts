@@ -19,6 +19,56 @@ test('a receiving application can change which constructor the initializer reads
     try { const x: Box.<uint16> = new Selected.<uint8>(); } catch (e) {} trace;`)).toBe('BO');
 });
 
+const implemented = 'interface I<T: type> { x: T; } class C implements I.<uint8> { x: uint8 = 1; } ';
+
+test('an interface application preserves the selected constructor through substitution', () => {
+  expect(observeScript(implemented + 'let i: I.<T: string> = new C();')).toMatchObject({
+    ...early, diagnostic: { code: 'RT_ASSIGNABILITY', rule: 'rt-assignability', phase: 'static' },
+  });
+  expect(evaluated(implemented + 'let i: I.<uint8> = new C(); String(i.x);')).toBe('1');
+  expect(evaluated(implemented + 'C = class { x: string = "ok"; }; let i: I.<string> = new C(); i.x;')).toBe('ok');
+});
+
+test('the interface binding and its arguments can affect the constructor read', () => {
+  expect(evaluated(implemented + `
+    I = class<T: type> { static { C = class { x: string = "changed"; }; } };
+    let result = "accepted";
+    try { let i: I.<string> = new C(); } catch (e) { result = e.name; }
+    result + "/" + new C().x;`)).toBe('TypeError/changed');
+  expect(evaluated(implemented + `
+    class G<T: type> { static { C = class { x: G.<string> = new G.<string>(); }; } }
+    let i: I.<G.<string>> = new C(); String(i.x instanceof G.<string>);`)).toBe('true');
+  expect(evaluated(`
+    const Str = type string;
+    Object.defineProperty(globalThis, "string", { get() { C = class { x: Str = "changed"; }; return Str; } });
+    ${implemented} let i: I.<string> = new C(); i.x;`)).toBe('changed');
+});
+
+test('admission to the applied interface precedes the next constructor read', () => {
+  expect(evaluated(implemented + `
+    let i: I.<string> = { get x() { C = class { x: string = "changed"; }; return "first"; } };
+    const next: string = new C().x; next;`)).toBe('changed');
+});
+
+test('a generic class reads its base at application, including through an alias', () => {
+  expect(observeScript('class A {} const Base = A; class W<T: type> extends Base {} '
+    + 'const v: W.<string> = new W.<number>();')).toMatchObject(early);
+  expect(observeScript(`
+    class Base {}
+    class W<T: type> extends Base {}
+    class Other<U: type = uint8> { static { W = class<T: type> {}; } }
+    Base = Other;
+    const v: W.<string> = new W.<number>();`)).toMatchObject(dynamic);
+  expect(evaluated(`
+    let log = "";
+    class Base {}
+    class W<T: type> extends Base {}
+    class Other<U: type = uint8> { static { log += "applied/"; } }
+    Base = Other;
+    try { const v: W.<string> = new W.<number>(); } catch (e) { log += e.name; }
+    log;`)).toBe('applied/TypeError');
+});
+
 test('annotation and expression applications share the same completed specialization', () => {
   const family = 'class A {} class B {} let Selected = A; class F<T: type> { static { Selected = B; } }';
   expect(observeScript(family + 'let x: F.<uint8>; const a: A = new Selected();')).toMatchObject(early);

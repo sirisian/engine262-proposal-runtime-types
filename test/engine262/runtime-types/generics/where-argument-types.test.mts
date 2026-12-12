@@ -15,7 +15,7 @@ const refused = (source: string): void => {
 
 test('an argument of a refined type that the contract excludes is refused at the call', () => {
   refused(`${SMALL}${G}function h(y: Small) { return g(y); }`);
-  refused(`${SMALL}class C { m(x: uint8): uint8 where x > 100 { return x; } } function h(y: Small) { return new C().m(y); }`);
+  refused(`${SMALL}class C { m(x: uint8): uint8 where x > 100 { return x; } } const Saved = C; function h(y: Small) { return new Saved().m(y); }`);
   expect(evaluated(`${SMALL}function g(x: uint8): uint8 where x > 5 { return x; } function h(y: Small) { return g(y); } const v: Small = 7; String(h(v));`)).toBe('7');
 });
 
