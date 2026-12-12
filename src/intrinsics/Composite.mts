@@ -100,8 +100,8 @@ export function CanonicalizeCompositeValue(value: Value): Value {
   if (value instanceof NumberValue && NumberValue.sameValue(value, Value(-0)) === Value.true) {
     return Value(+0);
   }
-  if (value instanceof TypedNumberValue) {
-    const asNumber = unwrapToNumber(value as TypedNumberValue);
+  if (value instanceof TypedNumberValue && typeof value.value === 'number') {
+    const asNumber = unwrapToNumber(value);
     if (NumberValue.sameValue(asNumber, Value(-0)) === Value.true) {
       // The positive zero OF THAT TYPE, not a plain +0: a composite stores the
       // value at its own type, and the two are not interchangeable here.
@@ -175,7 +175,9 @@ function valueKeyFor(value: Value): string {
     // registry did not, which is the one place those two must agree.
     const record = (value as unknown as { TypeRecord?: TypeRecord }).TypeRecord;
     const typeKey = record ? orderKey(record) : '?';
-    return `t:${typeKey}:${R(unwrapToNumber(value as TypedNumberValue))}`;
+    // SameValueZero distinguishes adjacent wide integers even when their
+    // Number projections coincide. Interpolate the stored payload directly.
+    return `t:${typeKey}:${value.value}`;
   }
   // A FLOAT128 keys on its value as SameValueZero sees it: both zeroes one key,
   // NaN one key, and a finite value its stored pair, which is already canonical.

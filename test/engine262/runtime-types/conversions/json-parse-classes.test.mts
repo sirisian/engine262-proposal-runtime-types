@@ -54,3 +54,78 @@ test('a class held by reference that declares a constructor is built only by a c
   expectThrown('class C { x: uint8; constructor(x: uint8) { this.x = x; } } class H { c: C | null = null; } JSON.parse.<H>(\'{"c": {"x": 1}}\');',
     'expected null or C');
 });
+
+test('a supplied wide field skips its initializer and is exact for subsequent fields', () => {
+  expect(evaluated(`let seen = "";
+    class A { x:uint64 = (seen += "x", 1); y:uint64 = (seen += "y", this.x); }
+    const a = JSON.parse.<A>('{"x":9007199254740993}'); String(a.y) + "/" + seen;`)).toBe('9007199254740993/y');
+  expect(evaluated(`class Box<T: type> { x: T; }
+    String(JSON.parse.<[].<Box.<uint64>>>('[{"x":18446744073709551615}]')[0].x);`)).toBe('18446744073709551615');
+});
+
+test('a declared conversion receives exact integer members once, preserving additional properties', () => {
+  expect(evaluated(`let calls = 0;
+    class C {
+      id: uint64;
+      constructor(a: uint64, b: uint8) { this.id = a; }
+      operator C(o: { id: uint64 }) { calls++; return new C(o.id, 0); }
+    }
+    const a = JSON.parse.<C>('{"id":18446744073709551615,"extra":1}'); String(a.id) + "/" + calls;`))
+    .toBe('18446744073709551615/1');
+  expect(evaluated(`let saved;
+    class A { constructor(o: { n: uint64 }) { saved = o; } }
+    JSON.parse.<A>('{"n":9007199254740993,"other":9007199254740993}'); String(saved.n) + "/" + String(saved.other);`))
+    .toBe('9007199254740993/9007199254740992');
+  expect(evaluated(`class A { x: uint64; constructor(o: {x: [].<uint64>}) { this.x = o.x[1]; } }
+    String(JSON.parse.<A>('{"x":[9007199254740992,9007199254740993]}').x);`)).toBe('9007199254740993');
+});
+
+test('source digits stay inside the selected typed parameter binding', () => {
+  expect(evaluated(`class A { x: number; constructor(o: { x: number }) { this.x = o.x; } }
+    String(JSON.parse.<A>('{"x":9007199254740993}').x);`)).toBe('9007199254740992');
+  expect(evaluated(`let saved; class A { constructor(o: any) { saved = o; } }
+    JSON.parse.<A>('{"n":9007199254740993}'); const v: {n:uint64} = saved; String(v.n);`)).toBe('9007199254740992');
+  // A failed arm can replace a value. A subsequent arm sees the current member.
+  expect(evaluated(`let calls = 0;
+    class A { constructor(o: any) { calls++; o.x = 7; throw 42; } }
+    const a: any = JSON.parse.<A | { x: uint64 }>('{"x":9007199254740993}'); String(a.x) + "/" + calls;`)).toBe('7/1');
+});
+
+test('syntax errors precede conversion effects and bad integers fail before the conversion body', () => {
+  const C = 'let calls = 0; class C { x: uint64; constructor(o: { x: uint64 }) { calls++; this.x = o.x; } }';
+  expect(evaluated(`${C} let why; try { JSON.parse.<[].<C>>('[{"x":1},{"x":1.1},]'); } catch (e) { why = e.name; }
+    why + "/" + calls;`)).toBe('SyntaxError/0');
+  expect(evaluated(`${C} let why; try { JSON.parse.<C>('{"x":1e-9999}'); } catch (e) { why = e.name; }
+    why + "/" + calls;`)).toBe('TypeError/0');
+  expectThrown(`${C} JSON.parse.<{a:C}>('{"a":{"x":1.00000000000000001}}');`, 'at .a.x: expected uint64, got 1.00000000000000001');
+});
+
+test('a write of the same Number ends the old token, an attribute change preserves it', () => {
+  const retry = (edit: string) => `class A { constructor(o: any) { ${edit} throw 42; } }
+    const a: any = JSON.parse.<A | { x: uint64 }>('{"x":9007199254740993}'); String(a.x);`;
+  expect(evaluated(retry('o.x = 9007199254740992;'))).toBe('9007199254740992');
+  expect(evaluated(retry('Object.defineProperty(o, "x", { enumerable: false });'))).toBe('9007199254740993');
+  expect(evaluated(retry('Object.defineProperty(o, "x", { get() { return 9007199254740992; } });'))).toBe('9007199254740992');
+});
+
+test('a source is local to a parse and nested parameter bindings use their own fields', () => {
+  expect(evaluated(`let calls = 0;
+    class A { x:uint64; constructor(o:{x:uint64}) {
+      calls++; this.x = o.x; JSON.parse.<uint64>("18446744073709551615");
+    } }
+    const arr = JSON.parse.<[].<A>>('[{"x":9007199254740992},{"x":9007199254740993}]');
+    String(arr[0].x) + "/" + String(arr[1].x) + "/" + calls;`)).toBe('9007199254740992/9007199254740993/2');
+  expect(evaluated(`class A { x:uint64; constructor(o:{x:uint64}) { this.x = o.x; } }
+    class B { x:uint64; constructor(o:{a:A}) { this.x = o.a.x; } }
+    String(JSON.parse.<B>('{"a":{"x":9007199254740993}}').x);`)).toBe('9007199254740993');
+  expect(evaluated(`let hits = 0;
+    Object.defineProperty(Object.prototype, "x", { get() { hits++; return 42; } });
+    const a = JSON.parse.<{x:uint64}>("{}"); String(a.x) + "/" + hits;`)).toBe('42/1');
+});
+
+test('a conversion parameter ranks numeric alternatives with the supplied integer', () => {
+  for (const type of ['uint64 | float64', 'float64 | uint64', 'uint64 | string', 'uint.<128> | float32']) {
+    expect(evaluated(`class C { text:string; constructor(o:{n:${type}}) { this.text = String(o.n); } }
+      JSON.parse.<C>('{"n":18446744073709551615}').text;`)).toBe('18446744073709551615');
+  }
+});

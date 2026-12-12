@@ -113,3 +113,9 @@ test('non-numeric unions are unaffected', () => {
 test('a value no member admits is still refused', () => {
   expect(run('function g() { return {}; } const u: uint8 | uint16 = g();')).toMatchObject({ Type: 'throw' });
 });
+
+test('integer priority covers the full range of supported widths', () => {
+  for (const type of ['uint.<128>', 'int.<65536>']) {
+    expect(value(`let v: any = 42; const n: ${type} | float32 = v; String(Reflect.typeOf(n) === ${type});`)).toBe('true');
+  }
+});

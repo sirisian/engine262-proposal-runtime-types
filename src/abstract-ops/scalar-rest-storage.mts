@@ -7,10 +7,9 @@ import { displayType, type TypeRecord } from '../type-system/records.mts';
 import { ObjectValue, ReferenceValue, Value, type Descriptor } from '../value.mts';
 import { Q, EnsureCompletion, type ThrowCompletion } from '../completion.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
-import { RequireType, ConvertValue, ScalarRestConversionApplicable, LookupClassOperator } from './runtime-types.mts';
+import { RequireType, ScalarRestConversionApplicable, LookupClassOperator } from './runtime-types.mts';
 import { SameValue, Throw, isDecimalObject, isRationalObject, isFloat128Object, OrdinaryConversionClass, OrdinaryConversionParameter, OrdinaryConversionSource, OrdinaryNominalPath, IsValueTypeClass, ConstructSelectedOrdinaryConstructor, Call, IsCallable, IsConstructor, AcquireNominalPrototype, OrdinarySourceConversions, OrdinaryInboundConversions, OrdinaryConstructors } from '#self';
 
-type Convert = (value: Value, type: TypeRecord) => ValueEvaluator;
 export type ScalarRestItem = { value?: Value, convert?: boolean };
 type Candidate = { value?: Value, execute?: () => ValueEvaluator, error?: ThrowCompletion };
 type Admission = { parameter: TypeRecord } | { failure: ThrowCompletion } | { structural: true } | { unsupported: true } | undefined;
@@ -57,8 +56,8 @@ function* ordinaryParameterAdmission(value: Value, source: TypeRecord | undefine
       }
     }
     if (!ScalarRestMember(value, target)) {
-      if (!pureScalarConversion(value, target, RequireType)) {
-        return target.Kind === 'primitive' && !ScalarRestConversionApplicable(value, target, RequireType)
+      if (!pureScalarConversion(value, target)) {
+        return target.Kind === 'primitive' && !ScalarRestConversionApplicable(value, target)
           ? undefined : { unsupported: true };
       }
       const admitted = EnsureCompletion(yield* RequireType(value, target));
@@ -150,7 +149,7 @@ export function* PlanOrdinaryNominalConversion(value: Value, type: TypeRecord, s
 /** These real numeric values use ObjectValue only as an interpreter
  * representation. Their intrinsic payload conversions are pure; ordinary
  * objects, metadata and a potentially selected class operator are not. */
-function pureScalarConversion(value: Value, type: TypeRecord, convert: Convert, explicit = convert === ConvertValue): boolean {
+function pureScalarConversion(value: Value, type: TypeRecord, explicit = false): boolean {
   if (type.Kind !== 'primitive') return false;
   const carried = CarriedTypeRecordOf(value);
   if (value instanceof ReferenceValue || (carried !== undefined && carried.Kind !== 'primitive')) return false;
@@ -167,8 +166,9 @@ function pureScalarConversion(value: Value, type: TypeRecord, convert: Convert, 
 /** Pure intrinsic scalar computations may be retained. User conversion code is
  * only classified here and runs once, after assignment has been selected. */
 export function* ConvertScalarRestItems(patterns: readonly ScalarRestPattern[], items: readonly ScalarRestItem[],
-  convert: Convert, accepts: (index: number, type: TypeRecord, value?: Value) => boolean = () => true,
-  explicit = convert === ConvertValue): PlainEvaluator<Value[]> {
+  convert: (value: Value, type: TypeRecord, index: number) => ValueEvaluator,
+  accepts: (index: number, type: TypeRecord, value?: Value) => boolean = () => true,
+  explicit = false): PlainEvaluator<Value[]> {
   const unchanged = AssignScalarRests(patterns, items.length, (i, type) => items[i]!.value !== undefined
     && ScalarRestMember(items[i]!.value!, type) && accepts(i, type, items[i]!.value),
   (i, _chosen, required) => ScalarRestMember(items[i]!.value!, required));
@@ -194,11 +194,11 @@ export function* ConvertScalarRestItems(patterns: readonly ScalarRestPattern[], 
           const candidate = Q(yield* PlanOrdinaryNominalConversion(item.value, type));
           if (candidate && 'failure' in candidate) failure ??= candidate.failure;
           else if (candidate && 'candidate' in candidate && accepts(candidates.length, type)) row.set(type, candidate.candidate);
-        } else if (pureScalarConversion(item.value, type, convert, explicit)) {
-          const result = EnsureCompletion(yield* convert(item.value, type));
+        } else if (pureScalarConversion(item.value, type, explicit)) {
+          const result = EnsureCompletion(yield* convert(item.value, type, candidates.length));
           if (result.Type === 'normal' && ScalarRestMember(result.Value, type)) retain(type, result.Value);
           else if (result.Type === 'throw') failure ??= result;
-        } else if (ScalarRestConversionApplicable(item.value, type, convert, explicit)) retain(type);
+        } else if (ScalarRestConversionApplicable(item.value, type, explicit)) retain(type);
       }
     }
     candidates.push(row);
@@ -223,7 +223,7 @@ export function* ConvertScalarRestItems(patterns: readonly ScalarRestPattern[], 
       if (candidate.execute) {
         value = Q(yield* candidate.execute());
       } else {
-        value = Q(yield* convert(items[i]!.value!, type));
+        value = Q(yield* convert(items[i]!.value!, type, i));
       }
     }
     if (!ScalarRestMember(value, type)) return Throw.TypeError('a scalar conversion returned a value outside its selected rest');
@@ -255,7 +255,7 @@ export function* PrepareScalarRestValues(object: ObjectValue, length: number,
   if (!ScalarRestLengthAllowed(owner, length) || (tuple && !TupleResizePreserves(tuple, oldLength, length))) {
     return Throw.TypeError('scalar rest resize would change a surviving position contract or required count');
   }
-  const values = Q(yield* ConvertScalarRestItems(guards, items, RequireType, (index, type, value) => {
+  const values = Q(yield* ConvertScalarRestItems(guards, items, (v, t) => RequireType(v, t), (index, type, value) => {
     const targets = [tuple ? TupleStorageTypeAt(tuple, index, length) : undefined, element,
       backing.TypedProperties?.get(String(index))?.TypeRecord].filter((target): target is TypeRecord => target !== undefined);
     return targets.every((target) => IsSubtype(type, target, []) || (value !== undefined && IsSubtype(RuntimeTypeOf(value), target, [])));

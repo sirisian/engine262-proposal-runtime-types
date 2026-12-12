@@ -92,7 +92,7 @@ export function* EvaluateBody_FunctionBody({ FunctionStatementList }: ParseNode.
       pushTypeParameterFrame(bindings);
     }
     try {
-      Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment as never));
+      Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment as never, argumentsList));
       // #sec-generic-where: a clause over the call's own values is checked
       // before the body, while each parameter still holds what was passed.
       Q(yield* VerifyContracts(functionObject as unknown as object, Value.undefined, argumentsList as readonly Value[], 'entry'));
@@ -193,7 +193,7 @@ export function* EvaluateBody_ConciseBody({ ExpressionBody }: ParseNode.ConciseB
       pushTypeParameterFrame(bindings);
     }
     try {
-      Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment as never));
+      Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment as never, argumentsList));
       // #sec-generic-where: a clause over the call's own values is checked
       // before the body, while each parameter still holds what was passed.
       Q(yield* VerifyContracts(functionObject as unknown as object, Value.undefined, argumentsList as readonly Value[], 'entry'));

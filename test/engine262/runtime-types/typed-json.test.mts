@@ -7,8 +7,8 @@ import {
  * Extension coverage (#sec-typed-json-parsing), typed JSON parsing. `JSON.parse.<T>(text)` parses and validates in
  * one pass: each JSON leaf is converted into its target type, refinements are consulted, object and array
  * targets are filled, unknown keys on a sealed object are rejected, and a mismatch is a TypeError naming the JSON
- * path, while malformed input stays a SyntaxError. The exact wide numerics (the 64-bit integers, decimal128,
- * bigint), class targets, and the enforcement of built-in refinement hooks are deferred.
+ * path, while malformed input stays a SyntaxError. The integer and class suites exercise exact token
+ * conversion, declared conversions and field initialization. BigInt and decimal128 remain deferred.
  */
 
 // -- Numeric conversion -------------------------------------------------------

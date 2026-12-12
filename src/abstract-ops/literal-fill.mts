@@ -6,7 +6,7 @@ import type { ClassFieldDefinitionRecord } from '../runtime-semantics/ClassField
 import { DefaultValueOf, TakePendingCalleeContext } from '../type-system/runtime.mts';
 import { LiteralTextValueAt } from '../static-semantics/NumericValue.mts';
 import { PlanOrdinaryNominalConversion } from './scalar-rest-storage.mts';
-import { ConvertValue, ConversionTargetConstructor } from './runtime-types.mts';
+import { ConvertValue, ConversionTargetConstructor, type ConversionSource } from './runtime-types.mts';
 import { isECMAScriptFunctionObject, SealTypedInstance } from './function-operations.mts';
 import {
   Construct, CreateDataPropertyOrThrow, Get, Throw, IsCallable, OrdinaryInboundConversions, OrdinaryGetOwnProperty, OrdinaryCreateFromConstructor,
@@ -404,7 +404,8 @@ function* initializeChain(F: FunctionObject, newTarget: FunctionObject): PlainEv
  * names no class.
  */
 export function* FillClassFromParsedObject(value: ObjectValue, t: TypeRecord, path: string,
-  coerce: (member: Value, fieldType: TypeRecord | undefined, key: string) => ValueEvaluator): PlainEvaluator<Value | undefined> {
+  prepare: (member: Value, key: string) => (fieldType: TypeRecord | undefined) => ValueEvaluator,
+  source?: ConversionSource): PlainEvaluator<Value | undefined> {
   if (t.Kind !== 'nominal') return undefined;
   const ctor = Q(yield* ConversionTargetConstructor(t));
   if (ctor === undefined || !(ctor instanceof ObjectValue) || (ctor as { IsClassConstructor?: Value }).IsClassConstructor !== Value.true) return undefined;
@@ -412,7 +413,7 @@ export function* FillClassFromParsedObject(value: ObjectValue, t: TypeRecord, pa
   const chain = Q(yield* fillableChain(ctor as FunctionObject));
   if ('refused' in chain || OrdinaryInboundConversions(t).some((entry) => IsCallable(entry.Function))) {
     const planned = Q(yield* PlanOrdinaryNominalConversion(value, t));
-    if (planned !== undefined) return Q(yield* ConvertValue(value, t));
+    if (planned !== undefined) return Q(yield* ConvertValue(value, t, undefined, source));
     if ('refused' in chain) {
       const why = chain.refused === 'constructor' ? `${chain.detail ?? 'its class'} declares a constructor`
         : chain.refused === 'private' ? `its field ${chain.detail ?? ''} is private`
@@ -435,7 +436,9 @@ export function* FillClassFromParsedObject(value: ObjectValue, t: TypeRecord, pa
       return Throw.TypeError('$1', Value(`${where}${displayType(t)} is filled without running the constructor ${writer} declares, and that constructor is what writes its readonly field "${key}"`));
     }
     const member = Q(yield* Get(value, k));
-    supplied.set(key, { value: member, convert: (fieldType) => coerce(member, fieldType, key) });
+    // Retain the input and its source together. Field initialization still
+    // converts in declaration order, after any earlier initializers.
+    supplied.set(key, { value: member, convert: prepare(member, key) });
   }
   for (const [key, fieldType] of chain.uninitialized) {
     if (supplied.has(key) || fieldType === undefined) continue;

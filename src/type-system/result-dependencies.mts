@@ -55,6 +55,15 @@ const aggregateSelections = new WeakMap<ObjectValue, Map<string | SymbolValue, A
 // A literal element is the same contribution across attribute-only changes.
 // A new value definition, even for SameValue, starts another contribution.
 const literalPropertySources = new WeakMap<object, object>();
+// Capture only the contribution identity, never the text or a read permission.
+// Keep the identity across attribute changes by the same rule as arguments.
+export function CaptureLiteralPropertySource(descriptor: object): object {
+  literalPropertySources.set(descriptor, descriptor);
+  return descriptor;
+}
+export function IsLiteralPropertySource(descriptor: object | undefined, source: object): boolean {
+  return descriptor !== undefined && literalPropertySources.get(descriptor) === source;
+}
 export function PreserveLiteralPropertySource(previous: object, committed: object): void {
   const source = literalPropertySources.get(previous);
   if (source) literalPropertySources.set(committed, source);
@@ -92,7 +101,7 @@ export function CompleteConstructionSelections<T extends object>(object: ObjectV
     // Ordinary replacement/deletion or a decorator cannot attach a child
     // construction's choice to a different receiving descriptor/value.
     if (!current || !IsDataDescriptor(current) || current.Value !== entry.value) continue;
-    if (entry.argument && literalPropertySources.get(current) === entry.descriptor) {
+    if (entry.argument && IsLiteralPropertySource(current, entry.descriptor)) {
       (args ??= new Map()).set(propertyIdentity(entry.key), entry);
     }
     if (entry.selections && current === entry.descriptor) {
@@ -191,7 +200,7 @@ export function RetainArrayLikeArgument(args: Value[], index: number, object: Ob
     const entry = literal?.owner === object ? literal.entries.get(key.stringValue()) : undefined;
     if (entry?.argument && entry.value === args[index]) {
       const current = object.properties.get(key);
-      if (current && literalPropertySources.get(current) === entry.descriptor) {
+      if (IsLiteralPropertySource(current, entry.descriptor)) {
         RetainArgumentResult(args, index, entry.argument);
         return;
       }
@@ -550,7 +559,7 @@ export function RetainPropertyResult(object: ObjectValue, key: PropertyKeyValue,
     const pending = aggregateSelections.get(object);
     if (pending) {
       const argument = constructViews.has(completion) || literalArguments.has(completion) ? completion : undefined;
-      if (argument) literalPropertySources.set(descriptor, descriptor);
+      if (argument) CaptureLiteralPropertySource(descriptor);
       if (selections?.length || argument) pending.set(propertyIdentity(key), { key, descriptor, value: descriptor.Value!, selections, argument });
       else pending.delete(propertyIdentity(key));
     }

@@ -142,3 +142,14 @@ test('at run time a composite is not OF an array type, and reaching one is conve
   // A plain array is unaffected.
   expect(evaluated('const a: [].<uint8> = [1, 2]; String(a is [].<uint8>);')).toBe('true');
 });
+
+test('interning distinguishes adjacent wide integers and unifies equivalent spellings', () => {
+  expect(evaluated(`const a = JSON.parse.<Composite.<[uint64]>>('[9007199254740992]');
+    const b = JSON.parse.<Composite.<[uint64]>>('[9007199254740993]');
+    const c = JSON.parse.<Composite.<[uint64]>>('[90071992547409930e-1]');
+    String(a === b) + "/" + String(b === c) + "/" + String(b[0]);`)).toBe('false/true/9007199254740993');
+  expect(evaluated(`const a = JSON.parse.<Composite.<{x:uint64}>>('{"x":9007199254740992}');
+    const b = JSON.parse.<Composite.<{x:uint64}>>('{"x":9007199254740993}');
+    String(a === b) + "/" + String(b.x);`)).toBe('false/9007199254740993');
+  expectThrownKind(`JSON.parse.<Composite.<{ n: uint8 }>>('{"n":255.00000000000001}');`, 'TypeError');
+});

@@ -44,7 +44,7 @@ import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, DirectWhereDeclarationsOf, InheritedResultDeclarationsOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
-import { AbstractMethodDeclaration, generatorDeclaredType, generatorParameters, anyType, displayType, makePrimitive, builtinTypeRecord, UnderlyingOf, type TypeRecord, type TypeParameterRecord, type SignatureRecord, type ParameterRecord, substituteFreeTypeParameters, type MetadataRecord, propertyKeyValue, mentionsTypeParameter, typeParameterRecordsOf } from '../type-system/records.mts';
+import { CanonicalWidthArgument, AbstractMethodDeclaration, generatorDeclaredType, generatorParameters, anyType, displayType, makePrimitive, builtinTypeRecord, UnderlyingOf, type TypeRecord, type TypeParameterRecord, type SignatureRecord, type ParameterRecord, substituteFreeTypeParameters, type MetadataRecord, propertyKeyValue, mentionsTypeParameter, typeParameterRecordsOf } from '../type-system/records.mts';
 import { IsAssignable, IsSubtype, SameMetadata, SameType, SameTypeStructural, TuplePositionsAre, COLLECTION_LIBRARY_NAMES, InterfaceApplicationsOf } from '../type-system/relations.mts';
 import { IsReferenceClass, IsValueTypeClass, LayoutOf, SubclassAddsStorageOver, IsValueType, ValueFieldsOf } from '../type-system/layout.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
@@ -723,7 +723,7 @@ export function StructuralStorageEstablished(value: Value, type: TypeRecord): bo
 /** The specification's last step of #sec-requiretype, and the last step of the
  * checked conversion: a value already of the type passes, anything else is a
  * TypeError. Kept private so that RequireType has exactly one meaning. */
-function* requireMembership(value: Value, t: TypeRecord, storage?: StructuralStorageAdmission[], sequence?: SequenceObservation, observations?: StructuralValueObservations): ValueEvaluator {
+function* requireMembership(value: Value, t: TypeRecord, storage?: StructuralStorageAdmission[], sequence?: SequenceObservation, observations?: StructuralValueObservations, source?: ConversionSource): ValueEvaluator {
   const ok = Q(yield* IsOfType(value, t, storage, undefined, sequence, undefined, observations));
   if (!ok) {
     // proposal-runtime-types #sec-vector-lanes: the broadcast. A value of the
@@ -811,7 +811,7 @@ function* requireMembership(value: Value, t: TypeRecord, storage?: StructuralSto
     // Reached only after IsOfType fails, which is the clause's ordering and the
     // ranking it needs: a value that already fits never routes through a user
     // conversion, so declaring a constructor changes no program that runs today.
-    const constructed = Q(yield* ConstructThroughConvertingConstructor(value, t));
+    const constructed = Q(yield* ConstructThroughConvertingConstructor(value, t, source));
     if (constructed !== undefined) {
       return constructed;
     }
@@ -825,7 +825,7 @@ function* requireMembership(value: Value, t: TypeRecord, storage?: StructuralSto
       return viaOperator;
     }
     // Form 3, declared on the TARGET and taking the value as a parameter.
-    const viaInbound = Q(yield* ConvertThroughInboundOperator(value, t));
+    const viaInbound = Q(yield* ConvertThroughInboundOperator(value, t, source));
     if (viaInbound !== undefined) {
       return viaInbound;
     }
@@ -1179,7 +1179,7 @@ function TypedNumericMismatch(value: Value, record: TypeRecord): ThrowCompletion
   return undefined;
 }
 
-export function* RequireType(value: Value, t: TypeRecord, sequence?: SequenceObservation, choices?: ConstructionSelections, observations?: StructuralValueObservations): ValueEvaluator {
+export function* RequireType(value: Value, t: TypeRecord, sequence?: SequenceObservation, choices?: ConstructionSelections, observations?: StructuralValueObservations, source?: ConversionSource): ValueEvaluator {
   // proposal-runtime-types: an UNSUBSTITUTED generic parameter admits any
   // value. At the point a field of type `T` is defined, the application has
   // bound `T` - `new B.<uint8>()` means uint8 - and substituting that binding
@@ -1251,7 +1251,7 @@ export function* RequireType(value: Value, t: TypeRecord, sequence?: SequenceObs
       }
     }
   }
-  return Q(yield* CheckedConvertValue(value, t, sequence, choices, observations));
+  return Q(yield* CheckedConvertValue(value, t, sequence, choices, observations, source));
 }
 
 /** #sec-the-conversion-rule */
@@ -1339,8 +1339,7 @@ function isBooleanConversionSource(value: Value): boolean {
 }
 
 /** Applicability only: this must not invoke a class conversion while searching. */
-export function ScalarRestConversionApplicable(value: Value, t: ScalarRestType,
-  convert: (v: Value, type: TypeRecord) => ValueEvaluator, explicit = convert === ConvertValue): boolean {
+export function ScalarRestConversionApplicable(value: Value, t: ScalarRestType, explicit = false): boolean {
   if (t.Kind !== 'primitive') return false;
   if (!explicit && IsCallable(LookupClassOperator(value, `convert ${displayType(t)}`) ?? Value.undefined)) return true;
   if (t.Name === 'boolean') return explicit || isBooleanConversionSource(value);
@@ -1378,36 +1377,37 @@ export function ScalarRestConversionApplicable(value: Value, t: ScalarRestType,
  * than a copy of it - the two positions cannot then disagree.
  */
 export function NumericArmRank(m: TypeRecord): number | null {
-    if (m.Kind !== 'primitive') {
-    return null;
-  }
+  if (m.Kind !== 'primitive') return null;
   const name = m.Name;
-  const bits = typeof m.Arguments[0] === 'number' ? m.Arguments[0] as number : null;
-  if ((name === 'uint' || name === 'int') && bits !== null) {
+  if (name === 'uint' || name === 'int') {
+    const bits = CanonicalWidthArgument(m.Arguments[0]!);
+    if (typeof bits !== 'number') return null;
     // An integer member of N bits ranks by width, signed after unsigned of the
     // same width so a non-negative value takes the tighter of the two.
     return bits * 2 + (name === 'int' ? 1 : 0);
   }
+  // Every supported integer, through int.<65536>, precedes the floats.
+  const afterIntegers = 2 * 65536 + 2;
   if (name === 'float16') {
-    return 200;
+    return afterIntegers;
   }
   if (name === 'float32') {
-    return 201;
+    return afterIntegers + 1;
   }
   if (name === 'float64' || name === 'number') {
-    return 202;
+    return afterIntegers + 2;
   }
   if (name === 'float128') {
-    return 203;
+    return afterIntegers + 3;
   }
   if (name === 'decimal32') {
-    return 210;
+    return afterIntegers + 10;
   }
   if (name === 'decimal64') {
-    return 211;
+    return afterIntegers + 11;
   }
   if (name === 'decimal128') {
-    return 212;
+    return afterIntegers + 12;
   }
   return null;
 }
@@ -1528,9 +1528,9 @@ function* WidenCompactMask(value: Value, t: TypeRecord): PlainEvaluator<Value | 
   return new VectorValue(wide, t);
 }
 
-export function* ConvertValue(value: Value, t: TypeRecord, observations?: StructuralValueObservations): ValueEvaluator {
+export function* ConvertValue(value: Value, t: TypeRecord, observations?: StructuralValueObservations, source?: ConversionSource): ValueEvaluator {
   if (value instanceof ObjectValue) observations ??= new Map();
-  const result = Q(yield* ConvertValueUnbacked(value, t, observations));
+  const result = Q(yield* ConvertValueUnbacked(value, t, observations, source));
   Q(AcquireNominalPrototype(result, t));
   return result;
 }
@@ -1628,7 +1628,7 @@ function ExactIntegerOf(value: Value): bigint | undefined {
   return typeof asNumber === 'number' && Number.isInteger(asNumber) ? BigInt(asNumber) : undefined;
 }
 
-function* ConvertValueUnbacked(value: Value, t: TypeRecord, observations?: StructuralValueObservations): ValueEvaluator {
+function* ConvertValueUnbacked(value: Value, t: TypeRecord, observations?: StructuralValueObservations, source?: ConversionSource): ValueEvaluator {
   value = Q(yield* MaterializeGenericCallable(value, t));
   // #sec-composite-typeobject-call: the typed creation "is the CONSTRUCTION
   // BOUNDARY of the composite types, as calling any parameterized Type Object is
@@ -2376,11 +2376,11 @@ function* ConvertValueUnbacked(value: Value, t: TypeRecord, observations?: Struc
       && value instanceof ObjectValue && Q(IsArray(value)) === Value.false) {
     return Q(yield* CheckedConvertValueUnbacked(value, t, sequenceObservation, undefined, (v, m) => ConvertValue(v, m, observations), observations));
   }
-  return Q(yield* RequireType(value, t, sequenceObservation, undefined, observations));
+  return Q(yield* RequireType(value, t, sequenceObservation, undefined, observations, source));
 }
 
 /** Enforces a binding's TypeAnnotation, if any, at initialization. */
-export function* EnforceAnnotation(annotation: ParseNode.TypeAnnotation | null | undefined, value: Value, completion?: object): ValueEvaluator {
+export function* EnforceAnnotation(annotation: ParseNode.TypeAnnotation | null | undefined, value: Value, completion?: object, source?: ConversionSource): ValueEvaluator {
   if (!annotation) {
     return value;
   }
@@ -2389,7 +2389,7 @@ export function* EnforceAnnotation(annotation: ParseNode.TypeAnnotation | null |
   // stands, which is what the boundary would have done anyway - the difference
   // is that no user code runs, which is how the elision is observable at all.
   const choices = ConstructionSelectionsOf(completion);
-  if (IsCheckElided(annotation) && !choices?.length) {
+  if (!source && IsCheckElided(annotation) && !choices?.length) {
     // Elision needs both the storage contract and completed materialization.
     // Unstamped arrays take the retained-admission path, including value copies.
     const elided = Q(yield* TypeNodeToTypeRecord(annotation.Type));
@@ -2447,7 +2447,7 @@ export function* EnforceAnnotation(annotation: ParseNode.TypeAnnotation | null |
   // Error caught by the checker before this runs.
   const record = Q(yield* TypeNodeToTypeRecord(annotation.Type));
   // All annotation boundaries retain RequireType's storage-admission rules.
-  const result = Q(yield* RequireType(value, record, undefined, choices));
+  const result = Q(yield* RequireType(value, record, undefined, choices, undefined, source));
   RetainCheckedResult(completion, record);
   return result;
 }
@@ -2529,8 +2529,25 @@ export function* ConversionTargetConstructor(t: TypeRecord): PlainEvaluator<Valu
   return ctor;
 }
 
+// The input of a declared conversion can have source digits (typed JSON).
+// Keep these on this invocation only. Neither object identity, a later call
+// with the same argument nor an ordinary property read confers that source.
+export interface ConversionSource {
+  readonly value: Value;
+  member(key: string | number): ConversionSource | undefined;
+  integer(type: TypeRecord): ValueEvaluator;
+  integerMember(members: readonly TypeRecord[]): TypedNumberValue | undefined;
+}
+const conversionSources = new WeakMap<Arguments, ConversionSource>();
+
+function conversionArguments(value: Value, source?: ConversionSource): Arguments {
+  const args = [value];
+  if (source) conversionSources.set(args, source);
+  return args;
+}
+
 /** sec-user-defined-conversions, form 1. */
-function* ConstructThroughConvertingConstructor(value: Value, t: TypeRecord): PlainEvaluator<Value | undefined> {
+function* ConstructThroughConvertingConstructor(value: Value, t: TypeRecord, source?: ConversionSource): PlainEvaluator<Value | undefined> {
   const ctor = Q(yield* ConversionTargetConstructor(t));
   if (ctor === undefined) {
     return undefined;
@@ -2541,7 +2558,7 @@ function* ConstructThroughConvertingConstructor(value: Value, t: TypeRecord): Pl
   if ((fn.FormalParameters?.length ?? -1) !== 1) {
     return undefined;
   }
-  return Q(yield* Construct(ctor as never, [value]));
+  return Q(yield* Construct(ctor as never, conversionArguments(value, source)));
 }
 
 /**
@@ -2555,7 +2572,7 @@ function* ConstructThroughConvertingConstructor(value: Value, t: TypeRecord): Pl
  * Reached from the target's prototype rather than the source value's, because
  * that is where the declaration lives.
  */
-function* ConvertThroughInboundOperator(value: Value, t: TypeRecord): PlainEvaluator<Value | undefined> {
+function* ConvertThroughInboundOperator(value: Value, t: TypeRecord, source?: ConversionSource): PlainEvaluator<Value | undefined> {
   if (t.Kind !== 'nominal') {
     return undefined;
   }
@@ -2577,7 +2594,7 @@ function* ConvertThroughInboundOperator(value: Value, t: TypeRecord): PlainEvalu
   if (!fn || !IsCallable(fn)) {
     return undefined;
   }
-  return Q(yield* Call(fn, Value.undefined, [value]));
+  return Q(yield* Call(fn, Value.undefined, conversionArguments(value, source)));
 }
 
 function* ConvertThroughDeclaredOperator(value: Value, t: TypeRecord): PlainEvaluator<Value | undefined> {
@@ -2633,23 +2650,28 @@ function* BoundaryNumericConvert(value: Value, t: TypeRecord & { Kind: 'primitiv
   return converted;
 }
 
-export function* CheckedConvertValue(value: Value, t: TypeRecord, sequenceObservation?: SequenceObservation, choices?: ConstructionSelections, observations?: StructuralValueObservations): ValueEvaluator {
+export function* CheckedConvertValue(value: Value, t: TypeRecord, sequenceObservation?: SequenceObservation, choices?: ConstructionSelections, observations?: StructuralValueObservations, source?: ConversionSource): ValueEvaluator {
   if (value instanceof ObjectValue) observations ??= new Map();
   t = PreferredConstructionAlternative(value, t, choices) ?? t;
-  const result = Q(yield* CheckedConvertValueUnbacked(value, t, sequenceObservation, choices, undefined, observations));
+  if (source && !SameValue(value, source.value)) source = undefined;
+  if (source && value instanceof NumberValue && t.Kind === 'primitive' && isIntegerTypeName(t.Name)) {
+    return Q(yield* source.integer(t));
+  }
+  const result = Q(yield* CheckedConvertValueUnbacked(value, t, sequenceObservation, choices, undefined, observations, source));
   Q(AcquireNominalPrototype(result, t));
   return result;
 }
 
 const refinedConversionsInProgress = new Set<TypeRecord>();
 function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObservation?: SequenceObservation,
-  choices?: ConstructionSelections, objectMemberConversion?: ElementConversion, observations?: StructuralValueObservations): ValueEvaluator {
+  choices?: ConstructionSelections, objectMemberConversion?: ElementConversion, observations?: StructuralValueObservations, source?: ConversionSource): ValueEvaluator {
   const convertChecked = (value: Value, target: TypeRecord, observed?: SequenceObservation): ValueEvaluator =>
-    CheckedConvertValue(value, target, observed, choices, observations);
+    CheckedConvertValue(value, target, observed, choices, observations, source);
   // Composite members are receiving boundaries in their own right, including
   // the carried-numeric and value-class guards before checked conversion.
   const requireMember = objectMemberConversion
-    ?? ((value: Value, target: TypeRecord): ValueEvaluator => RequireType(value, target, undefined, choices, observations));
+    ?? ((member: Value, target: TypeRecord, key?: string | number): ValueEvaluator =>
+      RequireType(member, target, undefined, choices, observations, key === undefined ? undefined : source?.member(key)));
   value = Q(yield* MaterializeGenericCallable(value, t));
   // A refined primitive type (an alias with `where` clauses over a primitive)
   // is entered by converting to the primitive and then checking the refinement
@@ -2989,6 +3011,12 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
     return carryStringType(value, t);
   }
   if (t.Kind === 'union') {
+    // Membership has already had priority. The retained decimal can fit
+    // an integer even when its Number projection is outside that width.
+    if (source && value instanceof NumberValue) {
+      const exact = source.integerMember(t.Members);
+      if (exact) return exact;
+    }
     return yield* ConvertValueToUnion(value, t, convertChecked, observations);
   }
   // sec-type-membership: "A value belongs to an intersection if it belongs to
@@ -3328,7 +3356,7 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
       }
       const input = Q(yield* ObserveStructuralValue(value, key, observations));
       const current = input.value;
-      const converted = Q(yield* requireMember(current, prop.type));
+      const converted = Q(yield* requireMember(current, prop.type, key instanceof JSStringValue ? key.stringValue() : undefined));
       if (input.data && !OrdinaryDataObservationValid(input.data, key)) {
         return Throw.TypeError('structural data changed during member conversion');
       }
@@ -3398,7 +3426,7 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
         }
         const input = Q(yield* ObserveStructuralValue(value, own, observations));
         const current = input.value;
-        const converted = Q(yield* requireMember(current, signature.Value));
+        const converted = Q(yield* requireMember(current, signature.Value, own instanceof JSStringValue ? own.stringValue() : undefined));
         if (input.data && !OrdinaryDataObservationValid(input.data, own)) {
           return Throw.TypeError('indexed data changed during member conversion');
         }
@@ -3507,7 +3535,7 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
   // The specification's final step: a target this rule has no conversion for
   // admits only a value already of the type, and otherwise is a TypeError.
   // (This must NOT call RequireType, which delegates here.)
-  return Q(yield* requireMembership(value, t, undefined, sequenceObservation, observations));
+  return Q(yield* requireMembership(value, t, undefined, sequenceObservation, observations, source));
 }
 
 export function* IsOfTypeNode(value: Value, node: ParseNode.Type): PlainEvaluator<boolean> {
@@ -5945,7 +5973,7 @@ function annotationMentionsName(node: unknown, name: string): boolean {
 }
 
 /** Converts each annotated parameter's bound value in place at entry. */
-export function* EnforceParameterTypes(fn: AnnotatedFunction, env: { HasBinding(n: Value): PlainEvaluator<import('../value.mts').BooleanValue>, GetBindingValue(n: Value, s: import('../value.mts').BooleanValue): ValueEvaluator, SetMutableBinding(n: Value, v: Value, s: import('../value.mts').BooleanValue): PlainEvaluator }): PlainEvaluator {
+export function* EnforceParameterTypes(fn: AnnotatedFunction, env: { HasBinding(n: Value): PlainEvaluator<import('../value.mts').BooleanValue>, GetBindingValue(n: Value, s: import('../value.mts').BooleanValue): ValueEvaluator, SetMutableBinding(n: Value, v: Value, s: import('../value.mts').BooleanValue): PlainEvaluator }, args?: Arguments): PlainEvaluator {
   RetainFunctionTypeParameterEnvironment(fn);
   // #sec-callable-overload-contracts: a specialized case's body, and a
   // bodyless owner, run only through a selection, so reaching one without it
@@ -6040,7 +6068,9 @@ export function* EnforceParameterTypes(fn: AnnotatedFunction, env: { HasBinding(
     }
     const binding = (holder as unknown as { bindings?: { get(n: unknown): object | undefined } }).bindings?.get(name);
     const result = TakeParameterConstruction(binding, current);
-    const converted = Q(yield* EnforceAnnotation(sb.TypeAnnotation, current, result));
+    const source = args?.length === 1 && args[0] === current ? conversionSources.get(args) : undefined;
+    if (source) conversionSources.delete(args!);
+    const converted = Q(yield* EnforceAnnotation(sb.TypeAnnotation, current, result, source));
     Q(yield* holder.SetMutableBinding(name, converted, Value.false));
     yield* stamp();
   }
@@ -8939,7 +8969,7 @@ function Float128FromTypedNumber(value: TypedNumberValue): Value {
 }
 
 /** A conversion of one element to its element or position type - the implicit or the explicit one. */
-type ElementConversion = (v: Value, t: TypeRecord) => ValueEvaluator;
+type ElementConversion = (v: Value, t: TypeRecord, key?: string | number) => ValueEvaluator;
 
 /**
  * #sec-value-type-copying: "a value of _Sub_ may not be placed in a position
@@ -8984,7 +9014,7 @@ function* ConvertArrayElementwise(value: ObjectValue, t: TypeRecord & { Kind: 'a
   const out = X(ArrayCreate(len));
   for (let i = 0; i < len; i += 1) {
     const el = Q(yield* ObserveSequenceElement(value, i, observation)).value;
-    const converted = Q(yield* convertElement(el, t.Element));
+    const converted = Q(yield* convertElement(el, t.Element, i));
     const refused = RefuseAddedStorage(converted, t.Element);
     if (refused) return refused;
     X(CreateDataPropertyOrThrow(out, Value(String(i)), converted));
@@ -9075,7 +9105,7 @@ function* ConvertTupleElementwise(value: ObjectValue, t: TypeRecord & { Kind: 't
       ? elements[i]!.Type
       : (rest !== undefined ? restElementType(rest.Type) : undefined);
     const el = Q(yield* ObserveSequenceElement(value, i, observation)).value;
-    const converted = declared === undefined ? el : Q(yield* convertElement(el, declared));
+    const converted = declared === undefined ? el : Q(yield* convertElement(el, declared, i));
     const refused = declared === undefined ? undefined : RefuseAddedStorage(converted, declared);
     if (refused) return refused;
     X(CreateDataPropertyOrThrow(out, Value(String(i)), converted));

@@ -1,4 +1,4 @@
-import { propertyKeyValue } from '../type-system/records.mts';
+import { CanonicalWidthArgument, propertyKeyValue } from '../type-system/records.mts';
 import {
   BooleanValue,
   NullValue,
@@ -12,7 +12,11 @@ import {
   IsOfType,
   fitsNumericType,
 } from '../type-system/runtime.mts';
-import { ConvertValue } from '../abstract-ops/runtime-types.mts';
+import { ConvertValue, NumericArmRank, type ConversionSource } from '../abstract-ops/runtime-types.mts';
+import { CaptureLiteralPropertySource, IsLiteralPropertySource } from '../type-system/result-dependencies.mts';
+import { TupleStorageShapeOf, TupleStorageTypeAt, TupleLengthRange, TuplePrefixLength, TuplePrefixElement } from '../type-system/tuple-storage.mts';
+import { ScalarRestsOf, ScalarRestLengthRange } from '../type-system/scalar-rests.mts';
+import { ConvertScalarRestItems } from '../abstract-ops/scalar-rest-storage.mts';
 import { FillClassFromParsedObject } from '../abstract-ops/literal-fill.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
 import type { TypeRecord } from '../type-system/records.mts';
@@ -32,19 +36,19 @@ import { JSStringSet } from '../utils/container.mts';
 import {
   BigIntValue, F, ParseScript, Realm, ScriptEvaluation, ThrowCompletion, type Arguments,
   type CodePoint,
+  type BuiltinFunctionObject,
   type FunctionObject,
   type PlainCompletion,
   isLeadingSurrogate,
   isTrailingSurrogate,
   type ParseNode,
-  type BuiltinFunctionObject,
   SetIntegrityLevel,
   SameValue,
   type PropertyKeyValue,
 } from '../index.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import {
-  ArrayLiteralContentNodes, avoid_using_children, Contains, PropertyDefinitionNodes,
+  ArrayLiteralContentNodes, avoid_using_children, PropertyDefinitionNodes,
 } from '../parser/utils.mts';
 import { bootstrapPrototype } from './bootstrap.mts';
 import { isBooleanObject } from './Boolean.mts';
@@ -272,9 +276,10 @@ class JSONValidator {
 interface JSONParseRecord {
   readonly ParseNode: ParseNode;
   readonly Key: PropertyKeyValue;
+  readonly Contribution?: object;
   readonly Value: Value;
   readonly Elements: readonly JSONParseRecord[];
-  readonly Entries: readonly JSONParseRecord[];
+  readonly Entries?: ReadonlyMap<string, JSONParseRecord>;
 }
 
 /** https://tc39.es/ecma262/#sec-internalizejsonproperty */
@@ -282,7 +287,7 @@ function* InternalizeJSONProperty(holder: ObjectValue, name: JSStringValue, revi
   const val = Q(yield* Get(holder, name));
   const context = OrdinaryObjectCreate(surroundingAgent.intrinsic('%Object.prototype%'));
   let elementRecords: readonly JSONParseRecord[];
-  let entryRecords: readonly JSONParseRecord[];
+  let entryRecords: ReadonlyMap<string, JSONParseRecord> | undefined;
   if (parseRecord && SameValue(parseRecord.Value, val)) {
     if (!(val instanceof ObjectValue)) {
       const parseNode = parseRecord.ParseNode;
@@ -294,7 +299,6 @@ function* InternalizeJSONProperty(holder: ObjectValue, name: JSStringValue, revi
     entryRecords = parseRecord.Entries;
   } else {
     elementRecords = [];
-    entryRecords = [];
   }
   if (val instanceof ObjectValue) {
     const isArray = Q(IsArray(val));
@@ -317,7 +321,7 @@ function* InternalizeJSONProperty(holder: ObjectValue, name: JSStringValue, revi
     } else {
       const keys = Q(yield* EnumerableOwnProperties(val, 'key'));
       for (const P of keys) {
-        const entryRecord = entryRecords.find((record) => SameValue(record.Key, P));
+        const entryRecord = entryRecords?.get(P.stringValue());
         const newElement = Q(yield* InternalizeJSONProperty(val, P, reviver, entryRecord));
         if (newElement instanceof UndefinedValue) {
           Q(yield* val.Delete(P));
@@ -331,11 +335,11 @@ function* InternalizeJSONProperty(holder: ObjectValue, name: JSStringValue, revi
 }
 
 /** https://tc39.es/ecma262/#sec-createjsonparserecord */
-function CreateJSONParseRecord(parseNode: ParseNode, key: PropertyKeyValue, val: Value): JSONParseRecord {
+function CreateJSONParseRecord(parseNode: ParseNode, key: PropertyKeyValue, val: Value, typed = false, holder?: ObjectValue): JSONParseRecord {
   const typedValNode = ShallowestContainedJSONValue(parseNode);
   Assert(!!typedValNode);
   const elements = [];
-  const entries = [];
+  let entries: Map<string, JSONParseRecord> | undefined;
   if (val instanceof ObjectValue) {
     const isArray = X(IsArray(val));
     if (isArray === Value.true) {
@@ -347,26 +351,23 @@ function CreateJSONParseRecord(parseNode: ParseNode, key: PropertyKeyValue, val:
       let index = 0;
       while (index < len) {
         const propName = X(ToString(F(index)));
-        const elementParseRecord = CreateJSONParseRecord(contentNodes[index], propName, X(Get(val, propName)));
+        const elementParseRecord = CreateJSONParseRecord(contentNodes[index], propName, X(Get(val, propName)), typed, val);
         elements.push(elementParseRecord);
         index += 1;
       }
     } else {
       Assert(typedValNode.type === 'ObjectLiteral');
-      const propertyNodes = PropertyDefinitionNodes(typedValNode);
-      const keys = X(EnumerableOwnProperties(val, 'key'));
-      for (const P of keys) {
-        let propertyDefinition: ParseNode;
-        for (const propertyNode of propertyNodes) {
-          const propName = PropName(propertyNode);
-          if (propName === P.stringValue()) {
-            propertyDefinition = propertyNode;
-          }
-        }
-        Assert(!!(propertyDefinition!.type === 'PropertyDefinition' && propertyDefinition.PropertyName && propertyDefinition.AssignmentExpression));
-        const propertyValueNode = propertyDefinition.AssignmentExpression;
-        const entryParseRecord = CreateJSONParseRecord(propertyValueNode, P, X(Get(val, P)));
-        entries.push(entryParseRecord);
+      // Index decoded names once. The last definition supplies the value
+      // and its source, even for duplicate keys with different escapes.
+      entries = new Map();
+      const definitions = new Map<string, ParseNode>();
+      for (const property of PropertyDefinitionNodes(typedValNode)) {
+        Assert(property.type === 'PropertyDefinition' && !!property.PropertyName && !!property.AssignmentExpression);
+        definitions.set(PropName(property)!, property.AssignmentExpression);
+      }
+      for (const key of X(EnumerableOwnProperties(val, 'key'))) {
+        const name = key.stringValue();
+        entries.set(name, CreateJSONParseRecord(definitions.get(name)!, key, X(Get(val, key)), typed, val));
       }
     }
   } else {
@@ -374,6 +375,7 @@ function CreateJSONParseRecord(parseNode: ParseNode, key: PropertyKeyValue, val:
   }
   return {
     ParseNode: typedValNode, Key: key, Value: val, Elements: elements, Entries: entries,
+    Contribution: typed && holder ? CaptureLiteralPropertySource(holder.properties.get(key)!) : undefined,
   };
 }
 
@@ -399,6 +401,8 @@ function* JSON_parse([text = Value.undefined, reviver = Value.undefined]: Argume
     || unfiltered instanceof NullValue
     || unfiltered instanceof ObjectValue);
   if (IsCallable(reviver)) {
+    const F = surroundingAgent.activeFunctionObject;
+    Assert((F as BuiltinFunctionObject).nativeFunction === JSON_parse);
     const root = OrdinaryObjectCreate(surroundingAgent.intrinsic('%Object.prototype%'));
     const rootName = Value('');
     X(CreateDataPropertyOrThrow(root, rootName, unfiltered));
@@ -409,28 +413,22 @@ function* JSON_parse([text = Value.undefined, reviver = Value.undefined]: Argume
   }
 }
 
-// proposal-runtime-types (serialization.md): `JSON.parse.<T>(text)` parses and
-// validates in one pass, converting each JSON leaf into its target type. This
-// spec-level implementation parses the text into the ordinary JSON value graph
-// (so a malformed document still throws a SyntaxError) and then walks it against
-// the target Type Record, converting numbers into their numeric value types,
-// filling object and array targets, validating refinements, and rejecting unknown
-// keys, with a TypeError naming the JSON path on any mismatch. The physical fusion
-// the extension describes (writing straight into contiguous typed memory with no
-// intermediate graph) is an implementation strategy, not an observable, so the
-// two-pass form here matches the specified behavior.
+// Validate all syntax before conversion can run user code. Keep the same
+// source association as a reviver, private to this parse and keyed by position.
 export function* TypedJSONParse(text: Value, typeRecord: TypeRecord): ValueEvaluator {
   const jsonString = Q(yield* ToString(text));
-  const parseResult = Q(ParseJSON(jsonString.stringValue()));
-  const unfiltered = parseResult.Value;
-  return Q(yield* CoerceJSON(unfiltered, typeRecord, ''));
+  const parsed = Q(ParseJSON(jsonString.stringValue()));
+  if (typeRecord.Kind === 'any') return parsed.Value;
+  const source = CreateJSONParseRecord(parsed.ParseNode, Value(''), parsed.Value, true);
+  return Q(yield* CoerceJSON(parsed.Value, typeRecord, '', source));
 }
 
 function describeType(t: TypeRecord): string {
   switch (t.Kind) {
     case 'primitive':
       if (t.Name === 'uint' || t.Name === 'int') {
-        const bits = typeof t.Arguments[0] === 'number' ? String(t.Arguments[0]) : '';
+        const width = CanonicalWidthArgument(t.Arguments[0]!);
+        const bits = typeof width === 'number' ? String(width) : '';
         return `${t.Name}${bits}`;
       }
       return t.Name;
@@ -477,13 +475,88 @@ function describeValue(v: Value): string {
   return 'a value';
 }
 
-function jsonTypeError(path: string, t: TypeRecord, value: Value): ThrowCompletion {
+function jsonTypeError(path: string, t: TypeRecord, value: Value, token?: string): ThrowCompletion {
   const where = path === '' ? '' : `at ${path}: `;
-  return Throw.TypeError('$1', Value(`${where}expected ${describeType(t)}, got ${describeValue(value)}`));
+  return Throw.TypeError('$1', Value(`${where}expected ${describeType(t)}, got ${token ?? describeValue(value)}`));
 }
 
-// The recursive converter. Returns the typed value or a TypeError completion.
-function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator {
+// #sec-coercejsonvalue. JSON syntax has already been validated. Shift the
+// decimal point in the digit string before checking integrality. Only the
+// exponent is read as a Number. An exponent beyond the safe range necessarily
+// shifts every nonzero digit outside any supported width or input length.
+function JSONInteger(token: string, bits: number): bigint | undefined {
+  const [, sign, whole, fraction = '', exponent = '0'] = /^(-?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(token)!;
+  const digits = whole + fraction;
+  const first = digits.search(/[1-9]/);
+  if (first < 0) return 0n;
+  const point = whole.length + Number(exponent);
+  // A b-bit integer has at most b decimal digits. Bound the allocation
+  // before padding, including when the exponent overflows to infinity.
+  if (point <= first || point - first > bits || /[1-9]/.test(digits.slice(point))) return undefined;
+  const magnitude = BigInt(digits.slice(first, point).padEnd(point - first, '0'));
+  return sign === '-' ? -magnitude : magnitude;
+}
+
+// Match the numeric boundary's preference for the narrowest exact integer,
+// unsigned before signed at equal width. Read the digits once, bounded by
+// the widest integer alternative. A float must not win on a rounded Number.
+function JSONIntegerMember(value: NumberValue, members: readonly TypeRecord[], source?: JSONParseRecord): TypedNumberValue | undefined {
+  let width = 0;
+  for (const m of members) {
+    if (m.Kind !== 'primitive' || (m.Name !== 'int' && m.Name !== 'uint')) continue;
+    const bits = CanonicalWidthArgument(m.Arguments[0]!);
+    if (typeof bits === 'number') width = Math.max(width, bits);
+  }
+  if (!width) return undefined;
+  const integer = source ? JSONInteger(source.ParseNode.sourceText, width) : R(value);
+  if (integer === undefined) return undefined;
+  let best: TypeRecord | undefined;
+  let rank = Infinity;
+  for (const m of members) {
+    if (m.Kind !== 'primitive' || (m.Name !== 'int' && m.Name !== 'uint')) continue;
+    const order = NumericArmRank(m);
+    if (order !== null && order < rank && fitsNumericType(integer, m.Name, m.Arguments)) {
+      best = m;
+      rank = order;
+    }
+  }
+  if (!best || best.Kind !== 'primitive') return undefined;
+  const bits = CanonicalWidthArgument(best.Arguments[0]!);
+  Assert(typeof bits === 'number');
+  const exact = BigInt(integer);
+  return new TypedNumberValue(bits > 53 ? exact : Number(exact), best);
+}
+
+// A failed union member can replace a parsed property with another Number
+// having the same bits. Only the original contribution supplies digits.
+// Check the ordinary slot without invoking a getter or consulting a prototype.
+function JSONMemberSource(parent: JSONParseRecord | undefined, key: string | number): JSONParseRecord | undefined {
+  if (!parent || !(parent.Value instanceof ObjectValue)) return undefined;
+  const child = typeof key === 'number' ? parent.Elements[key] : parent.Entries?.get(key);
+  return child?.Contribution && IsLiteralPropertySource(parent.Value.properties.get(child.Key), child.Contribution)
+    ? child : undefined;
+}
+
+// A declared class conversion binds its own input, including any extra
+// properties. Give the ordinary binding operation the corresponding source
+// only as it descends into a supplied member. No extra reads or writes.
+function JSONConversionSource(record: JSONParseRecord, path: string): ConversionSource {
+  return {
+    value: record.Value,
+    member(key) {
+      const child = JSONMemberSource(record, key);
+      if (!child) return undefined;
+      return JSONConversionSource(child, typeof key === 'number' ? `${path}[${key}]` : `${path}.${key}`);
+    },
+    integer: (type) => CoerceJSON(record.Value, type, path, record),
+    integerMember: (members) => record.Value instanceof NumberValue ? JSONIntegerMember(record.Value, members, record) : undefined,
+  };
+}
+
+// The recursive converter. A read can supply a different value after user
+// code has run. Only the corresponding parse record can supply source digits.
+function* CoerceJSON(value: Value, t: TypeRecord, path: string, source: JSONParseRecord | undefined): ValueEvaluator {
+  if (source && !SameValue(source.Value, value)) source = undefined;
   switch (t.Kind) {
     case 'any':
       return value;
@@ -491,7 +564,7 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
     // #sec-threading-shared-modifier: the modifier is not observable in the value,
     // so a typed parse against `shared T` coerces against T.
     case 'shared':
-      return Q(yield* CoerceJSON(value, t.Target, path));
+      return Q(yield* CoerceJSON(value, t.Target, path, source));
     case 'primitive': {
       // proposal-runtime-types `sec-composite-json`: the typed parse
       // RE-INTERNS. "Interning is deliberately not on the wire; it is an
@@ -515,81 +588,20 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
         // nested object and array through its own composite case; the final
         // step interns the top over values that are already composites.
         const shape = t.Arguments[0] as TypeRecord;
-        const validated = Q(yield* CoerceJSON(value, shape, path));
+        const validated = Q(yield* CoerceJSON(value, shape, path, source));
         return Q(yield* CompositeFromShape(shape, validated));
       }
       const name = t.Name;
-      // EVERY numeric type, not six of them.
-      //
-      // #sec-coercejsonvalue guards its numeric case with "If _type_ is a
-      // numeric type", and this listed `uint`, `int`, the three common float
-      // widths and `number`. A well-formed JSON number reaching a `decimal32`,
-      // `decimal64`, `float128` or `rational` field fell past every case to the
-      // terminal throw - "expected decimal64, got 1.5" - though the conversion
-      // table has a row for each: "any numeric type" to decimal, and "binary
-      // float or the Number type" to rational.
-      //
-      // `bigint` and `decimal128` stay out, and the 64-bit integers keep their
-      // exactness guard above: the operation's closing paragraph DEFERS those
-      // by name, as "the exact wide numeric types ... whose digits must convert
-      // without first rounding through a Number".
-      const deferredWide = name === 'bigint' || name === 'decimal128';
-      const convertsByTable = !deferredWide
-        && (name === 'float128' || name === 'decimal32' || name === 'decimal64' || name === 'rational');
-      if (name === 'uint' || name === 'int' || name === 'float16' || name === 'float32' || name === 'float64' || name === 'number' || convertsByTable) {
+      if (name === 'uint' || name === 'int') {
+        if (!(value instanceof NumberValue)) return jsonTypeError(path, t, value);
+        return JSONIntegerMember(value, [t], source) ?? jsonTypeError(path, t, value, source?.ParseNode.sourceText);
+      }
+      const convertsByTable = name === 'float128' || name === 'decimal32' || name === 'decimal64' || name === 'rational';
+      if (name === 'float16' || name === 'float32' || name === 'float64' || name === 'number' || convertsByTable) {
         if (!(value instanceof NumberValue)) {
           return jsonTypeError(path, t, value);
         }
         const v = R(value);
-        // AN INTEGER TOKEN WIDER THAN A DOUBLE HOLDS EXACTLY IS REFUSED.
-        //
-        // #sec-coercejsonvalue defers "the exact wide numeric types (the 64-bit
-        // integers, `decimal128`, and `bigint`) WHOSE DIGITS MUST CONVERT
-        // WITHOUT FIRST ROUNDING THROUGH A NUMBER" - and this converts by
-        // rounding through a Number, because the document has already been
-        // parsed into one by the time it arrives here.
-        //
-        // Below 2**53 every integer is a Number exactly, so the rounding is the
-        // identity and the conversion is sound. Above it, it is not:
-        // `JSON.parse.<uint64>('9007199254740993')` answered 9007199254740992,
-        // so a document round-tripped, validated, and came back holding a
-        // DIFFERENT NUMBER. The token's own digits are gone by this point and
-        // cannot be recovered, so the honest answer is to refuse rather than to
-        // guess which of two tokens produced this double.
-        //
-        // The range check below catches the largest of these by accident - a
-        // `uint64` token near 2**64 rounds past the type's maximum - which is
-        // why only the band between 2**53 and the type's range was silent.
-        // INTEGER targets only: a float target has an answer for a large value
-        // (it rounds, and saturates to an infinity), so the exactness question
-        // does not arise there - `JSON.parse.<float64>('1e300')` is 1e300 and
-        // must stay so.
-        //
-        // The bound is 2**53 INCLUSIVE, not exclusive: the token
-        // `9007199254740993` parses to exactly 2**53, so an exclusive bound
-        // lets through the very value that motivated the guard. The cost is
-        // that the exact token `9007199254740992` is refused too, which is
-        // unavoidable - both tokens produce this double and nothing here can
-        // tell them apart.
-        if ((name === 'uint' || name === 'int') && Math.abs(v) >= 2 ** 53) {
-          return jsonTypeError(path, t, value);
-        }
-        // A number token that does not fit its integer target, or a fractional
-        // token targeting an integer type, is a TypeError (the range check).
-        // THE RANGE CHECK IS FOR SIZED INTEGER TARGETS, which is where
-        // #sec-coercejsonvalue puts it: "If _type_ is a sized integer type and
-        // the mathematical value of _value_ is not an integer in the range of
-        // _type_, throw a *TypeError* exception." A float target falls past it
-        // to the conversion below.
-        //
-        // It read `name !== 'number'`, so every float width reached it too.
-        // That was harmless while `fitsNumericType` answered *true* for every
-        // float name; a later change made it check whether a finite value
-        // survives rounding to the width, and this line silently became a range
-        // check on floats - which the operation does not have.
-        if ((name === 'uint' || name === 'int') && !fitsNumericType(v, name, t.Arguments)) {
-          return jsonTypeError(path, t, value);
-        }
         // A FLOAT token is rounded to the width before it is tagged.
         //
         // The integer case above validates rather than converts, and
@@ -651,9 +663,8 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
           }
           return converted.Value;
         }
-        // A plain `number` field stays an ordinary Number; a sized type carries
-        // its type tag.
-        return name === 'number' ? value : new TypedNumberValue(v, t);
+        // A plain `number` field stays an ordinary Number.
+        return value;
       }
       if (name === 'string') {
         return value instanceof JSStringValue ? value : jsonTypeError(path, t, value);
@@ -689,24 +700,28 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
       // no document produces one and there is nothing to accept. Its absence is
       // correct where `null`'s was an omission.
       //
-      // bigint, symbol, and the exact wide types (decimal128, the 64-bit
-      // integers) need digit-level parsing to preserve exactness and are not
-      // handled by this core.
+      // Exact bigint and decimal128 parsing remain deferred.
       return jsonTypeError(path, t, value);
     }
     case 'literal':
       return SameValue(value, t.Value as Value) ? value : jsonTypeError(path, t, value);
     case 'union': {
-      // Resolve by trying each member; the first that accepts the value wins.
-      // For distinguishable unions this agrees with token-type/structure
-      // discrimination, and it naturally routes null to a null member.
+      if (value instanceof NumberValue) {
+        // An actual Number member already admits the ordinary JSON value.
+        if (t.Members.some((m) => m.Kind === 'any' || (m.Kind === 'primitive' && m.Name === 'number'))) return value;
+        const exact = JSONIntegerMember(value, t.Members, source);
+        if (exact) return exact;
+      }
+      // Each alternative sees the same parse record. A later member
+      // observes any changes to the input made by an earlier conversion.
       for (const m of t.Members) {
-        const attempt = EnsureCompletion(yield* CoerceJSON(value, m, path));
+        if (value instanceof NumberValue && m.Kind === 'primitive' && (m.Name === 'int' || m.Name === 'uint')) continue;
+        const attempt = EnsureCompletion(yield* CoerceJSON(value, m, path, source));
         if (attempt.Type === 'normal') {
           return attempt.Value;
         }
       }
-      return jsonTypeError(path, t, value);
+      return jsonTypeError(path, t, value, value instanceof NumberValue ? source?.ParseNode.sourceText : undefined);
     }
     case 'array': {
       if (!(value instanceof ObjectValue)) {
@@ -724,40 +739,46 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
       const elements: Value[] = [];
       for (let i = 0; i < len; i += 1) {
         const el = Q(yield* Get(value, Value(String(i))));
-        elements.push(Q(yield* CoerceJSON(el, t.Element, `${path}[${i}]`)));
+        elements.push(Q(yield* CoerceJSON(el, t.Element, `${path}[${i}]`, JSONMemberSource(source, i))));
       }
       return X(CreateArrayFromList(elements));
     }
-    // A TUPLE, which had no case here at all and fell to the type error - so
-    // `JSON.parse.<[uint8, string]>('[1,"x"]')` was refused with "expected
-    // tuple, got an object or array", and so was every tuple shape reached
-    // through `Composite.<..>` once that path began validating first. A JSON
-    // array is coerced position by position at the element types; a position
-    // past the array's length is a required absence unless the element has an
-    // initial or is a rest; elements past the declared positions are refused
-    // unless the last is a rest, whose type covers them. Mirrors the object
-    // case's treatment of required and optional members.
     case 'tuple': {
       if (!(value instanceof ObjectValue) || X(IsArray(value)) !== Value.true) {
         return jsonTypeError(path, t, value);
       }
       const len = Q(yield* LengthOfArrayLike(value));
-      const declared = t.Elements as readonly { Type: TypeRecord, Rest?: boolean, Initial?: unknown }[];
-      const rest = declared.length > 0 && declared[declared.length - 1]!.Rest ? declared[declared.length - 1]! : undefined;
-      const fixedCount = rest ? declared.length - 1 : declared.length;
-      if (len > fixedCount && !rest) {
+      // Use the same position and length rules as a tuple binding. A rest
+      // declares a sequence, so each supplied token targets one element.
+      const shape = TupleStorageShapeOf(t);
+      const runs = !shape && ScalarRestsOf(t);
+      const range = shape ? TupleLengthRange(shape) : runs && ScalarRestLengthRange(runs);
+      if (!range || len < range.min || len > range.max) {
         return Throw.TypeError('$1', Value(`${path === '' ? '' : `at ${path}: `}expected ${describeType(t)}, got an array of length ${len}`));
       }
-      const elements: Value[] = [];
+      if (runs) {
+        // Different scalar rests require an ordered assignment. The planner
+        // may try multiple widths for the same token, without rereading it.
+        const items: { value: Value, convert: boolean, source?: JSONParseRecord }[] = [];
+        for (let i = 0; i < len; i += 1) {
+          const element = Q(yield* Get(value, Value(String(i))));
+          items.push({ value: element, convert: true, source: JSONMemberSource(source, i) });
+        }
+        const converted = Q(yield* ConvertScalarRestItems([runs], items, (element, type, i) =>
+          CoerceJSON(element, type, `${path}[${i}]`, items[i]!.source)));
+        return X(CreateArrayFromList(converted));
+      }
+      Assert(!!shape);
+      const elements = [];
       for (let i = 0; i < len; i += 1) {
         const el = Q(yield* Get(value, Value(String(i))));
-        const position = i < fixedCount ? declared[i]! : rest!;
-        elements.push(Q(yield* CoerceJSON(el, position.Type, `${path}[${i}]`)));
+        const type = TupleStorageTypeAt(shape, i, len)!;
+        elements.push(Q(yield* CoerceJSON(el, type, `${path}[${i}]`, JSONMemberSource(source, i))));
       }
-      for (let i = len; i < fixedCount; i += 1) {
-        if (declared[i]!.Initial === 'none' || declared[i]!.Initial === undefined) {
-          return Throw.TypeError('$1', Value(`${path === '' ? '' : `at ${path}: `}expected ${describeType(t)}, got an array of length ${len}`));
-        }
+      for (let i = len; i < TuplePrefixLength(shape); i += 1) {
+        const position = TuplePrefixElement(t, i);
+        if (!position || position.Initial === 'none' || position.Initial === undefined) return jsonTypeError(path, t, value);
+        elements.push(Q(yield* ConvertValue(position.Initial, position.Type)));
       }
       return X(CreateArrayFromList(elements));
     }
@@ -782,7 +803,7 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
         for (const ix of t.IndexSignatures) {
           if (Q(yield* IsOfType(k, ix.Key))) {
             const kv = Q(yield* Get(value, k));
-            const coerced = Q(yield* CoerceJSON(kv, ix.Value, `${path}.${k.stringValue()}`));
+            const coerced = Q(yield* CoerceJSON(kv, ix.Value, `${path}.${k.stringValue()}`, JSONMemberSource(source, k.stringValue())));
             X(CreateDataPropertyOrThrow(result, k, coerced));
             admitted = true;
             break;
@@ -799,7 +820,7 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
         const present = Q(yield* HasProperty(value, key));
         if (present === Value.true) {
           const pv = Q(yield* Get(value, key));
-          const coerced = Q(yield* CoerceJSON(pv, p.type, `${path}.${p.key}`));
+          const coerced = Q(yield* CoerceJSON(pv, p.type, `${path}.${p.key}`, typeof p.key === 'string' ? JSONMemberSource(source, p.key) : undefined));
           X(CreateDataPropertyOrThrow(result, key, coerced));
         } else if (p.optional) {
           // #sec-coercejsonvalue: "If _p_'s [[Initial]] is not ~none~, perform !
@@ -832,12 +853,21 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
       // Convert against the base type, then run the refinement as a boundary
       // check (its metadata `validate` hook), the same layering as any other
       // typed boundary in the proposal.
-      const coerced = Q(yield* CoerceJSON(value, t.Base, path));
+      const coerced = Q(yield* CoerceJSON(value, t.Base, path, source));
       const ok = Q(yield* IsOfType(coerced, t));
       return ok ? coerced : jsonTypeError(path, t, value);
     }
     case 'nominal': {
       if (t.EnumMembers) {
+        // Compare in the declared integer domain. Projecting either operand
+        // to Number could pick a different enumerator or admit a fraction.
+        const base = t.Underlying;
+        if (base?.Kind === 'primitive' && (base.Name === 'int' || base.Name === 'uint')) {
+          const integer = Q(yield* CoerceJSON(value, base, path, source));
+          Assert(integer instanceof TypedNumberValue);
+          return t.EnumMembers.find((m) => m instanceof TypedNumberValue && m.value === integer.value)
+            ?? jsonTypeError(path, t, value, source?.ParseNode.sourceText);
+        }
         // #sec-coercejsonvalue: "If value equals the value of an enumerator of
         // type, return that enumerator." An enumerator carries its ENUM as its
         // Type Record while a value read from JSON carries none, and SameValue
@@ -872,10 +902,13 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
       const declaration = (t as { Declaration?: { type?: string } }).Declaration;
       if (declaration?.type === 'ClassDeclaration' || declaration?.type === 'ClassExpression') {
         if (value instanceof ObjectValue && X(IsArray(value)) !== Value.true) {
-          const built = Q(yield* FillClassFromParsedObject(value, t, path, function* coerceMember(member: Value, fieldType: TypeRecord | undefined, key: string): ValueEvaluator {
-            if (fieldType === undefined) return member;
-            return Q(yield* CoerceJSON(member, fieldType, `${path}.${key}`));
-          }));
+          const built = Q(yield* FillClassFromParsedObject(value, t, path, (member, key) => {
+            const child = JSONMemberSource(source, key);
+            return function* coerceMember(fieldType): ValueEvaluator {
+              if (fieldType === undefined) return member;
+              return Q(yield* CoerceJSON(member, fieldType, `${path}.${key}`, child));
+            };
+          }, source && JSONConversionSource(source, path)));
           if (built !== undefined) return built;
         }
         return jsonTypeError(path, t, value);
@@ -883,7 +916,7 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string): ValueEvaluator 
       if (t.Structure) {
         // A type alias for a structural type (the common `type X = { ... }`
         // form) converts against that structure.
-        return Q(yield* CoerceJSON(value, t.Structure, path));
+        return Q(yield* CoerceJSON(value, t.Structure, path, source));
       }
       return jsonTypeError(path, t, value);
     }
@@ -1206,34 +1239,21 @@ function JSON_isRawJSON([value = Value.undefined]: Arguments) {
 
 /** https://tc39.es/ecma262/#sec-static-semantics-shallowestcontainedjsonvalue */
 function ShallowestContainedJSONValue(root: ParseNode): ParseNode | undefined {
-  const F = surroundingAgent.activeFunctionObject;
-  Assert((F as BuiltinFunctionObject).nativeFunction === JSON_parse);
-  const types: ParseNode['type'][] = [
-    'NullLiteral', 'BooleanLiteral', 'NumericLiteral', 'StringLiteral', 'ArrayLiteral', 'ObjectLiteral', 'UnaryExpression',
-  ];
-  let unaryExpression: ParseNode | undefined;
-  let queue = [root];
-  while (queue.length > 0) {
-    const candidate = queue.shift()!;
-    let queuedChildren = false;
-    for (const type of types) {
-      if (candidate?.type === type) {
-        if (type === 'UnaryExpression') {
-          unaryExpression = candidate;
-        } else if (type === 'NumericLiteral') {
-          // skip Assert: candidate is contained within unaryExpression
-          // our AST is different from the spec's AST
-          // Return unaryExpression.
-          return unaryExpression || candidate;
-        } else {
-          return candidate;
-        }
-      }
-      const children = [...avoid_using_children(candidate)];
-      if (!queuedChildren && children.length && Contains(candidate, type)) {
-        queue = queue.concat(children);
-        queuedChildren = true;
-      }
+  // Both ordinary reviver calls and the typed overload use this operation.
+  // In a validated JSON tree the only UnaryExpression is a negative number.
+  const queue = [root];
+  for (const candidate of queue) {
+    switch (candidate.type) {
+      case 'NullLiteral':
+      case 'BooleanLiteral':
+      case 'NumericLiteral':
+      case 'StringLiteral':
+      case 'ArrayLiteral':
+      case 'ObjectLiteral':
+      case 'UnaryExpression':
+        return candidate;
+      default:
+        queue.push(...avoid_using_children(candidate));
     }
   }
   return undefined;
