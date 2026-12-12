@@ -4,7 +4,7 @@
 // one question - could a caller reading the target be misled?; an overload set
 // may mix concrete and generic members, concrete winning.
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown } from '../harness.mts';
+import { evaluated, expectThrown, observeScript } from '../harness.mts';
 
 test('two generic function types that differ only in a name are one type (alpha-equivalence)', () => {
   expect(evaluated('type A = <T: type>(x: T) => T; type B = <U: type>(x: U) => U; String(A === B);')).toBe('true');
@@ -39,13 +39,14 @@ test('an overload set mixes concrete and generic members, concrete winning', () 
   expect(evaluated(`${R} String(route(true));`)).toBe('g');
 });
 
-// Pre-existing and pinned: an INSTANCE is not assignable to an interface
-// by shape when the interface declares a method - `interface Bus { on(name:
-// string): void }` against a class with that very method already throws
-// "SimpleBus is not assignable to Bus" with no generics in sight. The generic
-// identification is in place (the method type carries its TypeParameters, the
-// interface member its own); this flips when instance-to-interface method
-// satisfaction lands.
-test.fails('a class satisfies a generic interface method by shape, with its own parameter names', () => {
+// #sec-interfaces-semantics: a value can supply a structurally compatible
+// method. Its generic binder is local to that method.
+test('a class satisfies a generic interface method by shape, with its own parameter names', () => {
   expect(evaluated('interface Bus { on<T: type>(name: string, h: (e: T) => void): void; } class SimpleBus { on<U: type>(name: string, h: (e: U) => void): void {} } let b: Bus = new SimpleBus(); "ok";')).toBe('ok');
+});
+
+test('a method accepting a fixed callback cannot promise every callback type', () => {
+  const source = 'interface Bus { on<T: type>(h: (e: T) => void): void; } '
+    + 'class FixedBus { on<U: type>(h: (e: string) => void): void {} } let b: Bus = new FixedBus();';
+  expect(observeScript(source)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-assignability' } });
 });

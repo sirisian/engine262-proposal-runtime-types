@@ -64,7 +64,7 @@ import { beginResolvingAlias, endResolvingAlias, tieAliasKnot, recordResolvedAli
 import { FirstInlineCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
 import { BindTypeParameterTyped, toNumericArgument,
-  SubstituteTypeArguments, GenericAliasDeclarationShape, InstantiateGenericAlias, ApplyGenericInterface, IsOfType, TypeNodeToTypeRecord, spreadElementsOf,
+  SubstituteTypeArguments, GenericAliasDeclarationShape, ApplyGenericTypeDeclaration, IsOfType, TypeNodeToTypeRecord, spreadElementsOf,
   pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, operationSlotsFromMembers, RegisterSpecializedFunctionType, ResolveWrittenTypeArgument } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvironment, BindPartialClassSelf, BindTypeArgumentsInto, MetadataObjectFromType, publishedReturnTypeOfFunction, WithClassInterfaceChecks } from '../type-system/runtime.mts';
 import { InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
@@ -3936,31 +3936,10 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
       return GetTypeObject((builtinTypeRecord(intrinsic, bound.Arguments) ?? libraryTypeRecord(intrinsic, bound.Arguments))!);
     }
 
-    if (record.Kind === 'nominal' && record.Declaration.type === 'TypeAliasDeclaration' && (record.Declaration as ParseNode.TypeAliasDeclaration).TypeParameters) {
-      const argRecords: TypeRecord[] = [];
-      const argNames: (string | undefined)[] = [];
-      for (const argNode of node.TypeArguments.TypeArgumentList) {
-        const argument = Q(yield* TypeNodeToTypeRecord(argNode));
-        if ((argNode as { IsSpread?: boolean }).IsSpread) {
-          const elements = spreadElementsOf(argument);
-          if (!elements) return Throw.TypeError('$1', Value('a spread alias type argument must be a tuple or an array of stated extent'));
-          argRecords.push(...elements);
-          argNames.push(...elements.map(() => undefined));
-        } else {
-          argNames.push(typeArgumentNameOf(argNode));
-          argRecords.push(argument);
-        }
-      }
-      // The alias
-      // honoured names in TYPE position and dropped them in expression
-      // position, so `G8` and `type G8 = Grid.<Cols: 8>` disagreed.
-      const aliasDecl = record.Declaration as ParseNode.TypeAliasDeclaration;
-      const instantiated = Q(yield* InstantiateGenericAlias(aliasDecl, argRecords, record, argNames));
-      return GetTypeObject(instantiated);
-    }
-    if (record.Kind === 'nominal' && record.Declaration.type === 'InterfaceDeclaration'
+    if (record.Kind === 'nominal' && (record.Declaration.type === 'TypeAliasDeclaration' || record.Declaration.type === 'InterfaceDeclaration')
       && record.Declaration.TypeParameters?.TypeParameterList.length) {
-      const bound = Q(yield* ApplyGenericInterface(record, node.TypeArguments.TypeArgumentList));
+      const bound = Q(yield* ApplyGenericTypeDeclaration(record, node.TypeArguments.TypeArgumentList));
+      if (record.Declaration.type === 'TypeAliasDeclaration') return GetTypeObject(bound);
       let conflict: string | undefined;
       const applied = MergePartialStructures(bound, RuntimePartialContributions(record.DeclarationIdentity ?? record.Declaration), (key) => {
         conflict ??= key;

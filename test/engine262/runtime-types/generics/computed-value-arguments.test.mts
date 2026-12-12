@@ -108,3 +108,46 @@ test('an imported inferred factory keeps its own builder and parameter bindings'
   }, ['base', 'main']);
   expect(steps.map((s) => s.status)).toEqual(['fulfilled', 'fulfilled']);
 });
+
+const singleton = 'function Single(): type { return type 9; } ';
+
+test.each([
+  ['interface', 'interface G<N: uint8> {}', 'G.<((Nine()))>', 'G.<9>'],
+  ['alias', 'type G<N: uint8> = [N].<string>;', 'G.<((Nine()))>', 'G.<9>'],
+  ['class', 'class G<N: uint8> {}', 'G.<((Nine()))>', 'G.<9>'],
+  ['function', 'function G<N: uint8>(): uint8 { return N; }', 'G.<((Nine()))>()', '9'],
+])('grouping keeps the computed argument kind for a %s', (_kind, declaration, use, expected) => {
+  expect(evaluated(nine + declaration + ' String(' + use + ' === ' + expected + ');')).toBe('true');
+  expect(observeScript(singleton + declaration + use.replace('Nine', 'Single') + ';'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-type-evaluation' } });
+  expect(observeScript('function Big(): uint32 { return 300; } ' + declaration + use.replace('Nine', 'Big') + ';'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-assignability' } });
+});
+
+test.each([
+  'interface G<...N: [].<uint8>, T: type = string> {}',
+  'type G<...N: [].<uint8>, T: type = string> = T;',
+])('a value and its literal type stay distinct during pack assignment in %s', (declaration) => {
+  const src = nine + singleton + declaration;
+  expect(evaluated(src + 'const a = G.<Nine(), (Single())>; String(a === G.<9, Single()> && a !== G.<9, string>);')).toBe('true');
+  expect(evaluated(src + 'let g: any = G; String(g.<Nine(), (Single())> === G.<9, Single()>);')).toBe('true');
+  expect(observeScript(src + 'G.<Single(), (Nine())>;'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-generic-argument' } });
+});
+
+test.each([
+  'interface G<T: type extends string> {}',
+  'type G<T: type extends string> = T;',
+  'class G<T: type extends string> {}',
+  'function G<T: type extends string>() {}',
+])('an erased %s tests a literal type without converting its value', (declaration) => {
+  const src = singleton + declaration + 'let g: any = G; try { g.<(Single())>'
+    + (declaration.startsWith('function') ? '()' : '') + '; throw 1; } catch (e) { if (!(e instanceof TypeError)) throw e; } "ok";';
+  expect(evaluated(src)).toBe('ok');
+});
+
+test('an open argument completes with the current specialization', () => {
+  const src = 'function inc(n: uint8): uint8 { return n + 1; } interface I<N: uint8> {} '
+    + 'function f<M: uint8>() { return I.<(inc(M))>; } String(f.<8>() === I.<9> && f.<4>() === I.<5>);';
+  expect(evaluated(src)).toBe('true');
+});

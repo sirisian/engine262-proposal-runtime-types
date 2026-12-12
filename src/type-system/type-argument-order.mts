@@ -55,11 +55,18 @@ export function typeArgumentNameOf(node: unknown): string | undefined {
   return (node as { ArgumentName?: string }).ArgumentName;
 }
 
+/** Grouping preserves the receiving role. Names and spread markers remain
+ * on the written argument, while the builder result belongs to its call. */
+export function typeArgumentCore(argument: ParseNode.Type): ParseNode.Type {
+  while (argument.type === 'ParenthesizedType') argument = argument.Type;
+  return argument;
+}
+
 /** With positional packs the result of a builder participates in the split.
  * Record its kind per written occurrence, including two equal type records. */
 export function needsComputedArgumentKinds(params: readonly ParseNode.TypeParameter[], args: readonly ParseNode.Type[]): boolean {
   return params.some((p) => p.IsVariadic) && params.some((p) => p.IsValueParameter)
-    && args.some((a) => a.type === 'ComputedType');
+    && args.some((a) => typeArgumentCore(a).type === 'ComputedType');
 }
 
 /** A scalar argument is addressed by its written name or expanded position.

@@ -101,7 +101,7 @@ import { NondeterministicMember } from './evaluable-fragment.mts';
 import { ExcludedGlobalReach } from './fragment-library.mts';
 import { TypeExpressionEvaluabilityViolation } from './builder-evaluability.mts';
 import { LexicalMutationAnalysis } from './lexical-mutations.mts';
-import { needsComputedArgumentKinds, writtenArgumentParameter } from './type-argument-order.mts';
+import { needsComputedArgumentKinds, typeArgumentCore, writtenArgumentParameter } from './type-argument-order.mts';
 import { ClassValueOrigins } from './class-value-origins.mts';
 import {
   iterationInterfaceRecord, protocolInterfaceRecord, registerProtocolReceiver, identityRecord, setParsedIdentityDeclaration, getParsedIdentityDeclaration, generatorPropertyType, GeneratorTypeOfProtocol } from './iteration-types.mts';
@@ -9834,10 +9834,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
+  const receivesInterface = (target: TypeRecord): boolean => target.Kind === 'nominal'
+    ? target.Declaration.type === 'InterfaceDeclaration'
+    : (target.Kind === 'union' || target.Kind === 'intersection') && target.Members.some(receivesInterface);
+  // A cached class description can predate this receiving judgment. Observe
+  // its heritage again before treating an inherited member as absent. Only
+  // an actual import dependency postpones the judgment until linking.
+  const awaitsImportedMembers = (source: TypeRecord, target: TypeRecord): boolean => {
+    if (!unlinkedImports || !nominalClass(source) || !receivesInterface(target)) return false;
+    const inputs = new Set<PreparedBinding>();
+    inferenceInputCollectors.push(inputs);
+    try {
+      hasUnresolvedHeritage(source.Declaration);
+    } finally {
+      inferenceInputCollectors.pop();
+    }
+    return inputs.size > 0;
+  };
   const requireValueAssignable = (source: Known, target: Known, at: ParseNode = root) => {
     if (source && target) {
-      if (ClassValueFitsInterface(source, target, structureOf)) return;
-      if (source.Kind === 'union' && source.Members.some((member) => ClassValueFitsInterface(member, target, structureOf))) {
+      if (ClassValueFitsInterface(source, target, structureOf) || awaitsImportedMembers(source, target)) return;
+      if (source.Kind === 'union' && source.Members.some((member) =>
+        ClassValueFitsInterface(member, target, structureOf) || awaitsImportedMembers(member, target))) {
         for (const member of source.Members) requireValueAssignable(member, target, at);
         return;
       }
@@ -12021,6 +12039,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const resolution = namespace.ResolveExport(Value(key));
     return resolution && resolution !== 'ambiguous' ? resolution : undefined;
   };
+  // A qualified annotation and a namespace expression resolve the same
+  // export. Keep the producer for checks of its bounds and defaults.
+  const namespaceTypeExport = (resolution: ResolvedBindingRecord) => {
+    if (!(resolution.BindingName instanceof JSStringValue)) return undefined;
+    const local = resolution.BindingName.stringValue();
+    // Match instanceTypeOf during linking even when another importer
+    // has already evaluated the producer. Instantiate both sides together.
+    const published = afterTypeEvaluation || root.type !== 'Module' || !('ECMAScriptCode' in resolution.Module)
+      ? PublishedClassDenotation(resolution.Module.Environment, local) : undefined;
+    if (!('ECMAScriptCode' in resolution.Module)) return published && { declaration: published.declaration, published };
+    const source = resolution.Module.ECMAScriptCode as ParseNode.Module;
+    const declaration = published?.declaration ?? ExportedTypeAliasNodesOf(source)?.get(local)
+      ?? ExportedClassNodesOf(source)?.get(local) ?? ExportedInterfaceNodesOf(source)?.get(local);
+    if (declaration) {
+      importedDeclarationSourceModules.set(source, resolution.Module);
+      retainImportedSources(source);
+      return { declaration, published };
+    }
+    return undefined;
+  };
   /** A qualified annotation names the export's declaration, not an equal Type Object. */
   const namespaceTypeDeclaration = (name: ParseNode.TypeName): {
     declaration: ParseNode, published?: ReturnType<typeof PublishedClassDenotation>,
@@ -12036,18 +12074,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           ? resolution.Module : undefined;
         continue;
       }
-      if (!(resolution.BindingName instanceof JSStringValue)) return undefined;
-      const local = resolution.BindingName.stringValue();
-      const published = PublishedClassDenotation(resolution.Module.Environment, local);
-      if (!('ECMAScriptCode' in resolution.Module)) return published && { declaration: published.declaration, published };
-      const source = resolution.Module.ECMAScriptCode as ParseNode.Module;
-      const declaration = published?.declaration ?? ExportedTypeAliasNodesOf(source)?.get(local)
-        ?? ExportedClassNodesOf(source)?.get(local) ?? ExportedInterfaceNodesOf(source)?.get(local);
-      if (declaration) {
-        importedDeclarationSourceModules.set(source, resolution.Module);
-        retainImportedSources(source);
-        return { declaration, published };
-      }
+      return namespaceTypeExport(resolution);
     }
     return undefined;
   };
@@ -12546,12 +12573,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (constructors) descriptions.set('construct', { Kind: 'function',
         Signatures: constructors.map((signature) => ({ ...signature, Return: null })) });
       const environment = afterTypeEvaluation ? importedDeclarationSourceModule(n)?.Environment : undefined;
+      // Instantiating a nominal completes its family, not its public member
+      // signatures. Resolve those in the same producer walk so a method
+      // returning its own class agrees with an imported interface argument.
+      if (environment && published.Kind === 'nominal' && published.Structure) descriptions.set('members', published.Structure);
       const completed = environment ? InstantiateCheckedBindings(descriptions, environment) : descriptions;
       const construct = completed.get('construct');
       if (construct?.Kind === 'function') {
         constructSignatures.set(n, construct.Signatures.map((signature) => ({ Parameters: [...signature.Parameters] })));
       }
-      const instance = contextualErrorBase(completed.get('instance')!);
+      const family = completed.get('instance')!;
+      const members = completed.get('members');
+      const instance = contextualErrorBase(family.Kind === 'nominal' && members ? { ...family, Structure: members } : family);
       classTypeMemo.set(n, instance);
       return instance;
     }
@@ -16586,6 +16619,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const genericDeclarationOrigin = (expression: ParseNode, seen = new Set<ParseNode>()):
     ParseNode.InterfaceDeclaration | ParseNode.TypeAliasDeclaration | ParseNode.ClassDeclaration | ParseNode.ClassExpression | undefined => {
     const node = patternExpression(expression);
+    if (node?.type === 'MemberExpression') {
+      const resolution = importedNamespaceMember(node);
+      const declaration = resolution && namespaceTypeExport(resolution)?.declaration;
+      // A namespace can expose a live class binding. Its current constructor
+      // still requires the ordinary class-value origin proof.
+      return declaration?.type === 'InterfaceDeclaration' || declaration?.type === 'TypeAliasDeclaration' ? declaration : undefined;
+    }
     if (node?.type !== 'IdentifierReference' || seen.has(node) || seen.size >= 256) return undefined;
     seen.add(node);
     const binding = ResolveBindingDeclaration(node, node.name);
@@ -16852,6 +16892,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       return answer;
     };
+    const membershipClass = (type: ParseNode.Type) => {
+      if (type.type !== 'TypeReference' || type.TypeArguments) return undefined;
+      if (type.TypeName.MemberNames.length) {
+        const declaration = namespaceTypeDeclaration(type.TypeName)?.declaration;
+        return declaration?.type === 'ClassDeclaration' && checkedClassOrigins.get(declaration) === true ? declaration : undefined;
+      }
+      const origin = stableClassOrigin(type.TypeName.IdentifierReference, new Set(), false, true);
+      return origin && !origin.arguments ? origin.declaration : undefined;
+    };
     // An admission has an independent effect boundary. A direct default
     // construction already belongs to its exact plain family; this proves
     // membership, not the absence of effects in its constructor or fields.
@@ -16866,14 +16915,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (scalarTarget(from) && scalarTarget(to)
         && !(from.type === 'PredefinedType' && ['any', 'void'].includes(from.keyword))
         && !(from.type === 'TypeReference' && ['any', 'void'].includes(from.TypeName.IdentifierReference.name))) return true;
-      if (from.type !== 'TypeReference' || from.TypeArguments || from.TypeName.MemberNames.length
-        || to.type !== 'TypeReference' || to.TypeArguments || to.TypeName.MemberNames.length) return false;
-      const source = stableClassOrigin(from.TypeName.IdentifierReference, new Set(), false, true), target = stableClassOrigin(to.TypeName.IdentifierReference, new Set(), false, true);
-      if (!source || !target || source.arguments || target.arguments || source.declaration.TypeParameters
-        || source.declaration !== target.declaration) return false;
+      const source = membershipClass(from);
+      if (!source || source.TypeParameters || source !== membershipClass(to)) return false;
       // A completed value can come from an earlier activation. Equal source
       // declarations do not equate freshly evaluated local class families.
-      for (let at = source.declaration.parent; at; at = at.parent) {
+      for (let at = source.parent; at; at = at.parent) {
         if (['FormalParameters', 'ArrowParameters', 'UniqueFormalParameters', 'PropertySetParameterList'].some((key) => key in at)
           || /^(For|While|DoWhile)/.test(at.type) || at.type === 'FieldDefinition' || at.type === 'ClassStaticBlock') return false;
       }
@@ -16903,9 +16949,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const matches = (target: ParseNode.Type): boolean => {
         if (--remaining < 0) return false;
         if (target.type === 'UnionType') return target.Types.some(matches);
-        if (target.type !== 'TypeReference' || target.TypeArguments || target.TypeName.MemberNames.length) return false;
-        const receiving = stableClassOrigin(target.TypeName.IdentifierReference, new Set(), false, true);
-        return !!receiving && !receiving.arguments && receiving.declaration === origin.declaration;
+        return membershipClass(target) === origin.declaration;
       };
       return matches(type);
     };
@@ -18431,12 +18475,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // builder call whose result is the argument itself, not a type, so it is
   // no closed type annotation; the application binds it.
   const computedArgumentParameter = (node: ParseNode.Type): DeferredTypeCheck['argumentParameter'] | 'receiver' => {
-    if (node.type !== 'ComputedType' || node.parent?.type !== 'TypeArguments') return undefined;
+    if (node.type !== 'ComputedType') return undefined;
+    while (node.parent?.type === 'ParenthesizedType') node = node.parent;
+    if (node.parent?.type !== 'TypeArguments') return undefined;
     const list = node.parent, application = list.parent;
     let target;
     if (application?.type === 'TypeArgumentsExpression') {
       const callee = unparenthesized(application.Expression);
-      target = stableClassOrigin(callee)?.declaration;
+      // Use the same origin as expression admission. In particular, an
+      // interface or alias can demand a closed argument before body entry.
+      target = genericDeclarationOrigin(callee) ?? stableClassOrigin(callee)?.declaration;
       if (!target) {
         const binding = callee.type === 'IdentifierReference' ? ResolveBindingDeclaration(callee, callee.name) : undefined;
         if (binding?.kind !== 'function') return 'receiver';
@@ -18446,7 +18494,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const head = application.TypeName.IdentifierReference;
       const binding = ResolveBindingDeclaration(head, head.name);
       target = application.TypeName.MemberNames.length ? namespaceTypeDeclaration(application.TypeName)?.declaration
-        : binding?.kind === 'import' ? moduleCheckInputs.get(root)?.classes?.get(head.name) : binding?.node;
+        : binding?.kind === 'import' ? declarationAt(head, head.name, classNodes.get(head.name) ?? interfaceNodes.get(head.name)) : binding?.node;
     }
     const parameters = (target as { TypeParameters?: ParseNode.TypeParameters } | undefined)?.TypeParameters?.TypeParameterList;
     if (!parameters) return undefined;
@@ -18685,7 +18733,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!open && !defaultSource && ['TypeReference', 'ComputedType', 'ArrayType', 'KeyOfType', 'IndexedAccessType', 'ParameterizedType'].includes(node.type)) {
       const obligation = deferredTypeCheck(node);
       const parameter = computedArgumentParameter(node);
-      // An erased constructor can denote a different family on its next read.
+      // An erased receiver can denote a different family on its next read.
       // The actual application owns both the kind and the builder evaluation.
       if (parameter === 'receiver') return result;
       if (parameter === 'unassigned' || parameter?.IsValueParameter) obligation.argumentParameter = parameter;
@@ -20448,7 +20496,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const pendingArguments = new Set<string>();
     const pendingAssignment = (): ReadonlySet<string> => new Set(typeParams.map((parameter) => parameter.Name));
     if (validation && !validation.complete) requireTypeArgumentArity(argNodes, typeParams, 'the call');
-    type Entry = { node: ParseNode | null, record: TypeRecord | null, name: string | undefined };
+    type Entry = { node: ParseNode | null, record: TypeRecord | null, name: string | undefined, value?: boolean };
     const entries: Entry[] = [];
     for (const a of argNodes) {
       if ((a as { IsSpread?: boolean }).IsSpread) {
@@ -20481,7 +20529,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return pendingAssignment();
         }
       } else {
-        entries.push({ node: a, record: null, name: typeArgumentNameOfShared(a) });
+        const value = evaluatedArgumentKinds.get(typeArgumentCore(a as ParseNode.Type));
+        entries.push({ node: a, record: null, name: typeArgumentNameOfShared(a), value });
       }
     }
     const assigned = assignTypeArgumentsShared(
@@ -20491,8 +20540,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       (index, entry) => {
         const tp = typeParams[index];
         if (!tp.Variadic) return true;
-        const value = entry.node && evaluatedArgumentKinds.get(entry.node);
-        if (typeof value === 'boolean' && value !== (tp.Kind === 'value')) return false;
+        if (entry.value !== undefined && entry.value !== (tp.Kind === 'value')) return false;
         const constraint = typeParameterConstraint(tp, into, typeParams);
         const record = entry.record ?? (entry.node ? resolveType(entry.node as ParseNode.Type) : null);
         return !constraint || !record || mentionsTypeParameter(constraint) || mentionsTypeParameter(record)
@@ -20539,14 +20587,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         if (!bad) kinded.set(tp.Name, argument);
       }
-      if (validation && run.some((entry) => entry.node && evaluatedArgumentKinds.has(entry.node)
-          && evaluatedArgumentKinds.get(entry.node) !== (tp.Kind === 'value'))) {
+      if (validation && run.some((entry) => entry.value !== undefined && entry.value !== (tp.Kind === 'value'))) {
         reportType('rt-generic-argument', validation.application, '$1 requires a $2 argument', Value(tp.Name), Value(tp.Kind));
         return;
       }
-      const resolvedRun = run.map((e) => e.record ?? kinded.get(tp.Name)
-        ?? (describeConstruction && e.node?.type === 'ComputedType' ? computedConstructionArgument(e.node) : null)
-        ?? captureLexicalTypeParameters(resolveType(e.node as ParseNode.Type), e.node!));
+      const resolvedRun = run.map((e) => {
+        const core = describeConstruction && e.node ? typeArgumentCore(e.node as ParseNode.Type) : null;
+        return e.record ?? kinded.get(tp.Name)
+          ?? (core?.type === 'ComputedType' ? computedConstructionArgument(core) : null)
+          ?? captureLexicalTypeParameters(resolveType(e.node as ParseNode.Type), e.node!);
+      });
       if (resolvedRun.some((r) => !r)) {
         pendingArguments.add(tp.Name);
         return;

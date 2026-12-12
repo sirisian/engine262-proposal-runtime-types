@@ -252,18 +252,17 @@
         "main": "import {Has,E} from \"dep\";import {Has as Other} from \"other\";const x:Other.<E>=new E();"
       },
       "expected": {
-        "status": "rejected",
+        "status": "fulfilled",
         "loaded": [
           "main",
           "dep",
           "other"
         ],
-        "bodyEntries": [],
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_ASSIGNABILITY",
-          "phase": "static"
-        }
+        "bodyEntries": [
+          "dep",
+          "other",
+          "main"
+        ]
       }
     },
     {
@@ -400,6 +399,135 @@
           "dep"
         ],
         "errorClass": "Error"
+      }
+    },
+    {
+      "name": "distinct nominal interfaces with compatible public members",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "other": "export interface Has<T:type>{get():T;}",
+        "main": "import {Has,E} from \"dep\";import {Has as Other} from \"other\";if(Has.<E>===Other.<E>||!Reflect.isAssignable(E,Has.<E>)||Reflect.isAssignable(E,Other.<E>))throw 1;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main",
+          "dep",
+          "other"
+        ],
+        "bodyEntries": [
+          "dep",
+          "other",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "structural receipt preserves the instance",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "other": "export interface Has<T:type>{get():T;}",
+        "main": "import {Has,E} from \"dep\";import {Has as Other} from \"other\";const a=new E();const x:Other.<E>=a;if(x.get()!==a)throw 1;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main",
+          "dep",
+          "other"
+        ],
+        "bodyEntries": [
+          "dep",
+          "other",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "qualified argument retains the producer family",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "other": "export interface Has<T:type>{get():T;}",
+        "main": "import * as ns from \"dep\";import {Has as Other} from \"other\";const x:Other.<ns.E>=new ns.E();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main",
+          "dep",
+          "other"
+        ],
+        "bodyEntries": [
+          "dep",
+          "other",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "incompatible method result",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "other": "export interface Has<T:type>{get():T;}",
+        "main": "import {Has,E} from \"dep\";import {Has as Other} from \"other\";class E2{}const x:Other.<E2>=new E();"
+      },
+      "expected": {
+        "status": "rejected",
+        "loaded": [
+          "main",
+          "dep",
+          "other"
+        ],
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "structural receipt grants no reference permission",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "other": "export interface Has<T:type>{get():T;}",
+        "main": "import {Has,E} from \"dep\";import {Has as Other} from \"other\";let e:E=new E();let ref x:Other.<E>=e;"
+      },
+      "expected": {
+        "status": "rejected",
+        "loaded": [
+          "main",
+          "dep",
+          "other"
+        ],
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "structural receipt establishes no nominal bound",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "other": "export interface Has<T:type>{get():T;}",
+        "main": "import {Has,E} from \"dep\";import {Has as Other} from \"other\";function f<T:type extends Other.<E>>(){}f.<E>();"
+      },
+      "expected": {
+        "status": "rejected",
+        "loaded": [
+          "main",
+          "dep",
+          "other"
+        ],
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "phase": "static"
+        }
       }
     }
   ]

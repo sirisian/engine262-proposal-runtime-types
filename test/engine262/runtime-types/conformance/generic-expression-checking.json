@@ -2290,6 +2290,385 @@
           "main"
         ]
       }
+    },
+    {
+      "name": "interface-computed-grouped",
+      "modules": {
+        "main": "interface I<T:type extends string>{}function arg():type{return uint8;}I.<((arg()))>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-computed-unused",
+      "modules": {
+        "main": "interface I<T:type extends string>{}function arg():type{return uint8;}function unused(){I.<arg()>;}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-computed-saved",
+      "modules": {
+        "main": "interface I<T:type extends string>{}function arg():type{return uint8;}const app=I.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-computed-typed-alias",
+      "modules": {
+        "main": "interface I<T:type extends string>{}function arg():type{return uint8;}const J:type=I;J.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "alias-computed-grouped",
+      "modules": {
+        "main": "type A<T:type extends string>=T;function arg():type{return uint8;}A.<(arg())>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-namespace-static",
+      "modules": {
+        "dep": "export interface I<T:type extends string>{}",
+        "main": "import * as n from \"dep\";n.I.<uint8>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "interface-namespace-caller",
+      "modules": {
+        "dep": "export interface I<T:type extends string>{}function arg():type{return string;}",
+        "main": "import * as n from \"dep\";function arg():type{return uint8;}n.I.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep"
+        ],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "alias-namespace-saved",
+      "modules": {
+        "dep": "export type A<T:type extends string>=T;",
+        "main": "import * as n from \"dep\";function arg():type{return uint8;}const J=n.A;J.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep"
+        ],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-namespace-nested",
+      "modules": {
+        "dep": "export interface I<T:type extends string>{}",
+        "relay": "export * as q from \"dep\";",
+        "main": "import * as n from \"relay\";function arg():type{return uint8;}n.q.I.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep",
+          "relay"
+        ],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-computed-reexport",
+      "modules": {
+        "dep": "export interface I<T:type extends string>{}",
+        "relay": "export {I as J} from \"dep\";",
+        "main": "import {J} from \"relay\";function arg():type{return uint8;}J.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep",
+          "relay"
+        ],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-namespace-computed-bound",
+      "modules": {
+        "dep": "function b(){return string;}export interface I<T:type extends b()>{}",
+        "main": "import * as n from \"dep\";function arg():type{return uint8;}n.I.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep"
+        ],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-namespace-throw",
+      "modules": {
+        "dep": "export interface I<T:type extends string>{}throw new RangeError();",
+        "main": "import * as n from \"dep\";function arg():type{return uint8;}n.I.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep"
+        ],
+        "errorClass": "RangeError"
+      }
+    },
+    {
+      "name": "interface-namespace-match",
+      "modules": {
+        "dep": "export interface I<T:type extends uint8>{}",
+        "main": "import * as n from \"dep\";function arg():type{return uint8;}n.I.<arg()>;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "interface-computed-failure",
+      "modules": {
+        "main": "interface I<T:type>{}function arg():type{throw new Error();}I.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_TYPE_EVALUATION",
+          "rule": "rt-type-evaluation",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-computed-bypassed-default",
+      "modules": {
+        "main": "interface I<T:type extends string=fail()>{}function fail():type{throw new Error();}function ok():type{return string;}I.<ok()>;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "interface-computed-invalid-explicit",
+      "modules": {
+        "main": "interface I<T:type extends string=fail()>{}function fail():type{throw new Error();}function arg():type{return uint8;}I.<arg()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "interface-computed-getter",
+      "modules": {
+        "main": "interface I<T:type extends string>{}function arg():type{return uint8;}let c=0;const o={get t(){c++;return I;}};try{o.t.<arg()>;throw 1;}catch(e){if(!(e instanceof TypeError)||c!==1)throw e;}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "interface-computed-shadow",
+      "modules": {
+        "dep": "export interface I<T:type extends string>{}",
+        "main": "import * as n from \"dep\";function arg():type{return uint8;}function f(n:any){try{n.I.<arg()>;throw 1;}catch(e){if(!(e instanceof TypeError))throw e;}}f(n);"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "class-computed-imported-domain",
+      "modules": {
+        "dep": "export class B<N:uint8>{}",
+        "main": "import * as n from \"dep\";function Big():uint32{return 300;}let x:n.B.<Big()>|null=null;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep"
+        ],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_TYPE_EVALUATION",
+          "rule": "rt-type-evaluation",
+          "phase": "pre-evaluation"
+        }
+      }
+    },
+    {
+      "name": "class-computed-imported-domain-fits",
+      "modules": {
+        "dep": "export class B<N:uint8>{}",
+        "main": "import {B} from \"dep\";function Nine():uint8{return 9;}let x:B.<(Nine())>|null=null;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "interface-computed-default",
+      "modules": {
+        "main": "function Nine():uint8{return 9;}interface I<N:uint8=(Nine())>{}if(I.<>!==I.<9>)throw 1;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "alias-computed-named",
+      "modules": {
+        "main": "function Nine():uint8{return 9;}function Ty():type{return string;}type A<T:type,N:uint8>=[N].<T>;if(A.<N:(Nine()),T:Ty()>!==A.<string,9>)throw 1;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "interface-computed-spread",
+      "modules": {
+        "main": "function Nine():uint8{return 9;}interface I<T:type,U:type,N:uint8>{}type P=[string,boolean];if(I.<...P,Nine()>!==I.<string,boolean,9>)throw 1;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "interface-computed-pack-domain",
+      "modules": {
+        "main": "function Nine():uint8{return 9;}function Big():uint32{return 300;}function Ty():type{return string;}interface I<...N:[].<uint8>,T:type>{}I.<Nine(),Big(),Ty()>;"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_GENERIC_ARGUMENT",
+          "rule": "rt-generic-argument",
+          "phase": "pre-evaluation"
+        }
+      }
     }
   ]
 }

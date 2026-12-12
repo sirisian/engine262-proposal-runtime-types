@@ -790,14 +790,15 @@
       "expected": {
         "status": "rejected",
         "loaded": [
-          "main",
-          "dep"
-        ],
-        "bodyEntries": [
-          "dep",
           "main"
         ],
-        "errorClass": "TypeError"
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_REFERENCE_REBINDING",
+          "rule": "rt-reference-rebinding",
+          "phase": "static"
+        }
       }
     },
     {
@@ -912,6 +913,44 @@
           "dep"
         ],
         "errorClass": "ReferenceError"
+      }
+    },
+    {
+      "name": "renamed-import-rebind-in-unused-function",
+      "modules": {
+        "main": "import {r as s} from \"dep\";function f(){let x=2;ref s=x;}",
+        "dep": "let x=1,y=3;export let ref r=x;export function set(v){x=v;}export function redirect(){ref r=y;}"
+      },
+      "expected": {
+        "status": "rejected",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_REFERENCE_REBINDING",
+          "rule": "rt-reference-rebinding",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "local-reference-shadows-import",
+      "modules": {
+        "main": "import {r} from \"dep\";function f(){let a=1,b=2;let ref r=a;ref r=b;return r;}if(f()!==2||r!==1)throw 1;",
+        "dep": "let x=1,y=3;export let ref r=x;export function set(v){x=v;}export function redirect(){ref r=y;}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main",
+          "dep"
+        ],
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
       }
     }
   ]

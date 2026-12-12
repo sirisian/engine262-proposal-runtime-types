@@ -199,17 +199,15 @@
         "main": "import {Has,E} from \"dep\";interface Other<T:type>{get():T;}class D extends E{}const x:Other.<E>=new D();"
       },
       "expected": {
-        "status": "rejected",
+        "status": "fulfilled",
         "loaded": [
           "main",
           "dep"
         ],
-        "bodyEntries": [],
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_ASSIGNABILITY",
-          "phase": "static"
-        }
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
       }
     },
     {
@@ -832,6 +830,247 @@
         ],
         "bodyEntries": [
           "dep",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "inherited implementation retains its actual declaration",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "main": "import {Has,E} from \"dep\";interface Other<T:type>{get():T;}class D extends E{}if(!Reflect.isAssignable(D,Has.<E>)||Reflect.isAssignable(D,Other.<E>))throw 1;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main",
+          "dep"
+        ],
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "inherited method supplies a structural value",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "main": "import {Has,E} from \"dep\";interface Other<T:type>{get():T;}class D extends E{}const a=new D();const x:Other.<E>=a;if(x.get()!==a)throw 1;"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main",
+          "dep"
+        ],
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "inherited method returns the base contract",
+      "modules": {
+        "dep": "export interface Has<T:type>{get():T;}export class E implements Has.<E>{get():E{return this;}}",
+        "main": "import {Has,E} from \"dep\";interface Other<T:type>{get():T;}class D extends E{}const x:Other.<D>=new D();"
+      },
+      "expected": {
+        "status": "rejected",
+        "loaded": [
+          "main",
+          "dep"
+        ],
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "imported member required by initializer",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}class D extends E{}const x:Other=new D();",
+        "dep": "export class E{get():string{return \"x\";}}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ],
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "imported member required by return",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}class D extends E{}function f():Other{return new D();}f();",
+        "dep": "export class E{get():string{return \"x\";}}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ],
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "imported member required by argument",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}class D extends E{}function take(x:Other){}take(new D());",
+        "dep": "export class E{get():string{return \"x\";}}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ],
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "imported member required by intermediate",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}class A extends E{}class D extends A{}const x:Other=new D();",
+        "dep": "export class E{get():string{return \"x\";}}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ],
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "imported member required by alias",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}const A=E;class D extends A{}const x:Other=new D();",
+        "dep": "export class E{get():string{return \"x\";}}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ],
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "imported member required by union",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}class D extends E{}const x:Other|null=new D();",
+        "dep": "export class E{get():string{return \"x\";}}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ],
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "imported member through namespace",
+      "modules": {
+        "main": "import * as ns from \"dep\";interface Other{get():string;}class D extends ns.E{}const x:Other=new D();",
+        "dep": "export class E{get():string{return \"x\";}}"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ],
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "linked member has incompatible result",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}class D extends E{}const x:Other=new D();",
+        "dep": "export class E{get():number{return 1;}}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "phase": "static"
+        },
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "linked base has no such member",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}class D extends E{}const x:Other=new D();",
+        "dep": "export class E{}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "phase": "static"
+        },
+        "loaded": [
+          "main",
+          "dep"
+        ]
+      }
+    },
+    {
+      "name": "unrelated import cannot postpone a local mismatch",
+      "modules": {
+        "main": "import {E} from \"dep\";interface Other{get():string;}class D{}const x:Other=new D();",
+        "dep": "export class E{get():string{return \"x\";}}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "phase": "static"
+        },
+        "loaded": [
           "main"
         ]
       }

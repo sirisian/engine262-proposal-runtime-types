@@ -707,13 +707,11 @@
       },
       "expected": {
         "status": "rejected",
-        "bodyEntries": [
-          "dep"
-        ],
+        "bodyEntries": [],
         "errorClass": "StaticTypeError",
         "diagnostic": {
           "code": "RT_IMPOSSIBLE_TEST",
-          "phase": "pre-evaluation"
+          "phase": "static"
         }
       }
     },
@@ -962,6 +960,128 @@
           "main"
         ]
       }
+    },
+    {
+      "name": "direct-namespace-reexport",
+      "modules": {
+        "dep": "export class C{}",
+        "relay": "export {C as K} from \"dep\";",
+        "main": "import * as ns from \"relay\";function f(c:ns.K){if(c instanceof ns.K){}}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_IMPOSSIBLE_TEST",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "direct-namespace-nested",
+      "modules": {
+        "dep": "export class C{}",
+        "relay": "export * as nested from \"dep\";",
+        "main": "import * as ns from \"relay\";function f(c:ns.nested.C){if(c instanceof ns.nested.C){}}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_IMPOSSIBLE_TEST",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "direct-namespace-side-effect",
+      "modules": {
+        "dep": "export class C{}",
+        "change": "import {C} from \"dep\";Object.defineProperty(C,Symbol.hasInstance,{value:()=>false});",
+        "main": "import * as ns from \"dep\";import \"change\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}f(new ns.C());"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "change",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "direct-namespace-producer-hook",
+      "modules": {
+        "dep": "export class C{}Object.defineProperty(C,Symbol.hasInstance,{value:()=>false});",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}f(new ns.C());"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "direct-namespace-dependency-throws",
+      "modules": {
+        "dep": "export class C{}throw new RangeError();",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep"
+        ],
+        "errorClass": "RangeError"
+      }
+    },
+    {
+      "name": "direct-namespace-clean-cycle",
+      "modules": {
+        "dep": "import \"main\";export class C{}",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_IMPOSSIBLE_TEST",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "direct-namespace-hook-cycle",
+      "modules": {
+        "dep": "import \"main\";export class C{}Object.defineProperty(C,Symbol.hasInstance,{value:()=>false});",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}f(new ns.C());"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "dep",
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "direct-namespace-unavailable-cycle",
+      "modules": {
+        "dep": "import * as ns from \"main\";new ns.C();",
+        "main": "import \"dep\";export class C{}"
+      },
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "dep"
+        ],
+        "errorClass": "ReferenceError"
+      }
     }
   ],
   "sequences": [
@@ -1073,6 +1193,254 @@
           "bodyEntries": [
             "second"
           ]
+        }
+      ]
+    },
+    {
+      "name": "direct-namespace-cached-hook",
+      "modules": {
+        "dep": "export class C{}",
+        "change": "import {C} from \"dep\";Object.defineProperty(C,Symbol.hasInstance,{value:()=>false});",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}f(new ns.C());"
+      },
+      "entries": [
+        "dep",
+        "change",
+        "main",
+        "main"
+      ],
+      "expected": [
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "dep"
+          ]
+        },
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "change"
+          ]
+        },
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "main"
+          ]
+        },
+        {
+          "status": "fulfilled",
+          "bodyEntries": []
+        }
+      ]
+    },
+    {
+      "name": "direct-namespace-cached-stable",
+      "modules": {
+        "dep": "export class C{}",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}"
+      },
+      "entries": [
+        "dep",
+        "main",
+        "main"
+      ],
+      "expected": [
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "dep"
+          ]
+        },
+        {
+          "status": "rejected",
+          "bodyEntries": [],
+          "errorClass": "StaticTypeError",
+          "diagnostic": {
+            "code": "RT_IMPOSSIBLE_TEST",
+            "phase": "static"
+          }
+        },
+        {
+          "status": "rejected",
+          "bodyEntries": [],
+          "errorClass": "StaticTypeError",
+          "diagnostic": {
+            "code": "RT_IMPOSSIBLE_TEST",
+            "phase": "static"
+          }
+        }
+      ]
+    },
+    {
+      "name": "direct-namespace-failed-then-replaced",
+      "modules": {
+        "dep": "export class C{}",
+        "change": "import {C} from \"dep\";Object.defineProperty(C,Symbol.hasInstance,{value:()=>false});",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}",
+        "second": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C)throw new Error(\"hook ignored\");}f(new ns.C());"
+      },
+      "entries": [
+        "main",
+        "change",
+        "second"
+      ],
+      "expected": [
+        {
+          "status": "rejected",
+          "bodyEntries": [],
+          "errorClass": "StaticTypeError",
+          "diagnostic": {
+            "code": "RT_IMPOSSIBLE_TEST",
+            "phase": "static"
+          }
+        },
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "dep",
+            "change"
+          ]
+        },
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "second"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "direct-namespace-cached-same",
+      "modules": {
+        "dep": "export class C{}export class D{}",
+        "main": "import * as ns from \"dep\";const v:ns.C=new ns.C();"
+      },
+      "entries": [
+        "dep",
+        "main"
+      ],
+      "expected": [
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "dep"
+          ]
+        },
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "main"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "direct-namespace-cached-mixed",
+      "modules": {
+        "dep": "export class C{}export class D{}",
+        "main": "import * as ns from \"dep\";import {C} from \"dep\";const v:ns.C=new C();const w:C=new ns.C();"
+      },
+      "entries": [
+        "dep",
+        "main"
+      ],
+      "expected": [
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "dep"
+          ]
+        },
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "main"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "direct-namespace-cached-other",
+      "modules": {
+        "dep": "export class C{}export class D{}",
+        "main": "import * as ns from \"dep\";const v:ns.C=new ns.D();"
+      },
+      "entries": [
+        "dep",
+        "main"
+      ],
+      "expected": [
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "dep"
+          ]
+        },
+        {
+          "status": "rejected",
+          "bodyEntries": [],
+          "errorClass": "StaticTypeError",
+          "diagnostic": {
+            "code": "RT_ASSIGNABILITY",
+            "phase": "static"
+          }
+        }
+      ]
+    },
+    {
+      "name": "direct-namespace-cached-call",
+      "modules": {
+        "dep": "export class C{}export class D{}",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C){}}f(new ns.C());"
+      },
+      "entries": [
+        "dep",
+        "main"
+      ],
+      "expected": [
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "dep"
+          ]
+        },
+        {
+          "status": "rejected",
+          "bodyEntries": [],
+          "errorClass": "StaticTypeError",
+          "diagnostic": {
+            "code": "RT_IMPOSSIBLE_TEST",
+            "phase": "static"
+          }
+        }
+      ]
+    },
+    {
+      "name": "direct-namespace-cached-forward",
+      "modules": {
+        "dep": "export class C{}export class D{}",
+        "main": "import * as ns from \"dep\";function f(c:ns.C){if(c instanceof ns.C){}}function g(x:ns.C){f(x);}"
+      },
+      "entries": [
+        "dep",
+        "main"
+      ],
+      "expected": [
+        {
+          "status": "fulfilled",
+          "bodyEntries": [
+            "dep"
+          ]
+        },
+        {
+          "status": "rejected",
+          "bodyEntries": [],
+          "errorClass": "StaticTypeError",
+          "diagnostic": {
+            "code": "RT_IMPOSSIBLE_TEST",
+            "phase": "static"
+          }
         }
       ]
     }

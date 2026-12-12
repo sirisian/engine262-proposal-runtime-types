@@ -5,7 +5,7 @@
 // mis-positioned (the argument landed in position 0), which is the exact
 // failure the unknown-name rule exists to prevent.
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown, expectStaticTypeError, expectEarlyError } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectThrown, expectStaticTypeError, expectEarlyError } from '../harness.mts';
 
 // A field over a parameter takes its value through the constructor: a plain
 // literal is not a value of an opaque parameter (generic-body-checking).
@@ -47,7 +47,7 @@ test('the named-argument error surface on a class', () => {
     [`${BUFFER} new Buffer.<Sizee: 1>();`, 'does not name a type parameter'],
     [`${BUFFER} new Buffer.<uint8, T: uint16>();`, 'supplied twice'],
     [`${BUFFER} new Buffer.<Size: 1, uint8>();`, 'positional type argument follows a named argument'],
-    [`${BUFFER} function f() { return new Buffer.<Sizee: 1>(); }`, 'does not name a type parameter'],
+    [`${BUFFER} const B = Buffer; function f() { return new B.<Sizee: 1>(); }`, 'does not name a type parameter'],
     [`${BUFFER} const B = Buffer.<Sizee: 1>;`, 'does not name a type parameter'],
   ];
   for (const [source, message] of refusals) {
@@ -58,6 +58,13 @@ test('the named-argument error surface on a class', () => {
   expectEarlyError(`${BUFFER} new Buffer.<Size: 1, Size: 2>();`, 'SyntaxError');
   // A string where `Size: uint32` takes a value: the value domain's refusal.
   expectStaticTypeError(`${BUFFER} new Buffer.<Size: 'x'>();`);
+});
+
+test('a deferred global read uses the parameter names of the constructor it sees', () => {
+  const deferred = `${BUFFER} function f() { return new Buffer.<Sizee: 1>(); }`;
+  expectStaticTypeError(deferred + ' f();');
+  expect(evaluatedSequence([deferred + ' "ready";', 'Buffer = class Valid<Sizee: uint32> {}; f(); "ok";'])).toBe('ok');
+  expect(evaluatedSequence([deferred + ' "ready";', 'try { f(); throw 1; } catch (e) { e instanceof TypeError ? "type" : "other"; }'])).toBe('type');
 });
 
 test('an unnamed middle parameter with a default is filled, not skipped', () => {

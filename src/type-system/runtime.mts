@@ -63,7 +63,7 @@ import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
 } from './budget.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
-import { libraryTypeParameterNames, needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf, assignTypeArguments } from './type-argument-order.mts';
+import { libraryTypeParameterNames, needsComputedArgumentKinds, typeArgumentCore, writtenArgumentParameter, typeArgumentNameOf, assignTypeArguments } from './type-argument-order.mts';
 import { FirstInlineCycle, IsReferenceClass, IsSharableValueType, IsValueType, LayoutOf, setLayoutSubstituter, SubclassAddsStorageOver } from './layout.mts';
 import { type MetadataRecord, restElementType, UnderlyingOf } from './records.mts';
 import { inferRegExpLiteralType } from './regexp-inference.mts';
@@ -1329,8 +1329,10 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
       } else {
         record = run[0]!.record;
       }
-      if (record.Kind === 'literal' && constraint) {
-        const converted = EnsureCompletion(yield* CheckedConvertValue(record.Value as Value, constraint as never));
+      // A literal type supplied for T: type extends U must satisfy U
+      // unchanged. Only a value parameter converts the literal's value.
+      if (q.IsValueParameter && record.Kind === 'literal' && constraint) {
+        const converted = EnsureCompletion(yield* CheckedConvertValue(record.Value as Value, constraint));
         if (converted.Type !== 'normal') {
           return Throw.TypeError('$1 is not assignable to $2', Value(displayType(record)), Value(displayType(constraint)));
         }
@@ -1338,7 +1340,6 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
         // 4 over a `number` base failed its own formal's boundary.
         record = { ...record, Value: converted.Value as Value, Base: constraint } as TypeRecord;
       } else if (constraint && !Q(yield* ConstraintAdmits(record, constraint))) {
-        // A non-literal explicit argument is checked against the constraint here (#sec-computed-constraints step 8).
         return Throw.TypeError('$1 is not assignable to $2', Value(displayType(record)), Value(displayType(constraint)));
       }
     }
@@ -1518,38 +1519,33 @@ export function* GenericAliasDeclarationShape(
   }
 }
 
-/** Resolve written interface arguments before entering the declaration context. */
-export function* ApplyGenericInterface(record: TypeRecord, argumentsList: readonly ParseNode.Type[]): PlainEvaluator<TypeRecord> {
-  Assert(record.Kind === 'nominal' && record.Declaration.type === 'InterfaceDeclaration');
-  return yield* ApplyQualifiedGenericDeclaration(record, argumentsList);
-}
-
-/** Written arguments belong to the use site; defaults and bodies to the declaration. */
-function* ApplyQualifiedGenericDeclaration(record: TypeRecord, argumentsList: readonly ParseNode.Type[]): PlainEvaluator<TypeRecord> {
+/** Resolve written arguments in the caller. Keep each builder result's kind
+ * through pack assignment, before applying the declaration's own context. */
+export function* ApplyGenericTypeDeclaration(record: TypeRecord, argumentsList: readonly ParseNode.Type[]): PlainEvaluator<TypeRecord> {
   const records: TypeRecord[] = [];
   const names: (string | undefined)[] = [];
   Assert(record.Kind === 'nominal' && (record.Declaration.type === 'InterfaceDeclaration'
     || record.Declaration.type === 'TypeAliasDeclaration'));
   const parameters = record.Declaration.TypeParameters?.TypeParameterList ?? [];
+  const kinds: (boolean | undefined)[] | undefined = needsComputedArgumentKinds(parameters, argumentsList) ? [] : undefined;
   for (const argument of argumentsList) {
-    const name = typeArgumentNameOf(argument);
-    const parameter = name === undefined ? parameters[records.length] : parameters.find((p) => p.BindingIdentifier.name === name);
-    const asDeclaration = !(argument as { IsSpread?: boolean }).IsSpread && (parameter?.Arity ?? 0) > 0;
-    const resolved = Q(yield* TypeNodeToTypeRecord(argument, asDeclaration));
     if ((argument as { IsSpread?: boolean }).IsSpread) {
-      const elements = spreadElementsOf(resolved);
+      const elements = spreadElementsOf(Q(yield* TypeNodeToTypeRecord(argument)));
       if (!elements) return Throw.TypeError('$1', Value('a spread type argument must be a tuple or an array of stated extent'));
       records.push(...elements);
       names.push(...elements.map(() => undefined));
     } else {
-      records.push(resolved);
+      const parameter = writtenArgumentParameter(parameters, argument, records.length);
+      records.push(Q(yield* ResolveWrittenTypeArgument(argument, parameter, kinds && ((value) => {
+        kinds[records.length] = value;
+      }))));
       names.push(typeArgumentNameOf(argument));
     }
   }
   if (record.Declaration.type === 'TypeAliasDeclaration') {
-    return yield* InstantiateGenericAlias(record.Declaration, records, record, names);
+    return yield* InstantiateGenericAlias(record.Declaration, records, record, names, kinds);
   }
-  return yield* InstantiateGenericInterface(record, records, names);
+  return yield* InstantiateGenericInterface(record, records, names, kinds);
 }
 
 /** Bind an interface application in the context of its actual declaration binding. */
@@ -1557,6 +1553,7 @@ export function* InstantiateGenericInterface(
   record: TypeRecord,
   argumentsList: readonly TypeRecord[],
   names: readonly (string | undefined)[],
+  computedKinds?: readonly (boolean | undefined)[],
 ): PlainEvaluator<TypeRecord> {
   Assert(record.Kind === 'nominal' && record.Declaration.type === 'InterfaceDeclaration');
   // #sec-iteration-types: a built-in protocol is applied by its own rule,
@@ -1569,7 +1566,7 @@ export function* InstantiateGenericInterface(
   Assert(captured !== undefined);
   const apply = function* (): PlainEvaluator<TypeRecord> {
     const bound = Q(yield* BindTypeArgumentRecordsInto(declaration.TypeParameters?.TypeParameterList ?? [],
-      argumentsList, names, new Map(), declaration.BindingIdentifier.name, record.DeclarationIdentity));
+      argumentsList, names, new Map(), declaration.BindingIdentifier.name, record.DeclarationIdentity, undefined, computedKinds));
     const bad = badKindedArgument(record, bound);
     if (bad) {
       return bad.kind === 'not-generic'
@@ -1588,6 +1585,7 @@ export function* InstantiateGenericAlias(
   argRecords: readonly TypeRecord[],
   descriptor?: TypeRecord,
   argNames: readonly (string | undefined)[] = argRecords.map(() => undefined),
+  computedKinds?: readonly (boolean | undefined)[],
 ): PlainEvaluator<TypeRecord> {
   const captured = GenericAliasContextOf(descriptor);
   const context = surroundingAgent.runningExecutionContext;
@@ -1600,7 +1598,7 @@ export function* InstantiateGenericAlias(
     pushTypeParameterFrame(new Map(captured.Bindings));
   }
   try {
-    return yield* InstantiateGenericAliasInContext(declaration, argRecords, argNames, captured?.Bindings ?? currentTypeParameterFrame() ?? new Map());
+    return yield* InstantiateGenericAliasInContext(declaration, argRecords, argNames, captured?.Bindings ?? currentTypeParameterFrame() ?? new Map(), computedKinds);
   } finally {
     context.LexicalEnvironment = savedEnvironment;
     if (savedFrames) typeParameterFrames.splice(0, typeParameterFrames.length, ...savedFrames);
@@ -1612,6 +1610,7 @@ function* InstantiateGenericAliasInContext(
   argRecords: readonly TypeRecord[],
   argNames: readonly (string | undefined)[],
   captures: ReadonlyMap<string, TypeRecord>,
+  computedKinds?: readonly (boolean | undefined)[],
 ): PlainEvaluator<TypeRecord> {
   const params = declaration.TypeParameters?.TypeParameterList ?? [];
   // proposal-runtime-types #sec-evaluation-budget: instantiating an alias is
@@ -1642,7 +1641,7 @@ function* InstantiateGenericAliasInContext(
       );
     }
     const frame = new Map<string, TypeRecord>();
-    argRecords = Q(yield* BindTypeArgumentRecordsInto(params, argRecords, argNames, frame, declaration.BindingIdentifier.name));
+    argRecords = Q(yield* BindTypeArgumentRecordsInto(params, argRecords, argNames, frame, declaration.BindingIdentifier.name, undefined, undefined, computedKinds));
     // A value generic binds as a value of its domain, as a function's or a
     // class's does, so a clause reading it compares like with like.
     for (const parameter of params) {
@@ -6329,13 +6328,16 @@ export function ResolveTypeParameterSource(node: ParseNode.Type,
  * record the builder result's kind and let the actual receiving slot check it. */
 export function* ResolveWrittenTypeArgument(argument: ParseNode.Type, parameter?: ParseNode.TypeParameter,
   recordKind?: (value: boolean) => void): PlainEvaluator<TypeRecord> {
-  if ((parameter?.Arity ?? 0) > 0 && argument.type === 'TypeReference' && !argument.TypeArguments) {
-    return yield* TypeNodeToTypeRecord(argument, true);
+  const core = typeArgumentCore(argument);
+  if (parameter && core.type === 'TypeReference' && !core.TypeArguments) {
+    // An erased receiver can select either role. A false answer must also
+    // override a same-spelled declaration at the use site.
+    return yield* TypeNodeToTypeRecord(argument, (parameter.Arity ?? 0) > 0);
   }
-  if ((recordKind || parameter?.IsValueParameter) && argument.type === 'ComputedType' && !(argument as { IsSpread?: boolean }).IsSpread) {
-    const deferred = pendingComputedType(argument);
+  if ((recordKind || parameter?.IsValueParameter) && core.type === 'ComputedType' && !(argument as { IsSpread?: boolean }).IsSpread) {
+    const deferred = pendingComputedType(core);
     if (deferred) return deferred;
-    const completion = EnsureCompletion(yield* evaluateComputedType(argument));
+    const completion = EnsureCompletion(yield* evaluateComputedType(core));
     if (completion.Type !== 'normal') return completion;
     const value = completion.Value;
     recordKind?.(!isTypeObject(value));
@@ -6515,6 +6517,10 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         const appliedName = node.TypeName.IdentifierReference.name;
         const boundDecl = lookupTypeParameter(appliedName, node);
         if (boundDecl && boundDecl.Kind !== 'parameter') {
+          if (boundDecl.Kind === 'nominal' && (boundDecl.Declaration.type === 'InterfaceDeclaration'
+            || (boundDecl.Declaration.type === 'TypeAliasDeclaration' && boundDecl.Declaration.TypeParameters))) {
+            return yield* ApplyGenericTypeDeclaration(boundDecl, node.TypeArguments.TypeArgumentList);
+          }
           const argRecords: TypeRecord[] = [];
           const argNames: (string | undefined)[] = [];
           for (const argNode of node.TypeArguments.TypeArgumentList) {
@@ -6527,18 +6533,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
             if ('Error' in bound) return Throw.TypeError('$1', Value(bound.Error));
             return (builtinTypeRecord(intrinsic, bound.Arguments) ?? libraryTypeRecord(intrinsic, bound.Arguments))!;
           }
-          if (boundDecl.Kind === 'nominal' && boundDecl.Declaration?.type === 'TypeAliasDeclaration'
-              && (boundDecl.Declaration as ParseNode.TypeAliasDeclaration).TypeParameters) {
-            const aliasDecl = boundDecl.Declaration as ParseNode.TypeAliasDeclaration;
-            return Q(yield* InstantiateGenericAlias(
-              aliasDecl,
-              argRecords, boundDecl, argNames,
-            ));
-          }
           if (boundDecl.Kind === 'nominal') {
-            if (boundDecl.Declaration.type === 'InterfaceDeclaration') {
-              return Q(yield* InstantiateGenericInterface(boundDecl, argRecords, argNames));
-            }
             return { ...boundDecl, Arguments: argRecords };
           }
         }
@@ -6602,13 +6597,13 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           if (record.Kind === 'nominal' && record.Declaration.type === 'TypeAliasDeclaration'
             && record.Declaration.TypeParameters) {
             if (asDeclaration && !node.TypeArguments) return record;
-            return Q(yield* ApplyQualifiedGenericDeclaration(record, node.TypeArguments?.TypeArgumentList ?? []));
+            return Q(yield* ApplyGenericTypeDeclaration(record, node.TypeArguments?.TypeArgumentList ?? []));
           }
           if (record.Kind === 'nominal' && record.Declaration.type === 'InterfaceDeclaration'
             && record.Declaration.TypeParameters?.TypeParameterList.length
             && (node.TypeArguments || record.Arguments.length === 0
               && !asDeclaration)) {
-            return Q(yield* ApplyGenericInterface(record, node.TypeArguments?.TypeArgumentList ?? []));
+            return Q(yield* ApplyGenericTypeDeclaration(record, node.TypeArguments?.TypeArgumentList ?? []));
           }
           return record;
         }
@@ -6675,7 +6670,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           return bound;
         }
       }
-      // An initialized interface binding supplies the argument roles even
+      // An initialized interface or alias supplies the argument roles even
       // when its receiver was imported or forwarded under another name. The
       // later path retains declaration/TDZ handling for unavailable bindings.
       if (node.TypeArguments) {
@@ -6683,10 +6678,12 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         const value = reference.Type === 'normal'
           ? classDenotation ? EnsureCompletion(classDenotation.constructor) : EnsureCompletion(yield* GetValue(reference.Value)) : reference;
         if (value.Type === 'normal' && isTypeObject(value.Value)) {
-          const record = value.Value.TypeRecord;
-          if (record.Kind === 'nominal' && record.Declaration.type === 'InterfaceDeclaration'
+          const alias = reference.Type === 'normal' && reference.Value.Base instanceof EnvironmentRecord
+            ? resolvedAliasContext(reference.Value.Base, name) : undefined;
+          const record = alias ?? value.Value.TypeRecord;
+          if (record.Kind === 'nominal' && (record.Declaration.type === 'InterfaceDeclaration' || record.Declaration.type === 'TypeAliasDeclaration')
               && record.Declaration.TypeParameters?.TypeParameterList.length) {
-            return yield* ApplyGenericInterface(record, node.TypeArguments.TypeArgumentList);
+            return yield* ApplyGenericTypeDeclaration(record, node.TypeArguments.TypeArgumentList);
           }
         }
       }
@@ -7080,7 +7077,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
               && UninitializedBindingIdentity(resolved.Value) === DeclarativeBindingIdentity(ref.Base, Value(name))) {
             const descriptor = CreateGenericAliasRecord(aliasDeclaration, ref.Base, currentTypeParameterFrame());
             if (asDeclaration && !node.TypeArguments) return descriptor;
-            return Q(yield* InstantiateGenericAlias(aliasDeclaration, argRecords, descriptor, argNames2));
+            return Q(yield* InstantiateGenericAlias(aliasDeclaration, argRecords, descriptor, argNames2, computedKinds));
           }
           if (!aliasDeclaration.TypeParameters) {
             const placeholder = { Kind: 'object', Properties: [], IndexSignatures: [] } as unknown as TypeRecord;
@@ -7138,7 +7135,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         if (record.Kind === 'nominal' && record.Declaration.type === 'TypeAliasDeclaration' && (record.Declaration as ParseNode.TypeAliasDeclaration).TypeParameters) {
           if (asDeclaration && !node.TypeArguments) return record;
           const decl2 = record.Declaration as ParseNode.TypeAliasDeclaration;
-          return Q(yield* InstantiateGenericAlias(decl2, argRecords, record, argNames2));
+          return Q(yield* InstantiateGenericAlias(decl2, argRecords, record, argNames2, computedKinds));
         }
         baseRecord = record;
       } else if (value instanceof ObjectValue) {
@@ -7222,13 +7219,13 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
             // Written arguments have already resolved in the caller. Defaults
             // and value domains see the family that owns this application.
             const parameterType = function* (source: ParseNode.Type): PlainEvaluator<TypeRecord> {
-              if (sourceContext) return yield* TypeNodeToTypeRecordInContext(source, sourceContext, frameC);
+              if (sourceContext) return yield* InCapturedTypeContext(sourceContext, () => ResolveTypeParameterSource(source), frameC);
               const context = surroundingAgent.runningExecutionContext;
               const saved = context.LexicalEnvironment;
               context.LexicalEnvironment = ClassTypeEnvironmentOf(value) ?? saved;
               pushTypeParameterFrame(frameC);
               try {
-                return yield* TypeNodeToTypeRecord(source);
+                return yield* ResolveTypeParameterSource(source);
               } finally {
                 popTypeParameterFrame();
                 context.LexicalEnvironment = saved;
@@ -7236,23 +7233,26 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
             };
             const reach = declParamsC.length;
             for (let i = 0; i < reach; i += 1) {
-              const paramC = declParamsC[i] as unknown as { BindingIdentifier?: { name?: string }, TypeParameterConstraint?: ParseNode.Type | null, TypeParameterDefault?: { Type?: ParseNode.Type } | ParseNode.Type | null };
+              const paramC = declParamsC[i]!;
               if (argRecords[i] === undefined) {
                 const defC = paramC.TypeParameterDefault;
                 if (!defC) {
                   return Throw.TypeError('the type parameter $1 of $2 has no argument and no default', Value(paramC.BindingIdentifier?.name ?? String(i)), Value(name));
                 }
-                argRecords[i] = Q(yield* parameterType(((defC as { Type?: ParseNode.Type }).Type ?? defC) as ParseNode.Type));
+                argRecords[i] = Q(yield* parameterType(defC));
               }
               let recordC = argRecords[i]!;
               if (recordC.Kind === 'literal' && paramC.TypeParameterConstraint) {
                 const declaredC = Q(yield* parameterType(paramC.TypeParameterConstraint));
-                const convertedC = EnsureCompletion(yield* ConvertValue(recordC.Value as Value, declaredC as never));
-                if (convertedC.Type !== 'normal') {
-                  return convertedC as never;
+                if (paramC.IsValueParameter) {
+                  // This may be the first domain check for an imported
+                  // annotation. Wrapping would admit an invalid key.
+                  const admitted = Q(yield* CheckedConvertValue(recordC.Value as Value, declaredC));
+                  recordC = { ...recordC, Value: admitted, Base: declaredC };
+                  argRecords[i] = recordC;
+                } else if (!Q(yield* ConstraintAdmits(recordC, declaredC))) {
+                  return Throw.TypeError('$1 is not assignable to $2', Value(displayType(recordC)), Value(displayType(declaredC)));
                 }
-                recordC = { ...recordC, Value: convertedC.Value as Value, Base: declaredC as TypeRecord } as never;
-                argRecords[i] = recordC;
               }
               if (paramC.BindingIdentifier?.name) {
                 frameC.set(paramC.BindingIdentifier.name, recordC);

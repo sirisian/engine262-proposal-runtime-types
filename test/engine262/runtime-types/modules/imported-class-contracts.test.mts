@@ -69,3 +69,15 @@ test('named value imports use their resolved module when two producers have one 
   expect(result[2]).toMatchObject({ status: 'fulfilled', bodyEntries: ['good'] });
   expect(result[3]).toMatchObject({ status: 'rejected', bodyEntries: [], diagnostic: { rule: 'rt-assignability' } });
 });
+
+test('a cached producer supplies its own method result to an independent interface', async () => {
+  const result = await observeModuleSequence({
+    dep: 'export class E { get(): E { return this; } }',
+    other: 'export interface Other<T: type> { get(): T; }',
+    main: 'import * as ns from "dep"; import { Other } from "other"; class E {} '
+      + 'const a = new ns.E(); const x: Other.<ns.E> = a; if (x.get() !== a) throw 1;',
+    wrong: 'import * as ns from "dep"; import { Other } from "other"; class E {} const x: Other.<E> = new ns.E();',
+  }, ['dep', 'other', 'main', 'wrong']);
+  expect(result[2]).toMatchObject({ status: 'fulfilled', bodyEntries: ['main'] });
+  expect(result[3]).toMatchObject({ status: 'rejected', bodyEntries: [], diagnostic: { code: 'RT_ASSIGNABILITY', phase: 'static' } });
+});
