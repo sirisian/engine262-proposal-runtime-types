@@ -9,7 +9,9 @@ import { Throw } from '../host-defined/error-messages.mts';
 import { Evaluate, type PlainEvaluator, type ValueEvaluator } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ObjectValue as ObjectValueClass } from '../value.mts';
-import { contextualTypeFor, RuntimeTypeOf, BindTypeArgumentsInto, BindTypeParameterTyped } from '../type-system/runtime.mts';
+import { CompositeArgumentContexts } from '../type-system/argument-construction.mts';
+import { CompositeCreationOf } from '../type-system/check.mts';
+import { contextualTypeFor, currentTypeParameterFrame, instantiateTypeInFrame, RuntimeTypeOf, BindTypeArgumentsInto, BindTypeParameterTyped } from '../type-system/runtime.mts';
 import type { ArgumentItem } from '../type-system/named-arguments.mts';
 import { CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, WithSelectedInvocation } from '../abstract-ops/callable-selection.mts';
 import { DereferenceReferenceValue } from '../abstract-ops/reference-operations.mts';
@@ -24,7 +26,7 @@ import { InCallableDeclarationContext } from '../abstract-ops/callable-selection
 import { RequireType } from '../abstract-ops/runtime-types.mts';
 import { NewPromiseCapability } from '../abstract-ops/promise-operations.mts';
 import type { PromiseObject } from '../intrinsics/Promise.mts';
-import { anyType, builtinTypeRecord, type TypeRecord } from '../type-system/records.mts';
+import { anyType, builtinTypeRecord, compositeShapeOf, type TypeRecord } from '../type-system/records.mts';
 import { setPendingCheckerBindings, pushTypeParameterFrame, popTypeParameterFrame, bindTypeParameter } from '../type-system/runtime.mts';
 import { TypedJSONParse } from '../intrinsics/JSON.mts';
 import { TypedRandom, TypedRandomInRange } from '../intrinsics/Math.mts';
@@ -447,38 +449,45 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
       }
     }
   }
+  // #sec-composite-typeobject-call. Capture the actual function before
+  // evaluating any argument. A replacement still gets an ordinary call.
+  if (surroundingAgent.feature('runtime-types')
+      && func === surroundingAgent.currentRealmRecord.Intrinsics['%Composite%']) {
+    let composite: TypeRecord | undefined;
+    if (memberExpr.type === 'TypeArgumentsExpression') {
+      if (memberExpr.TypeArguments.TypeArgumentList.length === 1) {
+        const written = Q(yield* TypeNodeToTypeRecord(memberExpr.TypeArguments.TypeArgumentList[0]));
+        composite = builtinTypeRecord('Composite', [written]) ?? undefined;
+      }
+    } else {
+      const context = contextualTypeFor(CallExpression);
+      const checked = CompositeCreationOf(CallExpression, !!compositeShapeOf(context));
+      if (checked) {
+        // Prefer the current activation's defaults and nominal identities.
+        // Library calls may have only a checked parameter context.
+        if (compositeShapeOf(context)) {
+          composite = context;
+        } else {
+          const frame = currentTypeParameterFrame();
+          const target = frame ? instantiateTypeInFrame(checked, frame) : checked;
+          composite = InstantiateCheckedBindings(new Map([['result', target]]),
+            surroundingAgent.runningExecutionContext.LexicalEnvironment).get('result');
+        }
+      }
+    }
+    const shape = compositeShapeOf(composite);
+    if (composite && shape) {
+      const contexts = CompositeArgumentContexts(args, composite);
+      const argList = Q(yield* PositionalArgumentListEvaluation(args, contexts));
+      return Q(yield* CompositeFromShape(shape, argList[0] ?? Value.undefined));
+    }
+  }
   // proposal-runtime-types #sec-layout-properties: `Reflect.getReflection.<`
   // `Reflect.ClassField`, T`>(`name`)` reports a field's `offset` and
   // `byteLength`. The context and the type ride on the callee as type
   // arguments, exactly as `JSON.parse.<T>`'s does, so the interception is the
   // same shape - which is why this sits beside it rather than inside
   // getReflection, where the type arguments are not in scope.
-  // proposal-runtime-types `sec-composite-typeobject-call`: the TYPED creation
-  // `Composite.<T>(source)`. The clause frames it as CALLING THE TYPE OBJECT of
-  // the composite type - "the construction boundary a parameterized type
-  // already has" - but `Composite` is a FUNCTION here, so `Composite.<T>` is
-  // type arguments applied to it and the call is intercepted where the other
-  // typed builtins are. The operation performed is the clause's either way.
-  if (surroundingAgent.feature('runtime-types')
-      && memberExpr.type === 'TypeArgumentsExpression'
-      && memberExpr.TypeArguments.TypeArgumentList.length === 1) {
-    const compositeFn = surroundingAgent.currentRealmRecord.Intrinsics['%Composite%'];
-    if (compositeFn !== undefined && SameValue(func, compositeFn)) {
-      const written = Q(yield* TypeNodeToTypeRecord(memberExpr.TypeArguments.TypeArgumentList[0]));
-      // The shape is read THROUGH the composite type over it, so that
-      // `Composite.<S>(source)` builds at exactly the type the annotation
-      // `Composite.<S>` denotes (#sec-composite-types: the shape read as a
-      // composite tree, its structural members composite types). Handing the
-      // written shape straight to CompositeFromShape skipped that reading, and
-      // a nested object in `source` was converted at a plain object type and
-      // stored plain - so the typed creation did not intern with the parse of
-      // the same data, and `Reflect.typeOf` on it reported the member `any`.
-      const composite = builtinTypeRecord('Composite', [written]) as (TypeRecord & { Arguments?: readonly (TypeRecord | number)[] }) | null;
-      const shape = composite?.Arguments && composite.Arguments.length > 0 ? composite.Arguments[0] as TypeRecord : written;
-      const argList = Q(yield* PositionalArgumentListEvaluation(args));
-      return Q(yield* CompositeFromShape(shape, argList.length > 0 ? argList[0]! : Value.undefined));
-    }
-  }
   // sec-reflection-shape-object: the Object family is reached FROM AN INSTANCE,
   // not from a declaration - `Reflect.getReflection.<Reflect.ObjectField>(o, n)`
   // takes the object itself where the Class family takes the class. So it has

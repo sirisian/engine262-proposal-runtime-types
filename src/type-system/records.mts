@@ -1215,6 +1215,12 @@ export function namedNumericLiteralRecord(name: string): TypeRecord | null {
   return null;
 }
 
+/** The shape of an applied composite. The unapplied family supplies none. */
+export function compositeShapeOf(type: TypeRecord | null | undefined): TypeRecord | undefined {
+  return type?.Kind === 'primitive' && type.Name === 'Composite' && typeof type.Arguments[0] === 'object'
+    ? type.Arguments[0] : undefined;
+}
+
 /** Whether a Type Record is a shape a composite type may be over: an ~object~, ~tuple~ or ~array~ record. */
 export function isCompositeShapeKind(r: TypeRecord): boolean {
   return r.Kind === 'object' || r.Kind === 'tuple' || r.Kind === 'array';

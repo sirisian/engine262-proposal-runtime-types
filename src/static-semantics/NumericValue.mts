@@ -1,7 +1,8 @@
 import { TypedNumberValue, Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ProducingOperand } from '../type-system/numeric-constants.mts';
-import { DeferredConversionLiteral, BigIntContextLiteralValue, FloatContextLiteralWidth, DecimalContextLiteralWidth, WideIntegerContextLiteral, RationalContextLiteralDigits, ComplexContextRealLiteralComponent, ComplexContextLiteralComponent, type DeferredLiteral } from '../type-system/check.mts';
+import { currentStoreType } from '../type-system/runtime.mts';
+import { IsDeferredMemberOperand, DeferredConversionLiteral, BigIntContextLiteralValue, FloatContextLiteralWidth, DecimalContextLiteralWidth, WideIntegerContextLiteral, RationalContextLiteralDigits, ComplexContextRealLiteralComponent, ComplexContextLiteralComponent, type DeferredLiteral } from '../type-system/check.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { integerFromDigits } from '../type-system/exact-real.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
@@ -40,6 +41,11 @@ export function NumericValue(node: ParseNode.NumericLiteral) {
   const realComponent = ComplexContextRealLiteralComponent(node);
   if (realComponent !== undefined && typeof node.value === 'number') {
     return CreateComplexValue(Number(node.value), 0, realComponent, surroundingAgent.currentRealmRecord);
+  }
+  if (IsDeferredMemberOperand(node)) {
+    const type = currentStoreType()?.();
+    const value = type && LiteralTextValueAt(node, type);
+    if (value) return value;
   }
   const integer = typeof node.value === 'number' ? BigIntContextLiteralValue(node) : undefined;
   if (integer !== undefined) {
@@ -185,6 +191,14 @@ export function DeferredLiteralValue(deferred: DeferredLiteral, t: TypeRecord): 
     default:
       return undefined;
   }
+}
+
+// Read the selected constant at the actual member type, once the callee,
+// generic arguments and (for a tuple) the position have been determined.
+// The value expression has already run, including its reference checks.
+export function CompositeMemberConstant(node: ParseNode, type: TypeRecord): Value | ThrowCompletion | undefined {
+  const literal = DeferredConversionLiteral(ProducingOperand(node));
+  return literal ? DeferredLiteralValue(literal, type) : undefined;
 }
 
 // Consult the selected expression only after the operand has run, while

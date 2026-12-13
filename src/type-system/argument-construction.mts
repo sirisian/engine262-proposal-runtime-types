@@ -11,6 +11,31 @@ export function FreshArraySpreadSource(argument: ParseNode): ParseNode.ArrayLite
   return source.type === 'ArrayLiteral' && !source.ElementList.some((element) => element.type === 'SpreadElement') ? source : undefined;
 }
 
+// #sec-composite-typeobject-call. Only the first position contributes.
+// A finite fresh spread can supply that context at the ordinary index.
+// Evaluation still runs the actual iterator and uses the value it yields.
+export function CompositeSourceArgument(args: ParseNode.Arguments): {
+  node: ParseNode, spread?: ParseNode.AssignmentRestElement, array?: ParseNode.ArrayLiteral,
+} | undefined {
+  for (const arg of args) {
+    if (arg.type !== 'AssignmentRestElement') return arg.type === 'NamedArgument' ? undefined : { node: arg };
+    const array = FreshArraySpreadSource(arg);
+    if (!array) break;
+    if (array.ElementList.length) return { node: array.ElementList[0], spread: arg, array };
+  }
+  return undefined;
+}
+
+export function CompositeArgumentContexts(args: ParseNode.Arguments, type: TypeRecord): ReadonlyMap<object, TypeRecord> {
+  const source = CompositeSourceArgument(args);
+  if (!source) return new Map();
+  if (!source.spread || !source.array) return new Map([[source.node, type]]);
+  const tuple: TypeRecord = { Kind: 'tuple', Elements: source.array.ElementList.map((_, i) => ({
+    Type: i === 0 ? type : anyType, Rest: false, Initial: 'none',
+  })) };
+  return new Map([[source.spread.AssignmentExpression, tuple]]);
+}
+
 /** Offer only destinations known before evaluating values. Name pinning and a
  * sole trailing positional rest need no value inspection. Other distributions
  * do not borrow a neighbouring parameter's context. */

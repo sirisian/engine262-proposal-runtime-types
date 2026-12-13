@@ -9,12 +9,6 @@ import { evaluated, ok } from '../harness.mts';
  * composite the way to key a collection on more than one field without building
  * a string, and it is the case the collections work was asked to cover first.
  *
- * All of this already worked when these tests were written - the interning does
- * the job and no collection change was needed for it. They exist because nothing
- * guarded it: the behaviour rests on `Composite`'s interning, on SameValueZero,
- * and on the collections' key positions agreeing about identity, and a change to
- * any of the three would break it silently.
- *
  * The value-type-class half of "structural keys" is the OTHER file,
  * `value-type-keys.test.mts`, and it is only partly working. A composite
  * needs none of that machinery: it is interned rather than compared.
@@ -32,19 +26,17 @@ test('two separately built composites of equal contents are one key', () => {
   expect(evaluated('const m = new Map(); m.set(Composite({ a: 1 }), "one"); String(m.get(Composite({ a: 2 })));')).toBe('undefined');
 });
 
-test.fails('a typed composite key type loses its object members', () => {
-  // Divergence from #sec-composite-types: `Composite.<{cx: int32, cy: int32}>` resolves with an EMPTY object
-  // argument - the diagnostic reads `Composite.<{ }>` - so nothing is assignable to it and the chunk-store
-  // idiom (a composite key) cannot be written with its key type spelled out. Not a collection defect: the
-  // same failure appears in a bare `let c: Composite.<{x: int32}> = Composite({ (x: int32): 1 });`. It is
-  // visible here because `new Map.<K, V>()` has a Static Type, so the key position is checked.
-  const k = 'Composite({ (cx: int32): 1, (cy: int32): 2 })';
-  expect(ok(`const m = new Map.<Composite.<{cx: int32, cy: int32}>, string>(); m.set(${k}, "chunk");`)).toBe(true);
-  expect(ok('let c: Composite.<{x: int32}> = Composite({ (x: int32): 1 });')).toBe(true);
+test('typed key positions agree with explicit construction, including named members', () => {
+  expect(evaluated(`type Chunk = { cx: int32, cy: int32 };
+    const m = new Map.<Composite.<Chunk>, string>();
+    m.set(Composite({ cx: 1, cy: 2 }), "chunk");
+    const a = m.get(Composite.<Chunk>({ cx: 1, cy: 2 }));
+    m.set(Composite({ (cx: int32): 1, (cy: int32): 2 }), "again");
+    String(a) + ":" + m.size + ":" + m.get(Composite({ cx: 1, cy: 2 }));`)).toBe('chunk:1:again');
+  expect(evaluated('let c: Composite.<{x: int32}> = Composite({ (x: int32): 1 }); String(c.x);')).toBe('1');
 });
 
-test('an UNTYPED composite key works, which is the idiom in practice', () => {
-  // The same chunk store with the key type left to inference; the defect above does not reach it.
+test('an untyped map keeps the ordinary key identity', () => {
   const k = 'Composite({ cx: 1, cy: 2 })';
   expect(evaluated(`const m = new Map(); m.set(${k}, "chunk"); String(m.get(${k}));`)).toBe('chunk');
   expect(evaluated(`const m = new Map(); m.set(${k}, "chunk"); String(m.get(Composite({ cx: 9, cy: 2 })));`)).toBe('undefined');

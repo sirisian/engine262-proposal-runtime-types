@@ -238,8 +238,8 @@ export function ArgumentListEvaluation(ArgumentsOrTemplateLiteral: ParseNode.Tem
  * or forwarding provenance by reading the raw value array as positional input.
  * Their ordinary positional behavior remains unchanged.
  */
-export function* PositionalArgumentListEvaluation(args: ParseNode.Arguments): PlainEvaluator<Arguments> {
-  const values = Q(yield* ArgumentListEvaluation_Arguments(args));
+export function* PositionalArgumentListEvaluation(args: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>): PlainEvaluator<Arguments> {
+  const values = Q(yield* ArgumentListEvaluation_Arguments(args, contexts));
   if (NamedCallItemsOf(values)) return Throw.TypeError('this call requires positional arguments');
   return values;
 }

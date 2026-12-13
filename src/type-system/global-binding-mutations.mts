@@ -57,6 +57,7 @@ const propertyKey = (node: Node): string | undefined => node.type === 'Identifie
  */
 export function GlobalBindingMutations(root: ParseNode, environment: EnvironmentRecord, realm: Realm): {
   affects: (expression: ParseNode) => boolean,
+  globalDataIs: (id: ParseNode.IdentifierReference, name: string, value: Value | undefined) => boolean,
   capturedErrorName: (node: ParseNode) => string | undefined,
   mayRelinkConstructor: (declaration: ParseNode, site?: ParseNode) => boolean,
   inertErrorConstruction: (site: ParseNode.NewExpression, selected: ParseNode,
@@ -123,10 +124,19 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   for (const node of [...nodes]) if (node.type === 'OptionalExpression') optionalView(node);
 
+  // Direct eval and console entries can add purely declarative scopes.
+  // Passing through empty scopes to an ordinary data descriptor executes
+  // no code. Stop at shadows, uninitialized cells, refs and object scopes.
+  const reachesGlobalObject = (name: string): boolean => {
+    if (realm.GlobalEnv.DeclarativeRecord.bindings.has(Value(name))) return false;
+    for (let env: EnvironmentRecord | null = environment; env !== realm.GlobalEnv; env = env.OuterEnv) {
+      if (!(env instanceof DeclarativeEnvironmentRecord) || env.bindings.has(Value(name))) return false;
+    }
+    return true;
+  };
   const externalValue = (name: string): Value | undefined => {
     const binding = ResolveInitializedBinding(environment, name);
-    return binding?.value ?? (environment === realm.GlobalEnv && !realm.GlobalEnv.DeclarativeRecord.bindings.has(Value(name))
-      ? intrinsicData(realm.GlobalObject, Value(name)) : undefined);
+    return binding?.value ?? (reachesGlobalObject(name) ? intrinsicData(realm.GlobalObject, Value(name)) : undefined);
   };
   const nativeOrigins = (value: Value | undefined): Origin[] => {
     if (value === realm.GlobalObject) return ['global'];
@@ -679,11 +689,8 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   const ordinaryHeritage = new WeakSet<ParseNode>();
   const capturedErrors = new WeakMap<ParseNode, string | undefined>();
   const globalDataIs = (id: ParseNode.IdentifierReference, name: string, value: Value | undefined): boolean => {
-    if (!value || ResolveBindingDeclaration(id, id.name) || realm.GlobalEnv.DeclarativeRecord.bindings.has(Value(id.name))) return false;
-    for (let env: EnvironmentRecord | null = environment; env !== realm.GlobalEnv; env = env.OuterEnv) {
-      if (!(env instanceof DeclarativeEnvironmentRecord) || env.bindings.has(Value(id.name))) return false;
-    }
-    return intrinsicData(realm.GlobalObject, Value(name)) === value;
+    return !!value && !ResolveBindingDeclaration(id, id.name) && reachesGlobalObject(id.name)
+      && intrinsicData(realm.GlobalObject, Value(name)) === value;
   };
   const literal = (node: ParseNode | undefined): boolean => !!node
     && ['NumericLiteral', 'BigIntLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(node.type);
@@ -795,5 +802,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   const mayRelinkConstructor = (declaration: ParseNode, site?: ParseNode): boolean => values.exhausted()
     || values.constructorRelinks(declaration).some((change) => site && contains(site, change) || mayPrecede(change, site));
-  return { mayRelinkConstructor, capturedErrorName, inertErrorConstruction, intrinsicAdmission, affects, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { mayRelinkConstructor, capturedErrorName, inertErrorConstruction, intrinsicAdmission, affects, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

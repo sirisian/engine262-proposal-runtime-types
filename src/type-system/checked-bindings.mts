@@ -38,6 +38,13 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
     const copy = { ...type };
     seen.set(type, copy);
     switch (copy.Kind) {
+      case 'primitive':
+        if (copy.Name !== 'Composite') {
+          seen.set(type, type);
+          return type;
+        }
+        copy.Arguments = copy.Arguments.map((argument) => typeof argument === 'number' ? argument : walk(argument, context));
+        break;
       case 'nominal': {
         copy.Arguments = copy.Arguments.map((argument) => typeof argument === 'number' ? argument : walk(argument, context));
         if (keysOnly) break;

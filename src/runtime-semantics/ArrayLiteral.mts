@@ -1,4 +1,4 @@
-import { ObjectValue, Value } from '../value.mts';
+import { NumberValue, ObjectValue, Value } from '../value.mts';
 import {
   Evaluate, type PlainEvaluator,
   type ValueEvaluator,
@@ -8,7 +8,8 @@ import {
 } from '../completion.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
-import type { TypeRecord } from '../type-system/records.mts';
+import { compositeShapeOf, type TypeRecord } from '../type-system/records.mts';
+import { CompositeMemberConstant } from '../static-semantics/NumericValue.mts';
 import { TupleStorageShapeOf, TupleStorageTypeAt, TupleConstructionTypeAt } from '../type-system/tuple-storage.mts';
 import { BeginConstructionSelections, EndConstructionSelections, CompleteConstructionSelections, NormalCompletion } from '#self';
 import { EnsureCompletion, EvaluateResultValue, RetainPropertyResult } from '#self';
@@ -36,6 +37,8 @@ import {
 //  SpreadElement :
 //    `...` AssignmentExpression
 function* ArrayAccumulation(ElementList: ParseNode.ElementList, array: ObjectValue, nextIndex: number, context: TypeRecord | null = null): PlainEvaluator<number> {
+  const composite = compositeShapeOf(context);
+  context = composite ?? context;
   const tuple = context?.Kind === 'tuple' ? TupleStorageShapeOf(context) : undefined;
   const lastSpread = tuple ? ElementList.findLastIndex((element) => element.type === 'SpreadElement') : -1;
   let remainingFixed = tuple ? ElementList.reduce((count, element) => count + (element.type === 'SpreadElement' ? 0 : 1), 0) : 0;
@@ -66,9 +69,9 @@ function* ArrayAccumulation(ElementList: ParseNode.ElementList, array: ObjectVal
               elementContext = TupleConstructionTypeAt(tuple, postIndex, postIndex + 1 + remainingFixed) ?? null;
             }
           }
-          pushContextualType(elementContext, element as object);
+          pushContextualType(elementContext, element, composite ? () => elementContext : undefined);
           try {
-            postIndex = Q(yield* ArrayAccumulation_AssignmentExpression(element, array, postIndex));
+            postIndex = Q(yield* ArrayAccumulation_AssignmentExpression(element, array, postIndex, composite ? elementContext : null));
           } finally {
             popContextualType();
           }
@@ -109,13 +112,15 @@ function* ArrayAccumulation_SpreadElement({ AssignmentExpression }: ParseNode.Sp
 }
 
 
-function* ArrayAccumulation_AssignmentExpression(AssignmentExpression: ParseNode.AssignmentExpressionOrHigher, array: ObjectValue, nextIndex: number): PlainEvaluator<number> {
+function* ArrayAccumulation_AssignmentExpression(AssignmentExpression: ParseNode.AssignmentExpressionOrHigher, array: ObjectValue, nextIndex: number, member: TypeRecord | null = null): PlainEvaluator<number> {
   // 2. Let initResult be the result of evaluating AssignmentExpression.
   const initResult = EnsureCompletion(yield* EvaluateResultValue(AssignmentExpression));
   if (initResult.Type !== 'normal') return initResult;
   // 4. Let created be ! CreateDataPropertyOrThrow(array, ! ToString(𝔽(nextIndex)), initValue).
   const key = X(ToString(F(nextIndex)));
-  X(CreateDataPropertyOrThrow(array, key, initResult.Value));
+  const value = member && initResult.Value instanceof NumberValue
+    ? Q(CompositeMemberConstant(AssignmentExpression, member) ?? initResult.Value) : initResult.Value;
+  X(CreateDataPropertyOrThrow(array, key, value));
   RetainPropertyResult(array, key, initResult);
   // 5. Return nextIndex + 1.
   return nextIndex + 1;

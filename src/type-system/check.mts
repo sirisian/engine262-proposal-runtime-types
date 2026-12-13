@@ -83,7 +83,7 @@ import { ReusableCheckingContext, SnapshotCheckingContext, SameCheckingContext }
 import { displayPropertyKey,
   type SignatureRecord, type MetadataRecord, type TypeRecord, type Known,
   type ParameterRecord, type TypeParameterRecord,
-  builtinTypeRecord, libraryTypeRecord, displayType, makePrimitive, voidType, neverType,
+  builtinTypeRecord, libraryTypeRecord, displayType, makePrimitive, voidType, neverType, compositeShapeOf,
   anyType as anyTypeRecord, namedNumericLiteralRecord, BoundTypeRecordForName,
   parameter, parameterFromDeclaration, generatorDeclaredType, generatorParameters, typeParameterRecordsOf,
   setAliasApplicationImpl,
@@ -116,7 +116,7 @@ import {
   typeArgumentNameOf as typeArgumentNameOfShared,
   assignTypeArguments as assignTypeArgumentsShared,
 } from './type-argument-order.mts';
-import { signatureResult, ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { signatureResult, ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeStructural, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
@@ -157,7 +157,7 @@ import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMet
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
 import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
 import { declaredConstraintOf, rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
-import { ArgumentContexts, FreshArraySpreadSource } from './argument-construction.mts';
+import { ArgumentContexts, CompositeSourceArgument, FreshArraySpreadSource } from './argument-construction.mts';
 import {
   R, Throw, wellKnownSymbols, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, ClassTypeContextOf, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
 } from '#self';
@@ -1053,6 +1053,15 @@ const targetTypedNewTypes = new WeakMap<object, TypeRecord>();
 
 export function TargetTypedNewType(node: object): TypeRecord | undefined {
   return targetTypedNewTypes.get(node);
+}
+
+// #sec-composite-typeobject-call. A statically selected parameter (for
+// example Map.<K, V>.set) can supply a destination even when the intrinsic
+// has no runtime parameter declaration. Keep it on this call occurrence.
+const compositeCreations = new WeakMap<object, TypeRecord>();
+const nestedCompositeSources = new WeakSet<object>();
+export function CompositeCreationOf(call: object, hasMemberContext: boolean): TypeRecord | undefined {
+  return hasMemberContext || !nestedCompositeSources.has(call) ? compositeCreations.get(call) : undefined;
 }
 
 /**
@@ -3368,11 +3377,11 @@ const CONSTANT_EXPRESSION_CHILDREN = new Set([
   'Expression', 'UnaryExpression', 'AdditiveExpression', 'MultiplicativeExpression',
   'ExponentiationExpression', 'UpdateExpression', 'ShiftExpression', 'A', 'B',
 ]);
-function copyConstantExpression(node: ParseNode, resolveName?: (name: string) => ParseNode | null): ParseNode | null {
+function copyConstantExpression(node: ParseNode, resolveName?: (name: string) => ParseNode | null, deferOperands = false): ParseNode | null {
   const e = node as unknown as Record<string, unknown> & { type: string, name?: string };
   if (e.type === 'IdentifierReference') {
     const template = resolveName && typeof e.name === 'string' ? resolveName(e.name) : null;
-    return template ? copyConstantExpression(template) : null;
+    return template ? copyConstantExpression(template, undefined, deferOperands) : null;
   }
   if (!CONSTANT_EXPRESSION_TYPES.has(e.type)) {
     return null;
@@ -3384,7 +3393,7 @@ function copyConstantExpression(node: ParseNode, resolveName?: (name: string) =>
     }
     const child = e[key];
     if (CONSTANT_EXPRESSION_CHILDREN.has(key) && child && typeof child === 'object') {
-      const copied = copyConstantExpression(child as ParseNode, resolveName);
+      const copied = copyConstantExpression(child as ParseNode, resolveName, deferOperands);
       if (!copied) {
         return null;
       }
@@ -3393,6 +3402,7 @@ function copyConstantExpression(node: ParseNode, resolveName?: (name: string) =>
       out[key] = child;
     }
   }
+  if (deferOperands && e.type === 'NumericLiteral') deferredMemberOperands.add(out);
   return out as unknown as ParseNode;
 }
 
@@ -3414,10 +3424,17 @@ export function NamedConstantUseCopy(node: object): ParseNode | undefined {
 // Keep the read union and each destination's literal representation separate.
 interface StoreConstant {
   readonly ordinary: ParseNode;
+  readonly arithmetic?: ParseNode;
   readonly copies: readonly { target: TypeRecord, value: ParseNode }[];
 }
 const storeConstants = new WeakMap<ParseNode, StoreConstant>();
 const storeSources = new WeakSet<object>();
+// Only numeric leaves in an isolated copy of a closed expression can
+// consult a run-time member type. Getters and call operands never do.
+const deferredMemberOperands = new WeakSet<object>();
+export function IsDeferredMemberOperand(node: object): boolean {
+  return deferredMemberOperands.has(node);
+}
 export function HasStoreConstants(source: ParseNode): boolean {
   return storeSources.has(source);
 }
@@ -3426,6 +3443,12 @@ export function StoreConstantCopy(node: ParseNode, typeFor: () => TypeRecord | n
   const store = storeConstants.get(node);
   if (!store) return undefined;
   const type = typeFor();
+  if (store.arithmetic && type?.Kind === 'primitive') {
+    const exact = deferredConversionLiterals.get(node);
+    if ((decimalWidthOf(type) !== undefined && !exact?.decimal)
+        || (type.Name === 'rational' && !exact?.rational)
+        || type.Name === 'float128') return store.arithmetic;
+  }
   return (type && store.copies.find(({ target }) => target === type || SameType(target, type))?.value) ?? store.ordinary;
 }
 
@@ -16752,7 +16775,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const nameNode = patternExpression((application ? application.Expression : node) ?? undefined);
     if (nameNode?.type !== 'IdentifierReference') return null;
     const name = nameNode.name;
-    if (seen.has(nameNode) || seen.size >= 256 || hasDirectEval) return null;
+    if (seen.has(nameNode) || seen.size >= 256) return null;
+    // An applied family alias names the same Type Object. Resolve the
+    // written shape at its application, even when that value is saved.
+    if (application && application.TypeArguments.TypeArgumentList.length === 1 && compositeCallee(nameNode, true)) {
+      const shape = resolveType(application.TypeArguments.TypeArgumentList[0] as ParseNode.Type);
+      if (shape) {
+        checkCompositeArgument([shape]);
+        return builtinTypeRecord('Composite', [shape]);
+      }
+      return null;
+    }
+    if (hasDirectEval) return null;
     seen.add(nameNode);
     const binding = ResolveBindingDeclaration(nameNode, name);
     if (binding?.kind === 'const') {
@@ -20835,8 +20869,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // a subtype of no ~array~ type - to be admitted by the run time's structural
     // read of the exotic array. `builtinTypeRecord` supplies the composite-tree
     // reading of the shape, the same one every other spelling gets.
-    const bare = callee as unknown as { type?: string, name?: string } | undefined;
-    if (bare?.type === 'IdentifierReference' && bare.name === 'Composite' && !shadowedByProgram('Composite')) {
+    if (callee && compositeCallee(callee, true)) {
       return (args) => (args.length === 1 ? builtinTypeRecord('Composite', [args[0]!]) ?? null : null);
     }
     const member = callee as unknown as {
@@ -24118,70 +24151,107 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  /**
-   * A compile-time numeric constant expression: a numeric literal, a sign
-   * applied to one, a parenthesized one, or an operator over two of them. The
-   * boundary is deliberately the SAME shape literal propagation already has, so
-   * `2 * 3.14` qualifies and `f()` does not - widening it would put the checker
-   * in the business of evaluating arbitrary code.
-   */
-  // The member values of a typed creation's source, marked as conversion operands:
-  // an object literal's property values and an array literal's elements, through
-  // nested literals, since the creation converts each at its member's type.
-  // A typed creation's source, each member VALUE typed at its member's type - an
-  // object literal's properties through the shape's structure, an array literal's
-  // elements at its element type - and nothing more. The source is NOT checked
-  // against S as an annotation's literal is: a required absence, an undeclared
-  // property and a tuple's length are the creation's own errors, raised at run
-  // time by CompositeFromShape as the specification makes them.
-  const typeCreationMembers = (node: ParseNode, memberType: Known): void => {
+  // Give each fresh value its conversion type. Presence, excess keys and
+  // length are checked by construction, not by an assignment of the literal.
+  const typeCreationMembers = (node: ParseNode, memberType: Known, composite = false): void => {
+    if (composite) {
+      const parts = producedOperands(node);
+      if (parts.length !== 1 || parts[0] !== node) {
+        for (const part of parts) typeCreationMembers(part, memberType, true);
+        return;
+      }
+      if (node.type === 'CallExpression' && compositeShapeOf(memberType)) {
+        journalMembership(nestedCompositeSources, node, true);
+      }
+      // A generic shape may expose no members until this activation. Preserve
+      // the exact constant for the actual source position. A replacement
+      // function must still see the ordinary Number. Never chase a stored
+      // object, getter or computed expression back to its initializer.
+      if (isNumericConstantExpression(node)) {
+        if (!memberType || mentionsTypeParameter(memberType)) {
+          recordDeferredLiteral(node);
+          // Exact folds handle most generic constants. Where e.g. decimal
+          // division needs its own operators, type the leaves of a closed
+          // copy at evaluation. Never evaluate a failed fold twice.
+          if (node.type !== 'NumericLiteral' && computesInType(node, fractionalPowerIn(node) === null)) {
+            const arithmetic = copyConstantExpression(node, constClosedInitializer, true);
+            if (arithmetic) {
+              journalSet(storeConstants, node, { ordinary: node, arithmetic, copies: [] });
+            }
+          }
+          return;
+        }
+        // Use the existing per-destination copy mechanism. The checked
+        // copy preserves typed arithmetic (including abrupt completions).
+        // Only a composite source position selects it at evaluation.
+        const value = copyConstantExpression(node, constClosedInitializer);
+        if (value) {
+          markConversionOperand(value);
+          staticTypeIn(value, memberType);
+          journalSet(storeConstants, node, { ordinary: node, copies: [{ target: memberType, value }] });
+          return;
+        }
+      }
+      markConversionOperand(node);
+    }
     let inner: ParseNode | undefined = node;
     while (inner?.type === 'ParenthesizedExpression') inner = (inner as unknown as { Expression?: ParseNode }).Expression;
-    if (!inner || !memberType) return;
-    // A nested aggregate is a composite in the frozen tree. Its source
-    // literal still receives the contextual types of the underlying shape.
-    if (memberType.Kind === 'primitive' && memberType.Name === 'Composite'
-        && typeof memberType.Arguments[0] === 'object') memberType = memberType.Arguments[0];
+    if (!inner || (!composite && !memberType)) return;
+    // Descend through a fresh literal. A call in the same position needs
+    // the composite type itself, including at nested creation sites.
+    if (inner.type === 'ObjectLiteral' || inner.type === 'ArrayLiteral') {
+      memberType = compositeShapeOf(memberType) ?? memberType;
+    }
     if (inner.type === 'ObjectLiteral') {
-      const structure = structureOf(memberType);
-      if (structure && structure.Kind === 'object') {
-        for (const def of (inner as unknown as { PropertyDefinitionList?: readonly { PropertyName?: ParseNode, AssignmentExpression?: ParseNode }[] }).PropertyDefinitionList ?? []) {
-          if (!def?.PropertyName || !def.AssignmentExpression) continue;
-          const key = memberKeyOf(def.PropertyName as never);
-          if (key === undefined) continue;
-          const target = structure.Properties.find((prop) => prop.key === key)?.type
-            ?? structure.IndexSignatures.find((sig) => keyAdmittedBy(key, sig.Key))?.Value;
-          if (target) typeCreationMembers(def.AssignmentExpression, target);
-        }
+      const structure = memberType && structureOf(memberType);
+      for (const def of inner.PropertyDefinitionList) {
+        const shorthand = def.type === 'IdentifierReference';
+        if (shorthand && !composite) continue;
+        if (!shorthand && (def.type !== 'PropertyDefinition' || !def.PropertyName || (composite && def.TypeAnnotation))) continue;
+        const key = shorthand ? def.name : memberKeyOf(def.PropertyName);
+        const target = structure?.Kind === 'object' && key !== undefined
+          ? structure.Properties.find((prop) => prop.key === key)?.type
+            ?? structure.IndexSignatures.find((sig) => keyAdmittedBy(key, sig.Key))?.Value
+          : undefined;
+        if (target || composite) typeCreationMembers(shorthand ? def : def.AssignmentExpression, target ?? null, composite);
       }
       return;
     }
     if (inner.type === 'ArrayLiteral') {
       const elements = (inner as unknown as { ElementList?: readonly (ParseNode | null)[] }).ElementList ?? [];
-      if (memberType.Kind === 'array') {
+      if (memberType?.Kind === 'array' || (composite && memberType?.Kind !== 'tuple')) {
+        const target = memberType?.Kind === 'array' ? memberType.Element : null;
         for (const el of elements) {
-          if (el && el.type !== 'Elision' && el.type !== 'SpreadElement') typeCreationMembers(el, memberType.Element);
+          if (el && el.type !== 'Elision' && el.type !== 'SpreadElement') typeCreationMembers(el, target, composite);
         }
-      } else if (memberType.Kind === 'tuple') {
+      } else if (memberType?.Kind === 'tuple') {
         // Position by position: a fixed position's own type, and past the fixed
-        // positions the rest's element type. After a spread the positions are not
-        // known, so the walk stops there.
+        // positions the rest's element type. For fresh composite elements
+        // after a spread, defer to the actual construction position.
         const shape = elements.every((el) => el?.type !== 'SpreadElement') ? TupleStorageShapeOf(memberType) : undefined;
         const positions = memberType.Elements;
         const rest = positions.find((position) => position.Rest);
-        let index = 0;
+        let index: number | undefined = 0;
         for (const el of elements) {
-          if (el?.type === 'SpreadElement') break;
+          if (el?.type === 'SpreadElement') {
+            if (!composite) break;
+            index = undefined;
+            continue;
+          }
+          if (index === undefined) {
+            if (el && el.type !== 'Elision') typeCreationMembers(el, null, true);
+            continue;
+          }
           const position = positions[index];
           const type = shape ? TupleStorageTypeAt(shape, index, elements.length)
             : position && !position.Rest ? position.Type : (rest ? restElementType(rest.Type) : undefined);
-          if (el && el.type !== 'Elision' && type) typeCreationMembers(el, type);
+          if (el && el.type !== 'Elision' && type) typeCreationMembers(el, type, composite);
           index += 1;
         }
       }
       return;
     }
-    staticTypeIn(node, memberType);
+    if (memberType) staticTypeIn(node, memberType);
   };
 
   const markCreationMembers = (node: ParseNode): void => {
@@ -24204,6 +24274,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
+  /**
+   * A compile-time numeric constant expression: a numeric literal, a sign
+   * applied to one, a parenthesized one, or an operator over two of them. The
+   * boundary is deliberately the SAME shape literal propagation already has, so
+   * `2 * 3.14` qualifies and `f()` does not - widening it would put the checker
+   * in the business of evaluating arbitrary code.
+   */
   const isNumericConstantExpression = (expr: ParseNode | null | undefined): boolean => {
     if (!expr) {
       return false;
@@ -29323,7 +29400,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             return base ?? makePrimitive('type');
           }
         }
-        if (bare?.type === 'IdentifierReference' && bare.name === 'Composite' && !shadowedByProgram('Composite')) {
+        if (bare && compositeCallee(bare, true)) {
           const compositeArgs = specialization.TypeArguments.TypeArgumentList.map((a) => resolveType(a as ParseNode.Type));
           if (compositeArgs.every((a) => a !== null)) checkCompositeArgument(compositeArgs as TypeRecord[]);
         }
@@ -29699,12 +29776,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // builtin-static call site records it, and this arm is the one that
         // sees it.
         const contextualForCall = contextualCallTypes.get(node) ?? null;
-        // proposal-runtime-types `sec-composite-types`: "The Static Type of a
-        // call of the Composite function is the top composite type where the
-        // call supplies no TypeArguments and no contextual type reaches it."
-        // Deriving an ordinary object type for the call instead would refuse
-        // `let c: Composite = Composite({x: 1})` while the runtime knows the
-        // value's type.
         // proposal-runtime-types #sec-parsing: `T.parse` and `T.tryParse`
         // answer a value OF T, so `let a: string = uint8.parse("1")` is refused
         // and a generator yielding one infers `uint8` for its element type.
@@ -29830,26 +29901,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             return cloned && !cloneLosesClass(widen(cloned)) ? widen(cloned) : null;
           }
         }
-        if (calleeNode?.type === 'IdentifierReference'
-          && (calleeNode as { name?: string }).name === 'Composite') {
-          // The TOP composite type, which states no shape - and a shapeless
-          // type satisfies no specific interface, so `let i: I = Composite(...)`
-          // is refused and `Composite.<I>({...})` is what a program writes.
-          // That is the clause's rule read plainly, and it is also the design's
-          // OWN advice: "an unannotated `Composite` call in typed code produces
-          // `number` fields, and code that means anything else should say so at
-          // the creation site". Deriving a shape from the argument is not this
-          // rule; the shape belongs to the typed creation form, where the type
-          // is stated rather than guessed.
-          return makePrimitive('Composite', []);
+        if (calleeNode && compositeCallee(calleeNode)) {
+          return compositeDestination(contextualForCall) ?? makePrimitive('Composite', []);
         }
         // A statically resolved conversion supplies its target as the result,
         // while an ordinary callable keeps its signature's return type.
         const callee = callableForm(staticType(node.CallExpression, atKnownInvocation));
         const conversion = callee?.Kind === 'function' ? null : typeObjectTarget(calleeNode);
         // A stored, specialized Composite Type Object has the same result
-        // as a direct typed creation. An alias of the bare intrinsic is
-        // still an ordinary unshaped call.
+        // as a direct typed creation. A bare alias needs the proof above.
         if (conversion && !(conversion.Kind === 'primitive' && conversion.Name === 'Composite' && !conversion.Arguments.length)) {
           // An explicit conversion produces its TARGET type, in every position:
           // the call form and `v := T` are the same operation (#sec-conversions).
@@ -47055,6 +47115,45 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return element && element.Kind !== 'any' ? { Kind: 'array', Element: element, Extent: 'dynamic' } : null;
   };
 
+  // The callee must resolve to the family function. Follow immutable
+  // lexical aliases at their declarations, never a property read, ref,
+  // explicitly applied Type Object or similarly named user function.
+  const compositeCallee = (source: ParseNode, guarded = false): boolean => {
+    let node = patternExpression(source);
+    let seen: Set<ParseNode> | undefined;
+    while (node?.type === 'IdentifierReference') {
+      const binding = ResolveBindingDeclaration(node, node.name);
+      if (!binding) {
+        if (node.name !== 'Composite' || frames.some((f) => f.dynamicBindings)
+            || (!seen && shadowedByProgram(node.name))) return false;
+        const realm = surroundingAgent.currentRealmRecord;
+        if (!globalBindingMutations.globalDataIs(node, node.name, realm.Intrinsics['%Composite%'])) return false;
+        return guarded || !globalBindingMutations.affects(node);
+      }
+      if (binding.kind !== 'const' || !binding.initializer || seen?.has(binding.node)
+          || (binding.node as { Ref?: boolean }).Ref || (binding.node as { TypeAnnotation?: ParseNode }).TypeAnnotation) return false;
+      (seen ??= new Set()).add(binding.node);
+      node = patternExpression(binding.initializer);
+    }
+    return false;
+  };
+
+  // One distinct applied shape. An arm which can itself receive a
+  // composite prevents us from silently choosing another arm's widths.
+  const compositeDestination = (context: Known): TypeRecord | undefined => {
+    if (!context) return undefined;
+    if (context.Kind !== 'union') return compositeShapeOf(context) ? context : undefined;
+    const top = makePrimitive('Composite', []);
+    let selected: TypeRecord | undefined;
+    for (const arm of context.Members) {
+      if (AreDisjoint(top, arm)) continue;
+      const candidate = compositeDestination(arm);
+      if (!candidate || (selected && !SameTypeStructural(selected, candidate))) return undefined;
+      selected = candidate;
+    }
+    return selected;
+  };
+
   // #sec-composite-function: `Composite ( source: object )` is a contract on a
   // global this proposal introduces, so it applies everywhere. A participating
   // argument whose type holds no Object is refused at the call rather than by
@@ -47062,8 +47161,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // keep that runtime check, and the Symbol-key rule stays dynamic, since own
   // enumerable keys are not a static fact of an open object type.
   const checkCompositeCall = (call: ParseNode.CallExpression): void => {
-    const callee = call.CallExpression;
-    if (callee.type !== 'IdentifierReference' || callee.name !== 'Composite' || shadowedByProgram('Composite')) return;
+    if (!compositeCallee(call.CallExpression)) return;
     const source = call.Arguments[0];
     if (!source || source.type === 'AssignmentRestElement' || !operandParticipates(source)) return;
     const type = staticType(source);
@@ -52794,7 +52892,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         checkUndeclaredMemberCall(c.CallExpression, n as ParseNode);
         noteCallForCopyRule(n as ParseNode.CallExpression);
         // Type-object calls share lexical resolution with result inference.
-        const conversionTarget = callee?.Kind === 'function' ? undefined : typeObjectTarget(c.CallExpression) ?? undefined;
+        // An assignment to the global rules out a static guarantee. It
+        // need not disable the guarded call (even a later argument can
+        // replace the global after this call already captured its callee).
+        const expected = compositeDestination(contextualCallTypes.get(n) ?? null);
+        const destination = expected && compositeCallee(c.CallExpression, true) ? expected : undefined;
+        if (destination) journalSet(compositeCreations, n, destination);
+        else if (compositeCreations.has(n)) journalDelete(compositeCreations, n);
+        const conversionTarget = destination ?? (callee?.Kind === 'function' ? undefined : typeObjectTarget(c.CallExpression) ?? undefined);
         vectorCallType(n as ParseNode.CallExpression, true);
         // A VALUE OF A PRIMITIVE TYPE IS NOT CALLABLE. #sec-type-errors makes a
         // determinable violation an Early Error, and this one is as determinable
@@ -52882,7 +52987,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           const vectorLanes = argNodes.length === (c.Arguments ?? []).length
             ? vectorConstructorType(conversionTarget, argNodes as readonly ParseNode[]) : null;
-          if (vectorLanes) {
+          if (compositeShapeOf(conversionTarget)) {
+            const source = CompositeSourceArgument((n as ParseNode.CallExpression).Arguments)?.node;
+            if (source) {
+              requireExplicitConversion(staticType(source), conversionTarget, source);
+              typeCreationMembers(source, conversionTarget, true);
+            }
+          } else if (vectorLanes) {
             checkCallArguments(c, vectorLanes, n);
           } else if (argNodes.length === 0 && (c.Arguments ?? []).length === 0 && typeof laneCount !== 'number') {
             // A conversion with no argument converts *undefined*: `uint8()` is
@@ -52942,25 +53053,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               staticType(argNodes[0]!);
             } else {
               markConversionOperand(argNodes[0]!);
-              // A TYPED CREATION, `Composite.<S>(source)`, types each member VALUE of
-              // its source at that member's type in S, so a member's literal is
-              // read there. At `Composite<S>` an object literal found no member
-              // types, so `Composite.<D>({ v: 0.1 })` read 0.1 as a double first: a
-              // decimal member carried the binary value, a rational member the
-              // dyadic one, a float32 member rounded twice and a uint64 member lost
-              // its last digit, where `let d: D = { v: 0.1 }` gets each one right.
-              const creationShape = conversionTarget.Kind === 'primitive' && conversionTarget.Name === 'Composite'
-                && conversionTarget.Arguments.length === 1 && typeof conversionTarget.Arguments[0] === 'object'
-                ? conversionTarget.Arguments[0] as TypeRecord
-                : undefined;
-              // Each member value is what the creation CONVERTS, so it is a
-              // conversion operand as the argument itself is: a member literal
-              // wraps as `uint8(300)` does rather than being refused as an
-              // annotation's would.
-              if (creationShape) {
-                markCreationMembers(argNodes[0]!);
-                typeCreationMembers(argNodes[0]!, creationShape);
-              }
               const converted = unparenthesized(argNodes[0]! as ParseNode);
               if (converted.type === 'EqualityExpression' || converted.type === 'RelationalExpression') {
                 comparisonConversionCalls.set(converted, conversionTarget as TypeRecord);

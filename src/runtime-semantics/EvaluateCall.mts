@@ -9,7 +9,8 @@ import { Q, Completion, AbruptCompletion } from '../completion.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
 import { isTypeObject } from '../type-system/intern.mts';
-import { AbstractMethodDeclaration, substituteTypeParameters, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
+import { CompositeArgumentContexts } from '../type-system/argument-construction.mts';
+import { AbstractMethodDeclaration, compositeShapeOf, substituteTypeParameters, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
 import { TakeStaticCallResolution, SearchLiteralTypeOf, AbstractCallSignaturesOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
 import { fitsNumericType } from '../type-system/runtime.mts';
@@ -169,7 +170,9 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     // a call node: the inner `f()` in `uint32(f())` looks itself up, not the
     // argument list that holds it.
     const only = (args as readonly ParseNode[])[0];
-    argList = Q(yield* ArgumentListEvaluation(args as ParseNode.Arguments, new Map([[only, conversionContext]])));
+    const contexts = compositeShapeOf(conversionContext) ? CompositeArgumentContexts(args as ParseNode.Arguments, conversionContext)
+      : new Map([[only, conversionContext]]);
+    argList = Q(yield* ArgumentListEvaluation(args as ParseNode.Arguments, contexts));
     // `T(9007199254740993)` for a type parameter `T` converts the literal's
     // exact value, as `9007199254740993 := T` does (Evaluate_TypedConversionExpression).
     const deferred = only !== undefined && argList.length === 1 ? DeferredConversionLiteral(only) : undefined;

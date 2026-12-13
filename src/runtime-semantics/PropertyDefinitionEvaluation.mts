@@ -1,5 +1,5 @@
 import {
-  Value, NullValue, ObjectValue, SymbolValue, type PropertyKeyValue, JSStringValue, BooleanValue, Descriptor,
+  Value, NullValue, NumberValue, ObjectValue, SymbolValue, type PropertyKeyValue, JSStringValue, BooleanValue, Descriptor,
 } from '../value.mts';
 import {
   StringValue,
@@ -13,7 +13,9 @@ import { CreateArrayFromList, Get } from '../abstract-ops/all.mts';
 import { AdoptTypeParameters, NumericArmRank } from '../abstract-ops/runtime-types.mts';
 import { SelectedObjectLiteralContext } from '../type-system/check.mts';
 import { RuntimeTypeOf, SubstituteTypeArguments, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
-import type { TypeRecord } from '../type-system/records.mts';
+import { compositeShapeOf, type TypeRecord } from '../type-system/records.mts';
+import { keyAdmittedBy } from '../type-system/literal-fit.mts';
+import { CompositeMemberConstant } from '../static-semantics/NumericValue.mts';
 import {
   Q, X,
   NormalCompletion,
@@ -113,6 +115,8 @@ function propertyContextualType(contextual: TypeRecord | null | undefined, key: 
   if (!contextual || !(key instanceof JSStringValue)) {
     return null;
   }
+  const composite = compositeShapeOf(contextual);
+  contextual = composite ?? contextual;
   while (contextual.Kind === 'parameterized') contextual = contextual.Base;
   const shape = contextual.Kind === 'object'
     ? contextual
@@ -123,7 +127,7 @@ function propertyContextualType(contextual: TypeRecord | null | undefined, key: 
   }
   const name = key.stringValue();
   const property = (shape as { Properties?: readonly { key: string, type: TypeRecord }[] }).Properties?.find((p) => p.key === name);
-  return property?.type ?? null;
+  return property?.type ?? (composite ? shape.IndexSignatures.find((sig) => keyAdmittedBy(name, sig.Key))?.Value : undefined) ?? null;
 }
 
 export function* PropertyDefinitionEvaluation_PropertyDefinitionList(PropertyDefinitionList: ParseNode.PropertyDefinitionList, object: ObjectValue, enumerable: BooleanValue<true>): PlainEvaluator {
@@ -357,11 +361,15 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
     // and null is pushed where it declares none so the OBJECT's type does not
     // leak into a member that is not it.
     let exprValueRef;
+    let compositeMember: TypeRecord | null = null;
     if (surroundingAgent.feature('runtime-types')) {
       // The literal's own position (its parent is the ObjectLiteral).
       const definition = PropertyDefinition as unknown as { parent?: { parent?: object } };
       const literal = definition.parent?.parent ?? (definition as { parent?: object }).parent;
-      pushContextualType(propertyContextualType(objectLiteralContext(PropertyDefinition as object, literal), propKey), AssignmentExpression as object);
+      const context = objectLiteralContext(PropertyDefinition, literal);
+      const member = propertyContextualType(context, propKey);
+      if (compositeShapeOf(context) && !PropertyDefinition.TypeAnnotation) compositeMember = member;
+      pushContextualType(member, AssignmentExpression, compositeMember ? () => member : undefined);
       try {
         exprValueRef = EnsureCompletion(yield* Evaluate(AssignmentExpression));
       } finally {
@@ -376,6 +384,9 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
     if (readResult.Type !== 'normal') return readResult;
     propResult = readResult;
     propValue = readResult.Value;
+    if (compositeMember && propValue instanceof NumberValue) {
+      propValue = Q(CompositeMemberConstant(AssignmentExpression, compositeMember) ?? propValue);
+    }
   }
   // A selected complete union arm governs literal representation at creation.
   // Otherwise the later union boundary can convert the untyped Number into
@@ -442,9 +453,18 @@ function* PropertyDefinitionEvaluation_PropertyDefinition_IdentifierReference(Id
   // 1. Let propName be StringValue of IdentifierReference.
   const propName = StringValue(IdentifierReference);
   // 2. Let exprValue be the result of evaluating IdentifierReference.
-  const propResult = EnsureCompletion(yield* EvaluateResultValue(IdentifierReference));
+  const context = surroundingAgent.feature('runtime-types') ? objectLiteralContext(IdentifierReference, IdentifierReference.parent) : undefined;
+  const member = compositeShapeOf(context) ? propertyContextualType(context, propName) : null;
+  if (member) pushContextualType(member, IdentifierReference, () => member);
+  let propResult;
+  try {
+    propResult = EnsureCompletion(yield* EvaluateResultValue(IdentifierReference));
+  } finally {
+    if (member) popContextualType();
+  }
   if (propResult.Type !== 'normal') return propResult;
-  const propValue = propResult.Value;
+  const propValue = member && propResult.Value instanceof NumberValue
+    ? Q(CompositeMemberConstant(IdentifierReference, member) ?? propResult.Value) : propResult.Value;
   // 4. Assert: enumerable is true.
   Assert(enumerable === Value.true);
   // 5. Assert: object is an ordinary, extensible object with no non-configurable properties.
