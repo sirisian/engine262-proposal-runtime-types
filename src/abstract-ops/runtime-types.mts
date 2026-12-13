@@ -8172,6 +8172,22 @@ function* DispatchOrdinaryOverload(overloaded: Value, receiver: Value, args: rea
       displacedResults.set(selectedArgs, { target: resolution.Signature.Function, sources });
     }
   }
+  // Retain the winning declaration's bindings through parameter setup.
+  // Re-inferring from a current referent can narrow its storage contract,
+  // and a same-named parameter in a caller belongs to another declaration.
+  if (resolution.Bindings) {
+    const frame = new Map<string, TypeRecord>();
+    for (const p of resolution.Signature.TypeParameters ?? []) {
+      const binding = resolution.Bindings.get(p.Name);
+      if (binding) bindTypeParameter(frame, p.Name, binding, p.Declaration);
+    }
+    pushTypeParameterFrame(frame);
+    try {
+      return yield* CallOverloadBody(resolution.Signature.Function, receiver, selectedArgs);
+    } finally {
+      popTypeParameterFrame();
+    }
+  }
   // The selected invocation owns its checked result dependency. Unwrapping
   // and recreating its completion would lose that context at the dispatcher.
   return yield* CallOverloadBody(resolution.Signature.Function, receiver, selectedArgs);
@@ -8356,11 +8372,11 @@ function mergedSignatures(own: readonly OverloadSignature[], inherited: readonly
   return kept.length === 0 ? own : [...own, ...kept];
 }
 
-/** Ordinary method groups can acquire generic declarations anywhere in their
- * effective lineage. A case group continues to use its own selector. */
-export function IsOrdinaryMethodGroup(method: Value): boolean {
-  const own = (method as OverloadSlots).OverloadFunctions;
-  return !!own?.length && (own[0] as { HomeObject?: Value }).HomeObject instanceof ObjectValue && !own.some(IsCaseArm);
+/** Free functions and methods use the same explicit selector. Inherited
+ * declarations participate through DispatchSignaturesOf. */
+export function IsOrdinaryOverloadGroup(group: Value): boolean {
+  const own = (group as OverloadSlots).OverloadFunctions;
+  return !!own?.length && !own.some(IsCaseArm);
 }
 
 function* ownMethodSignatures(method: Value): PlainEvaluator<readonly OverloadSignature[]> {
@@ -8930,11 +8946,11 @@ export function* soleSignatureParameterTypes(func: Value): PlainEvaluator<(TypeR
   // source annotations here would lose the producer's generic environment.
   const specialized = SpecializedFunctionSignatureOf(func);
   if (specialized) return specialized.Parameters.map((p) => p.Type);
-  // Only the COUNT is wanted here - "sole" means one declaration - and that is
-  // the number of functions the overload group was made from, which is known
-  // without resolving any annotation.
-  const overloadFns = (func as unknown as OverloadSlots).OverloadFunctions;
-  if (overloadFns && overloadFns.length !== 1) {
+  // Even one local method can retain inherited overloads. Its own
+  // annotation cannot override a checked destination from the whole set.
+  // Do not look up the parent or evaluate annotations to count the arms.
+  const { OverloadFunctions: overloadFns, InheritedFrom } = func as OverloadSlots;
+  if (InheritedFrom || (overloadFns && overloadFns.length !== 1)) {
     return null;
   }
   const formals = ((func as AnnotatedFunction).FormalParameters as readonly ParseNode[] | undefined);

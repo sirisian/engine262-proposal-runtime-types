@@ -863,7 +863,7 @@ PlainEvaluator<{ names: (string | undefined)[], args: TypeRecord[] }> {
 
 /** Explicit arguments constrain the owner. Only value arguments of surviving
  * ordinary generic declarations compete under normal overload ranking. */
-export function* ExplicitOrdinaryMethod(group: Value, typeArgs: readonly ParseNode.Type[], name: string,
+export function* ExplicitOrdinaryOverload(group: Value, typeArgs: readonly ParseNode.Type[], name: string,
   evaluateArguments?: () => PlainEvaluator<readonly ArgumentItem<Value>[]>, context?: TypeRecord): PlainEvaluator<CaseChoice> {
   const owners = (Q(yield* DispatchSignaturesOf(group))).filter((arm) => functionTypeParameters(arm.Function as never)?.length);
   if (!owners.length) return Throw.TypeError('$1 does not accept explicit type arguments', Value(name));

@@ -2,7 +2,7 @@ import { EntryContractImplied, type EntryPredicate } from './entry-predicate-con
 import { RegisteredNominalConversion } from './ordinary-conversions.mts';
 import { Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { directInferenceEvidence, directOverloadBindings } from './direct-overload-inference.mts';
+import { dependentWitnesses, directInferenceEvidence, directOverloadBindings } from './direct-overload-inference.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { joinTypes } from './logical-types.mts';
 import { ContractFormals, ContractReadsCall } from './contract-parameters.mts';
@@ -184,14 +184,14 @@ function directGenericConflict(mine: SignatureRecord, theirs: SignatureRecord, s
   if (arms.some((arm) => arm.Untyped || arm.Narrows?.length
       || arm.Parameters.some((p) => !p.Type || p.Optional || p.Rest || p.Ref || p.Initial !== undefined))) return undefined;
   const choices = arms.map((arm) => ({ Parameters: arm.Parameters, TypeParameters: arm.TypeParameters, Function: Value.undefined }));
-  for (const source of arms) {
-    const witness = source.Parameters.map((p) => p.Type);
-    if (!witness.every(directInferenceEvidence)) continue;
+  const inputs = arms.map((arm) => arm.Parameters.map((p) => p.Type));
+  const dependent = dependentWitnesses(inputs[0], inputs[1], mine.TypeParameters ?? [], theirs.TypeParameters ?? []);
+  for (const witness of [...inputs.filter((row) => row.every(directInferenceEvidence)), ...dependent.flat()]) {
     const closed = arms.map((arm) => {
       const result = arm.Return ?? arm.InferredReturn;
       if (!result || result.Kind === 'any') return undefined;
       if (!arm.TypeParameters?.length) return mentionsTypeParameter(result) ? undefined : result;
-      const bindings = directOverloadBindings(arm.TypeParameters, arm.Parameters.map((p) => p.Type), witness);
+      const bindings = directOverloadBindings(arm.TypeParameters, arm.Parameters.map((p) => p.Type), witness, dependent.length > 0);
       if (!bindings || !admitsGenericWitness(arm, bindings, intrinsic)) return undefined;
       const type = substituteFreeTypeParameters(result, bindings, arm.TypeParameters.map((p) => p.Declaration));
       return type && !mentionsTypeParameter(type) ? type : undefined;

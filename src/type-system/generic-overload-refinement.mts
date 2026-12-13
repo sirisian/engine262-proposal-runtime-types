@@ -1,8 +1,8 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value } from '../value.mts';
-import { directInferenceEvidence, directOverloadBindings, knownEmptyInput, nominalClass } from './direct-overload-inference.mts';
+import { dependentWitnesses, directInferenceEvidence, directOverloadBindings, knownEmptyInput, nominalClass } from './direct-overload-inference.mts';
 import { resolveOverloadByTypes } from './overloads.mts';
-import { makePrimitive, mentionsTypeParameter, substituteTypeParameters, type Known, type SignatureRecord, type TypeParameterRecord, type TypeRecord } from './records.mts';
+import { makePrimitive, mentionsTypeParameter, substituteFreeTypeParameters, substituteTypeParameters, type Known, type SignatureRecord, type TypeParameterRecord, type TypeRecord } from './records.mts';
 import { IsAssignable, IsSubtype, SameType } from './relations.mts';
 import { SubstituteTypeArguments } from './runtime.mts';
 
@@ -194,11 +194,40 @@ function sharedInputConflict(a: Arm, b: Arm): Conflict | undefined {
   return undefined;
 }
 
-function directResult(arm: Arm, args: readonly TypeRecord[]): TypeRecord | undefined {
-  const bindings = directOverloadBindings(arm.binders, arm.inputs, args);
+function directResult(arm: Arm, args: readonly TypeRecord[], dependent = false): TypeRecord | undefined {
+  const bindings = directOverloadBindings(arm.binders, arm.inputs, args, dependent);
   if (!bindings) return undefined;
   if (!mentionsTypeParameter(arm.result)) return arm.result;
+  if (dependent) {
+    const applied = substituteFreeTypeParameters(arm.result, bindings, arm.binders.map((p) => p.Declaration));
+    return applied && !mentionsTypeParameter(applied) && applied.Kind !== 'any' ? applied : undefined;
+  }
   if (arm.result.Kind === 'parameter' && arm.binders.some((p) => isBinder(arm.result, p))) return bindings.get(arm.result.Name);
+  return undefined;
+}
+
+/** Hold the closed data inputs fixed across a genuine change of winner.
+ * Use the original signatures so inferred positions retain their rank. */
+function dependentInputConflict(a: Arm, b: Arm): Conflict | undefined {
+  if (!a.inputs.some((t, i) => nominalClass(t) && nominalClass(b.inputs[i]) && t.Declaration !== b.inputs[i].Declaration)) return undefined;
+  const rows = [candidate(a), candidate(b)];
+  for (const [x, y] of dependentWitnesses(a.inputs, b.inputs, a.binders, b.binders)) {
+    for (const [wide, narrow, first, second, w, n] of [[a, b, x, y, 0, 1], [b, a, y, x, 1, 0]] as const) {
+      let strict = false;
+      const aligned = first.every((t, i) => {
+        const u = second[i];
+        if (SameType(t, u)) return true;
+        if (!nominalClass(t) || !nominalClass(u) || t.Declaration === u.Declaration || !IsSubtype(u, t, [])) return false;
+        strict = true;
+        return true;
+      });
+      if (!strict || !aligned) continue;
+      const wider = directResult(wide, first, true), narrower = directResult(narrow, second, true);
+      if (!wider || !narrower || IsSubtype(narrower, wider, [])) continue;
+      const from = resolveOverloadByTypes(rows, first), to = resolveOverloadByTypes(rows, second);
+      if (from.Kind === 'resolved' && from.Signature === rows[w] && to.Kind === 'resolved' && to.Signature === rows[n]) return { wider, narrower };
+    }
+  }
   return undefined;
 }
 
@@ -306,7 +335,7 @@ export function fixedOverloadResultConflict(first: SignatureRecord, firstDeclara
       const conflict = a.binders.length ? fallbackConflict(a, b) : fallbackConflict(b, a);
       if (conflict) return conflict;
     }
-    const conflict = sharedInputConflict(a, b) ?? anchoredInputConflict(a, b) ?? anchoredInputConflict(b, a);
+    const conflict = sharedInputConflict(a, b) ?? anchoredInputConflict(a, b) ?? anchoredInputConflict(b, a) ?? dependentInputConflict(a, b);
     if (conflict) return conflict;
   }
   return conversionInputConflict(a, b, conversion) ?? conversionInputConflict(b, a, conversion);

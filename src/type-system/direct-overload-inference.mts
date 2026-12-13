@@ -1,7 +1,13 @@
+import type { ParseNode } from '../parser/ParseNode.mts';
+import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { ContractReadsCall } from './contract-parameters.mts';
+import { ContractPartsOf } from './predicate-implication.mts';
+import { SameType } from './relations.mts';
 import { intrinsicArgumentProblem } from './intrinsic-generics.mts';
 import { joinTypes } from './logical-types.mts';
 import { isFloatTypeName, isIntegerTypeName } from './numeric-signatures.mts';
-import { mentionsTypeParameter, type TypeParameterRecord, type TypeRecord } from './records.mts';
+import { bindTypeParametersFromArguments } from './type-parameters.mts';
+import { builtinTypeRecord, makePrimitive, mentionsTypeParameter, substituteFreeTypeParameters, type TypeParameterRecord, type TypeRecord } from './records.mts';
 
 export function nominalClass(type: TypeRecord): type is Extract<TypeRecord, { Kind: 'nominal' }> {
   return type.Kind === 'nominal' && (type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression');
@@ -44,10 +50,43 @@ export function directInferenceEvidence(type: TypeRecord): boolean {
     || (Name === 'complex' && (argument.Name === 'number' || isFloatTypeName(argument.Name)));
 }
 
+// A false specialization predicate eliminates an owner, including when
+// there will be no value arguments until after the application is stored.
+// Only decide identities of closed primitive Type Objects here. Leave
+// enclosing bindings, entry contracts and executable predicates alone.
+export function excludedBySpecialization(parameters: readonly TypeParameterRecord[], bindings: ReadonlyMap<string, TypeRecord>): boolean {
+  let owner: ParseNode | undefined = parameters[0]?.Declaration;
+  while (owner && !(owner as { TypeParameters?: unknown }).TypeParameters) owner = owner.parent;
+  if (owner?.type !== 'FunctionDeclaration') return false;
+  const { entries } = ContractPartsOf(owner);
+  if (!entries.length) return false;
+  const unwrap = (n: ParseNode) => {
+    while (n.type === 'ParenthesizedExpression') n = n.Expression;
+    return n;
+  };
+  const primitive = (operand: ParseNode) => {
+    const n = unwrap(operand);
+    if (n.type !== 'IdentifierReference') return undefined;
+    const binding = ResolveBindingDeclaration(n, n.name);
+    if (binding && (binding.kind !== 'type-parameter' || binding.node !== owner
+      || !parameters.some((p) => p.Name === n.name && p.Kind === 'type'))) return undefined;
+    const t = binding ? bindings.get(n.name) : builtinTypeRecord(n.name);
+    return t?.Kind === 'primitive' && directInferenceEvidence(t) ? t : undefined;
+  };
+  return entries.some((clause) => {
+    if (ContractReadsCall(clause)) return false;
+    const test = unwrap(clause.RefinementPredicate as ParseNode);
+    if (test.type === 'BooleanLiteral') return !test.value;
+    if (test.type !== 'EqualityExpression' || (test.operator !== '===' && test.operator !== '!==')) return false;
+    const x = primitive(test.EqualityExpression), y = primitive(test.RelationalExpression);
+    return !!x && !!y && SameType(x, y) !== (test.operator === '===');
+  });
+}
+
 /** Infer each candidate independently after placement. Each occurrence of a
  * direct formal contributes to the same union as ordinary parameter binding. */
 export function directOverloadBindings(binders: readonly TypeParameterRecord[], written: readonly TypeRecord[],
-  supplied: readonly TypeRecord[]): ReadonlyMap<string, TypeRecord> | undefined {
+  supplied: readonly (TypeRecord | null)[], dependent = false): ReadonlyMap<string, TypeRecord> | undefined {
   if (binders.some((p) => p.Kind !== 'type' || p.Arity || p.Variadic || p.ConstraintNode
       || (p.Constraint && p.Constraint.Kind !== 'any')) || written.length !== supplied.length) return undefined;
   const names = new Map(binders.map((p) => [p.Name, p]));
@@ -55,14 +94,24 @@ export function directOverloadBindings(binders: readonly TypeParameterRecord[], 
   for (let i = 0; i < written.length; i += 1) {
     const formal = written[i];
     if (formal.Kind !== 'parameter') {
-      if (mentionsTypeParameter(formal)) return undefined;
+      if (!dependent && mentionsTypeParameter(formal)) return undefined;
       continue;
     }
     const binder = names.get(formal.Name), actual = supplied[i];
-    if (!binder || (formal.CapturedDeclaration && formal.CapturedDeclaration !== binder.Declaration)
+    if (!actual || !binder || (formal.CapturedDeclaration && formal.CapturedDeclaration !== binder.Declaration)
         || !directInferenceEvidence(actual)) return undefined;
     const prior = bindings.get(binder.Name);
     bindings.set(binder.Name, prior ? joinTypes(prior, actual) : actual);
+  }
+  if (dependent && bindings.size < binders.length) {
+    // Structural inference uses only already formed data. A directly bound
+    // variable is a seed and is checked at every nested occurrence.
+    const pending = new Set(binders.filter((b) => !bindings.has(b.Name)).map((b) => b.Name));
+    const shapes = written.map((t, i) => ({
+      Type: supplied[i] && t.Kind !== 'parameter' && mentionsTypeParameter(t) && dataPattern(t, names) ? t : null,
+    }));
+    bindTypeParametersFromArguments(shapes, supplied, pending, bindings);
+    for (const type of bindings.values()) if (!directInferenceEvidence(type)) return undefined;
   }
   // Only an already resolved closed default supplies evidence here.
   for (const p of binders) {
@@ -71,4 +120,63 @@ export function directOverloadBindings(binders: readonly TypeParameterRecord[], 
     bindings.set(p.Name, p.Default);
   }
   return bindings;
+}
+
+/** Only descend through data positions understood by ordinary structural
+ * inference. Exclude recursion, nested scopes, builders and computed keys. */
+function dataPattern(type: TypeRecord, names: ReadonlyMap<string, TypeParameterRecord>, seen = new Map<TypeRecord, boolean>()): boolean {
+  if (type.Kind === 'parameter') {
+    const binder = names.get(type.Name);
+    return !!binder && (!type.CapturedDeclaration || type.CapturedDeclaration === binder.Declaration);
+  }
+  const known = seen.get(type);
+  if (known !== undefined) return known;
+  seen.set(type, false);
+  const visit = (t: TypeRecord) => dataPattern(t, names, seen);
+  let valid = false;
+  if (type.Kind === 'object') {
+    valid = !type.Call && !type.Construct && !type.ConstructFamilies?.length && !type.IndexSignatures.length
+      && type.Properties.every((p) => typeof p.key === 'string' && !p.writeType && visit(p.type));
+  } else if (type.Kind === 'array') valid = typeof type.Extent !== 'object' && visit(type.Element);
+  else if (type.Kind === 'tuple') valid = type.Elements.every((e) => !e.Rest && visit(e.Type));
+  else if (type.Kind === 'primitive' && type.Name === 'Composite' && typeof type.Arguments[0] === 'object') valid = visit(type.Arguments[0]);
+  else valid = directInferenceEvidence(type);
+  seen.set(type, valid);
+  return valid;
+}
+
+/** Established companion types for a pair of fixed calls. A type parameter
+ * directly opposite another receives the common representative. Keep only
+ * closed, constructible data, with the same companion on both sides. */
+export function dependentWitnesses(a: readonly TypeRecord[], b: readonly TypeRecord[],
+  left: readonly TypeParameterRecord[], right: readonly TypeParameterRecord[]): [TypeRecord[], TypeRecord[]][] {
+  if (a.length !== b.length || ![...a, ...b].some((t) => t.Kind !== 'parameter' && mentionsTypeParameter(t))) return [];
+  const pairs: [TypeRecord[], TypeRecord[]][] = [];
+  const closed = (t: TypeRecord) => t.Kind !== 'union' && !mentionsTypeParameter(t) && dataPattern(t, new Map());
+  const shared = a.some((t, i) => mentionsTypeParameter(t) && mentionsTypeParameter(b[i]));
+  for (const name of shared ? ['boolean', 'string'] : ['boolean']) {
+    const representative = makePrimitive(name);
+    const values = a.map((x, i): TypeRecord | null => {
+      const y = b[i];
+      if (x.Kind === 'parameter' && y.Kind === 'parameter') return representative;
+      return !mentionsTypeParameter(x) ? x : !mentionsTypeParameter(y) ? y : null;
+    });
+    if (values.some((v, i) => !v && (a[i].Kind === 'parameter' || b[i].Kind === 'parameter'))) continue;
+    const apply = (inputs: readonly TypeRecord[], params: readonly TypeParameterRecord[]) => {
+      // With two open shapes there may be no direct occurrence at all.
+      // Propose data for this proof only. Both actual calls must still infer
+      // from the resulting arguments and win under ordinary resolution.
+      const seeds = new Map(params.map((p) => [p.Name, representative]));
+      const trial = values.map((v, i) => v ?? substituteFreeTypeParameters(inputs[i], seeds, params.map((p) => p.Declaration)));
+      const bindings = directOverloadBindings(params, inputs, trial, true);
+      if (!bindings) return undefined;
+      const declarations = params.map((p) => p.Declaration);
+      return inputs.map((t, i) => t.Kind === 'parameter' ? values[i]!
+        : mentionsTypeParameter(t) ? substituteFreeTypeParameters(t, bindings, declarations)! : t);
+    };
+    const first = apply(a, left), second = apply(b, right);
+    if (!first || !second || !first.every(closed) || !second.every(closed)) continue;
+    pairs.push([first, second]);
+  }
+  return pairs;
 }

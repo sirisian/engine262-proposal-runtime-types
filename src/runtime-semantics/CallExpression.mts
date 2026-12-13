@@ -2,7 +2,7 @@ import { specializedVectorMethod } from '../type-system/vector-specialization.mt
 import { Value, ReferenceRecord, JSStringValue } from '../value.mts';
 import { IsInTailPosition } from '../static-semantics/all.mts';
 import { Q } from '../completion.mts';
-import { IsOrdinaryMethodGroup, CallOverloadBody, classFrameOfMethod, functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject } from '../abstract-ops/runtime-types.mts';
+import { IsOrdinaryOverloadGroup, CallOverloadBody, classFrameOfMethod, functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject } from '../abstract-ops/runtime-types.mts';
 import { vectorConstantLane } from '../type-system/vector-ops.mts';
 import { VectorValue } from '../value.mts';
 import { Throw } from '../host-defined/error-messages.mts';
@@ -13,7 +13,7 @@ import { CompositeArgumentContexts } from '../type-system/argument-construction.
 import { CompositeCreationOf } from '../type-system/check.mts';
 import { contextualTypeFor, currentTypeParameterFrame, instantiateTypeInFrame, RuntimeTypeOf, BindTypeArgumentsInto, BindTypeParameterTyped } from '../type-system/runtime.mts';
 import type { ArgumentItem } from '../type-system/named-arguments.mts';
-import { CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, WithSelectedInvocation } from '../abstract-ops/callable-selection.mts';
+import { CaseGroupMembers, ExplicitOrdinaryOverload, SelectExplicitCase, WithSelectedInvocation } from '../abstract-ops/callable-selection.mts';
 import { DereferenceReferenceValue } from '../abstract-ops/reference-operations.mts';
 import { OverloadSignatureOf } from '../abstract-ops/runtime-types.mts';
 import { ClassFieldReflection, TypeStructureReflection } from '../intrinsics/Reflect.mts';
@@ -142,9 +142,9 @@ export function classTypeParameterFrame(ref: unknown): Map<string, TypeRecord> |
 export function* PrepareExplicitCall(func: Value, typeArgs: readonly ParseNode.Type[], name: string,
   getClassFrame: () => Map<string, TypeRecord> | null, evaluateArguments: () => PlainEvaluator<readonly ArgumentItem<Value>[]>, context?: TypeRecord):
   PlainEvaluator<{ fn: Value, frame?: Map<string, TypeRecord>, selected?: boolean, invoke?: typeof Call, arguments?: readonly Value[] }> {
-  const ordinaryGroup = IsOrdinaryMethodGroup(func);
+  const ordinaryGroup = IsOrdinaryOverloadGroup(func);
   if (ordinaryGroup) {
-    const choice = Q(yield* ExplicitOrdinaryMethod(func, typeArgs, name, evaluateArguments, context));
+    const choice = Q(yield* ExplicitOrdinaryOverload(func, typeArgs, name, evaluateArguments, context));
     if (choice.frame) return { ...choice, invoke: CallOverloadBody };
     func = choice.fn;
   }

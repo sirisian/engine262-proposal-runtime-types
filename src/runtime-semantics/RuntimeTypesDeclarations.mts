@@ -30,9 +30,9 @@ import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
 import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedConstructSignaturesOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
-import { SelectClassCase, CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
+import { SelectClassCase, CaseGroupMembers, ExplicitOrdinaryOverload, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
 import { StampTypedArray } from '../abstract-ops/array-view.mts';
-import { IsOrdinaryMethodGroup, CallOverloadBody, CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, MethodContractRevision, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
+import { IsOrdinaryOverloadGroup, CallOverloadBody, CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, MethodContractRevision, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
 import { CreateDecimalValue, decimalAdd, isDecimalObject, type DecimalObject, DecimalFromResult, CreateDecimalSpecial } from '../intrinsics/Decimal.mts';
 import { isFloat128Object, Float128ToBinary128, Binary128ToFloat128 } from '../intrinsics/Float128.mts';
 import { add as float128Add, finite as float128Finite } from '../intrinsics/Float128Arithmetic.mts';
@@ -61,7 +61,7 @@ import { GetValue } from '../abstract-ops/all.mts';
 import { protocolInterfaceRecord } from '../type-system/iteration-types.mts';
 import { CanonicalizeType } from '../type-system/intern.mts';
 import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
-import { declaredConstraintOf, MethodContractDeclaration, InjectedClassOf, instantiateClassBodySelf, mentionsTypeParameter, parameter, type TypeRecord, type SignatureRecord } from '../type-system/records.mts';
+import { declaredConstraintOf, MethodContractDeclaration, InjectedClassOf, instantiateClassBodySelf, mentionsTypeParameter, substituteFreeTypeParameters, parameter, type TypeRecord, type SignatureRecord } from '../type-system/records.mts';
 import { beginResolvingAlias, endResolvingAlias, tieAliasKnot, recordResolvedAlias, recordGenericAliasDeclaration } from '../type-system/resolving-aliases.mts';
 import { FirstInvalidAliasCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
@@ -71,7 +71,6 @@ import { BindTypeParameterTyped, toNumericArgument,
 import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvironment, BindPartialClassSelf, BindTypeArgumentsInto, MetadataObjectFromType, publishedReturnTypeOfFunction, WithClassInterfaceChecks } from '../type-system/runtime.mts';
 import { InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { bindLibraryTypeArguments, RememberLibraryApplication } from '../type-system/library-type-arguments.mts';
-import { substituteParameterRecords } from '../type-system/relations.mts';
 import { assignTypeArguments, needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf } from '../type-system/type-argument-order.mts';
 import { builtinTypeRecord, displayType, propertyKeyValue, validateCompositeShape } from '../type-system/records.mts';
 import { markBuiltinFunctionAsConstructor } from '../abstract-ops/function-operations.mts';
@@ -3834,23 +3833,16 @@ export function* SpecializeGenericFunction(fn: ObjectValue, ref: unknown, node: 
         popTypeParameterFrame();
       }
     }, 0, Value(fnName), []);
-    // The instantiated signature: the declared one, its ~parameter~ records
-    // replaced by the bindings.
-    const declared = EnsureCompletion(yield* OverloadSignatureOf(fn as never));
+    // Close the selected declaration throughout its contract, including
+    // object members and family arguments. A nested generic keeps its own
+    // binders, even when a parameter has the same name as one of ours.
+    const declared = EnsureCompletion(yield* OverloadSignatureOf(fn));
     if (declared.Type === 'normal') {
-      const sig = declared.Value as { Parameters: readonly unknown[], ReturnType?: TypeRecord, Narrows?: SignatureRecord['Narrows'], TypeParameters?: readonly { Name: string, Parameter?: TypeRecord }[] };
-      const bindings = new Map<TypeRecord, TypeRecord>();
-      for (const tp of sig.TypeParameters ?? []) {
-        const b = frame.get(tp.Name);
-        if (tp.Parameter && b) {
-          bindings.set(tp.Parameter, b);
-        }
-      }
-      const generic = { Kind: 'function', Signatures: [{ Parameters: sig.Parameters,
+      const sig = declared.Value;
+      const contract: TypeRecord = { Kind: 'function', Signatures: [{ Parameters: sig.Parameters,
         ...(ClassMethodThisTypeOf(fn) ? { ThisType: SelfThisTypeRecord } : {}),
-        Return: sig.ReturnType ?? publishedReturnTypeOfFunction(fn, frame) ?? null,
-        Narrows: sig.Narrows, TypeParameters: sig.TypeParameters }] } as unknown as TypeRecord;
-      RegisterSpecializedFunctionType(specialized as unknown as object, substituteParameterRecords(generic, bindings));
+        Return: sig.ReturnType ?? publishedReturnTypeOfFunction(fn, frame) ?? null, Narrows: sig.Narrows }] };
+      RegisterSpecializedFunctionType(specialized, substituteFreeTypeParameters(contract, frame, params)!);
     }
     const unavailable = RequiredModuleInputFailure();
     if (unavailable) return unavailable;
@@ -3940,9 +3932,10 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
       asCallee.reference = inspected.Value as Value | ReferenceRecord;
       return value;
     };
-    if (IsOrdinaryMethodGroup(value)) {
+    if (IsOrdinaryOverloadGroup(value)) {
       if (asCallee) return bareCallable();
-      const choice = Q(yield* ExplicitOrdinaryMethod(value, node.TypeArguments.TypeArgumentList, 'this method'));
+      const name = node.Expression.type === 'IdentifierReference' ? node.Expression.name : 'this callable';
+      const choice = Q(yield* ExplicitOrdinaryOverload(value, node.TypeArguments.TypeArgumentList, name));
       const params = functionTypeParameters(choice.fn as never)!;
       return CompleteSpecializationResult(Q(yield* SpecializeGenericFunction(choice.fn as ObjectValue, inspected.Value, node, params, choice.frame)));
     }
