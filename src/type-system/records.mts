@@ -1220,27 +1220,102 @@ export function isCompositeShapeKind(r: TypeRecord): boolean {
   return r.Kind === 'object' || r.Kind === 'tuple' || r.Kind === 'array';
 }
 
-/**
- * The composite-tree reading of a shape (#sec-composite-types): the shape with
- * every structural member or element type replaced by the composite type over
- * it, recursively, and every property readonly. Idempotent, since a composite
- * type is not itself structural and is left as it is.
- */
-export function compositeTreeShape(shape: TypeRecord): TypeRecord {
-  const position = (r: TypeRecord): TypeRecord => (isCompositeShapeKind(r) ? makePrimitive('Composite', [compositeTreeShape(r)]) : r);
-  switch (shape.Kind) {
-    case 'object':
-      return {
-        ...shape,
-        Properties: (shape as { Properties: readonly { type: TypeRecord }[] }).Properties.map((p) => ({ ...p, readonly: true, type: position(p.type) })),
-      } as unknown as TypeRecord;
-    case 'array':
-      return { ...shape, Element: position((shape as { Element: TypeRecord }).Element) } as unknown as TypeRecord;
-    case 'tuple':
-      return { ...shape, Elements: (shape as { Elements: readonly { Type: TypeRecord }[] }).Elements.map((e) => ({ ...e, Type: position(e.Type) })) } as unknown as TypeRecord;
-    default:
-      return shape;
+// #sec-composite-function. The same shape can arrive from a checked
+// application, the evaluator, a saved constructor or the typed parser.
+export function validateCompositeShape(shape: TypeRecord): string | null {
+  if (!isCompositeShapeKind(shape)) {
+    return `the argument of Composite must be an object, tuple, array or interface type, and ${displayType(shape)} is not`;
   }
+  const seen = new Set<TypeRecord>();
+  const visit = (part: TypeRecord): string | null => {
+    if (seen.has(part)) return null;
+    seen.add(part);
+    if (part.Kind === 'primitive' && part.Name === 'Composite' && typeof part.Arguments[0] === 'object') {
+      return visit(part.Arguments[0]);
+    }
+    if (part.Kind === 'tuple') {
+      for (const element of part.Elements) {
+        const problem = visit(element.Type);
+        if (problem) return problem;
+      }
+    } else if (part.Kind === 'array') {
+      return visit(part.Element);
+    } else if (part.Kind === 'object') {
+      if (part.Call || part.Construct || part.ConstructFamilies?.length) {
+        return 'a composite cannot supply a call or construct operation';
+      }
+      for (const signature of part.IndexSignatures) {
+        const problem = visit(signature.Value);
+        if (problem) return problem;
+      }
+      for (const property of part.Properties) {
+        if (typeof property.key !== 'string') {
+          const description = property.key.Description;
+          const shown = description instanceof JSStringValue ? description.stringValue() : 'a symbol';
+          return `the argument of Composite has the Symbol-keyed member [${shown}], and a composite's keys are Strings`;
+        }
+        if (property.type.Kind === 'function' && property.type.Signatures.some((sig) => sig[MethodContractDeclaration]?.type === 'MethodSignature')) {
+          return `a composite stores data and cannot supply the method ${property.key}`;
+        }
+        const problem = visit(property.type);
+        if (problem) return problem;
+      }
+    }
+    return null;
+  };
+  return visit(shape);
+}
+
+// The interface instantiator also closes declaration-owned defaults.
+// Registered with the other deferred operations to avoid importing the
+// evaluator from this low-level module.
+let compositeInterfaceForm: (t: Extract<TypeRecord, { Kind: 'nominal' }>) => TypeRecord | undefined;
+export function setCompositeInterfaceForm(instantiate: typeof compositeInterfaceForm): void {
+  compositeInterfaceForm = instantiate;
+}
+
+/** #sec-composite-types. Read an interface as a shape at the family
+ * argument, never by recursively stripping the brands of member types.
+ * Nested structural positions hold composites. A rest describes a run
+ * of positions, so its container is part of the tuple grammar. */
+export function compositeTreeShape(shape: TypeRecord): TypeRecord {
+  const seen = new Map<TypeRecord, TypeRecord>();
+  const position = (type: TypeRecord): TypeRecord => {
+    if (isCompositeShapeKind(type)) return makePrimitive('Composite', [visit(type)]);
+    // A forward reference could not project a still unfinished interface.
+    if (type.Kind === 'primitive' && type.Name === 'Composite'
+        && typeof type.Arguments[0] === 'object' && type.Arguments[0].Kind === 'nominal') {
+      return compositeType(type.Arguments);
+    }
+    return type;
+  };
+  const visit = (type: TypeRecord): TypeRecord => {
+    const prior = seen.get(type);
+    if (prior) return prior;
+    const result = { ...type };
+    seen.set(type, result);
+    if (type.Kind === 'object') {
+      Object.assign(result, {
+        Properties: type.Properties.map((p) => ({ ...p, readonly: true, type: position(p.type) })),
+        IndexSignatures: type.IndexSignatures.map((sig) => ({ ...sig, Value: position(sig.Value) })),
+      });
+    } else if (type.Kind === 'array') {
+      Object.assign(result, { Element: position(type.Element) });
+    } else if (type.Kind === 'tuple') {
+      Object.assign(result, { Elements: type.Elements.map((e) => ({ ...e, Type: e.Rest ? visit(e.Type) : position(e.Type) })) });
+    }
+    return result;
+  };
+  return visit(shape);
+}
+
+function compositeType(args: readonly (TypeRecord | number)[]): TypeRecord {
+  const argument = args[0];
+  if (args.length !== 1 || !argument || typeof argument === 'number') return makePrimitive('Composite', args);
+  const shape = isCompositeShapeKind(argument) ? compositeTreeShape(argument)
+    : argument.Kind === 'nominal' && !argument.LibraryName && argument.Declaration?.type === 'InterfaceDeclaration'
+      ? compositeInterfaceForm(argument) : undefined;
+  return makePrimitive('Composite', shape ? [shape] : args);
 }
 
 export function builtinTypeRecord(name: string, args: readonly (TypeRecord | number)[] = []): TypeRecord | null {
@@ -1267,7 +1342,7 @@ export function builtinTypeRecord(name: string, args: readonly (TypeRecord | num
     // structural member left plain described a mutable array or object at a
     // position where the value is a frozen composite - a type no composite could
     // satisfy, which is a trap and not a distinction.
-    case 'Composite': return makePrimitive('Composite', args.length === 1 && typeof args[0] !== 'number' && isCompositeShapeKind(args[0]) ? [compositeTreeShape(args[0])] : args);
+    case 'Composite': return compositeType(args);
     case 'any': return anyType;
     case 'never': return neverType;
     // #sec-value-types and #sec-layout-properties: the two BOUND types. `value`
@@ -2507,6 +2582,11 @@ const substituteTypeParametersUncached = (t: Known, bindings: ReadonlyMap<string
   }
   const withArgs = t as { Arguments?: readonly (TypeRecord | number)[] };
   if (withArgs.Arguments && withArgs.Arguments.length > 0) {
+    if (t.Kind === 'primitive' && t.Name === 'Composite' && mentionsTypeParameter(t)) {
+      // An application can first acquire an interface or a structural
+      // member when the enclosing alias or generic function closes.
+      return compositeType(withArgs.Arguments.map((a) => typeof a === 'number' ? a : walk(a)!));
+    }
     return {
       ...t,
       ...(t.Kind === 'nominal' && t.CapturedBindings?.length

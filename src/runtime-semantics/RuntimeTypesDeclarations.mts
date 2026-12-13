@@ -71,7 +71,7 @@ import { InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, con
 import { bindLibraryTypeArguments, RememberLibraryApplication } from '../type-system/library-type-arguments.mts';
 import { substituteParameterRecords } from '../type-system/relations.mts';
 import { assignTypeArguments, needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf } from '../type-system/type-argument-order.mts';
-import { builtinTypeRecord, displayType, propertyKeyValue } from '../type-system/records.mts';
+import { builtinTypeRecord, displayType, propertyKeyValue, validateCompositeShape } from '../type-system/records.mts';
 import { markBuiltinFunctionAsConstructor } from '../abstract-ops/function-operations.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import { anyType, ArgumentWeight, GROWING_APPLICATION_LIMIT } from '../type-system/records.mts';
@@ -146,6 +146,11 @@ export function IsPendingTypeDeclarationReference(error: unknown): boolean {
 // They are never successful fallback types and leave no evidence on failure.
 const resolvingInterfaces = new WeakMap<object, Map<object, TypeRecord>>();
 const interfaceTypeContexts = new WeakMap<object, CapturedTypeContext>();
+const pendingInterfaceShapes = new WeakSet<TypeRecord>();
+
+export function IsPendingInterfaceShape(shape: TypeRecord): boolean {
+  return pendingInterfaceShapes.has(shape);
+}
 
 export function InterfaceTypeContextOf(record: TypeRecord): CapturedTypeContext | undefined {
   return record.Kind === 'nominal' && record.DeclarationIdentity
@@ -168,6 +173,7 @@ export function* ResolveInterfaceDeclaration(node: ParseNode.InterfaceDeclaratio
   const structure: TypeRecord = { Kind: 'object', Properties: [], IndexSignatures: [] };
   const record: TypeRecord = { Kind: 'nominal', Declaration: node, DeclarationIdentity: identity, Arguments: [], Structure: structure };
   active.set(identity, record);
+  pendingInterfaceShapes.add(structure);
   const context = surroundingAgent.runningExecutionContext;
   interfaceTypeContexts.set(identity, {
     Environment: environment, PrivateEnvironment: context.PrivateEnvironment,
@@ -190,6 +196,7 @@ export function* ResolveInterfaceDeclaration(node: ParseNode.InterfaceDeclaratio
     return record;
   } finally {
     context.LexicalEnvironment = outer;
+    pendingInterfaceShapes.delete(structure);
     if (!completed) interfaceTypeContexts.delete(identity);
     // Reuse completed subgraphs only within this formation, including diamonds.
     if (outermost) active.clear();
@@ -4037,6 +4044,18 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
     return Throw.TypeError('$1 is not generic and takes no type arguments', displayType(record));
   }
   if (surroundingAgent.feature('runtime-types') && value instanceof ObjectValue && IsCallable(value)) {
+    // A stored specialization is the callable Type Object. A direct call
+    // evaluates its type argument once in CallExpression.
+    if (!asCallee && value === surroundingAgent.currentRealmRecord.Intrinsics['%Composite%']
+        && node.TypeArguments.TypeArgumentList.length === 1) {
+      const written = Q(yield* TypeNodeToTypeRecord(node.TypeArguments.TypeArgumentList[0]!));
+      const record = builtinTypeRecord('Composite', [written])!;
+      if (record.Kind === 'primitive' && typeof record.Arguments[0] === 'object') {
+        const problem = validateCompositeShape(record.Arguments[0]);
+        if (problem) return Throw.TypeError('$1', Value(problem));
+      }
+      return GetTypeObject(record);
+    }
     if (IsGenericBuiltin(value)) {
       const intrinsics = surroundingAgent.currentRealmRecord.Intrinsics as unknown as Record<string, Value>;
       const name = ['Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'WeakRef', 'FinalizationRegistry', 'Proxy']

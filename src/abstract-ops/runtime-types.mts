@@ -3369,6 +3369,9 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
   while (resolvedShape.Kind === 'parameterized' && Object.hasOwn(resolvedShape.Metadata, 'where')) resolvedShape = resolvedShape.Base;
   const objectShape = resolvedShape.Kind === 'object' ? resolvedShape : null;
   if (objectShape !== null && value instanceof ObjectValue && Q(IsArray(value)) === Value.false) {
+    // Membership already failed. A shared composite can never acquire
+    // the missing contract by converting its properties in place.
+    if (IsComposite(value)) return Throw.TypeError('a frozen composite is not assignable to $1', Value(displayType(t)));
     // proposal-runtime-types #table-check-sites: "a boundary is where a value
     // acquires a type it did not have". An object type's boundary TESTED
     // membership where it had to CONVERT, so a plain object never satisfied a
@@ -3412,11 +3415,6 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
         // `Cannot set property "n" on [object Object]`: a property-assignment
         // error standing in for a type judgment, naming neither the type nor
         // the reason, and reaching the program at run time.
-        //
-        // It struck at EVERY object boundary (parameter, `let`, return, a
-        // nested member, an array element) and it reached a COMPOSITE, which is
-        // frozen from its creation (#sec-composite-types), so
-        // `Composite.<{ n: number }>` could not be narrowed to `{ n: uint32 }`.
         //
         // Refusing is chosen over copying because the callee receives
         // the SAME object today - `f(o) === o` answers *true* - and undeclared

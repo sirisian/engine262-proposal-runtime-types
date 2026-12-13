@@ -6,7 +6,7 @@ import type { PrivateEnvironmentRecord } from '../execution-context/PrivateEnvir
 import { EnvironmentRecord, DeclarativeEnvironmentRecord, FunctionEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity } from '../execution-context/Environment.mts';
 import { TypeNameEnvironmentFor } from '../execution-context/TypeNames.mts';
 import { isRationalObject, rationalWidthOf } from '../intrinsics/Rational.mts';
-import { FamilyCasesOf, SpecializedClassConstructor, ResolveInterfaceDeclaration, InterfaceTypeContextOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { FamilyCasesOf, SpecializedClassConstructor, ResolveInterfaceDeclaration, InterfaceTypeContextOf, IsPendingInterfaceShape } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { sourceTextOf } from '../parser/TokensOf.mts';
 import { FirstEvaluabilityViolation } from '../static-semantics/PreprocessorEvaluability.mts';
 import { wrappedParse } from '../parse.mts';
@@ -58,7 +58,7 @@ import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-libra
 import type { ParameterRecord, SignatureRecord, TupleElementRecord, TypeRecord } from './records.mts';
 import { joinTypes } from './logical-types.mts';
 import { literalFitsNumericType } from './literal-fit.mts';
-import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setDeferredOperatorImpl, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
+import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setCompositeInterfaceForm, compositeTreeShape, ArgumentWeight, GROWING_APPLICATION_LIMIT, setDeferredOperatorImpl, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
 import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
 } from './budget.mts';
@@ -4456,6 +4456,12 @@ export function SubstituteTypeArguments(
     if (r.Kind === 'deferred') {
       return substituteFreeTypeParameters(r, byName, params as readonly ParseNode.TypeParameter[])!;
     }
+    if (r.Kind === 'primitive' && r.Name === 'Composite' && mentionsTypeParameter(r)) {
+      const out = { ...r };
+      seen.set(r, out);
+      Object.assign(out, builtinTypeRecord(r.Name, r.Arguments.map((a) => typeof a === 'number' ? a : walk(a))));
+      return out;
+    }
     if (r.Kind === 'reference' || r.Kind === 'shared') {
       if (!mentionsTypeParameter(r)) return r;
       const out = { ...r };
@@ -5561,7 +5567,8 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
           const own = RuntimeTypeOf(value);
           if (own.Kind === 'nominal' && /^Class/.test((own.Declaration as { type?: string } | undefined)?.type ?? '') && IsSubtype(own, t, [])) return true;
         }
-        const substituted = SubstituteTypeArguments(t.Structure, t.Declaration, t.Arguments);
+        const substituted = CompositeTypeRecordOf(value) && t.Declaration.type === 'InterfaceDeclaration'
+          ? AppliedInterfaceStructure(t)! : SubstituteTypeArguments(t.Structure, t.Declaration, t.Arguments);
         const structurallyMatches = Q(yield* isMember(value, substituted, storage, selection));
         if (!structurallyMatches) {
           return false;
@@ -5855,6 +5862,11 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
       return false;
     }
     case 'object': {
+      // A composite has an immutable content-derived type. Admission is
+      // check-only, including through an interface's structural form.
+      // Never collect backing stores or read a member to establish a view.
+      const composite = CompositeTypeRecordOf(value);
+      if (composite) return IsSubtype(composite, t, []);
       // #sec-isoftype: structural membership reads the value's properties.
       if (!(value instanceof ObjectValue)) {
         return false;
@@ -8605,6 +8617,48 @@ function* callBuilder(callee: Value, args: readonly Value[], invoke = Call): Val
 // walk reads a number, so an uncanonicalized substitution produces a field with
 // no layout and therefore a class with none.
 setLayoutSubstituter((structure, declaration, args) => CanonicalizeType(SubstituteTypeArguments(structure, declaration, args)));
+
+type InterfaceApplication = Extract<TypeRecord, { Kind: 'nominal' }>;
+
+/** Preserve declaration-owned defaults and captures in either reading
+ * of an interface, as an ordinary view or as the argument of Composite. */
+export function AppliedInterfaceStructure(t: InterfaceApplication): TypeRecord | undefined {
+  let form = t.Structure;
+  if (!form) return undefined;
+  if (t.CapturedBindings?.length) {
+    const captures = t.CapturedBindings;
+    form = substituteFreeTypeParameters(form,
+      new Map(captures.map((c) => [c.Declaration.BindingIdentifier.name, c.Type])),
+      captures.map((c) => c.Declaration),
+      new Map(captures.map((c) => [c.Declaration, c.Type])))!;
+  }
+  return SubstituteTypeArguments(form, t.Declaration, t.Arguments);
+}
+
+// A recursive Composite.<Node.<T>> refers to the same frozen shape. A
+// declaration's unfinished, empty structure is never a completed shape.
+// The stack belongs to this synchronous projection only.
+const projecting: { application: InterfaceApplication, shape: TypeRecord }[] = [];
+setCompositeInterfaceForm((t) => {
+  if (!t.Structure || IsPendingInterfaceShape(t.Structure)) return undefined;
+  const siblings = projecting.filter(({ application }) => application.Declaration === t.Declaration);
+  const active = siblings.find(({ application }) => SameTypeStructural(application, t));
+  if (active) return active.shape;
+  if (siblings.length >= GROWING_APPLICATION_LIMIT) {
+    const weight = ArgumentWeight(t.Arguments);
+    if (siblings.filter(({ application }) => ArgumentWeight(application.Arguments) <= weight).length >= GROWING_APPLICATION_LIMIT) return undefined;
+  }
+  const shape: TypeRecord = { Kind: 'object', Properties: [], IndexSignatures: [] };
+  projecting.push({ application: t, shape });
+  try {
+    const form = AppliedInterfaceStructure(t);
+    if (form?.Kind !== 'object') return undefined;
+    tieAliasKnot(shape, compositeTreeShape(form));
+    return shape;
+  } finally {
+    projecting.pop();
+  }
+});
 
 // The evaluator for a deferred type operator whose operands have all closed -
 // `keyof T` and `T[K]` once a call has bound what they mention. Registered here

@@ -37,14 +37,14 @@ test('an alias can invalidate the relation before a discriminant test', () => {
 
 test.each([
   CONDITION,
-  'if (this.kind === "email") { this is { email: string } } else { true }',
+  'if (this.kind === "email") { this is { readonly email: string } } else { true }',
   'if (this.kind !== "none") { this.email is string } else { true }',
   'if (!(this.kind === "none")) { this.email != null } else { true }',
   'if (this.kind === "none") { true } else { this.email !== null }',
   'if (this.kind === "email" && true) { this.email !== null } else { true }',
   'if (false || this.kind === "email") { this.email !== null } else { true }',
   'match (this.kind) { when "email": this.email !== null; default: true; }',
-  'match (this.kind) { when "none": true; when "email": this is { email: string }; }',
+  'match (this.kind) { when "none": true; when "email": this is { readonly email: string }; }',
 ])('stable composite fields project the selected source branch: %s', (predicate) => {
   expect(evaluated(`${frozen(predicate)} ${consume} ${invoke}`)).toBe('a@b');
 });
@@ -154,7 +154,7 @@ test('an optional composite field can narrow after its selected presence asserti
 });
 
 test('an optional member of an asserted shape does not assert its presence', () => {
-  expectStaticTypeError(`${frozen('if(this.kind === "email"){this is {email?:string}}else{true}')} ${consume}`);
+  expectStaticTypeError(`${frozen('if(this.kind === "email"){this is {readonly email?:string}}else{true}')} ${consume}`);
 });
 
 test('an undecided earlier match guard prevents projection from a later arm', () => {

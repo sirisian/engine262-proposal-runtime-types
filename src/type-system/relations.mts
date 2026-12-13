@@ -7,10 +7,11 @@ import { MetadataKeys } from './metadata-keys.mts';
 import type { ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord } from './records.mts';
 import { IsFamilyRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { IsPlainData, IsValueType, SubclassAddsStorageOver } from './layout.mts';
+import { AssignScalarRests, ScalarRestsOf } from './scalar-rests.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
 import { DescribeEntryContract, EntryContractImplied, ResultPredicateBindings, SameResultPredicate, UnrestrictedMethodEntry } from './entry-predicate-contracts.mts';
 import { ContractPartsOf } from './predicate-implication.mts';
-import { fitsNumericType, SubstituteTypeArguments } from './runtime.mts';
+import { fitsNumericType, SubstituteTypeArguments, AppliedInterfaceStructure } from './runtime.mts';
 import {
   parameterArgumentType, restElementType, makePrimitive,
   substituteTypeParameters, substituteFreeTypeParameters, mentionsTypeParameter,
@@ -1301,18 +1302,36 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
       // element type. This is a rule about composite shapes only: a tuple
       // composite remains a subtype of no bare ~array~ TYPE, as the clause says.
       if (sShape.Kind === 'tuple' && tShape.Kind === 'array') {
-        const element = (tShape as { Element: TypeRecord }).Element;
-        return (sShape as { Elements: readonly { Type: TypeRecord }[] }).Elements.every((e) => IsSubtype(e.Type, element, next));
+        if (typeof tShape.Extent === 'number') {
+          const shape = TupleStorageShapeOf(sShape);
+          if (!shape) return false;
+          const range = TupleLengthRange(shape);
+          if (range.min !== tShape.Extent || range.max !== tShape.Extent) return false;
+        }
+        return sShape.Elements.every((e) => IsSubtype(e.Rest ? restElementType(e.Type) : e.Type, tShape.Element, next));
+      }
+      // A stored tuple supplies one finite list of types. Even a target
+      // with several dynamic rests can check that list, without proving
+      // inclusion between two variable-length languages or reading values.
+      if (sShape.Kind === 'tuple' && tShape.Kind === 'tuple'
+          && tShape.Elements.some((e) => e.Rest) && !TupleStorageShapeOf(tShape)
+          && sShape.Elements.every((e) => !e.Rest && e.Initial === 'none' && !e.DeclaredDefault)) {
+        const runs = ScalarRestsOf(tShape);
+        if (runs) return !!AssignScalarRests([runs], sShape.Elements.length, (i, want) => IsSubtype(sShape.Elements[i]!.Type, want, next));
       }
       return IsSubtype(sShape, tShape, next);
     }
-    // A composite also satisfies an ordinary object type through its shape,
-    // which is what makes "a composite satisfies the interface" a CHECK - the
-    // interface-satisfaction rule that must never cast, since a composite is
-    // frozen and shared and writing member types onto it would be action at a
-    // distance.
+    // An ordinary interface keeps its declared capabilities. In particular
+    // an absent optional writable property would allow insertion, and an
+    // index signature would allow adding keys. Neither is a frozen view.
+    if (t.Kind === 'nominal' && InterfaceStructureOf(t)) {
+      return IsSubtype(s, AppliedInterfaceStructure(t)!, next);
+    }
     if (t.Kind === 'object' && s.Arguments.length > 0) {
-      return IsSubtype(s.Arguments[0] as TypeRecord, t, next);
+      const shape = s.Arguments[0];
+      return typeof shape !== 'number' && shape?.Kind === 'object' && !t.IndexSignatures.length
+        && t.Properties.every((p) => p.readonly)
+        && IsObjectSubtype(shape, t, next);
     }
     // The TUPLE kind, as the clause's IsSubtype steps state: "If t.[[Kind]] is
     // ~tuple~ and sShape.[[Kind]] is ~tuple~, return IsSubtype(sShape, t)". The

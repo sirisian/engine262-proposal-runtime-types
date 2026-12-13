@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown, run } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrown, run } from '../harness.mts';
 
 // An object type's boundary CONVERTS ITS MEMBERS IN PLACE - "a boundary is where
 // a value acquires a type it did not have", and the alternative of building a new
@@ -61,17 +61,18 @@ test('the fault is gone, whatever makes the property unwritable', () => {
 });
 
 test('a COMPOSITE cannot be narrowed at a boundary, and says so', () => {
-  // The sharpest consequence of that refusal, because both sides are this proposal's own constructs: a composite is
-  // frozen from its creation (#sec-composite-types), so a member needing conversion cannot acquire the narrower
-  // type. Pinned deliberately. It is the cost the decision accepted, and if it is ever reconsidered - by copying for
-  // composites alone - this test is what records that the behaviour was chosen rather than stumbled into.
-  const source = 'type C = Composite.<{ n: number }>; const c = C({ n: 1 });'
-    + ' function f(x: { n: uint32 }) { return 1; } f(c);';
-  expect(message(source)).toContain('not writable');
-  // A composite whose members ALREADY match crosses, which is why composites are
-  // not broken outright.
-  expect(evaluated('type C = Composite.<{ n: uint32 }>; const c = C({ n: (1 := uint32) });'
-    + ' function f(x: { n: uint32 }) { return 1; } String(f(c));')).toBe('1');
+  // A named constructor supplies a static result type. A dynamic source
+  // still reaches the boundary, where no member can be converted in place.
+  const source = 'type C = Composite.<{ n: number }>; const c = C({ n: 1 });';
+  expectStaticTypeError(`${source} function f(x: { n: uint32 }) { return 1; } f(c);`);
+  expectStaticTypeError(`${source} function f(x: { readonly n: uint32 }) { return 1; } f(c);`);
+  const dynamic = `${source} function take(v) { const x: { readonly n: uint32 } = v; } take(c);`;
+  expect(message(dynamic)).toContain('frozen composite');
+  expect(message(dynamic)).toContain('uint.<32>');
+  // An exact read is safe. A matching width alone grants no write.
+  const exact = 'type C = Composite.<{ n: uint32 }>; const c = C({ n: (1 := uint32) });';
+  expect(evaluated(`${exact} function f(x: { readonly n: uint32 }) { return 1; } String(f(c));`)).toBe('1');
+  expectStaticTypeError(`${exact} function f(x: { n: uint32 }) { return 1; } f(c);`);
 });
 
 // -- What must not have changed ------------------------------------------------

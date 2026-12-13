@@ -87,7 +87,7 @@ import { displayPropertyKey,
   anyType as anyTypeRecord, namedNumericLiteralRecord, BoundTypeRecordForName,
   parameter, parameterFromDeclaration, generatorDeclaredType, generatorParameters, typeParameterRecordsOf,
   setAliasApplicationImpl,
-  badKindedArgument, restElementType, parameterTypeRecord, validateVectorType, IsFamilyRecord, InjectedClassOf, CanonicalWidthArgument, numericArgumentValue, UnderlyingOf } from './records.mts';
+  badKindedArgument, restElementType, parameterTypeRecord, validateCompositeShape, validateVectorType, IsFamilyRecord, InjectedClassOf, CanonicalWidthArgument, numericArgumentValue, UnderlyingOf } from './records.mts';
 import type { PropertyTypeRecord } from './records.mts';
 import { indexTypeRecord } from './index-type.mts';
 import { CanonicalizeType, isTypeObject, WhereChainOf } from './intern.mts';
@@ -8445,6 +8445,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         checkOwnFieldContracts(node, scoped);
         checkSpecializedMemberContracts(node, scoped);
       }
+      // A Composite.<T> application in a generic body may contribute no
+      // annotations at all, for example a returned constructor value.
+      const compositeName = node.type === 'TypeReference' && !node.TypeName.MemberNames.length ? node.TypeName.IdentifierReference
+        : node.type === 'TypeArgumentsExpression' ? node.Expression : undefined;
+      if (compositeName?.type === 'IdentifierReference' && compositeName.name === 'Composite'
+          && !ResolveBindingDeclaration(compositeName, compositeName.name) && !shadowedByProgram('Composite')
+          && (node.type === 'TypeReference' || node.type === 'TypeArgumentsExpression')
+          && node.TypeArguments?.TypeArgumentList.length === 1) {
+        typeParameterScopes.push(scoped);
+        try {
+          const argument = substituteFreeTypeParameters(resolveType(node.TypeArguments.TypeArgumentList[0]!), scoped, undefined, inputs);
+          if (argument) checkCompositeArgument([argument]);
+        } finally {
+          typeParameterScopes.pop();
+        }
+      }
       if (node.type === 'TupleType' || node.type === 'ObjectType') {
         typeParameterScopes.push(scoped);
         specializedDefaultBindings.push(scoped);
@@ -10175,7 +10191,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     };
     if (receiver?.Kind === 'union') {
       const types = receiver.Members.map((arm) => generatorPropertyType(arm, key) ?? sequencePropertyContribution(arm, key)
-        ?? collectionMemberType(arm, key) ?? propertyType(structureOf(arm))
+        ?? collectionMemberType(arm, key) ?? propertyType(compositeObjectShape(arm) ?? structureOf(arm))
         ?? (typeof key === 'string' ? vectorAccessorType(arm, key) ?? VectorMaskMethodSignature(arm, key) : null));
       if (types.every((type) => type !== null)) {
         return joinMemberReads(types);
@@ -10202,7 +10218,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const method = VectorMaskMethodSignature(receiver, key);
       if (method) return method;
     }
-    const shape = structureOf(receiver);
+    const shape = compositeObjectShape(receiver) ?? structureOf(receiver);
     const declared = propertyType(shape);
     if (declared) return declared;
     return null;
@@ -23412,18 +23428,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       && (argument as { Declaration?: { type?: string } }).Declaration?.type === 'InterfaceDeclaration';
     const shape = isInterface ? structureOf(argument) : argument;
     if (!shape || shape.Kind === 'any') return;
-    if (shape.Kind !== 'object' && shape.Kind !== 'tuple' && shape.Kind !== 'array') {
-      reportType('rt-composite-type', root, 'the argument of Composite must be an object, tuple, array or interface type, and $1 is not', Value(displayType(argument)));
-      return;
-    }
-    if (shape.Kind === 'object') {
-      const symbolKeyed = (shape as { Properties: readonly { key: string | SymbolValue }[] }).Properties.find((p) => typeof p.key !== 'string');
-      if (symbolKeyed) {
-        const description = (symbolKeyed.key as SymbolValue).Description;
-        const shown = description && description !== Value.undefined ? (description as JSStringValue).stringValue() : 'a symbol';
-        reportType('rt-composite-type', root, 'the argument of Composite has the Symbol-keyed member $1, and a composite\'s keys are Strings', Value(`[${shown}]`));
+    const problem = validateCompositeShape(shape);
+    if (problem) reportType('rt-composite-type', root, '$1', Value(problem));
+  };
+
+  // A reified alias can close a Composite shape. Inspect its syntax before
+  // resolving it: forcing unrelated applications here would move a builder's
+  // constraint failure out of the evaluation of its body.
+  const containsCompositeApplication = (type: ParseNode.Type): boolean => {
+    const pending: ParseNode[] = [type];
+    const visited = new Set<ParseNode>();
+    while (pending.length) {
+      const node = pending.pop()!;
+      if (visited.has(node)) continue;
+      visited.add(node);
+      if (node.type === 'TypeReference' && node.TypeArguments) {
+        const id = node.TypeName.IdentifierReference;
+        if (!node.TypeName.MemberNames.length && id.name === 'Composite'
+            && !ResolveBindingDeclaration(id, id.name) && !shadowedByProgram(id.name)) return true;
+        const declaration = node.TypeName.MemberNames.length ? namespaceTypeDeclaration(node.TypeName)?.declaration
+          : declarationAt(id, id.name, aliasNodes.get(id.name)) ?? resolvedAliasDeclaration(checkingEnvironment, id.name);
+        if (declaration?.type === 'TypeAliasDeclaration') pending.push(declaration.Type);
       }
+      pending.push(...childNodesOf(node));
     }
+    return false;
   };
 
   const checkWeakKeyConstraint = (libraryName: string, args: readonly (TypeRecord | number)[]): void => {
@@ -24109,14 +24138,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     let inner: ParseNode | undefined = node;
     while (inner?.type === 'ParenthesizedExpression') inner = (inner as unknown as { Expression?: ParseNode }).Expression;
     if (!inner || !memberType) return;
+    // A nested aggregate is a composite in the frozen tree. Its source
+    // literal still receives the contextual types of the underlying shape.
+    if (memberType.Kind === 'primitive' && memberType.Name === 'Composite'
+        && typeof memberType.Arguments[0] === 'object') memberType = memberType.Arguments[0];
     if (inner.type === 'ObjectLiteral') {
       const structure = structureOf(memberType);
       if (structure && structure.Kind === 'object') {
         for (const def of (inner as unknown as { PropertyDefinitionList?: readonly { PropertyName?: ParseNode, AssignmentExpression?: ParseNode }[] }).PropertyDefinitionList ?? []) {
           if (!def?.PropertyName || !def.AssignmentExpression) continue;
           const key = memberKeyOf(def.PropertyName as never);
-          const declared = key === undefined ? undefined : structure.Properties.find((prop) => prop.key === key);
-          if (declared) typeCreationMembers(def.AssignmentExpression, declared.type);
+          if (key === undefined) continue;
+          const target = structure.Properties.find((prop) => prop.key === key)?.type
+            ?? structure.IndexSignatures.find((sig) => keyAdmittedBy(key, sig.Key))?.Value;
+          if (target) typeCreationMembers(def.AssignmentExpression, target);
         }
       }
       return;
@@ -29812,9 +29847,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // while an ordinary callable keeps its signature's return type.
         const callee = callableForm(staticType(node.CallExpression, atKnownInvocation));
         const conversion = callee?.Kind === 'function' ? null : typeObjectTarget(calleeNode);
-        // Composite-to-object boundaries have a member-conversion rule; their
-        // nominal result alone is not an assignability judgment for that rule.
-        if (conversion && !(conversion.Kind === 'primitive' && conversion.Name === 'Composite')) {
+        // A stored, specialized Composite Type Object has the same result
+        // as a direct typed creation. An alias of the bare intrinsic is
+        // still an ordinary unshaped call.
+        if (conversion && !(conversion.Kind === 'primitive' && conversion.Name === 'Composite' && !conversion.Arguments.length)) {
           // An explicit conversion produces its TARGET type, in every position:
           // the call form and `v := T` are the same operation (#sec-conversions).
           // The position no longer wins - it did because the run time converted a
@@ -30325,13 +30361,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const libraryMember = collectionMemberType(base, key) ?? VectorMaskMethodSignature(base, key);
             if (libraryMember) return libraryMember;
           }
-          if (typeof key === 'string' && (base?.Kind === 'union' || structureOf(base)?.Kind === 'object'
+          if (typeof key === 'string' && (base?.Kind === 'union' || compositeObjectShape(base) || structureOf(base)?.Kind === 'object'
               || (base?.Kind === 'nominal' && ['Generator', 'IteratorHelper'].includes(base.LibraryName ?? '')))) {
             return staticType({ ...node, Expression: undefined, IdentifierName: { type: 'IdentifierName', name: key } } as unknown as ParseNode);
           }
           // #sec-object-types: finite keys preserve each exact-key contract;
           // a non-finite domain still has no index-signature read type.
-          if (key === undefined && (base?.Kind === 'union' || structureOf(base)?.Kind === 'object'
+          if (key === undefined && (base?.Kind === 'union' || compositeObjectShape(base) || structureOf(base)?.Kind === 'object'
               || (base?.Kind === 'nominal' && isRangeFamilyName(base.LibraryName)))) {
             const keys = memberKeys(m);
             if (keys?.length) {
@@ -30694,7 +30730,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (m.Expression && m.MemberExpression) {
           const indexedWhole = staticType(m.MemberExpression);
           // An index into a sequence type with members reads the sequence.
-          const receiver = (sequenceWithMembers(indexedWhole)?.sequence ?? indexedWhole) as Known;
+          const sequence = sequenceWithMembers(indexedWhole)?.sequence ?? indexedWhole;
+          // Only numeric element reads use the sequence shape. A frozen
+          // tuple never acquires ordinary Array methods or store rights.
+          const shape = sequence?.Kind === 'primitive' && sequence.Name === 'Composite' ? sequence.Arguments[0] : undefined;
+          const receiver = typeof shape === 'object' && (shape.Kind === 'array' || shape.Kind === 'tuple')
+            && singletonTupleIndex(m.Expression) !== null ? shape : sequence;
           // A SYMBOL KEY IS NOT AN INDEX. Every rule below decides a numeric
           // one - a literal index against an extent, a tuple position, a
           // computed index at the index type - and the array arm ends by
@@ -51153,6 +51194,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         return;
       }
+      case 'TypeOperatorExpression':
+        // Reifying an application is itself a formation site, even when
+        // the Type Object only flows into String() or a reflection call.
+        if (containsCompositeApplication(n.Type)) resolveType(n.Type);
+        else walk(n.Type);
+        return;
       case 'TypedConversionExpression': {
         const tc = n as ParseNode.TypedConversionExpression;
         const target = resolveType(tc.Type);

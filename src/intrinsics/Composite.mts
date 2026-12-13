@@ -5,12 +5,17 @@ import {
 } from '../value.mts';
 import { Q, X, type ValueCompletion } from '../completion.mts';
 import type { Realm } from '../execution-context/Realm.mts';
-import { orderKey, makePrimitive, type TypeRecord } from '../type-system/records.mts';
-import { RuntimeTypeOf, SubstituteTypeArguments } from '../type-system/runtime.mts';
-import { ConvertValue } from '../abstract-ops/runtime-types.mts';
+import { anyType, orderKey, makePrimitive, validateCompositeShape, type TypeRecord } from '../type-system/records.mts';
+import { IsOfType, RuntimeTypeOf } from '../type-system/runtime.mts';
+import { TupleLengthRange, TuplePrefixElement, TuplePrefixLength, TupleStorageShapeOf, TupleStorageTypeAt } from '../type-system/tuple-storage.mts';
+import { ConvertValue, RequireType } from '../abstract-ops/runtime-types.mts';
+import { ScalarRestsOf, ScalarRestShape } from '../type-system/scalar-rests.mts';
+import { ConvertScalarRestItems } from '../abstract-ops/scalar-rest-storage.mts';
 import type { ValueEvaluator } from '../evaluator.mts';
 import { isTypeObject } from '../type-system/intern.mts';
 import { R } from "../abstract-ops/all.mjs";
+import { isRationalObject } from './Rational.mts';
+import { isComplexObject } from './Complex.mts';
 import { isFloat128Object } from './Float128.mts';
 import { isDecimalObject, ReduceDecimal, CreateDecimalValue } from './Decimal.mts';
 import {
@@ -159,8 +164,14 @@ function CompositeCanonicalOrder(entries: readonly CompositeEntryRecord[]): Comp
  * type as well as its payload.
  */
 function registryKeyFor(kind: 'record' | 'tuple', entries: readonly CompositeEntryRecord[]): string {
-  const parts = entries.map((entry) => `${entry.Key.stringValue()}=${valueKeyFor(entry.Value)}`);
-  return `${kind}:${parts.join('\u0001')}`;
+  // A field name or a string payload can contain any delimiter, including
+  // the old separator U+0001. Encode the boundaries of both strings.
+  const parts = entries.map((entry) => {
+    const name = entry.Key.stringValue();
+    const key = valueKeyFor(entry.Value);
+    return `${name.length}:${name}${key.length}:${key}`;
+  });
+  return `${kind}:${parts.join('')}`;
 }
 
 function valueKeyFor(value: Value): string {
@@ -199,6 +210,16 @@ function valueKeyFor(value: Value): string {
     }
     const reduced = ReduceDecimal(value.DecimalSignificand, value.DecimalExponent);
     return `d:${value.DecimalWidth}:${reduced.significand}e${reduced.exponent}`;
+  }
+  if (isRationalObject(value)) {
+    // The pair is already reduced. Distinct widths are distinct keys.
+    return `r:${orderKey(RuntimeTypeOf(value))}:${value.RationalNumerator}/${value.RationalDenominator}`;
+  }
+  if (isComplexObject(value)) {
+    // Match the componentwise comparison in SameValueZero, including
+    // NaNs and the sign of each zero.
+    const component = (n: number) => Object.is(n, -0) ? '-0' : String(n);
+    return `z:${orderKey(RuntimeTypeOf(value))}:${component(value.ComplexReal)},${component(value.ComplexImaginary)}`;
   }
   if (value instanceof NumberValue) {
     return `n:${R(value as NumberValue)}`;
@@ -257,8 +278,11 @@ function compositeFieldType(value: Value): TypeRecord {
   if (isTypeObject(value)) {
     return makePrimitive('type');
   }
-  if (value instanceof ObjectValue) {
-    return makePrimitive('any');
+  // These numeric primitives use ObjectValue as an implementation detail.
+  // An ordinary object contributes identity alone, never a mutable shape.
+  if (value instanceof ObjectValue && !isDecimalObject(value) && !isFloat128Object(value)
+      && !isRationalObject(value) && !isComplexObject(value)) {
+    return anyType;
   }
   return RuntimeTypeOf(value);
 }
@@ -385,62 +409,63 @@ export function* CompositeFromShape(shape: TypeRecord, source: Value): ValueEval
   if (!(source instanceof ObjectValue)) {
     return Throw.TypeError('$1 is not an object', source);
   }
-  const member = function* (v: Value, t: TypeRecord): ValueEvaluator {
-    return Q(yield* ConvertValue(v, t));
-  };
-  // "the S that is T's STRUCTURAL FORM" - an interface resolves to a ~nominal~
-  // record carrying its structure, and the clause is written over the structure
-  // rather than the name. Reading `Kind === 'object'` alone sent every
-  // interface down the tuple path, which is what a name-shaped type looks like
-  // when only the structural spelling was considered.
-  // A shape is an ~object~ or a ~tuple~ record, or a NAME carrying one as its
-  // `Structure`. Keeping only `object` here sent every interface down the
-  // wrong path first, and then every tuple TYPE ALIAS after the tuple kind
-  // landed - `type T = [uint8, uint8]` resolves to a ~tuple~ record directly
-  // and has no `Structure` to read.
-  const structural = shape.Kind === 'object' || shape.Kind === 'tuple' || shape.Kind === 'array'
-    ? shape
-    : shape.Kind === 'nominal' && shape.Structure
-      ? SubstituteTypeArguments(shape.Structure, shape.Declaration, shape.Arguments)
-      : undefined;
+  const problem = validateCompositeShape(shape);
+  if (problem) return Throw.TypeError('$1', Value(problem));
+  // An existing value must keep its extra fields, omissions and widths.
+  // A new value must also support the promised view. In particular, an
+  // ordinary object contributes only 'any', even after a successful
+  // member conversion. Check the stored type without another source walk.
+  const result = IsComposite(source) ? source : Q(yield* BuildCompositeFromShape(shape, source));
+  return Q(yield* RequireType(result, CompositeTypeOver(shape)));
+}
+
+function* BuildCompositeFromShape(shape: TypeRecord, source: ObjectValue): ValueEvaluator {
   // composites.md, "Tuple Composites": "a homogeneous `Composite.<[].<T>>` covers
   // the variable-length case". A dynamic array shape is a tuple composite of
   // however many elements the source has, each at the element type. It was
   // refused as "not an object or tuple type".
-  if (structural && structural.Kind === 'array') {
+  if (shape.Kind === 'array') {
     const len = Q(yield* LengthOfArrayLike(source));
+    if (typeof shape.Extent === 'number' && len !== shape.Extent) return Throw.TypeError('invalid length for a fixed composite');
     const elements: Value[] = [];
-    const elementType = (structural as { Element: TypeRecord }).Element;
     for (let i = 0; i < len; i += 1) {
       const v = Q(yield* Get(source, Value(String(i))));
-      elements.push(CanonicalizeCompositeValue(Q(yield* member(v, elementType))));
+      elements.push(CanonicalizeCompositeValue(Q(yield* ConvertValue(v, shape.Element))));
     }
     return Q(FindOrCreateTupleComposite(elements));
   }
-  if (structural && structural.Kind === 'tuple') {
+  if (shape.Kind === 'tuple') {
     const len = Q(yield* LengthOfArrayLike(source));
-    const elements: Value[] = [];
-    for (let i = 0; i < len; i += 1) {
-      const v = Q(yield* Get(source, Value(String(i))));
-      const element = structural.Elements[i];
-      const converted = element ? Q(yield* member(v, element.Type as TypeRecord)) : v;
-      elements.push(CanonicalizeCompositeValue(converted));
-    }
-    // A required POSITION absent is the tuple's version of a required member
-    // absent: an element past the source's length with no [[Initial]] throws.
-    for (let i = len; i < structural.Elements.length; i += 1) {
-      const element = structural.Elements[i]!;
-      if (!element.Rest && element.Initial === 'none') {
-        return Throw.TypeError('$1 is missing from this composite', Value(String(i)));
+    const positions = TupleStorageShapeOf(shape);
+    const runs = !positions && ScalarRestsOf(shape);
+    const domain = positions ?? (runs ? ScalarRestShape(runs) : undefined);
+    if (!domain) return Throw.TypeError('cannot determine the positions of this tuple composite');
+    const range = TupleLengthRange(domain);
+    if (len < range.min || len > range.max) return Throw.TypeError('invalid length for a tuple composite');
+    // Several dynamic runs can require selecting a partition from the
+    // actual values. Use the ordinary tuple planner, observing each once.
+    if (runs) {
+      const items = [];
+      for (let i = 0; i < len; i += 1) {
+        items.push({ value: Q(yield* Get(source, Value(String(i)))), convert: true });
       }
+      const values = Q(yield* ConvertScalarRestItems([runs], items, (v, t) => ConvertValue(v, t), undefined, true));
+      return Q(FindOrCreateTupleComposite(values.map(CanonicalizeCompositeValue)));
+    }
+    const elements: Value[] = [];
+    const filled = Math.max(len, TuplePrefixLength(domain));
+    for (let i = 0; i < filled; i += 1) {
+      const v = i < len ? Q(yield* Get(source, Value(String(i)))) : TuplePrefixElement(shape, i)?.Initial;
+      if (v === undefined || v === 'none') return Throw.TypeError('missing element of a tuple composite');
+      const target = TupleStorageTypeAt(domain, i, filled)!;
+      elements.push(CanonicalizeCompositeValue(Q(yield* ConvertValue(v, target))));
     }
     return Q(FindOrCreateTupleComposite(elements));
   }
-  if (!structural || structural.Kind !== 'object') {
-    // The tuple half is phase four's second part, with the tuple kind itself.
-    return Throw.TypeError('$1 is not an object or tuple type', Value('the shape'));
+  if (shape.Kind !== 'object') {
+    return Throw.TypeError('a composite shape must be an object, array or tuple type');
   }
-  const properties = structural.Properties;
+  const properties = shape.Properties;
   const entries: CompositeEntryRecord[] = [];
   const keys = Q(yield* source.OwnPropertyKeys());
   for (const key of keys) {
@@ -449,14 +474,22 @@ export function* CompositeFromShape(shape: TypeRecord, source: Value): ValueEval
       if (!(key instanceof JSStringValue)) {
         return Throw.TypeError('$1 is not a valid composite key', key as Value);
       }
-      const declared = properties.find((prop) => prop.key === key.stringValue());
-      if (!declared) {
+      let target = properties.find((prop) => prop.key === key.stringValue())?.type;
+      if (!target) {
+        for (const signature of shape.IndexSignatures) {
+          if (Q(yield* IsOfType(key, signature.Key))) {
+            target = signature.Value;
+            break;
+          }
+        }
+      }
+      if (!target) {
         // "an undeclared property throws" - the shape states the members, and a
         // composite created at a shape has exactly them.
         return Throw.TypeError('$1 is not a member of this type', key);
       }
       const v = Q(yield* Get(source, key));
-      const converted = Q(yield* member(v, declared.type as TypeRecord));
+      const converted = Q(yield* ConvertValue(v, target));
       entries.push({ Key: key, Value: CanonicalizeCompositeValue(converted) });
     }
   }
@@ -464,14 +497,14 @@ export function* CompositeFromShape(shape: TypeRecord, source: Value): ValueEval
     if (entries.some((entry) => entry.Key.stringValue() === declared.key)) {
       continue;
     }
-    const initial = (declared as { initial?: Value }).initial;
+    const { initial } = declared;
     if (initial !== undefined) {
       // CONVERTED to the member's type, exactly as a supplied value is. Filling
       // the raw default made `Composite.<K>({id: 7})` store a Number `page`
       // where `Composite.<K>({id: 7, page: 0})` stored a `uint8` - so the two
       // spellings of one key did NOT intern, which is the property the clause's
       // own example asserts.
-      const convertedDefault = Q(yield* ConvertValue(initial, declared.type as TypeRecord));
+      const convertedDefault = Q(yield* ConvertValue(initial, declared.type));
       entries.push({ Key: Value(declared.key as string), Value: CanonicalizeCompositeValue(convertedDefault) });
       continue;
     }
