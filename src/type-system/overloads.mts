@@ -657,6 +657,22 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
     if ((ref || target.Kind === 'reference') && referenceAdmits && !referenceAdmits(i, target)) return false;
     return tierAt(i, target, ref, optional) !== null;
   };
+  const placement = placeSignature(sig, argTypes.length, items, admits, construct);
+  if (!placement) return null;
+  const tiers = placement.indices.map((index, i) => {
+    if (sig.Untyped) return Tier.CatchAll;
+    const { type, byReference, parameter } = placement.receivers[i];
+    return tierAt(index, type, byReference, !parameter.Rest && parameter.Optional)!;
+  });
+  return { ...placement, tiers };
+}
+
+type Admission = (index: number, target: TypeRecord, ref: boolean, optional?: boolean) => boolean;
+
+// Keep name pinning, omitted slots, reference runs and rest distribution
+// identical for the independent possibility test and actual ranking.
+function placeSignature(sig: OverloadSignature, count: number, items: ArgumentNames | undefined,
+  admits: Admission, construct?: ConstructPlacement): Omit<RankedSignature, 'tiers'> | null {
   const placementFor = (indices?: readonly number[]) => {
     if (!construct) return undefined;
     const exclude = construct.excludeLeaf;
@@ -669,7 +685,7 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
       (remaining, indices) => PlanReferenceArguments(remaining, 'named', placementFor(indices)).assign(indices.length,
         (i, target, ref, optional) => admits(indices[i], target, ref, optional), PositionalReferenceRuns(items)));
     if (placed.error || !ReferenceRunsAdmitted(parameters, items, placed.groups)) return null;
-    const positions: { index: number, tier: Tier, receiver: Receiver[number] }[] = [];
+    const positions: { index: number, receiver: Receiver[number] }[] = [];
     for (let k = 0; k < parameters.length; k += 1) {
       const indices = placed.groups[k];
       const matched = PlanReferenceArguments([parameters[k]], 'named', placementFor(indices)).match(indices.length,
@@ -677,27 +693,40 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
       if (!matched) return null;
       for (let i = 0; i < indices.length; i += 1) {
         const index = indices[i], receiver = matched.receivers[i];
-        positions.push({ index, receiver, tier: sig.Untyped ? Tier.CatchAll
-          : tierAt(index, receiver.type, receiver.byReference, !receiver.parameter.Rest && receiver.parameter.Optional)! });
+        positions.push({ index, receiver });
       }
     }
     // Compare the same source contribution across candidates even when names
     // route it to different parameter positions. Overwritten names do not rank.
     positions.sort((a, b) => a.index - b.index);
-    return { sig, tiers: positions.map((p) => p.tier), receivers: positions.map((p) => p.receiver),
+    return { sig, receivers: positions.map((p) => p.receiver),
       indices: positions.map((p) => p.index), groups: placed.groups };
   }
   if (sig.Untyped && (!items || (!items.some((item) => item.referenceRun) && !EmptyReferenceRunsOf(items).length))) {
-    return { sig, tiers: argTypes.map(() => Tier.CatchAll), receivers: [], indices: argTypes.map((_, i) => i) };
+    return { sig, receivers: [], indices: Array.from({ length: count }, (_, i) => i) };
   }
-  const matched = PlanReferenceArguments(sig.Parameters, 'positional', placementFor()).match(argTypes.length, admits,
+  const matched = PlanReferenceArguments(sig.Parameters, 'positional', placementFor()).match(count, admits,
     items ? PositionalReferenceRuns(items) : undefined);
   if (matched === null) return null;
-  const tiers = matched.receivers.map(({ type, byReference, parameter }, i) => sig.Untyped ? Tier.CatchAll
-    : tierAt(i, type, byReference, !parameter.Rest && parameter.Optional)!);
   let offset = 0;
   const groups = items ? matched.counts.map((count) => Array.from({ length: count }, () => offset++)) : undefined;
-  return { sig, tiers, receivers: matched.receivers, indices: argTypes.map((_, i) => i), groups, omittedPlain: matched.omittedPlain };
+  return { sig, receivers: matched.receivers, indices: Array.from({ length: count }, (_, i) => i), groups, omittedPlain: matched.omittedPlain };
+}
+
+/** #sec-contextual-types. A possible placement supplies no match rank.
+ * Even a worse conversion, a generic or a catch-all can prevent a unique
+ * construction context. An unresolved return cannot eliminate a candidate. */
+export function independentCallSignature(signatures: readonly OverloadSignature[], count: number, items: ArgumentNames | undefined,
+  context: TypeRecord | undefined, possible: Admission): OverloadSignature | undefined {
+  let selected: OverloadSignature | undefined;
+  for (const sig of signatures) {
+    if (context && sig.ReturnType && !mentionsTypeParameter(context) && !mentionsTypeParameter(sig.ReturnType)
+        && !IsAssignable(sig.ReturnType, context)) continue;
+    if (!placeSignature(sig, count, items, possible)) continue;
+    if (selected) return undefined;
+    selected = sig;
+  }
+  return selected;
 }
 
 /**

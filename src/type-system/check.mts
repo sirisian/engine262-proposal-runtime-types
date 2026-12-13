@@ -129,7 +129,7 @@ import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refin
 import { nominalClass } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
-import { resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
+import { independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { ambiguousOnOmittedTail, changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
@@ -47775,6 +47775,118 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return shape?.Kind === 'object' && (shape.IndexSignatures.length > 0 || shape.Properties.some((property) => keys.has(property.key)));
   };
 
+  // Follow only result positions. A stored key and an explicit application
+  // keep their existing types, even on the other side of a conditional.
+  const hasFreshComposite = (source: ParseNode): boolean => {
+    if (expressionViewTypes.has(source)) return false;
+    const operand = commaFinalOperand(source);
+    if (operand.type === 'ConditionalExpression') {
+      return hasFreshComposite(operand.AssignmentExpression_a) || hasFreshComposite(operand.AssignmentExpression_b);
+    }
+    return operand.type === 'CallExpression' && compositeCallee(operand.CallExpression, true);
+  };
+
+  // An open object can acquire members. A conversion, an unresolved type
+  // parameter or an unknown value keeps the placement possible. A worse rank
+  // cannot rule it out. Only a fresh number can take a new literal domain.
+  const possibleArgument = (source: Known, target: TypeRecord, optional: boolean,
+    numeric: (type: TypeRecord) => boolean | undefined): boolean => {
+    if (!source || source.Kind === 'any' || source.Kind === 'void' || target.Kind === 'any'
+        || mentionsTypeParameter(source) || mentionsTypeParameter(target)) return true;
+    if (source.Kind === 'union') return source.Members.some((arm) => possibleArgument(arm, target, optional, numeric));
+    if (target.Kind === 'union') return target.Members.some((arm) => possibleArgument(source, arm, optional, numeric));
+    if (optional && IsAssignable(undefinedType, source)) return true;
+    if (IsAssignable(source, target) || !AreDisjoint(source, target)) return true;
+    if (source.Kind === 'primitive' && target.Kind === 'primitive'
+        && isNumericOperandName(source.Name) && isNumericOperandName(target.Name)) {
+      if (source.Name === 'number') return numeric(target) !== false;
+      return source.Name === 'bigint' && isIntegerTypeName(target.Name);
+    }
+    return !protocolArgumentFails(source, target);
+  };
+
+  const establishedComposite = (context: Known, sig: SignatureRecord): TypeRecord | undefined => {
+    const destination = compositeDestination(context);
+    // A binder belonging to this call cannot be inferred from the very
+    // creation it would direct. An enclosing activation can supply a shape.
+    return sig.TypeParameters?.length && destination && mentionsTypeParameter(destination) ? undefined : destination;
+  };
+
+  // A mutable spread cannot select a signature. A written positional
+  // must still fit somewhere, and a fixed label after the last spread
+  // cannot be replaced by it. Even with no unique destination, defer
+  // dispatch: an object literal might iterate instead of supplying names.
+  const spreadCompositeContexts = (call: ParseNode, args: readonly ParseNode[], signatures: readonly SignatureRecord[], context: Known,
+    diagnose: boolean): boolean => {
+    const last = args.findLastIndex((a) => a.type === 'AssignmentRestElement');
+    if (last < 0) return false;
+    const names = new Map<string, number>();
+    const fresh = new Set<ParseNode>();
+    const fields = new Map<ParseNode, { operand: ParseNode, key: string }>();
+    for (const [i, argument] of args.entries()) {
+      if (argument.type === 'AssignmentRestElement') {
+        for (const element of FreshArraySpreadSource(argument)?.ElementList ?? []) {
+          if (hasFreshComposite(element)) fresh.add(element);
+        }
+        // A known data initializer can have a destination even beside a
+        // getter, computed name or explicit iterator. Nothing here proves
+        // the protocol or the final set of own enumerable properties.
+        const operand = argument.AssignmentExpression;
+        const literal = patternExpression(operand);
+        if (literal?.type !== 'ObjectLiteral') continue;
+        for (const member of literal.PropertyDefinitionList) {
+          if (member.type !== 'PropertyDefinition' || !member.AssignmentExpression || !hasFreshComposite(member.AssignmentExpression)) continue;
+          const key = classElementKey(member.PropertyName);
+          if (typeof key !== 'string' || (key === '__proto__' && member.PropertyName?.type !== 'PropertyName')) continue;
+          fresh.add(member.AssignmentExpression);
+          fields.set(member.AssignmentExpression, { operand, key });
+        }
+      } else {
+        const source = argument.type === 'NamedArgument' ? argument.AssignmentExpression : argument;
+        if (hasFreshComposite(source)) fresh.add(source);
+        if (argument.type === 'NamedArgument') names.set(argument.Name, i);
+      }
+    }
+    if (!fresh.size) return false;
+    if (!diagnose) return true;
+    const types = new Map<ParseNode, Known>();
+    const admits = (source: ParseNode, parameter: ParameterRecord) => {
+      if (parameter.Rest || parameter.Ref || fresh.has(source)) return true;
+      if (!types.has(source)) types.set(source, argumentStaticType(source));
+      const type = types.get(source);
+      return possibleArgument(type?.Kind === 'literal' ? type.Base : type ?? null, parameter.Type, parameter.Optional, () => undefined);
+    };
+    const possible = signatures.filter((sig) => {
+      if (context && sig.Return && !mentionsTypeParameter(context) && !mentionsTypeParameter(sig.Return)
+          && !IsAssignable(sig.Return, context)) return false;
+      for (const [name, index] of names) {
+        const arg = args[index];
+        const parameter = sig.Parameters.find((p) => p.Name === name);
+        if (!parameter) return false;
+        if (arg.type === 'NamedArgument' && index > last && !admits(arg.AssignmentExpression, parameter)) return false;
+      }
+      // A named spread could pin any earlier slot. Do not assume the
+      // ordinal of a positional or discard an uncertain rest placement.
+      return sig.Untyped || args.every((arg) => arg.type === 'NamedArgument' || arg.type === 'AssignmentRestElement'
+        || sig.Parameters.some((parameter) => admits(arg, parameter)));
+    });
+    if (!possible.length) {
+      reportType('rt-call-argument', call, 'no declared signature can accept the written arguments with this spread');
+    }
+    if (possible.length !== 1) return true;
+    const [sig] = possible;
+    const contexts = ArgumentContexts(args, sig.Parameters);
+    for (const source of fresh) {
+      const field = fields.get(source);
+      const shape = field && contexts.get(field.operand);
+      const type = field && shape?.Kind === 'object'
+        ? shape.Properties.find((p) => p.key === field.key)?.type : contexts.get(source);
+      const destination = establishedComposite(type ?? null, sig);
+      if (destination) argumentStaticType(source, destination);
+    }
+    return true;
+  };
+
   const checkedCallSignatures = new WeakMap<object, SignatureRecord>();
   // #sec-published-return-types: selection uses declared signatures alone;
   // result inference and argument checking ask the same resolver in the current context.
@@ -47791,6 +47903,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // between distinct reflection hosts. The application judgment below
       // instead eliminates only demonstrably impossible candidates.
       if (decoratorCalls.has(c)) return null;
+      const context = contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType;
+      if (spreadCompositeContexts(n, supplied, callee.Signatures, context ?? null, diagnose)) return null;
       // #sec-overload-resolution, statically: rank the declared
       // signatures against the argument types by the SHARED resolver, so
       // the checker selects the row the run time would. An
@@ -47818,23 +47932,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (decoratorCalls.has(c as unknown as object)) {
         argTypes.push(anyTypeRecord as TypeRecord);
       }
-      if (argTypes.every((t) => t !== null)) {
+      // A preceding effect can replace the global. A guarded use can still
+      // receive a context, but cannot promise a result to static callers.
+      let fresh: number[] | undefined;
+      for (const [i, source] of sources.entries()) {
+        if (hasFreshComposite(source)) (fresh ??= []).push(i);
+      }
+      const complete = argTypes.every((t) => t !== null);
+      if (complete || fresh) {
         // Preserve the parameter records used by argument binding.
         const candidates = callee.Signatures.map((s) => ({
-          View: s,
-          Parameters: s.Parameters,
-          Function: Value.undefined as unknown as Value,
-          Untyped: (s as unknown as { Untyped?: boolean }).Untyped === true,
-          // The argument check binds these type parameters.
-          TypeParameters: (s as unknown as { TypeParameters?: readonly TypeParameterRecord[] }).TypeParameters,
-          // #sec-overloading-on-return-type: retain the result type for
-          // filtering signatures tied by argument ranking.
-          ReturnType: s.Return ?? undefined,
+          View: s, Parameters: s.Parameters, Function: Value.undefined,
+          Untyped: s.Untyped, TypeParameters: s.TypeParameters, ReturnType: s.Return ?? undefined,
         }));
-        // The contextual type of the call, where its position gives one.
-        // The return type does not participate in ranking - it filters
-        // what ranking left tied - so this is passed as a third argument
-        // and read only there.
         if (candidates.some((candidate) => candidate.Parameters.some((parameter) => hasDeferredFamilyDefault(parameter.Type)))) return null;
         // Try the ordinary numeric rule at this source position. A losing
         // candidate must leave neither diagnostics nor contextual marks.
@@ -47862,10 +47972,47 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // give callers a result contract that no completed call selects.
         if (unresolvedTypes.size && argTypes.some((arg) => (arg?.Kind === 'nominal' || arg?.Kind === 'union')
           && candidates.some((candidate) => candidate.Parameters.some((p) => NominalAssignmentEvidence(arg, p.Type) === 'pending')))) return null;
+        // #sec-contextual-types. Establish one declaration without using
+        // the shape, defaults or contents of any fresh Composite. A spread
+        // whose contributions are still protocol-dependent cannot do this.
+        let proposed: OperatorSignature | undefined;
+        let destinations: Map<number, TypeRecord> | undefined;
+        if (fresh) {
+          const possible = independentCallSignature(candidates, sources.length, namedItems, context, (i, target, ref, optional) => {
+            const source = argTypes[i];
+            if (ref || target.Kind === 'reference') {
+              if (sources[i].type !== 'RefExpression') return false;
+              const wanted = target.Kind === 'reference' ? target.Target : target;
+              return source?.Kind !== 'reference' || source.Target.Kind === 'any' || wanted.Kind === 'any'
+                || mentionsTypeParameter(source.Target) || mentionsTypeParameter(wanted) || SameType(source.Target, wanted);
+            }
+            // A potentially replaced intrinsic supplies no static type. A
+            // known creation contributes only its category, never its keys.
+            const type = source?.Kind === 'reference' ? source.Target : source;
+            const bare = fresh.includes(i) && commaFinalOperand(sources[i]).type === 'CallExpression';
+            return possibleArgument(bare && type ? makePrimitive('Composite', []) : type, target,
+              !!optional, (t) => literalAt(i) ? numericArgumentAdmits(i, t) : undefined);
+          });
+          if (possible) {
+            const contexts = ArgumentContexts(supplied, possible.Parameters);
+            for (const i of fresh) {
+              const destination = establishedComposite(contexts.get(sources[i]) ?? null, possible.View!);
+              if (destination) (destinations ??= new Map()).set(i, destination);
+            }
+            if (destinations) proposed = possible;
+          }
+        }
+        // Unknown siblings still have ordinary runtime admission. A guarded
+        // callee gets its source context only when the intrinsic was captured.
+        if (!complete) {
+          if (diagnose && destinations) {
+            for (const [i, type] of destinations) argumentStaticType(sources[i], type);
+          }
+          return null;
+        }
         // Runtime shape discovery reads ordinary data descriptors. An accessor
         // on a fresh literal supplies no dispatch member. A saved literal can
         // have been redefined, including to data of a different type.
-        const context = contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType;
         const ordinaryTypes = (argTypes as TypeRecord[]).slice();
         for (const [i, type] of ordinaryTypes.entries()) {
           if (type.Kind !== 'object' || !sources[i]) continue;
@@ -47884,8 +48031,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           ordinaryTypes[i] = data;
         }
-        const resolution = resolveOverloadByTypes(
-          candidates as never, ordinaryTypes, context,
+        const resolve = (types: TypeRecord[]) => resolveOverloadByTypes(
+          candidates, types, context,
           undefined, undefined, namedItems, { admits: numericArgumentAdmits, literalAt },
           (i, target) => {
             const original = sourceTypes[i];
@@ -47893,6 +48040,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             return !!from && classConversion(from, target) !== 'none';
           }, structureOf,
         );
+        // Check the complete call against the whole original group. Only
+        // checkCallArguments publishes the selected parameter contexts.
+        let resolution: ReturnType<typeof resolve> | undefined;
+        if (proposed && destinations) {
+          const types = ordinaryTypes.slice();
+          const before = errors.length;
+          speculate(() => {
+            for (const [i, type] of destinations) {
+              const actual = argumentStaticType(sources[i], type);
+              if (!actual) return false;
+              types[i] = actual;
+            }
+            const checked = resolve(types);
+            if (errors.length === before && checked.Kind === 'resolved' && checked.Signature === proposed) resolution = checked;
+            return false;
+          });
+          errors.length = before;
+        }
+        resolution ??= resolve(ordinaryTypes);
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
           const completion = CreateTypeDiagnostic('rt-call-argument', n, diagnosticPhase, 'no declared signature accepts an argument of type $1', Value(argTypes.length ? displayType(argTypes[0] as TypeRecord) : '()')) as ThrowCompletion;
@@ -47901,8 +48067,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // "and it is a type error if it returns ~ambiguous~."
           reportType('rt-ambiguous-call', n, 'the call is ambiguous between two declared signatures');
         } else if (resolution.Kind === 'resolved') {
-          const index = candidates.indexOf(resolution.Signature as never);
-          sig = index >= 0 ? callee.Signatures[index] : null;
+          sig = resolution.Signature.View ?? null;
         }
       }
     }
@@ -47973,7 +48138,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // A single trailing positional spread may supply zero or more elements.
   // At a fixed parameter, omission and a supplied element can both fail, so
   // exact count is unnecessary. Other layouts and unknown contributions defer.
-  const trailingSpreadCannotBind = (parameters: readonly ParameterRecord[], supplied: readonly ParseNode[]): boolean => {
+  const trailingSpreadCannotBind = (parameters: readonly ParameterRecord[], supplied: readonly ParseNode[], overloaded: boolean): boolean => {
     const spread = supplied.at(-1);
     if (spread?.type !== 'AssignmentRestElement' || parameters.some((p) => p.Rest)
       || supplied.slice(0, -1).some((arg) => arg.type === 'AssignmentRestElement' || arg.type === 'NamedArgument')) return false;
@@ -47989,7 +48154,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     let element: Known;
     if (source?.type === 'ArrayLiteral') {
       const items = source.ElementList as readonly ParseNode[];
-      if (!items.length || items.some((item) => item.type === 'Elision' || item.type === 'SpreadElement')) return false;
+      // A lone signature has already supplied the element contexts above
+      // the call to this helper. An overloaded group has yet to do so.
+      if (!items.length || items.some((item) => item.type === 'Elision' || item.type === 'SpreadElement'
+        || (overloaded && hasFreshComposite(item)))) return false;
       const types = items.map((item) => staticType(item));
       if (types.some((type) => !type)) return false;
       element = types.length === 1 ? types[0] : CanonicalizeType({ Kind: 'union', Members: types as TypeRecord[] });
@@ -48271,7 +48439,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const supplied = expandValueSpreads(c.Arguments);
     if (!decoratorCalls.has(c) && callee.Signatures.length > 0
-      && callee.Signatures.every((signature) => trailingSpreadCannotBind(signature.Parameters, supplied))) {
+      && callee.Signatures.every((signature) => trailingSpreadCannotBind(signature.Parameters, supplied, callee.Signatures.length > 1))) {
       reportType('rt-call-argument', n, 'no argument count for this spread can satisfy the required parameter contracts');
     }
     checkedCallSignatures.delete(c);

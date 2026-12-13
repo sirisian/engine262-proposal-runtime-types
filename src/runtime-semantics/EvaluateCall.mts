@@ -1,3 +1,4 @@
+import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
 import { CheckWhereCall } from '../type-system/where-predicates.mts';
 import { OriginalFragmentFunction, ReplacedFragmentReach } from '../type-system/fragment-library.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
@@ -15,10 +16,10 @@ import { TakeStaticCallResolution, SearchLiteralTypeOf, AbstractCallSignaturesOf
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
 import { fitsNumericType } from '../type-system/runtime.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
-import { CheckedNumberCallView } from '../type-system/check.mts';
+import { CheckedNumberCallView, type CallNumericInputs } from '../type-system/check.mts';
 import { CallArgumentItems, NamedCallArguments, CasePlacementOf, SetCasePlacement, NamedCallItemsOf, SetCheckedNumberView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
-import { contextualTypeFor, SetPendingCalleeContext, currentTypeParameterFrame, IsOfType } from '../type-system/runtime.mts';
+import { contextualTypeFor, SetPendingCalleeContext, currentTypeParameterFrame, instantiateTypeInFrame, IsOfType } from '../type-system/runtime.mts';
 import { soleSignatureParameterTypes, LookupClassType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
 import { CopyArgumentResults } from '../type-system/result-dependencies.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
@@ -76,6 +77,26 @@ function TypedClassConversionTarget(func: ObjectValue): TypeRecord | undefined {
   if (!(ctor instanceof ObjectValue) || (ctor as { ConvertingCall?: boolean }).ConvertingCall !== true) return undefined;
   const applied = ((record as { Arguments?: readonly unknown[] }).Arguments ?? []).length > 0;
   return applied || GenericClassDeclarationOf(ctor) === undefined ? record : undefined;
+}
+
+// Runtime arguments carry evaluated nominal identities. Close deferred
+// method views in this activation, never from an argument's constructor.
+// Re-key exact literal evidence when a receiving union is instantiated.
+function deferredMethodViews(views: readonly SignatureRecord[], inputs?: CallNumericInputs) {
+  const frame = currentTypeParameterFrame();
+  const type: TypeRecord = { Kind: 'function', Signatures: views };
+  const closed = InstantiateCheckedBindings(new Map([['method', frame ? instantiateTypeInFrame(type, frame) : type]]),
+    surroundingAgent.runningExecutionContext.LexicalEnvironment).get('method')!;
+  Assert(closed.Kind === 'function');
+  const signatures = closed.Signatures;
+  if (!inputs?.size) return { signatures, inputs };
+  const targets = new Map<TypeRecord, TypeRecord>();
+  views.forEach((view, i) => view.Parameters.forEach((p, k) => targets.set(p.Type, signatures[i].Parameters[k].Type)));
+  const numeric = new Map([...inputs].map(([source, input]) => [source, {
+    literal: input.literal,
+    destinations: new Map([...input.destinations].map(([target, destination]) => [targets.get(target) ?? target, destination])),
+  }]));
+  return { signatures, inputs: numeric };
 }
 
 export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: ParseNode.TemplateLiteral | ParseNode.Arguments, tailPosition: boolean, callExpression?: ParseNode.CallExpression | ParseNode.OptionalExpression, evaluatedArguments?: readonly Value[], invoke = Call) {
@@ -251,10 +272,15 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     const items = NamedCallItemsOf(argList);
     if (checked && key !== undefined) {
       let selected;
-      if (checked.deferred) selected = Q(yield* SelectCallView(checked.signatures, items ?? CallArgumentItems(argList), func, callContext, checked.numericInputs));
+      let numeric = checked.numericInputs;
+      if (checked.deferred) {
+        const active = deferredMethodViews(checked.signatures, numeric);
+        numeric = active.inputs;
+        selected = Q(yield* SelectCallView(active.signatures, items ?? CallArgumentItems(argList), func, callContext, numeric));
+      }
       methodView = AbstractViewWithDefaults(selected?.signature ?? checked.signatures[0], thisValue, key);
       if (items || methodView.Parameters.some((p) => p.Initial !== undefined) || selected) {
-        argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, methodView, callContext, selected?.groups, checked.numericInputs));
+        argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, methodView, callContext, selected?.groups, numeric));
       }
     } else if (items || needsViewDefaults) {
       argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, signature, callContext));
