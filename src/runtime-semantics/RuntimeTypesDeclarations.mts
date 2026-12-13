@@ -27,7 +27,7 @@ import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
 import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
 import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
-import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
+import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
 import { SelectClassCase, CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
 import { StampTypedArray } from '../abstract-ops/array-view.mts';
 import { IsOrdinaryMethodGroup, CallOverloadBody, CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, MethodContractRevision, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
@@ -1655,6 +1655,10 @@ export function* Evaluate_TypedConversionExpression({ Expression, Type }: ParseN
   }
   const value = Q(yield* GetValue(ref));
   const record = comparisonForm ?? Q(yield* TypeNodeToTypeRecord(Type));
+  if (value instanceof NumberValue) {
+    const selected = SelectedIntegerConversion(Expression, record);
+    if (selected !== undefined) return ConversionResult(Q(yield* ConvertValue(Q(selected), record)), record);
+  }
   // #sec-object-literal-conversion: an object literal converted to a class
   // that declares no constructor fills the class's fields.
   return ConversionResult(Q(yield* ConvertOperandValue(Expression as ParseNode, value, record)), record);

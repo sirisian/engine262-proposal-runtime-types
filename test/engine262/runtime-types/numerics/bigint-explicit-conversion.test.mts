@@ -61,7 +61,9 @@ test('fixed-width targets keep the ToInt32 shape', () => {
   expect(evaluated('String(NaN := uint64);')).toBe('0');
   expect(evaluated('String(Infinity := int32);')).toBe('0');
   expect(evaluated('String(-Infinity := int64);')).toBe('0');
-  expect(evaluated('String(1e30 := int64);')).toBe('5076964154930102272');
+  // The exact literal and the Number to which binary64 rounds it have different low bits.
+  expect(evaluated('String(1e30 := int64);')).toBe('5076944270305263616');
+  expect(evaluated('String(Number(1e30) := int64);')).toBe('5076964154930102272');
   expect(evaluated('String(300 := uint8);')).toBe('44');
 });
 

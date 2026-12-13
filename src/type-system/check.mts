@@ -37,7 +37,7 @@ import { DeclarativeEnvironmentRecord, RefBindingHolder, ResolveInitializedBindi
 import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ContractFormals, ContractFormalName, ContractReadsCall, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
 import { instantiateClassBodySelf, MethodContractDeclaration } from './records.mts';
-import { exactOfLiteralText } from './exact-real.mts';
+import { exactOfLiteralText, integerFromDigits, largeIntegerCount } from './exact-real.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
 import { TupleStorageShapeOf, TupleSequenceLengthRange, TupleStorageTypeAt, TupleLengthRange, TupleIndexType, TuplePrefixElement, TuplePrefixLength, TupleDefaultPlacementError } from './tuple-storage.mts';
@@ -1109,7 +1109,7 @@ export function IsLetConstantUse(node: object): boolean {
 /**
  * Numeric literals the checker read at `bigint`, with the integer each
  * denotes, consulted by NumericValue. The integer is read from the source
- * text (`integerOfLiteral`), so `3.0` there is 3n.
+ * text (`integerLiteral`), so `3.0` there is 3n.
  */
 const bigintLiterals = new WeakMap<object, bigint>();
 
@@ -1236,14 +1236,9 @@ function literalOverflowsFloatAt(lit: ParseNode, t: TypeRecord): boolean {
 }
 
 /**
- * Question BK: whether the numeric literal `lit`, under its parentheses and
- * sign, is a value of the decimal, rational, binary float or complex type `t`,
- * read from its digits (#sec-literalvalueintype); undefined for another type
- * or an operand that is no numeric literal. A literal's Number answers this
- * for an integer and a narrower float, and not here: `1e400` is the Number
- * Infinity, which a `decimal64` has, though the literal is no decimal64, and
- * `1e30` is a Number while no `rational64` holds it. `number` is the
- * language's own type and is not judged.
+ * Whether the destination holds the signed digits (#sec-literalvalueintype).
+ * For example, Number rounds `1e-900` to zero and `1e400` to Infinity.
+ * Return undefined for other operands or a domain judged elsewhere.
  */
 function literalHeldByDigits(lit: ParseNode, t: TypeRecord): boolean | undefined {
   const base = t.Kind === 'parameterized' ? t.Base : t;
@@ -1256,6 +1251,10 @@ function literalHeldByDigits(lit: ParseNode, t: TypeRecord): boolean | undefined
   if (base.Kind !== 'primitive' || base.Name === 'number') return undefined;
   const exact = exactOfLiteralText(lit);
   if (!exact || exact.special !== undefined) return undefined;
+  if (isIntegerValueType(base)) {
+    const integer = integerFromDigits(exact);
+    return integer !== null && fitsNumericType(integer, base.Name, base.Arguments);
+  }
   const width = decimalWidthOf(base);
   if (width !== undefined) return DecimalPartsRepresentable(exact, width);
   if (base.Name === 'rational') {
@@ -2295,11 +2294,9 @@ function numberLiteralTarget(t: TypeRecord, seen: Set<TypeRecord> = new Set()): 
 }
 
 /**
- * The exact mathematical value a numeric literal denotes, where it denotes an
- * integer, read from the source text. Returns *null* where the literal is not
- * an integer, where it is already a BigInt literal (which needs no help), or
- * where no source text was retained - an older parse node, or one this engine
- * synthesized.
+ * Integer-spelled operand of a foldable arithmetic expression
+ * (#sec-contextual-types). A single literal in an integer context uses
+ * `integerLiteral` instead and may include a fraction or an exponent.
  */
 function exactBigIntOf(node: ParseNode.NumericLiteral): bigint | null {
   if (typeof node.value === 'bigint') {
@@ -2311,9 +2308,7 @@ function exactBigIntOf(node: ParseNode.NumericLiteral): bigint | null {
   if (typeof text !== 'string' || text.length === 0) {
     return null;
   }
-  // A separator is not part of the value; a fraction or an exponent means the
-  // literal does not denote an integer, and BigInt() would throw rather than
-  // answer. Legacy octal is excluded deliberately: `0755` denotes 493 in
+  // Strip separators. Legacy octal is excluded deliberately: `0755` denotes 493 in
   // sloppy mode and 755 to BigInt, and a literal whose reading depends on the
   // mode is not one to be clever with.
   const cleaned = text.replace(/_/g, '');
@@ -2359,24 +2354,16 @@ function exactShiftFits(value: bigint, count: bigint): boolean {
 }
 
 /**
- * The integer a Number literal denotes however it is spelled, or *null* where
- * it denotes none: `3`, `3.0` and `3e0` all denote 3, as `const k: uint32 =
- * 7.0` holds 7 (#sec-literalvalueintype). A constant expression reads its
- * literals by `exactBigIntOf` instead, which declines the last two, because a
- * fraction or an exponent makes a division in it exact (Question AN). A
- * spelling with a fraction or an exponent is read so only where its Number is
- * finite: `1e400` stays refused at a `bigint`, as it was.
+ * Read only a literal under signs and parentheses. Undefined leaves a
+ * nonliteral, legacy octal, imaginary or BigInt to its own rules. Null is
+ * a definite refusal. Keep exactBigIntOf separate for arithmetic folding,
+ * where a point or exponent still selects real division (`7.0 / 2`).
  */
-function integerOfLiteral(node: ParseNode.NumericLiteral): bigint | null {
-  if (typeof node.value !== 'number') return null;
-  const integer = exactBigIntOf(node);
-  if (integer !== null) return integer;
-  if (!Number.isFinite(node.value)) return null;
+function integerLiteral(node: ParseNode, truncate = false, unbounded = false): bigint | null | undefined {
+  const core = innermostLiteral(node);
+  if (core.type !== 'NumericLiteral' || typeof core.value !== 'number' || core.Imaginary) return undefined;
   const exact = exactOfLiteralText(node);
-  if (!exact || exact.special !== undefined || !exactPowerFits(10n, BigInt(exact.exponent))) return null;
-  if (exact.exponent >= 0) return exact.significand * 10n ** BigInt(exact.exponent);
-  const scale = 10n ** BigInt(-exact.exponent);
-  return exact.significand % scale === 0n ? exact.significand / scale : null;
+  return exact && exact.special === undefined ? integerFromDigits(exact, truncate, unbounded) : undefined;
 }
 
 /** The base a refinement narrows, or null where _t_ is not a refinement. */
@@ -2464,23 +2451,10 @@ export function IntegerDefaultValue(node: ParseNode | undefined, type: TypeRecor
     && !isIntegerTypeName(t.Name) && t.Name !== 'bigint') ? undefined : null;
   let value: bigint;
   if (literalOperand(source)) {
-    const literal = innermostLiteral(source);
-    if (literal.type !== 'NumericLiteral' || typeof literal.value !== 'number' || literal.Imaginary) return undefined;
-    const exact = exactOfLiteralText(source);
-    if (!exact || exact.special !== undefined) return undefined;
-    const { significand, exponent } = exact;
-    if (significand === 0n || exponent === 0) value = significand;
-    else if (exponent > 0) {
-      // Bound the expansion before exponentiation, as for JSONInteger and
-      // the constant folder. No finite-width arm has more than 65536 bits.
-      if (exponent > (bigint ? 1000000 : 65536)) return refused;
-      value = significand * 10n ** BigInt(exponent);
-    } else {
-      const digits = (significand < 0n ? -significand : significand).toString();
-      const point = digits.length + exponent;
-      if (checked && (point <= 0 || /[1-9]/.test(digits.slice(point)))) return refused;
-      value = point <= 0 ? 0n : BigInt(digits.slice(0, point)) * (significand < 0n ? -1n : 1n);
-    }
+    const literal = integerLiteral(source, !checked, bigint);
+    if (literal === undefined) return undefined;
+    if (literal === null) return refused;
+    value = literal;
   } else {
     const bits = constantBitsOf(base);
     if (bits && bits !== 'unbounded' && (!Number.isInteger(bits.width) || bits.width > 65536)) return undefined;
@@ -2578,12 +2552,12 @@ function fractionalLiteralValue(node: ParseNode): number | null {
   return null;
 }
 
-function signedLiteralValue(node: ParseNode, read = exactBigIntOf): bigint | null {
+function signedLiteralValue(node: ParseNode): bigint | null {
   let sign = 1n;
   let n: ParseNode | undefined = node;
   while (n) {
     if (n.type === 'NumericLiteral') {
-      const v = read(n as ParseNode.NumericLiteral);
+      const v = exactBigIntOf(n as ParseNode.NumericLiteral);
       return v === null ? null : sign * v;
     }
     if (n.type === 'ParenthesizedExpression') {
@@ -2620,7 +2594,7 @@ function writtenIntegerLiteral(node: ParseNode): boolean {
     const wrapped = at as unknown as { Expression?: ParseNode, UnaryExpression?: ParseNode };
     at = wrapped.Expression ?? wrapped.UnaryExpression;
   }
-  return at?.type === 'NumericLiteral' && signedLiteralValue(node) !== null;
+  return at?.type === 'NumericLiteral' && (typeof at.value === 'bigint' || typeof integerLiteral(node) === 'bigint');
 }
 
 /** The `NumericLiteral` inside any parentheses and unary signs, or the node itself. */
@@ -3234,8 +3208,8 @@ const binaryFloatFormats = {
 function integerPowerOverflowsFloat(node: ParseNode.ExponentiationExpression, width: 16 | 32 | 64 | 128): boolean {
   // A subexpression can round before the power. Only use literal operands
   // here, after any adopting const references have been inlined by the caller.
-  const base = literalOperand(node.UpdateExpression) && signedLiteralValue(node.UpdateExpression, integerOfLiteral);
-  const exponent = literalOperand(node.ExponentiationExpression) && signedLiteralValue(node.ExponentiationExpression, integerOfLiteral);
+  const base = integerLiteral(node.UpdateExpression) ?? null;
+  const exponent = integerLiteral(node.ExponentiationExpression) ?? null;
   if (base === null || exponent === null || exponent <= 0n || exactPowerFits(base, exponent)) return false;
   const magnitude = base < 0n ? -base : base;
   // A b-bit integer has magnitude at least 2**(b-1); finite values in this
@@ -5926,7 +5900,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (source.type === 'IdentifierReference' && !assignedNames.has(source.name)) {
       const origin = ResolveBindingDeclaration(source, source.name);
       const initializer = origin?.kind === 'const' ? ((origin as { initializer?: ParseNode | null }).initializer ?? (origin.node as { Initializer?: ParseNode | null }).Initializer) : null;
-      if (initializer && literalObject(initializer)) source = initializer;
+      if (initializer && literalObject(initializer)) source = namedConstantUseCopies.get(source) ?? initializer;
     }
     // An enumerator is a constant as a literal is; it is read where the
     // refinement is evaluated, and gives no verdict where it cannot be.
@@ -23677,7 +23651,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const foldingConstants = new Set<ParseNode>();
   const exactIntegerOperand = (operand: ParseNode): bigint | null => {
-    const direct = foldConstant(operand);
+    const source = literalSource(operand);
+    // A suffixed BigInt remains its own exact operand.
+    const direct = (source && integerLiteral(source)) ?? foldConstant(operand);
     if (direct !== null) return direct;
     const e = patternExpression(operand);
     if (!e) return null;
@@ -23718,7 +23694,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return null;
     }
     if (!inner || !isIntegerValueType(target as TypeRecord)) return null;
-    const value = exactIntegerOperand(inner);
+    const value = integerLiteral(literalSource(inner) ?? inner, true) ?? exactIntegerOperand(inner);
     return value === null ? null : BigInt(wrapToType(value, target as TypeRecord));
   };
 
@@ -23755,11 +23731,27 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return literalHeldByDigits(digits.sig < 0n ? { type: 'UnaryExpression', operator: '-', UnaryExpression: literal } as unknown as ParseNode : literal, t);
   };
 
+  /** Keep the digits of each possible result until evaluation selects one. */
+  const selectedIntegerConversion = (operand: ParseNode, target: Known): boolean => {
+    const core = unparenthesized(operand);
+    if (!isSelectingOperand(core) && core.type !== 'CommaOperator') return false;
+    if (!target || (!isIntegerValueType(target) && !bigintTarget(target) && !mentionsTypeParameter(target))) return false;
+    let found = false;
+    for (const part of producedOperands(core)) {
+      if (literalSource(part)) {
+        recordDeferredLiteral(part);
+        found = true;
+      }
+    }
+    return found;
+  };
+
   /**
    * The checks an explicit conversion makes of its operand, in either spelling:
    * `x := T`, and the call on a typed class that is the same operation (AE1).
    */
   const checkConversionOperand = (operand: ParseNode, target: Known): void => {
+    selectedIntegerConversion(operand, target);
     if (operand.type === 'NumericLiteral' || isNumericConstantExpression(operand)) {
       markConversionOperand(operand);
       staticTypeIn(operand, target);
@@ -23813,7 +23805,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * An operand none of them reads keeps its Number, as before.
    */
   const recordDeferredLiteral = (operand: ParseNode): void => {
-    let core: ParseNode = operand;
+    const source = literalSource(operand) ?? operand;
+    let core: ParseNode = source;
     let negative = false;
     for (;;) {
       if (core.type === 'ParenthesizedExpression') {
@@ -23827,9 +23820,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const text = core.type === 'NumericLiteral' && typeof core.value === 'number' ? core.SourceText : undefined;
     const literal = typeof text === 'string' ? { text: text.replace(/_/g, ''), negative } : null;
-    const integer = foldConstant(operand);
-    const rational = foldRationalConstant(operand);
-    const decimal = foldDecimal(operand);
+    const integer = foldConstant(source);
+    const rational = foldRationalConstant(source);
+    const decimal = foldDecimal(source);
     if (integer === null && rational === null && decimal === null && literal === null) return;
     journalSet(deferredConversionLiterals, operand, { integer, rational, decimal, literal });
   };
@@ -24499,12 +24492,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * its `/` is the Number's and it denotes an integer only where that divides.
    */
   const recordIntegerContextOperand = (node: ParseNode): void => {
-    const value = foldExactInteger(node, constClosedInitializer);
-    if (value !== null && !integerContextOperands.has(node)) journalSet(integerContextOperands, node, value);
+    const source = node.type === 'IdentifierReference' ? constClosedInitializer(node.name) : null;
+    const literal = source ? integerLiteral(source) : undefined;
+    const value = literal === undefined ? foldExactInteger(node, constClosedInitializer) : literal;
+    if ((literal !== undefined || value !== null) && !integerContextOperands.has(node)) journalSet(integerContextOperands, node, value);
     // Question BN: and its exact decimal and fraction, for a decimal, a
     // rational or a `float128` the operand meets when it runs.
     if (!exactConstantOperands.has(node)) {
-      const decimal = foldDecimal(node);
+      let decimal = foldDecimal(node);
+      if (decimal === null && source && literal === null) {
+        // Keep the sign and scale of a count even beyond the decimal parser's range.
+        const d = exactOfLiteralText(source);
+        if (d && d.special === undefined && largeIntegerCount(d) !== undefined) decimal = { sig: d.significand, exp: d.exponent };
+      }
       const rational = foldExactRational(node, constClosedInitializer, 0, bitwiseConstantValue);
       if (decimal !== null || rational !== null) journalSet(exactConstantOperands, node, { decimal, rational });
     }
@@ -24671,11 +24671,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const members = arms.filter((m) => m.Kind === 'primitive' && isNumericOperandName(m.Name));
     if (members.length === 0 || members.some((m) => m.Kind === 'primitive' && m.Name === 'number')) return undefined;
     const evaluated = numberOfConstant(node);
-    const value = foldExactRational(node, constClosedInitializer, 0, bitwiseConstantValue);
+    // A literal can denote an integer even beyond the rational folder's
+    // scale limit, e.g. zero with an arbitrarily large negative exponent.
+    const source = literalSource(node);
+    const integer = source && integerLiteral(source, false, members.some((m) => m.Kind === 'primitive' && m.Name === 'bigint'));
+    const value = typeof integer === 'bigint' ? integerAsRational(integer) : foldExactRational(node, constClosedInitializer, 0, bitwiseConstantValue);
     // SelectUnionMember first preserves a member the ordinary value already
     // inhabits. A rounded neighbour of a wide integer is a different value.
     if (evaluated !== null && arms.some((m) => m.Kind === 'literal' && m.Value instanceof NumberValue
-      && Object.is(R(m.Value), evaluated)) && (value?.den !== 1n || (Number.isInteger(evaluated) && BigInt(evaluated) === value.num))) {
+      && Object.is(R(m.Value), evaluated)) && (!Number.isInteger(evaluated) || (value?.den === 1n && BigInt(evaluated) === value.num))) {
       return { Kind: 'literal', Base: makePrimitive('number'), Value: Value(evaluated) };
     }
     const literalDigits = exactOfLiteralText(node);
@@ -24827,7 +24831,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // `-(c ? 7 / 2 : 1)`, and the value the type must hold is the negated one.
     const negative = constant.negative !== outerNegative;
     const prim = peer as TypeRecord & { Name: string, Arguments: readonly (TypeRecord | number)[] };
-    const folded = foldConstantAt(constant.core, peer);
+    const source = constant.core.type === 'IdentifierReference' ? constClosedInitializer(constant.core.name) : null;
+    const literal = source ? integerLiteral(source) : undefined;
+    if (literal === null && source) return { refused: LiteralOperandText(source, negative) };
+    const folded = literal ?? foldConstantAt(constant.core, peer);
     if (folded !== null) {
       const signed = negative ? -folded : folded;
       return fitsNumericType(signed, prim.Name, prim.Arguments) ? { core: constant.core, value: folded } : { refused: String(signed) };
@@ -24965,7 +24972,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         core = wrapped.UnaryExpression;
       } else break;
     }
-    const own = core.type === 'NumericLiteral' ? integerOfLiteral(core as ParseNode.NumericLiteral)
+    const literal = literalSource(core);
+    const own = literal ? integerLiteral(literal, false, true) ?? null
       : constantOperandCore(core) ? bigIntConstantValue(core) : null;
     return own === null ? null : { core, own, value: negative ? -own : own };
   };
@@ -25306,6 +25314,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return null;
   };
 
+  // A sign on an inlinable name belongs to the use. Never annotate the
+  // initializer shared by other destinations, or re-evaluate a selector.
+  const literalSource = (node: ParseNode): ParseNode | undefined => {
+    if (literalOperand(node)) return node;
+    if (node.type === 'IdentifierReference') {
+      const source = constClosedInitializer(node.name);
+      return source && literalOperand(source) ? source : undefined;
+    }
+    if (node.type !== 'UnaryExpression' || (node.operator !== '+' && node.operator !== '-')) return undefined;
+    const copy = copyConstantExpression(node, constClosedInitializer);
+    return copy && literalOperand(copy) ? copy : undefined;
+  };
+
   const staticTypeIn = (node: ParseNode | null | undefined, contextual: Known): Known => {
     return node ? withPatternScope(node, () => inferStaticTypeIn(node, contextual)) : null;
   };
@@ -25385,6 +25406,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             && ['NumericLiteral', 'BigIntLiteral'].includes(((core as { UnaryExpression?: ParseNode }).UnaryExpression)?.type ?? ''));
         const constReference = core.type === 'IdentifierReference' && !assignedNames.has((core as ParseNode.IdentifierReference).name)
           && ResolveBindingDeclaration(core, (core as ParseNode.IdentifierReference).name)?.kind === 'const';
+        if (isIntegerValueType(structure) && literalSource(core)) {
+          const read = staticTypeIn(core, structure);
+          if (read && (IsAssignable(read, structure) || literalFitsNumericType(read, structure))) return contextual;
+          return read;
+        }
         if (literalNode || constReference) {
           const own = staticType(core);
           // Only where the literal is already a value of the base: a number
@@ -25970,6 +25996,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (copy) namedConstantUseCopies.set(node, copy);
           }
           if (copy) {
+            if (conversionOperands.has(node)) markConversionOperand(copy);
             return staticTypeIn(copy, contextual);
           }
         }
@@ -26661,13 +26688,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return { Kind: 'literal', Value: Value(big), Base: makePrimitive('bigint') } as TypeRecord;
       }
     }
-    if (node.type === 'NumericLiteral' && contextual && bigintTarget(contextual)) {
-      // Question AN: a literal is its value however it is spelled, so `b * 3.0`
-      // is `b * 3n`, as `u * 3.0` beside a `uint32` is `u * 3`.
-      const exact = integerOfLiteral(node as ParseNode.NumericLiteral) ?? exactBigIntOf(node as ParseNode.NumericLiteral);
-      if (exact !== null) {
-        journalSet(bigintLiterals, node, exact);
-        return { Kind: 'literal', Value: Value(exact), Base: makePrimitive('bigint') };
+    // #sec-literalvalueintype. Signs are part of the value being checked:
+    // the magnitude of the most negative int64 need not fit an int64.
+    const foldedBigint = contextual !== null && bigintTarget(contextual);
+    if (contextual?.Kind === 'primitive' && (isIntegerValueType(contextual) || foldedBigint)
+        && (node.type === 'NumericLiteral' || node.type === 'UnaryExpression')) {
+      const source = literalSource(node);
+      const convert = conversionOperands.has(node);
+      const value = source && integerLiteral(source, convert, foldedBigint);
+      if (value !== undefined && source) {
+        if (value === null || (!convert && !foldedBigint && !fitsNumericType(value, contextual.Name, contextual.Arguments))) {
+          // Preserve ordinary assignability diagnostics for bare literals
+          // whose Number already shows the refusal. Never let a rounded
+          // neighbour pass, or diagnose the spelling as Infinity.
+          if (node.type !== 'NumericLiteral' || !Number.isFinite(node.value)
+              || (typeof node.value === 'number' && fitsNumericType(node.value, contextual.Name, contextual.Arguments))) {
+            reportType('rt-numeric-range', node, '$1 is not in the range of $2', Value(LiteralOperandText(source)), Value(displayType(contextual)));
+            return contextual;
+          }
+        } else if (node.type === 'UnaryExpression') {
+          const folded = convert && !foldedBigint ? BigInt(wrapToType(value, contextual)) : value;
+          journalSet(foldedConstants, node, { value: folded, type: contextual });
+          return contextual;
+        } else if (foldedBigint) {
+          journalSet(bigintLiterals, node, value);
+          return { Kind: 'literal', Value: Value(value), Base: makePrimitive('bigint') };
+        } else if (isWideIntegerType(contextual) || convert) {
+          // Eliding a proved boundary must still produce the typed value.
+          journalSet(wideIntegerLiterals, node, { value: wrapToType(value, contextual), type: contextual });
+          return contextual;
+        }
       }
     }
     // README, "Four things remain implicit": a `const` of a numeric constant
@@ -26688,7 +26738,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // Integer-valued constant expressions over integer types, in this cut. A
     // fraction, an exponent, or a non-integer type falls through to the
     // existing behaviour.
-    const foldedBigint = contextual !== null && bigintTarget(contextual);
     if (contextual && (isIntegerValueType(contextual as TypeRecord) || foldedBigint) && isNumericConstantExpression(node)
         && node.type !== 'NumericLiteral') {
       const refusal: { distance?: bigint } = {};
@@ -26856,41 +26905,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       typeConstantOperands(node, contextual);
       return contextual;
     }
-    // A conversion's literal operand that its integer type cannot hold converts
-    // from its exact value too, wrapped as every integer conversion wraps
-    // (#sec-explicit-conversion). The text is read where the double has lost the
-    // value: `9007199254740993 := uint8` is 1 and `18446744073709551617 :=
-    // uint64` is 1, where the double ...992 and 2**64 made both 0. A constant
-    // expression folds and wraps above; a bare literal does not reach that fold.
-    if (node.type === 'NumericLiteral' && contextual && conversionOperands.has(node)
-        && isIntegerValueType(contextual as TypeRecord) && contextual.Kind === 'primitive') {
-      const exact = exactBigIntOf(node as ParseNode.NumericLiteral);
-      const prim = contextual as TypeRecord & { Kind: 'primitive', Name: string, Arguments: readonly (TypeRecord | number)[] };
-      if (exact !== null && typeof (node as ParseNode.NumericLiteral).value === 'number'
-          && !fitsNumericType(exact, prim.Name, prim.Arguments)) {
-        journalSet(wideIntegerLiterals, node, { value: wrapToType(exact, prim), type: contextual as TypeRecord });
-        return contextual;
-      }
-    }
-    // The same reading at a WIDE INTEGER position, and for the same reason the
-    // decimal case gives: the double cannot represent the answer. `int64` has
-    // values a double does not distinguish, so the literal's mathematical value
-    // has to come from the text before the lexer rounded it.
-    if (node.type === 'NumericLiteral' && contextual && isWideIntegerType(contextual as TypeRecord)) {
-      const exact = exactBigIntOf(node as ParseNode.NumericLiteral);
-      if (exact !== null) {
-        const prim = contextual as TypeRecord & { Kind: 'primitive' };
-        if (fitsNumericType(exact, prim.Name, prim.Arguments)) {
-          // The TYPE is carried with the value so the literal evaluates straight
-          // to a value OF it. Returning a BigInt and converting at the boundary
-          // would be the tidier-looking route and is wrong: the checker may
-          // ELIDE an annotation it has proved, and the raw BigInt would then be
-          // the binding's value.
-          journalSet(wideIntegerLiterals, node, { value: exact, type: contextual as TypeRecord });
-          return contextual;
-        }
-      }
-    }
     // A receiving obligation may use the constructor selected at a known
     // invocation, including through its receiver and callee. Keep that
     // evidence local to this query. Inferred locals and returns must also
@@ -26981,7 +26995,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // The exemption is for an integer distance ("where both operands are of
       // integer types"); any other distance keeps the judgment it had.
       && (isIntegerValueType(erasedForJudgment(staticType(a.AssignmentExpression)))
-        || (a.AssignmentOperator === '**=' && writtenIntegerLiteral(a.AssignmentExpression)))
+        || writtenIntegerLiteral(a.AssignmentExpression))
       ? compoundBinaryType(a as unknown as ParseNode.AssignmentExpression) : staticTypeIn(a.AssignmentExpression, target)
         // Question AV: an operator that stores its right operand as it is
         // stores an enumerator read too, which no Static Type carries.
@@ -27160,9 +27174,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const literalFails = (literal: ParseNode, target: TypeRecord): boolean => {
           const base = erasedForJudgment(target)!;
           if (numericOperationUnavailable(operator, base)) return true;
-          const value = signedLiteralValue(literal);
-          return isIntegerValueType(base) && value !== null && base.Kind === 'primitive'
-            && !fitsNumericType(value, base.Name, base.Arguments);
+          if (!isIntegerValueType(base) || base.Kind !== 'primitive') return false;
+          const value = integerLiteral(literal);
+          if (literal === rightLiteral && ['**', '<<', '>>', '>>>'].includes(operator)) {
+            const count = value ?? largeIntegerCount(exactOfLiteralText(literal));
+            if (count === undefined) return value === null;
+            const width = base.Arguments[0];
+            return count < 0n || (operator !== '**' && typeof width === 'number' && count >= BigInt(width));
+          }
+          return value === null || (value !== undefined && !fitsNumericType(value, base.Name, base.Arguments));
         };
         // A Boolean, *null*, *undefined* and, but for `+`, a String reach the
         // operator as the Number ToNumeric makes of them (Question AQ), so an
@@ -31672,7 +31692,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // `const` of an integer value type (Round 1 of the early-error
             // survey, Q2). A conversion is folded THROUGH its wrap, so
             // `uint8(256)` is the distance 0 it is at run time and not 256.
-            const distance = exactIntegerOperand(rightNode);
+            const countSource = !bigintOperand && node.type !== 'MultiplicativeExpression' ? literalSource(rightNode) : undefined;
+            const large = countSource && largeIntegerCount(exactOfLiteralText(countSource));
+            const distance = large ?? exactIntegerOperand(rightNode);
+            const countText = () => large !== undefined && countSource ? LiteralOperandText(countSource) : String(distance);
             if (distance !== null && (op === '/' || op === '%') && distance === 0n) {
               reportType('rt-zero-divisor', node, 'a literal zero divisor is not a division at $1', Value(bigintOperand ? 'bigint' : displayType(operandType!)));
             }
@@ -31685,14 +31708,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // a count, read as written, so the error names it rather than a
             // range it was never meant to fit.
             if (distance !== null && node.type === 'ExponentiationExpression' && distance < 0n) {
-              reportType('rt-zero-divisor', node, 'a literal negative exponent of $1 is not a power at $2', Value(String(distance)), Value(bigintOperand ? 'bigint' : displayType(operandType!)));
+              reportType('rt-zero-divisor', node, 'a literal negative exponent of $1 is not a power at $2', Value(countText()), Value(bigintOperand ? 'bigint' : displayType(operandType!)));
             }
             if (distance !== null && node.type === 'ShiftExpression' && !bigintOperand) {
               const bits = (operandType as { Arguments?: readonly (TypeRecord | number)[] }).Arguments?.[0];
               if (distance < 0n) {
-                reportType('rt-shift-distance', node, 'a shift distance of $1 is negative', Value(String(distance)));
+                reportType('rt-shift-distance', node, 'a shift distance of $1 is negative', Value(countText()));
               } else if (typeof bits === 'number' && distance >= BigInt(bits)) {
-                reportType('rt-shift-distance', node, 'a shift distance of $1 shifts every bit out of $2', Value(String(distance)), Value(displayType(operandType!)));
+                reportType('rt-shift-distance', node, 'a shift distance of $1 shifts every bit out of $2', Value(countText()), Value(displayType(operandType!)));
               }
             }
           }
@@ -31893,6 +31916,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // `a + (9007199254740993)` read the literal as a double while
           // `a + 9007199254740993` beside it was exact. Parentheses do not
           // change what an expression means.
+          if (isIntegerValueType(t) && t.Kind === 'primitive' && literalOperand(lit)) {
+            const written = integerLiteral(lit);
+            if (written !== undefined) {
+              if (written === null || !fitsNumericType(outerNegative ? -written : written, t.Name, t.Arguments)) {
+                reportType('rt-numeric-range', lit, '$1 is not in the range of $2', Value(LiteralOperandText(lit, outerNegative)), Value(displayType(t)));
+              }
+              // The operator reads the selected literal at the actual peer
+              // type. Marking its unsigned child could reject a signed minimum.
+              return;
+            }
+          }
           const reported = errors.length;
           staticTypeIn(innermostLiteral(lit), t);
           if (isIntegerValueType(t)) {
@@ -31961,12 +31995,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const base = erasedForJudgment(lv);
           const counted = isIntegerValueType(base) || (token === '**' && base?.Kind === 'primitive'
             && (decimalWidthOf(base) !== undefined || base.Name === 'rational'));
-          const known = counted ? numberOfConstant(rightLit) : null;
-          if (known !== null && !Number.isInteger(known)) {
+          const written = counted ? literalSource(rightLit) : undefined;
+          const integer = written && ((isIntegerValueType(base) ? largeIntegerCount(exactOfLiteralText(written)) : undefined)
+            ?? integerLiteral(written));
+          const known = counted && integer === undefined ? numberOfConstant(rightLit) : null;
+          if (integer === null || (known !== null && !Number.isInteger(known))) {
             reportType(token === '**' ? 'rt-numeric-range' : 'rt-shift-distance', node,
-              token === '**' ? 'a literal exponent of $1 is not an integer' : 'a shift distance of $1 is not an integer', Value(String(known)));
+              token === '**' ? 'a literal exponent of $1 is not an integer' : 'a shift distance of $1 is not an integer', Value(written ? LiteralOperandText(written) : String(known)));
             return lv;
           }
+          if (isIntegerValueType(base) && typeof integer === 'bigint') return lv;
         }
         if (lv && rightLit && lv.Kind === 'parameterized'
             && !(token === '**' && lv.Base.Kind === 'primitive' && lv.Base.Name === 'rational')) {
@@ -34109,6 +34147,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const domains = numericDomainsOf(type);
     return domains.length === 1 ? domains[0] : null;
   };
+  /** The integer a literal tests for, null for a miss, or undefined for another domain. */
+  const integerTestValue = (node: ParseNode, type: TypeRecord): TypedNumberValue | null | undefined => {
+    if (type.Kind !== 'primitive' || !isIntegerTypeName(type.Name)) return undefined;
+    const literal = literalSource(unparenthesized(node));
+    if (!literal) return undefined;
+    const value = integerLiteral(literal);
+    if (value === undefined) return undefined;
+    return value !== null && fitsNumericType(value, type.Name, type.Arguments)
+      ? new TypedNumberValue(wrapToType(value, type), type) : null;
+  };
+
   /**
    * A Number literal _lit_, written as _against_, read at each of several
    * numeric types (#sec-literal-propagation): the union of its value at each
@@ -34129,7 +34178,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // A `float64` holds the Number a literal it rounds to an infinity
       // evaluates to, and not the literal (Question BJ).
       if (d.Name === 'float64' && digitsHeldAt(against, d) === false) continue;
-      if (literalFitsNumericType(lit, d)) {
+      const integer = integerTestValue(against, d);
+      if (integer !== undefined) {
+        if (integer !== null) held.push({ ...lit, Base: d, Value: integer } as TypeRecord);
+      } else if (literalFitsNumericType(lit, d)) {
         held.push({ ...lit, Base: d, Value: new TypedNumberValue(R((lit as { Value: NumberValue }).Value), d as never) } as TypeRecord);
       }
     }
@@ -34185,6 +34237,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return exact(p.BareZero && zero ? CanonicalizeType({ Kind: 'union', Members: [literal,
                 { ...literal, Value: Value(-0) } as TypeRecord] }) : literal);
             }
+            const integer = integerTestValue(p.Literal, eraseMetadata(base));
+            if (integer !== undefined) return integer === null ? null : exact({ ...literal, Base: base, Value: integer });
             if (!literalFitsNumericType(literal, eraseMetadata(base))) return null;
             const negativeZero = literal.Value instanceof NumberValue && Object.is(R(literal.Value), -0);
             const text = negativeZero ? '-0' : `${digits.sig}e${digits.exp}`;
@@ -36106,6 +36160,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const sense = negated !== inverted;
             return { name, type: lit as TypeRecord, subjectType: staticType(subject), negated: sense,
               verdict: sense ? 'never-fails' : 'never-succeeds', display: exactOfLiteralText(against) || constant ? LiteralOperandText(against) : displayType(lit as TypeRecord) };
+          }
+          if (lit?.Kind === 'literal' && lit.Value instanceof NumberValue && numericSource && isIntegerValueType(numericSource)) {
+            const integer = integerTestValue(against, numericSource);
+            if (integer === null && !loose) {
+              const sense = negated !== inverted;
+              return { name, type: lit, subjectType: staticType(subject), negated: sense,
+                verdict: sense ? 'never-fails' : 'never-succeeds', display: LiteralOperandText(against) };
+            }
+            if (integer) lit = { ...lit, Base: numericSource, Value: integer };
           }
           if (lit?.Kind === 'literal' && lit.Value instanceof NumberValue && numericSource?.Kind === 'primitive'
               && ['uint', 'int', 'float16', 'float32', 'float64'].includes(numericSource.Name)
@@ -50266,11 +50329,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         continue;
       }
       for (const lit of literals) {
-        const exact = signedLiteralValue(lit);
-        const fraction = exact === null ? fractionalLiteralValue(lit) : null;
+        const written = integerLiteral(lit);
+        const exact = written === undefined ? signedLiteralValue(lit) : written;
         const prim = base as TypeRecord & { Name: string, Arguments: readonly (TypeRecord | number)[] };
-        if ((exact !== null && !fitsNumericType(exact, prim.Name, prim.Arguments)) || fraction !== null) {
-          reportType('rt-numeric-range', a, '$1 is not in the range of $2', Value(String(exact ?? fraction)), Value(displayType(base as TypeRecord)));
+        if (written === null || (exact !== null && !fitsNumericType(exact, prim.Name, prim.Arguments))) {
+          reportType('rt-numeric-range', a, '$1 is not in the range of $2', Value(LiteralOperandText(lit)), Value(displayType(base as TypeRecord)));
           break;
         }
       }
@@ -51950,7 +52013,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // earlier label tested can never succeed, and neither can a string,
             // boolean or bigint literal outside what is left (#sec-narrowfrom).
             if (labelType && labelType.Kind === 'literal' && !isEnumType(subject as TypeRecord)) {
-              const value = (labelType as { Value?: Value }).Value;
+              const key = integerTestValue(label, subject);
+              if (key === null) {
+                pushImpossibleTest('never-succeeds', LiteralOperandText(label), label);
+                continue;
+              }
+              const value = key ?? (labelType as { Value?: Value }).Value;
               if (value !== undefined && !adoptingDecimal) {
                 if (testedLabelValues.some((earlier) => SameValue(earlier, value))) {
                   pushImpossibleTest('never-succeeds', displayType(labelType as TypeRecord), (node as ParseNode));
@@ -52850,7 +52918,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               if (converted.type === 'EqualityExpression' || converted.type === 'RelationalExpression') {
                 comparisonConversionCalls.set(converted, conversionTarget as TypeRecord);
               }
-              staticTypeIn(argNodes[0]!, conversionTarget as Known);
+              if (!selectedIntegerConversion(argNodes[0]!, conversionTarget as Known)) {
+                staticTypeIn(argNodes[0]!, conversionTarget as Known);
+              }
               // `T(9007199254740993)` reads its literal as `9007199254740993 := T` does.
               if (mentionsTypeParameter(conversionTarget as TypeRecord)
                 && ((argNodes[0] as ParseNode).type === 'NumericLiteral' || isNumericConstantExpression(argNodes[0] as ParseNode))) {

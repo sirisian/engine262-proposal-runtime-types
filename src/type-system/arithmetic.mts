@@ -11,9 +11,9 @@ import type { TypeRecord } from './records.mts';
 import { SameType } from './relations.mts';
 import { displayType, UnderlyingOf } from './records.mts';
 import { fitsNumericType, RuntimeTypeOf } from './runtime.mts';
-import { exactOfLiteralText } from './exact-real.mts';
-import { BigIntComparisonOperandValue, ExactConstantOperandValue, IntegerContextOperandValue, ProducingOperand } from './numeric-constants.mts';
-import { AbruptCompletion, Throw, MetadataMismatchDescription, surroundingAgent, Z, type ThrowCompletion } from '#self';
+import { exactOfLiteralText, integerFromDigits, largeIntegerCount } from './exact-real.mts';
+import { BigIntComparisonOperandValue, ExactConstantOperandValue, integerContextOperands, IntegerContextOperandValue, ProducingOperand } from './numeric-constants.mts';
+import { AbruptCompletion, Throw, MetadataMismatchDescription, surroundingAgent, R, Z, type ThrowCompletion } from '#self';
 
 /**
  * proposal-runtime-types #sec-numeric-types-of-this-proposal: arithmetic over numeric value
@@ -256,7 +256,7 @@ export function isTypedArithmetic(x: Value, y: Value): boolean {
  * passes which side was written as a numeric literal, and a literal adopts the
  * other's type while any other untyped operand is a mix and throws.
  */
-export function typedBinary(op: BinOp, x: Value, y: Value, literals?: { left: boolean, right: boolean, leftLetConst?: boolean, rightLetConst?: boolean, leftComputed?: ComputedConstant, rightComputed?: ComputedConstant, leftString?: boolean, rightString?: boolean }): TypedNumberValue | ThrowCompletion {
+export function typedBinary(op: BinOp, x: Value, y: Value, literals?: { left: boolean, right: boolean, leftLetConst?: boolean, rightLetConst?: boolean, leftComputed?: ComputedConstant, rightComputed?: ComputedConstant, leftString?: boolean, rightString?: boolean, rightNode?: ParseNode }): TypedNumberValue | ThrowCompletion {
   // #sec-integer-operations: a shift takes its distance as
   // written - its exact value, read below - so the distance is a count, not a
   // value mixed into the left operand: any integer type may give it, and the
@@ -273,6 +273,13 @@ export function typedBinary(op: BinOp, x: Value, y: Value, literals?: { left: bo
   // `z ** null` is `z ** 0`. Each is refused beside a typed number everywhere
   // else, as its Number is; *undefined* is NaN, which is no count either.
   let count = y;
+  const countNode = countOperator && literals?.right && y instanceof NumberValue && IsIntegerCount(op, x)
+    ? literals.rightNode : undefined;
+  const written = countNode ? integerContextOperand(countNode, 'count') : undefined;
+  if (written === null && countNode) {
+    return Throw.RangeError(op === '**' ? 'the exponent $1 is not an integer' : 'the shift distance $1 is not an integer',
+      Value(LiteralOperandText(countNode))) as ThrowCompletion;
+  }
   if (countOperator && x instanceof TypedNumberValue
       && (y instanceof BooleanValue || y === Value.null || y === Value.undefined)) {
     count = Value(y === Value.true ? 1 : y === Value.undefined ? NaN : 0);
@@ -286,14 +293,14 @@ export function typedBinary(op: BinOp, x: Value, y: Value, literals?: { left: bo
   // type a question of type (Question AY). It was the TypeError of two types
   // that do not mix, which a Number holding an integer does as a count.
   if (countOperator && x instanceof TypedNumberValue && count instanceof NumberValue && !(count instanceof TypedNumberValue)
-      && !Number.isInteger(payload(count))) {
+      && written === undefined && !Number.isInteger(payload(count))) {
     const xt = arithmeticUnderlyingOf(x.TypeRecord as TypeRecord);
     if (xt.Kind === 'primitive' && (xt.Name === 'int' || xt.Name === 'uint')) {
       return Throw.RangeError(op === '**' ? 'the exponent $1 is not an integer' : 'the shift distance $1 is not an integer', count) as ThrowCompletion;
     }
   }
   const shiftTarget = countOperator && x instanceof TypedNumberValue
-    ? (count instanceof TypedNumberValue ? ShiftDistanceExemptTarget(x as TypedNumberValue, count as TypedNumberValue) : CountOperandTarget(x as TypedNumberValue, count))
+    ? (count instanceof TypedNumberValue ? ShiftDistanceExemptTarget(x as TypedNumberValue, count as TypedNumberValue) : CountOperandTarget(x as TypedNumberValue, count, written))
     : undefined;
   const target = shiftTarget ?? TypedOperandType(x, y, literals);
   if (target instanceof AbruptCompletion) {
@@ -344,7 +351,7 @@ export function typedBinary(op: BinOp, x: Value, y: Value, literals?: { left: bo
   // operation that divides by zero.
   if (op === '**' && target.Kind === 'primitive' && (target.Name === 'int' || target.Name === 'uint')) {
     const bits = widthOf(target);
-    const exponent = payloadExact(y);
+    const exponent = written ?? payloadExact(y);
     if (exponent < 0n) {
       return Throw.RangeError('$1 with a negative exponent is not defined for an integer type', Value('**')) as ThrowCompletion;
     }
@@ -377,7 +384,7 @@ export function typedBinary(op: BinOp, x: Value, y: Value, literals?: { left: bo
     // BigInts, so reading the count as a Number missed the guard entirely and
     // left `1 << 64` at `uint64` answering 1 while `1 << 40` at `uint.<40>`
     // answered 0 - the same divergence one carrier along.
-    const count = payloadExact(y);
+    const count = written ?? payloadExact(y);
     // A NEGATIVE distance names no result, so it throws as a zero divisor does.
     // #sec-integer-operations: "If the distance is negative, the operators throw
     // a *RangeError* exception."
@@ -493,7 +500,7 @@ export function DecayEnumOperands(x: Value, y: Value): { left: Value, right: Val
  * expression produced: `-(c ? 7 / 2 : 1)` is the negation of the value
  * recorded for the arm that ran.
  */
-function integerContextOperand(node: ParseNode, read: (node: object) => bigint | undefined = IntegerContextOperandValue): bigint | undefined {
+function integerContextOperand(node: ParseNode, context?: 'bigint' | 'count'): bigint | null | undefined {
   let n = node;
   let negative = false;
   for (let depth = 0; depth < 1024; depth += 1) {
@@ -510,8 +517,23 @@ function integerContextOperand(node: ParseNode, read: (node: object) => bigint |
       n = produced;
     }
   }
-  const exact = read(n);
-  return exact === undefined || !negative ? exact : -exact;
+  // BigInt comparisons opt in only where the checker established a
+  // BigInt peer. Ordinary JavaScript retains its own equality rules.
+  let exact = context === 'bigint' ? BigIntComparisonOperandValue(n) : IntegerContextOperandValue(n);
+  if (context !== 'bigint' && exact === undefined && n.type === 'NumericLiteral' && typeof n.value === 'number' && !n.Imaginary) {
+    const digits = exactOfLiteralText(n);
+    if (digits && digits.special === undefined) {
+      exact = integerFromDigits(digits);
+      // Cache the unsigned source value. Its use supplies the sign and width.
+      integerContextOperands.set(n, exact);
+    }
+  }
+  if (exact === null && context === 'count') {
+    const d = ExactConstantOperandValue(n)?.decimal;
+    const digits = d ? { significand: d.sig, exponent: d.exp } : exactOfLiteralText(n);
+    exact = largeIntegerCount(digits) ?? null;
+  }
+  return exact === undefined || exact === null || !negative ? exact : -exact;
 }
 
 /**
@@ -533,16 +555,8 @@ export function AdoptIntegerContextOperand(x: Value, y: Value, literals: { left:
   const peer = UnderlyingOf((xt ?? yt)!);
   const target = peer.Kind === 'parameterized' ? peer.Base : peer;
   if (target.Kind !== 'primitive' || (target.Name !== 'int' && target.Name !== 'uint')) return undefined;
-  let integer = integerContextOperand(node);
-  if (integer === undefined && isWideIntegerType(target)) {
-    // A literal past 2**53 is the integer its digits write, as it is in a
-    // comparison: `x * 9007199254740993` multiplied by ...992.
-    const exact = exactOfLiteralText(node);
-    if (exact && exact.special === undefined && exact.exponent >= 0 && exact.exponent <= 4096) {
-      integer = exact.significand * 10n ** BigInt(exact.exponent);
-    }
-  }
-  if (integer === undefined || !fitsNumericType(integer, target.Name, target.Arguments)) return undefined;
+  const integer = integerContextOperand(node);
+  if (integer === undefined || integer === null || !fitsNumericType(integer, target.Name, target.Arguments)) return undefined;
   const adopted = new TypedNumberValue(isWideIntegerType(target) ? integer : Number(integer), target);
   return literalIsRight ? { left: x, right: adopted } : { left: adopted, right: y };
 }
@@ -709,17 +723,26 @@ function operandOverflows(node: ParseNode, exact: OperandExact, width: 16 | 32 |
  * #sec-arithmetic-never-promotes: where the other operand's type is known only
  * when the expression runs, a literal's "value takes the type then, as a
  * literal's does, or a RangeError is thrown where the type has no such value".
- * The literal operand of an arithmetic or relational operator that the decimal,
- * rational, `float128`, complex or `float64` beside it cannot hold: its text
- * and that operand's type, for the RangeError. Each fell to the error for
- * operands that do not mix, as a decimal with a Number does, or to an infinity;
- * an integer and a narrower float refuse their literal where it is converted
- * (TypedOperandType), since its Number shows the answer there.
+ * Report the written operand and its peer type when Number rounding
+ * would conceal a range failure, including a fraction rounded to zero.
  */
 export function UnheldLiteralOperand(x: Value, y: Value, literals: { left: boolean, right: boolean, leftNode?: ParseNode, rightNode?: ParseNode }): { text: string, type: TypeRecord } | undefined {
   for (const [peer, other, written, node] of [[x, y, literals.right, literals.rightNode], [y, x, literals.left, literals.leftNode]] as const) {
     if (!written || !node || !(other instanceof NumberValue) || isTypedNumber(other)) continue;
-    const floatWidth = peer instanceof TypedNumberValue ? BinaryFloatWidthOf(UnderlyingOf(peer.TypeRecord as TypeRecord)) : undefined;
+    const target = peer instanceof TypedNumberValue ? UnderlyingOf(peer.TypeRecord as TypeRecord) : undefined;
+    const base = target?.Kind === 'parameterized' ? target.Base : target;
+    if (base?.Kind === 'primitive' && (base.Name === 'int' || base.Name === 'uint')) {
+      const integer = integerContextOperand(node);
+      if (integer === null || (integer !== undefined && !fitsNumericType(integer, base.Name, base.Arguments))) {
+        // Leave ordinary range failures to TypedOperandType, which also
+        // explains how an uncontextualized constant was computed.
+        if (fitsNumericType(R(other), base.Name, base.Arguments) || !Number.isFinite(R(other))) {
+          return { text: LiteralOperandText(node), type: base };
+        }
+      }
+      continue;
+    }
+    const floatWidth = BinaryFloatWidthOf(target);
     // A `float16` and a `float32` refuse a value their Number shows they
     // cannot hold where it is converted (TypedOperandType), which a Number past
     // a binary64 does not show.
@@ -760,8 +783,8 @@ export function AdoptLiteralOperand(x: Value, y: Value, literals: { left: boolea
     const node = literalOnRight ? literals.rightNode : literals.leftNode;
     const other = literalOnRight ? y : x;
     if (!node || !(other instanceof NumberValue) || isTypedNumber(other)) return undefined;
-    const integer = integerContextOperand(node, BigIntComparisonOperandValue);
-    if (integer === undefined) return undefined;
+    const integer = integerContextOperand(node, 'bigint');
+    if (integer === undefined || integer === null) return undefined;
     return literalOnRight ? { left: x, right: Z(integer) } : { left: Z(integer), right: y };
   }
   // A decimal peer takes the literal at the exact value its source text
@@ -851,22 +874,6 @@ export function AdoptLiteralOperand(x: Value, y: Value, literals: { left: boolea
     return undefined;
   }
   const prim = target as TypeRecord & { Kind: 'primitive' };
-  // An integer type wider than a Number's 53 bits takes the literal at the
-  // integer its source text denotes (#sec-literalvalueintype, "before any
-  // rounding"), as a decimal peer does above. The literal had already been
-  // rounded to a double, so for a `uint64` _z_ holding 9007199254740993,
-  // `z === 9007199254740993` compared it with ...992 and was *false*, and
-  // `z <= 9007199254740993` was *false* too.
-  if (isWideIntegerType(target)) {
-    const node = literalIsRight ? literals.rightNode : literals.leftNode;
-    const exact = node ? exactOfLiteralText(node) : undefined;
-    if (exact && exact.special === undefined && exact.exponent >= 0 && exact.exponent <= 4096) {
-      const integer = exact.significand * 10n ** BigInt(exact.exponent);
-      if (!fitsNumericType(integer, prim.Name, prim.Arguments)) return undefined;
-      const exactly = new TypedNumberValue(integer, target);
-      return literalIsRight ? { left: x, right: exactly } : { left: exactly, right: y };
-    }
-  }
   // A named constant or a constant expression beside an integer is the integer
   // the checker recorded for it (`IntegerContextOperandValue`): the value its
   // context gives it where the checker saw the integer, and the integer it
@@ -876,7 +883,7 @@ export function AdoptLiteralOperand(x: Value, y: Value, literals: { left: boolea
     const node = literalIsRight ? literals.rightNode : literals.leftNode;
     const integer = node ? integerContextOperand(node) : undefined;
     if (integer !== undefined) {
-      if (!fitsNumericType(integer, prim.Name, prim.Arguments)) return undefined;
+      if (integer === null || !fitsNumericType(integer, prim.Name, prim.Arguments)) return undefined;
       const adopted = new TypedNumberValue(isWideIntegerType(target) ? integer : Number(integer), target);
       return literalIsRight ? { left: x, right: adopted } : { left: adopted, right: y };
     }
@@ -1058,15 +1065,18 @@ export function typedUnary(op: '-' | '~', x: TypedNumberValue): TypedNumberValue
   return new TypedNumberValue(wrapToType(math, t), t);
 }
 
-/**
- * The left operand's type, where a shift's two operands are both of integer
- * types that differ; *undefined* otherwise, leaving the ordinary rule.
- */
-/** The left operand's integer type, where the right operand is a plain Number holding an integer or a BigInt: a count in its own context. */
-function CountOperandTarget(x: TypedNumberValue, y: Value): TypeRecord | undefined {
+/** Whether the right operand is a count in its own integer context. */
+export function IsIntegerCount(op: string, base: Value): boolean {
+  if (!(base instanceof TypedNumberValue) || !['**', '<<', '>>', '>>>'].includes(op)) return false;
+  const type = arithmeticUnderlyingOf(base.TypeRecord as TypeRecord);
+  return type.Kind === 'primitive' && (type.Name === 'uint' || type.Name === 'int');
+}
+
+/** An integral literal can be a count even if it overflows Number. */
+function CountOperandTarget(x: TypedNumberValue, y: Value, literal: bigint | null | undefined): TypeRecord | undefined {
   const xt = arithmeticUnderlyingOf(x.TypeRecord as TypeRecord);
   if (!(xt.Kind === 'primitive' && (xt.Name === 'int' || xt.Name === 'uint'))) return undefined;
-  if (y instanceof BigIntValue) return xt;
+  if (typeof literal === 'bigint' || y instanceof BigIntValue) return xt;
   if (y instanceof NumberValue && !(y instanceof TypedNumberValue) && Number.isInteger(payload(y))) return xt;
   return undefined;
 }
@@ -1075,7 +1085,10 @@ function CountOperandTarget(x: TypedNumberValue, y: Value): TypeRecord | undefin
 function PowerAtWidth(base: bigint, exponent: bigint, bits: number): bigint {
   let result = 1n;
   let square = BigInt.asUintN(bits, base);
-  for (let e = exponent; e > 0n; e >>= 1n) {
+  // Above the width an even base already yields zero. An odd base has
+  // period dividing 2**bits, so no higher bits of the exponent matter.
+  if (exponent >= BigInt(bits) && (square & 1n) === 0n) return 0n;
+  for (let e = BigInt.asUintN(bits, exponent); e > 0n; e >>= 1n) {
     if (e & 1n) {
       result = BigInt.asUintN(bits, result * square);
     }
@@ -1084,6 +1097,10 @@ function PowerAtWidth(base: bigint, exponent: bigint, bits: number): bigint {
   return BigInt.asUintN(bits, result);
 }
 
+/**
+ * The left operand's type, where a shift's two operands are both of integer
+ * types that differ; *undefined* otherwise, leaving the ordinary rule.
+ */
 function ShiftDistanceExemptTarget(x: TypedNumberValue, y: TypedNumberValue): TypeRecord | undefined {
   const xt = arithmeticUnderlyingOf(x.TypeRecord as TypeRecord);
   const yt = arithmeticUnderlyingOf(y.TypeRecord as TypeRecord);

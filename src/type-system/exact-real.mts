@@ -57,6 +57,39 @@ export function exactOfLiteralText(node: ParseNode): ExactReal | undefined {
   return { significand: negative ? -significand : significand, exponent };
 }
 
+/**
+ * A literal is read at its destination before Number rounding. Null means
+ * it cannot be an integer here. A conversion truncates toward zero first.
+ * Never expand a denominator for a negative exponent, or a power beyond
+ * the engine's bounded integer and BigInt limits.
+ */
+export function integerFromDigits({ significand, exponent }: { significand: bigint, exponent: number }, truncate = false, unbounded = false): bigint | null {
+  if (significand === 0n || exponent === 0) return significand;
+  if (exponent > 0) {
+    // 10**n contains n factors of two. Beyond every supported fixed
+    // width the residue is zero, even for a syntactically huge exponent.
+    if (exponent > (unbounded ? 1000000 : 65536)) return truncate && !unbounded ? 0n : null;
+    return significand * 10n ** BigInt(exponent);
+  }
+  const digits = (significand < 0n ? -significand : significand).toString();
+  const point = digits.length + exponent;
+  if (point <= 0) return truncate ? 0n : null;
+  if (!truncate && /[1-9]/.test(digits.slice(point))) return null;
+  return BigInt(digits.slice(0, point)) * (significand < 0n ? -1n : 1n);
+}
+
+/**
+ * A nonzero multiple of 10**65536 has magnitude beyond every shift
+ * width and is divisible by 2**65536. Only for shifts and powers at a
+ * fixed width, the signed multiple below gives the same result. For
+ * positive counts an even base loses every bit, and an odd base raised
+ * to a multiple of 2**N is 1 modulo 2**N (Euler's theorem).
+ */
+export function largeIntegerCount(digits: ExactReal | undefined): bigint | undefined {
+  if (!digits || digits.special !== undefined || digits.exponent <= 65536 || digits.significand === 0n) return undefined;
+  return (digits.significand < 0n ? -1n : 1n) << 65536n;
+}
+
 export function exactOfValue(v: Value): ExactReal | undefined {
   if (v instanceof TypedNumberValue) {
     return typeof (v as TypedNumberValue).value === 'bigint'

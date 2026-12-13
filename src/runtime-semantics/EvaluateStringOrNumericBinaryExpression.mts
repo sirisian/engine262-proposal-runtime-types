@@ -4,7 +4,7 @@ import { Evaluate, type ValueEvaluator } from '../evaluator.mts';
 import { Q } from '../completion.mts';
 import { IsConstLiteralUse, IsLetConstantUse } from '../type-system/check.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { AdoptIntegerContextOperand, AdoptLiteralOperand, UnheldLiteralOperand, type ComputedConstant } from '../type-system/arithmetic.mts';
+import { IsIntegerCount, AdoptIntegerContextOperand, AdoptLiteralOperand, UnheldLiteralOperand, type ComputedConstant } from '../type-system/arithmetic.mts';
 import { displayType } from '../type-system/records.mts';
 import { isDecimalObject } from '../intrinsics/Decimal.mts';
 import { isRationalObject } from '../intrinsics/Rational.mts';
@@ -227,7 +227,9 @@ export function* EvaluateStringOrNumericBinaryExpression(leftOperand: ParseNode.
   // to the error for operands that do not mix, and beside a `float64` to an
   // infinity. A shift distance is a count, and so is a decimal's or a
   // rational's exponent; no such type has a bitwise operator.
-  if (surroundingAgent.feature('runtime-types') && (leftRead.literal || rightRead.literal) && ['+', '-', '*', '/', '%', '**'].includes(opText)) {
+  const count = IsIntegerCount(opText, lval);
+  if (surroundingAgent.feature('runtime-types') && !count && (leftRead.literal || rightRead.literal)
+      && ['+', '-', '*', '/', '%', '**', '&', '|', '^'].includes(opText)) {
     const unheld = UnheldLiteralOperand(lval, rval, {
       left: leftRead.literal,
       right: rightRead.literal && !(opText === '**' && (isDecimalObject(lval) || isRationalObject(lval))),
@@ -238,7 +240,7 @@ export function* EvaluateStringOrNumericBinaryExpression(leftOperand: ParseNode.
   }
   // A literal or a constant operand beside an integer whose type the checker
   // did not know is the integer it writes, which past 2**53 its Number is not.
-  if (surroundingAgent.feature('runtime-types') && (leftRead.literal || rightRead.literal)) {
+  if (surroundingAgent.feature('runtime-types') && !count && (leftRead.literal || rightRead.literal)) {
     const adopted = AdoptIntegerContextOperand(lval, rval, {
       left: leftRead.literal, right: rightRead.literal, leftNode: leftRead.node, rightNode: rightRead.node,
     });

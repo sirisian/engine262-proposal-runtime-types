@@ -3,7 +3,7 @@ import { CheckedConvertValue } from '../abstract-ops/runtime-types.mts';
 import { pushContextualType, popContextualType, contextualTypeFor, SetPendingCalleeContext } from '../type-system/runtime.mts';
 import { HasStoreConstants } from '../type-system/check.mts';
 import type { TypeRecord } from '../type-system/records.mts';
-import { displayType, UnderlyingOf } from '../type-system/records.mts';
+import { displayType } from '../type-system/records.mts';
 import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, ObjectEnvironmentRecord } from '../execution-context/Environment.mts';
 import { Q, X, EnsureCompletion, NormalCompletion } from '../completion.mts';
 import {
@@ -21,7 +21,7 @@ import { TupleBackingLength, TupleStorageTypeAt, type TupleStorageShape } from '
 import { isArrayIndex } from '../abstract-ops/all.mts';
 import { DeclaredProxyMemberType } from '../abstract-ops/proxy-objects.mts';
 import { ArraySpanBackingOf } from '../abstract-ops/array-view.mts';
-import { AdoptIntegerContextOperand, AdoptLiteralOperand, RangeOperandText, UnheldLiteralOperand } from '../type-system/arithmetic.mts';
+import { IsIntegerCount, AdoptIntegerContextOperand, AdoptLiteralOperand, RangeOperandText, UnheldLiteralOperand } from '../type-system/arithmetic.mts';
 import { isDecimalObject } from '../intrinsics/Decimal.mts';
 import { isRationalObject } from '../intrinsics/Rational.mts';
 import { isFloat128Object } from '../intrinsics/Float128.mts';
@@ -505,7 +505,8 @@ export function* Evaluate_AssignmentExpression({
     // Question BJ: a literal the target cannot hold is the RangeError it is in
     // `a = a + 1e309`. A shift distance is a count, and so is a decimal's or a
     // rational's exponent.
-    if (surroundingAgent.feature('runtime-types') && ['+', '-', '*', '/', '%', '**'].includes(opText)
+    const countBesideInteger = rval instanceof NumberValue && IsIntegerCount(opText, lval);
+    if (surroundingAgent.feature('runtime-types') && !countBesideInteger && ['+', '-', '*', '/', '%', '**', '&', '|', '^'].includes(opText)
         && isNumericLiteralOperand(AssignmentExpression) && !(opText === '**' && (isDecimalObject(lval) || isRationalObject(lval)))) {
       const unheld = UnheldLiteralOperand(lval, rval, { left: false, right: true, rightNode: AssignmentExpression });
       if (unheld) return Throw.RangeError('$1 is not in the range of $2', Value(unheld.text), Value(displayType(unheld.type)));
@@ -516,9 +517,6 @@ export function* Evaluate_AssignmentExpression({
     // `a **= 300` at a `uint8` is `a = a ** 300` and `a <<= 9` is `a << 9`.
     // Converting the count into the target's type refused the first and
     // could change the second.
-    const countBesideInteger = lval instanceof TypedNumberValue && rval instanceof NumberValue && !(rval instanceof TypedNumberValue)
-      && (opText === '**' || opText === '<<' || opText === '>>' || opText === '>>>')
-      && ((record: TypeRecord) => record.Kind === 'primitive' && (record.Name === 'int' || record.Name === 'uint'))(UnderlyingOf(lval.TypeRecord as TypeRecord));
     // A constant operand is the integer it writes, as it is beside the integer
     // in `x + c` (`AdoptIntegerContextOperand`): past 2**53 the Number it
     // evaluated to is another value, and `x += 2 ** 53 + 1` for a `uint64` held
@@ -574,7 +572,9 @@ export function* Evaluate_AssignmentExpression({
       if (adopted) operand = adopted.right;
     }
     // 7. Let r be ApplyStringOrNumericBinaryOperator(lval, opText, rval).
-    const r = Q(yield* ApplyStringOrNumericBinaryOperator(lval, opText, operand));
+    const countLiteral = countBesideInteger && isNumericLiteralOperand(AssignmentExpression)
+      ? { left: false, right: true, rightNode: AssignmentExpression } : undefined;
+    const r = Q(yield* ApplyStringOrNumericBinaryOperator(lval, opText, operand, countLiteral));
     // 8. Perform ? PutValue(lref, r).
     Q(yield* PutValue(lref, r));
     // 9. Return r.

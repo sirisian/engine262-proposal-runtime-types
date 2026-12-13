@@ -336,7 +336,9 @@ test('numeric types: a literal at `bigint` is read from its source text', () => 
   expect(evaluated('String(9007199254740993);')).toBe('9007199254740992');
   // A non-integer literal denotes no BigInt and is still refused.
   expectThrown('let x: bigint = 1.5;');
-  expectThrown('let x: bigint = 1e400;');
+  // The literal is an integer even when the nearest Number is Infinity.
+  expect(evaluated('let x: bigint = 1e400; String(x);')).toBe(String(10n ** 400n));
+  expectThrown('let x: bigint = Number(1e400);');
   // A Number that is NOT a literal converts by its value, beyond 2**53 as below
   // it: every finite integer-valued double is exactly one BigInt. This refused
   // beyond 2**53, reasoning that such a Number may not be the integer the source

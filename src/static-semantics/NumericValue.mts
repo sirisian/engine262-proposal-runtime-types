@@ -1,7 +1,9 @@
 import { TypedNumberValue, Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { BigIntContextLiteralValue, FloatContextLiteralWidth, DecimalContextLiteralWidth, WideIntegerContextLiteral, RationalContextLiteralDigits, ComplexContextRealLiteralComponent, ComplexContextLiteralComponent, type DeferredLiteral } from '../type-system/check.mts';
+import { ProducingOperand } from '../type-system/numeric-constants.mts';
+import { DeferredConversionLiteral, BigIntContextLiteralValue, FloatContextLiteralWidth, DecimalContextLiteralWidth, WideIntegerContextLiteral, RationalContextLiteralDigits, ComplexContextRealLiteralComponent, ComplexContextLiteralComponent, type DeferredLiteral } from '../type-system/check.mts';
 import type { TypeRecord } from '../type-system/records.mts';
+import { integerFromDigits } from '../type-system/exact-real.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
 import type { ThrowCompletion } from '../completion.mts';
 import { CreateDecimalValue, DecimalPartsInRange, ParseDecimalDigits, decimalDivide } from '../intrinsics/Decimal.mts';
@@ -132,8 +134,10 @@ export function DeferredLiteralValue(deferred: DeferredLiteral, t: TypeRecord): 
       const exact = deferred.integer ?? (deferred.rational ? deferred.rational.num / deferred.rational.den : null);
       return exact === null ? undefined : new TypedNumberValue(wrapToType(exact, t), t);
     }
-    case 'bigint':
-      return deferred.integer === null ? undefined : Value(deferred.integer);
+    case 'bigint': {
+      const exact = deferred.integer ?? (deferred.literal && deferred.rational ? deferred.rational.num / deferred.rational.den : null);
+      return exact === null ? undefined : Value(exact);
+    }
     case 'rational':
       return deferred.rational === null ? undefined
         : CreateRationalValue(deferred.rational.num, deferred.rational.den, realm, t);
@@ -183,6 +187,16 @@ export function DeferredLiteralValue(deferred: DeferredLiteral, t: TypeRecord): 
   }
 }
 
+// Consult the selected expression only after the operand has run, while
+// its selection is current. A comma prefix, a getter and a short-circuit
+// test must all take place as written.
+export function SelectedIntegerConversion(node: ParseNode, t: TypeRecord): Value | ThrowCompletion | undefined {
+  if (t.Kind !== 'primitive' || !['uint', 'int', 'bigint'].includes(t.Name)) return undefined;
+  const produced = ProducingOperand(node);
+  const literal = produced === node ? undefined : DeferredConversionLiteral(produced);
+  return literal ? DeferredLiteralValue(literal, t) : undefined;
+}
+
 /**
  * The value of a binary float format nearest to `significand * 10**exponent`,
  * ties to even, computed exactly - one rounding, as IEEE 754 requires of a
@@ -227,12 +241,17 @@ export function LiteralTextValueAt(node: ParseNode, t: TypeRecord): Value | Thro
   const digits = radix === undefined ? ParseDecimalDigits(text) : { significand: radix, exponent: 0 };
   if (digits === undefined) return undefined;
   const sig = negative ? -digits.significand : digits.significand;
-  const scale = digits.exponent >= 0 ? 1n : 10n ** BigInt(-digits.exponent);
-  const whole = digits.exponent >= 0 ? sig * 10n ** BigInt(Math.min(digits.exponent, 4096)) : sig;
-  const integer = digits.exponent >= 0 && digits.exponent <= 4096 ? whole : (sig % scale === 0n ? sig / scale : null);
+  if (t.Kind === 'primitive' && (t.Name === 'int' || t.Name === 'uint' || t.Name === 'bigint')) {
+    const value = integerFromDigits({ significand: sig, exponent: digits.exponent }, true, t.Name === 'bigint');
+    if (value === null) return undefined;
+    return t.Name === 'bigint' ? Value(value) : new TypedNumberValue(wrapToType(value, t), t);
+  }
+  // Only a rational target needs the explicit power of ten.
+  const rational = t.Kind === 'primitive' && t.Name === 'rational' && Math.abs(digits.exponent) <= 1000000
+    ? { num: sig * 10n ** BigInt(Math.max(digits.exponent, 0)), den: 10n ** BigInt(Math.max(-digits.exponent, 0)) } : null;
   return DeferredLiteralValue({
-    integer,
-    rational: digits.exponent <= 4096 ? { num: whole, den: scale } : null,
+    integer: null,
+    rational,
     decimal: { sig, exp: digits.exponent },
     literal: { text, negative },
   }, t);

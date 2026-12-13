@@ -42,9 +42,11 @@ export function isWellKnownNumericConstant(n: ParseNode): boolean {
  * Read only beside an integer, so an operand the checker mistook the peer of
  * is still the Number beside anything else.
  */
-export const integerContextOperands = new WeakMap<object, bigint>();
+// Null records a literal that cannot denote an integer, even if its
+// evaluated Number is integral. No entry leaves computed Numbers alone.
+export const integerContextOperands = new WeakMap<object, bigint | null>();
 
-export function IntegerContextOperandValue(node: object): bigint | undefined {
+export function IntegerContextOperandValue(node: object): bigint | null | undefined {
   return integerContextOperands.get(node);
 }
 

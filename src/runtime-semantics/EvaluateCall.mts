@@ -11,7 +11,7 @@ import { wrapToType } from '../type-system/arithmetic.mts';
 import { isTypeObject } from '../type-system/intern.mts';
 import { AbstractMethodDeclaration, substituteTypeParameters, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
 import { TakeStaticCallResolution, SearchLiteralTypeOf, AbstractCallSignaturesOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
-import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
+import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
 import { fitsNumericType } from '../type-system/runtime.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { CheckedNumberCallView } from '../type-system/check.mts';
@@ -173,7 +173,8 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     // `T(9007199254740993)` for a type parameter `T` converts the literal's
     // exact value, as `9007199254740993 := T` does (Evaluate_TypedConversionExpression).
     const deferred = only !== undefined && argList.length === 1 ? DeferredConversionLiteral(only) : undefined;
-    const exact = deferred !== undefined ? DeferredLiteralValue(deferred, conversionContext) : undefined;
+    const exact = deferred !== undefined ? DeferredLiteralValue(deferred, conversionContext)
+      : only && argList.length === 1 && argList[0] instanceof NumberValue ? SelectedIntegerConversion(only, conversionContext) : undefined;
     if (exact !== undefined) {
       argList = CopyArgumentResults(argList, [Q(exact)]) as typeof argList;
     }
