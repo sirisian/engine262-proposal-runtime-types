@@ -24,7 +24,7 @@ import { MetadataStorageKey, MetadataKey, MetadataKeys, MetadataEntries } from '
 import { isRegExpObject } from '../intrinsics/RegExp.mts';
 import type { CapturedTypeContext } from '../type-system/runtime.mts';
 import { RawOperatorResultType } from '../type-system/operator-result.mts';
-import { ObserveStructuralValue, AdvanceStructuralValue, type StructuralValueObservations, OrdinaryDataReadSupported, OrdinaryDataObservationValid, type OrdinaryDataObservation, publishedReturnTypeOfFunction, instantiateGenericCapture, SubstituteTypeArguments, MayRequireCallableMaterialization, MayRequireTupleDefaults, ObserveSequenceLength, ObserveSequenceElement, type SequenceObservation, type StructuralStorageAdmission, type TupleDefaultConstruction, type UnionMemberAdmission } from '../type-system/runtime.mts';
+import { OnStructuralPath, ObserveStructuralValue, AdvanceStructuralValue, type StructuralValueObservations, OrdinaryDataReadSupported, OrdinaryDataObservationValid, type OrdinaryDataObservation, publishedReturnTypeOfFunction, instantiateGenericCapture, SubstituteTypeArguments, MayRequireCallableMaterialization, MayRequireTupleDefaults, ObserveSequenceLength, ObserveSequenceElement, type SequenceObservation, type StructuralStorageAdmission, type TupleDefaultConstruction, type UnionMemberAdmission } from '../type-system/runtime.mts';
 import { primitiveMembership } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, NewTypeParameterEnvironment, instantiateTypeInFrame, SpecializedFunctionSignatureOf, retainAdoptedParameterScope, RetainFunctionTypeParameterEnvironment } from '../type-system/runtime.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
@@ -1528,11 +1528,33 @@ function* WidenCompactMask(value: Value, t: TypeRecord): PlainEvaluator<Value | 
   return new VectorValue(wide, t);
 }
 
+// #sec-structural-receiving-observations. Membership can prove a cycle,
+// but a conversion that needs its own unfinished result cannot. Fail just
+// that attempt. A checked boundary and a written conversion have distinct
+// rules and may delegate to each other.
+function* FinishConversion(value: Value, t: TypeRecord, mode: 'checked' | 'explicit',
+  observations: StructuralValueObservations | undefined, conversion: ValueEvaluator): ValueEvaluator {
+  const path = observations?.[mode];
+  const structural = observations && value instanceof ObjectValue
+    && (t.Kind === 'object' || t.Kind === 'array' || t.Kind === 'tuple'
+      || (t.Kind === 'nominal' && t.Declaration.type === 'InterfaceDeclaration'));
+  if (structural) {
+    if (OnStructuralPath(value, t, path)) return Throw.TypeError('cyclic structural conversion');
+    observations[mode] = { value, type: t, parent: path };
+  }
+  try {
+    const result = Q(yield* conversion);
+    Q(AcquireNominalPrototype(result, t));
+    return result;
+  } finally {
+    if (structural) observations[mode] = path;
+  }
+}
+
 export function* ConvertValue(value: Value, t: TypeRecord, observations?: StructuralValueObservations, source?: ConversionSource): ValueEvaluator {
   if (value instanceof ObjectValue) observations ??= new Map();
-  const result = Q(yield* ConvertValueUnbacked(value, t, observations, source));
-  Q(AcquireNominalPrototype(result, t));
-  return result;
+  return yield* FinishConversion(value, t, 'explicit', observations,
+    ConvertValueUnbacked(value, t, observations, source));
 }
 
 /**
@@ -2657,9 +2679,8 @@ export function* CheckedConvertValue(value: Value, t: TypeRecord, sequenceObserv
   if (source && value instanceof NumberValue && t.Kind === 'primitive' && isIntegerTypeName(t.Name)) {
     return Q(yield* source.integer(t));
   }
-  const result = Q(yield* CheckedConvertValueUnbacked(value, t, sequenceObservation, choices, undefined, observations, source));
-  Q(AcquireNominalPrototype(result, t));
-  return result;
+  return yield* FinishConversion(value, t, 'checked', observations,
+    CheckedConvertValueUnbacked(value, t, sequenceObservation, choices, undefined, observations, source));
 }
 
 const refinedConversionsInProgress = new Set<TypeRecord>();

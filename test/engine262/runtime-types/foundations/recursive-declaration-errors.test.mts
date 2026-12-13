@@ -48,3 +48,18 @@ test.each([
   expect(bodyRan).toBe(true);
   expect(diagnostic).toBeUndefined();
 });
+
+test.each([
+  'type U = U | null;',
+  'type U = V | null; type V = string | U;',
+  'type U = ref U;',
+  'function unused() { type U = U | null; }',
+])('a cycle of alternatives or modifiers alone cannot describe the input: %s', (source) => {
+  const { result, diagnostic, bodyRan } = check(source);
+  expect(result.Type).toBe('throw');
+  expect(bodyRan).toBe(false);
+  expect(diagnostic).toMatchObject({
+    rule: 'rt-unproductive-type', errorClass: 'StaticTypeError', phase: 'static',
+    location: { nodeType: 'TypeAliasDeclaration' },
+  });
+});

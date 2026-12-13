@@ -1137,10 +1137,8 @@ test('one union type selects one arm, whatever the spelling', () => {
   const four = evaluated(`${A}let c: { x: uint16 } | { x: uint8 } | { x: int32 } = g(); String(Reflect.typeOf(c));`);
   expect(three).toBe(four);
 
-  // Only the ORDER is taken, not the whole of CanonicalizeType: that also
-  // reduces and flattens, and its union branch does not publish an in-progress
-  // copy before walking members, so a SELF-REFERENTIAL union does not survive
-  // it. These two rows are what caught that.
+  // Ordering a written union during formation must retain the original
+  // links to both self-referential and mutually recursive declarations.
   expect(evaluated('type L = { value: uint8, next: L | null };'
     + ' const n: L = { value: 1, next: { value: 2, next: null } }; String(n.next?.value);')).toBe('2');
   expect(evaluated('type A2 = { b: B2 | null }; type B2 = { a: A2 | null };'
@@ -1169,11 +1167,8 @@ test('a nested union in an annotation is flattened', () => {
   expect(evaluated('type P = uint8 | int8; type Q = P | uint16; let q: Q = 10; String(Reflect.typeOf(q));')).toBe('uint.<8>');
   expect(evaluated('let f: uint8 | int8 | uint16 = 10; String(Reflect.typeOf(f));')).toBe('uint.<8>');
 
-  // A `seen` set is required, not optional: #sec-type-alias-declarations admits
-  // a self-referential alias, whose union member contains the union.
-  // CanonicalizeType flattens but does not survive that - its union branch walks
-  // members without publishing an in-progress copy - which is why the flattening
-  // here is done directly.
+  // Flatten adjacent union members without traversing the properties of
+  // the enclosing recursive records.
   expect(evaluated('type L = { value: uint8, next: L | null };'
     + ' const n: L = { value: 1, next: { value: 2, next: null } }; String(n.next?.value);')).toBe('2');
   expect(evaluated('type A2 = { b: B2 | null }; type B2 = { a: A2 | null };'

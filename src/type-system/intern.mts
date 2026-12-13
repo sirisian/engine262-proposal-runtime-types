@@ -12,6 +12,7 @@ import { isRationalObject } from '../intrinsics/Rational.mts';
 import { CreateDecimalValue, ParseDecimalDigits, DecimalFromDouble, RoundDecimalToWidth, isDecimalObject, DecimalPartsInRange, RoundPartsToWidth, ReduceDecimal, DecimalFromRational, CreateDecimalSpecial } from '../intrinsics/Decimal.mts';
 import { NumberValue, BigIntValue, isTypedNumber } from '../value.mts';
 import { InstallTypeLayoutProperties } from './layout-properties.mts';
+import { tieAliasKnot } from './resolving-aliases.mts';
 import type { TypeRecord } from './records.mts';
 import { neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
 import { CountTypeConstructionRequest } from './budget.mts';
@@ -63,18 +64,6 @@ export function TypeObjectOfDenotation(value: unknown): TypeObject | undefined {
   return isTypeObject(associated) ? associated : undefined;
 }
 
-/** #sec-canonicalizetype */
-/**
- * #sec-canonicalizetype.
- *
- * #sec-type-alias-declarations admits a self-referential alias, so the record
- * handed here may be cyclic. The canonical form of a cyclic record is itself
- * cyclic, which means the copy has to be published to the walk BEFORE its
- * members are canonicalized, so that a member re-entering it lands on the copy
- * rather than starting a second one. `copies` carries the in-progress mapping;
- * each branch that builds a new record for a compound kind allocates it empty,
- * records it, then fills it.
- */
 /**
  * Is _t_ the empty type?
  *
@@ -85,26 +74,67 @@ function isNeverRecord(t: TypeRecord): boolean {
   return t.Kind === 'union' && (t as { Members: readonly TypeRecord[] }).Members.length === 0;
 }
 
-export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeRecord> = new Map()): TypeRecord {
+// Flatten only adjacent unions. Reaching the same union through a property,
+// element or signature starts a new position, with its own set of alternatives.
+// Walk the original graph so a recursive member never reads a half-built list.
+export function FlattenUnionMembers(members: readonly TypeRecord[]): TypeRecord[] {
+  const result: TypeRecord[] = [];
+  const seen = new Set<TypeRecord>();
+  const visit = (member: TypeRecord): void => {
+    if (member.Kind !== 'union') {
+      result.push(member);
+    } else if (!seen.has(member)) {
+      seen.add(member);
+      member.Members.forEach(visit);
+    }
+  };
+  members.forEach(visit);
+  return result;
+}
+
+// #sec-canonicalizetype. A call-only object is a function record. No object
+// record need occur anywhere in a recursive type. Track the source records
+// for this walk, independently of alias names and the public intern table.
+type CanonicalCopies = Map<TypeRecord, TypeRecord | null>;
+
+export function CanonicalizeType(t: TypeRecord): TypeRecord {
+  return canonicalize(t, new Map());
+}
+
+function canonicalize(t: TypeRecord, copies: CanonicalCopies): TypeRecord {
   const started = copies.get(t);
   if (started !== undefined) {
-    return started;
+    if (started !== null) return started;
+    // Only a back edge needs a provisional copy. It has the source fields
+    // until the walk fills it, so a recursive comparison sees the contract.
+    const edge = { ...t };
+    copies.set(t, edge);
+    return edge;
   }
+  copies.set(t, null);
+  const result = canonicalizeFields(t, copies);
+  const edge = copies.get(t);
+  if (edge) {
+    // Reduction can even change the kind (e.g. a union with never).
+    if (edge !== result) tieAliasKnot(edge, result);
+    return edge;
+  }
+  copies.set(t, result);
+  return result;
+}
+
+function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord {
   if (t.Kind === 'union' || t.Kind === 'intersection') {
-    // Each member is carried as the canonical record plus the record it came
-    // from. The canonical form is what the union is built out of; the source is
-    // what it is ordered by, because where a member is part of a cycle its
-    // canonical copy is still being filled at this point - the walk is inside
-    // it - so keying the copy would order this union by an empty record, and a
-    // union canonicalized from a different entry point (where the same member
-    // happens to be complete) could then order it differently and intern as a
-    // second type. The sources are always complete here, cycles included.
+    // Canonicalize the members, but take the ordering keys from the
+    // completed source graph, independent of the entry point into a cycle.
+    const operands = t.Kind === 'union' && t.Members.some((m) => m.Kind === 'union')
+      ? FlattenUnionMembers(t.Members) : t.Members;
     let members: { canonical: TypeRecord, source: TypeRecord }[] = [];
-    for (const m of t.Members) {
-      const c = CanonicalizeType(m, copies);
+    for (const m of operands) {
+      const c = canonicalize(m, copies);
       if (c.Kind === t.Kind) {
-        // A nested union was ordered when it was canonicalized, so its members
-        // are their own sources.
+        // A reduction can expose another union or intersection. Its
+        // canonical members already carry their own order.
         for (const nested of (c as { Members: readonly TypeRecord[] }).Members) {
           members.push({ canonical: nested, source: nested });
         }
@@ -131,7 +161,7 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
     if (t.Kind === 'intersection' && members.length === 2) {
       const met = MetResolutionOf(members[0].canonical, members[1].canonical);
       if (met !== undefined) {
-        return CanonicalizeType(met, copies);
+        return canonicalize(met, copies);
       }
     }
     const subsumes = (keep: TypeRecord, drop: TypeRecord): boolean => (t.Kind === 'union'
@@ -211,7 +241,7 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
           // than compared here: two identical types deduplicate, a subtype pair
           // subsumes, and a disjoint pair reduces to `never` - the three answers
           // this operation already gives, reached by asking it.
-          already.type = CanonicalizeType(
+          already.type = canonicalize(
             { Kind: 'intersection', Members: [already.type, property.type] } as TypeRecord,
             copies,
           );
@@ -220,7 +250,7 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
           IndexSignatures.push({ Key: ix.Key, Value: ix.Value });
         }
       }
-      return CanonicalizeType(
+      return canonicalize(
         { Kind: 'object', Properties, IndexSignatures, ...operations } as unknown as TypeRecord,
         copies,
       );
@@ -241,7 +271,7 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
     // rather than as a tuple holding a tuple.
     const Elements: (typeof t.Elements)[number][] = [];
     for (const e of t.Elements) {
-      const c = CanonicalizeType(e.Type, copies);
+      const c = canonicalize(e.Type, copies);
       if (e.Rest && c.Kind === 'tuple') {
         for (const n of c.Elements) {
           Elements.push({ ...n });
@@ -283,13 +313,13 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
       ...((t as { Facts?: unknown }).Facts !== undefined ? { Facts: (t as { Facts?: unknown }).Facts } : {}),
       Operands: t.Operands.map((a) => (
         a && typeof a === 'object' && 'Kind' in a
-          ? CanonicalizeType(a as TypeRecord, copies)
+          ? canonicalize(a as TypeRecord, copies)
           : a
       )),
     } as TypeRecord;
   }
   if (t.Kind === 'array') {
-    const Element = CanonicalizeType(t.Element, copies);
+    const Element = canonicalize(t.Element, copies);
     // [[Extent]] is canonically a NUMBER or ~dynamic~, and may arrive as a Type
     // Record: a value type parameter is carried until an application binds it,
     // and the binding substitutes the ARGUMENT'S record - for `F.<8>` the
@@ -297,7 +327,7 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
     // number, so left alone the type has neither a layout nor a default: the
     // substitution having happened and not having finished.
     if (t.Extent !== null && typeof t.Extent === 'object') {
-      const extent = CanonicalizeType(t.Extent as TypeRecord, copies);
+      const extent = canonicalize(t.Extent as TypeRecord, copies);
       const held = (extent as { Kind?: string }).Kind === 'literal'
         ? (extent as { Value?: unknown }).Value as { numberValue?(): number, value?: unknown } | undefined
         : undefined;
@@ -323,22 +353,22 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
     // A `ref` is a borrow of a location (references.md), so a reference to a
     // location of the empty type is itself empty: there is no location it could
     // name. `shared` is the same, its marker not being observable in the value.
-    const Target = CanonicalizeType(t.Target, copies);
+    const Target = canonicalize(t.Target, copies);
     return isNeverRecord(Target) ? neverType : { Kind: 'reference', Target };
   }
   if (t.Kind === 'shared') {
-    const Target = CanonicalizeType(t.Target, copies);
+    const Target = canonicalize(t.Target, copies);
     return isNeverRecord(Target) ? neverType : { Kind: 'shared', Target };
   }
   if (t.Kind === 'literal') {
-    return { ...t, Base: CanonicalizeType(t.Base, copies) };
+    return { ...t, Base: canonicalize(t.Base, copies) };
   }
   if (t.Kind === 'parameterized') {
     // #sec-aredisjoint decides a parameterization on its BASE, so a refinement
     // of the empty type is empty: metadata narrows a type's values and cannot
     // add one. A where callback nevertheless retains its public identity and
     // reflection shape even when the base is empty.
-    const Base = CanonicalizeType(t.Base, copies);
+    const Base = canonicalize(t.Base, copies);
     return isNeverRecord(Base) && !Object.hasOwn(t.Metadata, 'where')
       ? neverType : { ...t, Base, Metadata: NormalizeMetadataRecord(t.Metadata) };
   }
@@ -350,7 +380,7 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
       Kind: 'primitive', Name: t.Name,
       Arguments: t.Arguments.map((a) => {
         const width = CanonicalWidthArgument(a);
-        return typeof width === 'number' ? width : CanonicalizeType(width, copies);
+        return typeof width === 'number' ? width : canonicalize(width, copies);
       }),
     } as TypeRecord;
   }
@@ -361,36 +391,21 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
   // carry their members in different orders and, because SameType compares union
   // members position-wise over the canonical form, intern as distinct types.
   if (t.Kind === 'object') {
-    // Published empty and filled after, so a property whose type reaches this
-    // record again - which #sec-type-alias-declarations allows through a
-    // reference position - lands on THIS copy rather than starting a second
-    // walk that would never end. The result is a canonical form that is cyclic
-    // exactly where the record it came from was.
-    const copy = { Kind: 'object', Properties: [], IndexSignatures: [] } as unknown as {
-      Kind: 'object',
-      Properties: unknown[],
-      IndexSignatures: unknown[],
-    };
-    copies.set(t, copy as unknown as TypeRecord);
-    if (t.Call) Object.assign(copy, { Call: CanonicalizeType(t.Call, copies) });
-    if (t.ConstructFamilies) Object.assign(copy, { ConstructFamilies: t.ConstructFamilies.map((family) => CanonicalizeType(family, copies)) });
-    if (t.Construct) Object.assign(copy, { Construct: CanonicalizeType(t.Construct, copies) });
+    const operations: OperationSlots = {};
+    if (t.Call) Object.assign(operations, { Call: canonicalize(t.Call, copies) });
+    if (t.ConstructFamilies) Object.assign(operations, { ConstructFamilies: t.ConstructFamilies.map((family) => canonicalize(family, copies)) });
+    if (t.Construct) Object.assign(operations, { Construct: canonicalize(t.Construct, copies) });
     // #sec-sameobjecttype: "Canonicalization orders the [[Properties]] of an
     // ~object~ Type Record by key, which is what allows the interning of
     // #sec-gettypeobject to give them one Type Object, and orders the
     // [[IndexSignatures]] by the fixed total order on their [[KeyType]]s."
-    //
-    // Sorted as the properties are ASSIGNED rather than by reordering the
-    // published copy afterwards: the copy is published empty so that a member
-    // reaching this record again lands on it, and a cyclic member must not be
-    // able to observe a half-sorted list.
     //
     // What a program sees change is reflection, and the clause settles that
     // deliberately: "interning merges every spelling of a type into one object,
     // so a non-canonical order would be the first spelling's, an accident of
     // module load order ... A reflected object type lists its properties in key
     // order whatever order the source wrote."
-    copy.Properties = propertiesInKeyOrder(
+    const Properties = propertiesInKeyOrder(
       // The record is REBUILT here, so every field it carries must be listed or
       // canonicalization silently drops it. `initial` - a member's declared
       // default (#sec-object-types) - and `protected` were dropped, which is why
@@ -401,15 +416,15 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
       // a typed parse read it off the interned type.
       t.Properties.map((p) => ({
         key: p.key,
-        type: CanonicalizeType(p.type, copies),
+        type: canonicalize(p.type, copies),
         optional: p.optional,
         readonly: p.readonly,
         ...(p.protected !== undefined ? { protected: p.protected } : {}),
         ...(p.initial !== undefined ? { initial: p.initial } : {}),
       })),
     );
-    copy.IndexSignatures = t.IndexSignatures
-      .map((ix) => ({ Key: CanonicalizeType(ix.Key, copies), Value: CanonicalizeType(ix.Value, copies) }))
+    const IndexSignatures = t.IndexSignatures
+      .map((ix) => ({ Key: canonicalize(ix.Key, copies), Value: canonicalize(ix.Value, copies) }))
       .sort((a, b) => {
         const ka = orderKey(a.Key);
         const kb = orderKey(b.Key);
@@ -427,11 +442,10 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
     // no separate inhabitation walk or fixpoint is needed. A recursive type
     // closes its cycle through a reference position - an array, a nullable
     // union - and neither propagates, so a cycle cannot drive this to `never`.
-    if ((copy.Properties as readonly { type: TypeRecord, optional?: boolean }[])
-      .some((p) => p.optional !== true && isNeverRecord(p.type))) {
+    if (Properties.some((p) => p.optional !== true && isNeverRecord(p.type))) {
       return neverType;
     }
-    return copy as unknown as TypeRecord;
+    return { Kind: 'object', Properties, IndexSignatures, ...operations };
   }
   // A function's parameter, return, and this types are canonicalized for the same
   // reason. [[ThisType]] is preserved as ~none~ (null) where absent.
@@ -439,18 +453,18 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
     return {
       Kind: 'function',
       Signatures: t.Signatures.map((g) => ({
-        Parameters: g.Parameters.map((p) => ({ ...p, Type: CanonicalizeType(p.Type, copies) })),
+        Parameters: g.Parameters.map((p) => ({ ...p, Type: canonicalize(p.Type, copies) })),
         ...(g.ConstructContract && { ConstructContract: g.ConstructContract }),
-        ...(g.RangeIntersectionReceiver ? { RangeIntersectionReceiver: CanonicalizeType(g.RangeIntersectionReceiver, copies) } : {}),
-        Return: g.Return === null ? null : CanonicalizeType(g.Return, copies),
-        ThisType: g.ThisType === undefined || g.ThisType === null ? g.ThisType : CanonicalizeType(g.ThisType, copies),
+        ...(g.RangeIntersectionReceiver ? { RangeIntersectionReceiver: canonicalize(g.RangeIntersectionReceiver, copies) } : {}),
+        Return: g.Return === null ? null : canonicalize(g.Return, copies),
+        ThisType: g.ThisType === undefined || g.ThisType === null ? g.ThisType : canonicalize(g.ThisType, copies),
         // #sec-declared-narrowing: a signature's [[Narrows]] is part of what it
         // IS, so it survives canonicalization as [[ThisType]] does. This rebuild
         // is field by field, so a field omitted here is silently dropped from
         // every interned type - which is what happened to a constructed
         // signature's narrowings: they were built, and then canonicalization
         // returned a copy without them.
-        Narrows: g.Narrows === undefined ? undefined : g.Narrows.map((nw) => ({ Target: nw.Target, Type: CanonicalizeType(nw.Type, copies) })),
+        Narrows: g.Narrows === undefined ? undefined : g.Narrows.map((nw) => ({ Target: nw.Target, Type: canonicalize(nw.Type, copies) })),
         // #sec-signature-records: a GENERIC signature's [[TypeParameters]] are
         // part of what it is, and the same field-by-field hazard the note above
         // records dropped them here - so `<T>(x: T) => T` and `<T, U>(x: T) => T`
@@ -460,7 +474,7 @@ export function CanonicalizeType(t: TypeRecord, copies: Map<TypeRecord, TypeReco
         // canonicalized to the very record the parameter types reference, which
         // is what lets SameTypeWithAssumptions identify the two lists by pairs.
         ...(g.TypeParameters && g.TypeParameters.length > 0
-          ? { TypeParameters: g.TypeParameters.map((r) => ({ ...r, Parameter: r.Parameter ? CanonicalizeType(r.Parameter, copies) : undefined })) }
+          ? { TypeParameters: g.TypeParameters.map((r) => ({ ...r, Parameter: r.Parameter ? canonicalize(r.Parameter, copies) : undefined })) }
           : {}),
       })),
     };
@@ -859,7 +873,7 @@ export function GetTypeObject(t: TypeRecord, realm?: { readonly Intrinsics: { re
  * makes reachable, which is where a reader is most likely to meet it.
  */
 export function NoDefaultValueError(record: TypeRecord) {
-  const canonical = CanonicalizeType(record, new Map());
+  const canonical = CanonicalizeType(record);
   const isNever = canonical.Kind === 'union' && canonical.Members.length === 0;
   if (isNever) {
     return Throw.TypeError('$1 has no values, so no declaration of it can be initialized', Value(displayType(canonical)));

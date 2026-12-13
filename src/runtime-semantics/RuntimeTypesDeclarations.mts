@@ -61,7 +61,7 @@ import { CanonicalizeType } from '../type-system/intern.mts';
 import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
 import { declaredConstraintOf, MethodContractDeclaration, InjectedClassOf, instantiateClassBodySelf, mentionsTypeParameter, parameter, type TypeRecord, type SignatureRecord } from '../type-system/records.mts';
 import { beginResolvingAlias, endResolvingAlias, tieAliasKnot, recordResolvedAlias, recordGenericAliasDeclaration } from '../type-system/resolving-aliases.mts';
-import { FirstInlineCycle } from '../type-system/layout.mts';
+import { FirstInvalidAliasCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
 import { BindTypeParameterTyped, toNumericArgument,
   SubstituteTypeArguments, GenericAliasDeclarationShape, ApplyGenericTypeDeclaration, IsOfType, TypeNodeToTypeRecord, spreadElementsOf,
@@ -260,9 +260,12 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       // does, since the type would demand an infinite inline layout, which is
       // the same rule sec-typed-classes applies to a value type class
       // containing itself."
-      const cycle = FirstInlineCycle(record);
-      if (cycle !== null) {
-        return Throw.TypeError('$1 contains itself through field $2, so it has no finite layout', Value(name.stringValue()), Value(cycle));
+      const cycle = FirstInvalidAliasCycle(record);
+      if (cycle?.kind === 'unproductive') {
+        return Throw.TypeError('$1 is defined as itself, so it denotes no type', Value(name.stringValue()));
+      }
+      if (cycle) {
+        return Throw.TypeError('$1 contains itself through field $2, so it has no finite layout', Value(name.stringValue()), Value(cycle.member));
       }
       if (node.WhereClauses && node.WhereClauses.length > 0) {
         aliasContext = Q(yield* SourceWhereType(record, node.WhereClauses));
@@ -3993,7 +3996,7 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
         Kind: 'parameterized',
         Base: record,
         Metadata: Q(MetadataObjectFromType(argRecords[0]!, record)),
-      } as unknown as TypeRecord, new Map()));
+      } as unknown as TypeRecord));
     }
     // A concrete intrinsic alias can be reapplied. Resolve its declaration's
     // domains and defaults before constructing the replacement application,

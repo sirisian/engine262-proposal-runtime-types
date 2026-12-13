@@ -27,7 +27,7 @@ export const eraseMetadata = (t: TypeRecord, seen: Set<TypeRecord> = new Set()):
   //
   // `type R = { a: int32 } | R` has no finite layout, and the declaration says
   // so - "R contains itself through field, so it has no finite layout", from
-  // `FirstInlineCycle`. The LITERAL path never reached that message: it went
+  // `FirstInvalidAliasCycle`. The LITERAL path never reached that message: it went
   // through `requireAssignable`, which erases both sides first, and this walk
   // recursed through [[Members]] with no guard until the HOST stack gave out.
   //

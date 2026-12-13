@@ -1373,52 +1373,40 @@ export function IsSharableValueType(t: TypeRecord): boolean {
   return IsValueType(t) && LayoutOf(t) !== null;
 }
 
+type AliasCycle = { kind: 'inline', member: string } | { kind: 'unproductive' };
+
 /**
- * #sec-type-alias-declarations: "An alias may refer to itself, directly or
- * through other aliases, provided every cycle passes through a position that
- * holds a reference rather than an inline layout: a member written `T | null`,
- * the element of a dynamic array, or a field of a sealed class. It is a type
- * error if a cycle never does, since the type would demand an infinite inline
- * layout, which is the same rule #sec-typed-classes applies to a value type
- * class containing itself."
- *
- * Returns the member name through which the first such cycle closes, or *null*
- * where every cycle passes through a reference position and the type therefore
- * has a finite layout.
- *
- * This is a walk of its own rather than part of ComputeClassLayout: an object
- * type has no layout at all - `type P = { x: uint8 }` answers no `byteLength` -
- * so an alias never reaches that computation, while the rule still applies to
- * it. What the two share is what counts as a reference position, which is the
- * nullable-union arm of LayoutOf above.
- *
- * _crossed_ is the stack depth at which the walk last passed through a
- * reference position. A cycle back to the record at depth _i_ is admissible
- * exactly when that happened deeper than _i_, since only then does the cycle
- * itself contain the reference.
+ * #sec-type-alias-declarations. An object alias need never reach class layout.
+ * Check its cycles here, including those reachable through signatures.
+ * `crossed` is the depth of the last out-of-line position. Only a position
+ * deeper than the record revisited lies on this cycle. The cycle must also
+ * describe a member, element or signature beyond the original subject.
  */
-export function FirstInlineCycle(t: TypeRecord): string | null {
+export function FirstInvalidAliasCycle(t: TypeRecord): AliasCycle | null {
   const walk = (
     record: TypeRecord,
     stack: readonly TypeRecord[],
     crossed: number,
     memberName: string,
-  ): string | null => {
+  ): AliasCycle | null => {
     const revisited = stack.indexOf(record);
     if (revisited !== -1) {
-      return crossed > revisited ? null : memberName;
+      // A cycle of refinement bases alone supplies no representation to
+      // lay out. Keep its original unproductive-alias diagnostic.
+      const cycle = stack.slice(revisited);
+      if (cycle.every((node) => node.Kind === 'parameterized')) return { kind: 'unproductive' };
+      if (crossed <= revisited) return { kind: 'inline', member: memberName };
+      // An enclosing member cannot make a nested `type U = U | null` productive.
+      if (cycle.some((node) => node.Kind === 'function' || node.Kind === 'object'
+          || node.Kind === 'array' || node.Kind === 'tuple')) return null;
+      return { kind: 'unproductive' };
     }
     const within = [...stack, record];
     const here = within.length;
     switch (record.Kind) {
       case 'object': {
         for (const p of record.Properties) {
-          // A member written `T | null` holds a reference, so the recursion
-          // stops there rather than descending - which is what makes a linked
-          // list expressible.
-          const nullable = p.type.Kind === 'union'
-            && p.type.Members.some((m) => isNullOrUndefinedPrimitive(m));
-          const found = walk(p.type, within, nullable ? here : crossed, typeof p.key === 'string' ? p.key : String(p.key));
+          const found = walk(p.type, within, crossed, typeof p.key === 'string' ? p.key : String(p.key));
           if (found !== null) {
             return found;
           }
@@ -1429,8 +1417,16 @@ export function FirstInlineCycle(t: TypeRecord): string | null {
             return found;
           }
         }
+        const operations = [record.Call, ...(record.ConstructFamilies ?? [record.Construct])];
+        for (const operation of operations) {
+          if (!operation) continue;
+          const found = walk(operation, within, crossed, memberName);
+          if (found !== null) return found;
+        }
         return null;
       }
+      case 'parameterized':
+        return walk(record.Base, within, crossed, memberName);
       case 'union':
       case 'intersection': {
         const nullable = record.Kind === 'union'

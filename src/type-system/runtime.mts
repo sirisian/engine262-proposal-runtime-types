@@ -64,7 +64,7 @@ import {
 } from './budget.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
 import { libraryTypeParameterNames, needsComputedArgumentKinds, typeArgumentCore, writtenArgumentParameter, typeArgumentNameOf, assignTypeArguments } from './type-argument-order.mts';
-import { FirstInlineCycle, IsReferenceClass, IsSharableValueType, IsValueType, LayoutOf, setLayoutSubstituter, SubclassAddsStorageOver } from './layout.mts';
+import { FirstInvalidAliasCycle, IsReferenceClass, IsSharableValueType, IsValueType, LayoutOf, setLayoutSubstituter, SubclassAddsStorageOver } from './layout.mts';
 import { type MetadataRecord, restElementType, UnderlyingOf } from './records.mts';
 import { inferRegExpLiteralType } from './regexp-inference.mts';
 import {
@@ -72,7 +72,7 @@ import {
 } from './iteration-types.mts';
 import {
   anyType, builtinTypeRecord, badKindedArgument, libraryTypeRecord, makePrimitive, voidType, displayType, validateVectorType, namedNumericLiteralRecord, propertyKeyValue, parameter } from './records.mts';
-import { CanonicalizeType, GetTypeObject, isTypeObject, isClassTypeObject, TypeObjectOfDenotation } from './intern.mts';
+import { CanonicalizeType, FlattenUnionMembers, GetTypeObject, isTypeObject, isClassTypeObject, TypeObjectOfDenotation } from './intern.mts';
 import { invalidTupleRest } from './tuple-rests.mts';
 import { PreferredConstructionAlternative, type ConstructionSelections } from './result-dependencies.mts';
 import { RegisterSourceWherePredicate, BeginWhereDefaultObservation, EndWhereDefaultObservation, IsAdmittedWherePredicate, AdmitWherePredicate } from './where-predicates.mts';
@@ -1739,17 +1739,11 @@ function* InstantiateGenericAliasInContext(
         const unproductive = CompleteAliasFormation(formation);
         if (unproductive) return Throw.TypeError('$1 is defined as itself, so it denotes no type', Value(unproductive.declaration.BindingIdentifier.name));
         for (const entry of formation.entries) {
-          // Refinement wrappers are transparent for productivity. A cycle of
-          // bases alone supplies no representation to refine.
-          const bases = new Set<TypeRecord>();
-          let base = entry.placeholder;
-          while (base.Kind === 'parameterized') {
-            if (bases.has(base)) return Throw.TypeError('$1 is defined as itself, so it denotes no type', Value(entry.declaration.BindingIdentifier.name));
-            bases.add(base);
-            base = base.Base;
-          }
-          const cycle = FirstInlineCycle(entry.placeholder);
-          if (cycle !== null) return Throw.TypeError('$1 contains itself through field $2, so it has no finite layout', Value(entry.declaration.BindingIdentifier.name), Value(cycle));
+          const cycle = FirstInvalidAliasCycle(entry.placeholder);
+          if (!cycle) continue;
+          const name = Value(entry.declaration.BindingIdentifier.name);
+          if (cycle.kind === 'unproductive') return Throw.TypeError('$1 is defined as itself, so it denotes no type', name);
+          return Throw.TypeError('$1 contains itself through field $2, so it has no finite layout', name, Value(cycle.member));
         }
       }
       return enclosing ? body : expansion.placeholder;
@@ -4744,11 +4738,26 @@ export type TupleDefaultConstruction = {
 };
 export type UnionMemberAdmission = { member?: TypeRecord, construction?: TupleDefaultConstruction };
 
+// A repeated input alone says nothing about a different contract. Keep
+// ancestors only, so siblings and reentrant checks have independent proofs.
+export interface StructuralPath {
+  readonly value: ObjectValue;
+  readonly type: TypeRecord;
+  readonly parent?: StructuralPath;
+}
+
+export function OnStructuralPath(value: ObjectValue, type: TypeRecord, path?: StructuralPath): boolean {
+  for (let p = path; p; p = p.parent) {
+    if (p.value === value && (p.type === type || SameTypeStructural(p.type, type))) return true;
+  }
+  return false;
+}
+
 /** Input observations survive failed membership, but establish no admission,
  * backing or reference authority. One receiving operation owns this graph. */
 export type StructuralValueObservations = Map<ObjectValue, Map<string | SymbolValue, {
   value: Value, data?: OrdinaryDataObservation,
-}>>;
+}>> & { checked?: StructuralPath, explicit?: StructuralPath };
 
 export function* ObserveStructuralValue(object: ObjectValue, key: PropertyKeyValue,
   observations?: StructuralValueObservations): PlainEvaluator<{ value: Value, data?: OrdinaryDataObservation }> {
@@ -4845,14 +4854,20 @@ function refinesAnEnum(t: TypeRecord): boolean {
   return refined && base.Kind === 'nominal' && (base as { EnumMembers?: unknown }).EnumMembers !== undefined;
 }
 
-export function* IsOfType(value: Value, t: TypeRecord, storage?: StructuralStorageAdmission[], selection?: UnionMemberAdmission, sequence?: SequenceObservation, choices?: ConstructionSelections, observations?: StructuralValueObservations): PlainEvaluator<boolean> {
-  if (!storage && !selection) return yield* IsOfTypeWithStorage(value, t, storage, selection, sequence, choices, observations);
+export function* IsOfType(value: Value, t: TypeRecord, storage?: StructuralStorageAdmission[], selection?: UnionMemberAdmission, sequence?: SequenceObservation, choices?: ConstructionSelections, observations?: StructuralValueObservations, path?: StructuralPath): PlainEvaluator<boolean> {
+  if (value instanceof ObjectValue && (t.Kind === 'object' || t.Kind === 'array' || t.Kind === 'tuple')) {
+    // #sec-isoftype. Only the recursive edge is discharged. Its ancestor
+    // still checks every sibling and owns any resulting storage evidence.
+    if (OnStructuralPath(value, t, path)) return true;
+    path = { value, type: t, parent: path };
+  }
+  if (!storage && !selection) return yield* IsOfTypeWithStorage(value, t, storage, selection, sequence, choices, observations, path);
   const checkpoint = storage?.length;
   const previousMember = selection?.member;
   const previousConstruction = selection?.construction;
   let admitted = false;
   try {
-    admitted = Q(yield* IsOfTypeWithStorage(value, t, storage, selection, sequence, choices, observations));
+    admitted = Q(yield* IsOfTypeWithStorage(value, t, storage, selection, sequence, choices, observations, path));
     if (admitted && storage && selection?.construction) {
       // A copying value boundary owns its evidence. Do not acquire storage on
       // its source while the receiving operation is still choosing a result.
@@ -4930,10 +4945,10 @@ export function OrdinaryDataObservationValid(observation: OrdinaryDataObservatio
   return false;
 }
 
-function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralStorageAdmission[], selection?: UnionMemberAdmission, sequence?: SequenceObservation, choices?: ConstructionSelections, observations?: StructuralValueObservations): PlainEvaluator<boolean> {
+function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralStorageAdmission[], selection?: UnionMemberAdmission, sequence?: SequenceObservation, choices?: ConstructionSelections, observations?: StructuralValueObservations, path?: StructuralPath): PlainEvaluator<boolean> {
   const isMember = (value: Value, type: TypeRecord, retained?: StructuralStorageAdmission[],
     selected?: UnionMemberAdmission, observed?: SequenceObservation): PlainEvaluator<boolean> =>
-    IsOfType(value, type, retained, selected, observed, choices, observations);
+    IsOfType(value, type, retained, selected, observed, choices, observations, path);
   // proposal-runtime-types #sec-references-and-borrowing: a Reference Value is
   // of a `ref T` when the storage it borrows currently holds a T. The check
   // reads through to the referent rather than testing the reference itself,
@@ -6665,7 +6680,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
               Kind: 'parameterized',
               Base: bound,
               Metadata: Q(MetadataObjectFromType(boundArgs[0]!, bound)),
-            } as TypeRecord, new Map());
+            } as TypeRecord);
           }
           return bound;
         }
@@ -7443,44 +7458,9 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       // members by width and signedness and so does not depend on the order it
       // receives. An OBJECT arm has no ranking and the raw order showed through.
       //
-      // Only the ORDER is taken, not the whole of CanonicalizeType. That
-      // function also reduces and flattens, and its union branch does not
-      // publish an in-progress copy before walking members - so a
-      // SELF-REFERENTIAL union, which #sec-type-alias-declarations admits,
-      // does not survive it. Sorting is the whole of what this defect needs.
-      // A member that is itself a UNION contributes ITS members.
-      //
-      // `(uint8 | int8) | uint16` and `type P = uint8 | int8; P | uint16` build
-      // the SAME nested record here, and the alias one is flattened downstream
-      // by its declaration's canonicalization while the written annotation's is
-      // not. The boundary then sees two members rather than three, and
-// `ConvertValueToUnion`'s numeric ranking - which is what picks the
-      // narrowest arm a value fits - skips a member that is not itself numeric.
-      // So `let v: (uint8 | int8) | uint16 = 10` answered `uint.<16>` where every
-      // other spelling of that type answers `uint.<8>`.
-      //
-      // `displayType` flattens for presentation, so all three spellings LOOK
-      // identical and the difference surfaces only as a selection.
-      //
-      // A `seen` set is required, not optional: #sec-type-alias-declarations
-      // admits `type L = { value: uint8, next: L | null }`, whose union member
-      // contains the union. CanonicalizeType flattens but does not survive that
-      // - its union branch walks members without publishing an in-progress copy
-      // - which is why this does the flattening itself rather than calling it.
-      const flattenArms = (arms: readonly TypeRecord[], seen: Set<TypeRecord>): TypeRecord[] => {
-        const out: TypeRecord[] = [];
-        for (const arm of arms) {
-          const nested = arm as { Kind?: string, Members?: readonly TypeRecord[] };
-          if (nested.Kind === 'union' && nested.Members && !seen.has(arm)) {
-            seen.add(arm);
-            out.push(...flattenArms(nested.Members, seen));
-            continue;
-          }
-          out.push(arm);
-        }
-        return out;
-      };
-      const ordered = flattenArms(Members, new Set());
+      // Flatten and order the alternatives here. Full canonicalization
+      // would also copy alias placeholders before the declaration fills them.
+      const ordered = FlattenUnionMembers(Members);
       const armKeys = new Map(ordered.map((m) => [m, orderKey(m)]));
       ordered.sort((a, b) => ((armKeys.get(a) ?? '') < (armKeys.get(b) ?? '') ? -1 : 1));
       return { Kind: 'union', Members: ordered };
@@ -7927,7 +7907,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         Kind: 'parameterized',
         Base: baseRecord,
         Metadata: Q(MetadataObjectFromType(metadataRecord, baseRecord)),
-      } as TypeRecord, new Map());
+      } as TypeRecord);
     }
     case 'IndexedAccessType': {
       // proposal-runtime-types (typeprogramming.md 4.1): `T[K]` is the union, over

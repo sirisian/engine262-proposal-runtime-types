@@ -107,7 +107,7 @@ import {
   iterationInterfaceRecord, protocolInterfaceRecord, registerProtocolReceiver, identityRecord, setParsedIdentityDeclaration, getParsedIdentityDeclaration, generatorPropertyType, GeneratorTypeOfProtocol } from './iteration-types.mts';
 import { IsValueTypeClass } from './layout.mts';
 import {
-  IsSharableValueType, SoAColumnsOf, LayoutOf, ReportedLayoutOf, FirstInlineCycle, IsReferenceClass, SubclassAddsStorageOver, setStaticFieldResolver,
+  IsSharableValueType, SoAColumnsOf, LayoutOf, ReportedLayoutOf, FirstInvalidAliasCycle, IsReferenceClass, SubclassAddsStorageOver, setStaticFieldResolver,
   ComputeClassLayout, type ClassLayout, IsValueType,
 } from './layout.mts';
 import {
@@ -4612,6 +4612,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (code === 'rt-impossible-test') impossibleTestVerdicts.push({ node, fails: message.includes('never succeed') });
     ReportTypeDiagnostic(errors, code, node, diagnosticPhase, message, ...args);
     if (code === 'rt-layout' || code === 'rt-unproductive-type' || code === 'rt-inference-limit') invalidTypeGraph = true;
+  };
+
+  const rejectAliasCycle = (node: ParseNode, name: string, type: TypeRecord): boolean => {
+    const cycle = FirstInvalidAliasCycle(type);
+    if (!cycle) return false;
+    if (cycle.kind === 'unproductive') {
+      reportType('rt-unproductive-type', node, '$1 is defined as itself, so it denotes no type', Value(name));
+    } else {
+      reportType('rt-layout', node, '$1 contains itself through field $2, so it has no finite layout', Value(name), Value(cycle.member));
+    }
+    return true;
   };
   // The signatures this proposal gives the existing Array methods are contracts
   // on existing JavaScript (#sec-checked-code). Outside checked code their
@@ -44039,7 +44050,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     //
     // One rule, and it was answered twice. `class A { x: A; }` is refused by the
     // loop above, before the source runs; `type L = { next?: L };` reached only
-    // `FirstInlineCycle` in the alias resolver of RuntimeTypesDeclarations and
+    // `FirstInvalidAliasCycle` in the alias resolver of RuntimeTypesDeclarations and
     // was a thrown *TypeError* when the declaration evaluated. The detector is
     // the same one, called here over the record the checker already resolved.
     //
@@ -44047,7 +44058,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // has bound, so whether a cycle closes inline is not decided until it is
     // applied - the deferral #sec-evaluatetotypeobject draws for any type that
     // reads an unbound parameter. An INTERFACE is not walked either, and that is
-    // not an omission: an interface is nominal, FirstInlineCycle stops at a
+    // not an omission: an interface is nominal, FirstInvalidAliasCycle stops at a
     // nominal because "a type whose own declaration owns this rule", and an
     // object satisfying `interface I { next?: I }` holds a reference rather than
     // an inline layout.
@@ -44105,11 +44116,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (!resolved || mentionsTypeParameter(resolved)) {
         continue;
       }
-      const aliasCycle = FirstInlineCycle(resolved);
-      if (aliasCycle !== null) {
-        reportType('rt-layout', aliasNode, '$1 contains itself through field $2, so it has no finite layout', Value(aliasName), Value(aliasCycle));
-        break;
-      }
+      if (rejectAliasCycle(aliasNode, aliasName, resolved)) break;
     }
     // An interface's member walk is lazy for the same reason the class one was,
     // and a rule checked there needs the same forcing: an interface nothing
@@ -46583,6 +46590,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
+  // The three library proofs share the container walk. An active cycle
+  // supplies no proof that a boundary cannot run user code. Reusing a type
+  // at an independent sibling position is fine.
+  const inertBoundary = (type: Known, operation: boolean, active?: Set<TypeRecord>): boolean => {
+    if (!type || active?.has(type)) return false;
+    if (type.Kind === 'any' || type.Kind === 'void') return true;
+    if (type.Kind === 'primitive') return knownNonObject(type) || (operation && type.Name === 'type');
+    active ??= new Set<TypeRecord>();
+    active.add(type);
+    const inert = (type.Kind === 'shared' && operation && inertBoundary(type.Target, operation, active))
+      || (type.Kind === 'literal' && !operation && inertBoundary(type.Base, operation, active))
+      || (type.Kind === 'array' && inertBoundary(type.Element, operation, active))
+      || (type.Kind === 'tuple' && type.Elements.every((e) => !e.InitializerNode && inertBoundary(e.Type, operation, active)));
+    active.delete(type);
+    return inert;
+  };
+
   /**
    * #sec-proved-library-operations: "account for ... implicit conversions and
    * other effects that could invalidate a dependency." An annotation's
@@ -46632,11 +46656,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (provingLibraryOperations) return { members: new Map(), data: () => null, list: () => null };
     provingLibraryOperations = true;
     try {
-      const inert = (type: Known): boolean => !!type && (type.Kind === 'any' || type.Kind === 'void'
-        || (type.Kind === 'primitive' && (knownNonObject(type) || type.Name === 'type'))
-        || (type.Kind === 'shared' && inert(type.Target))
-        || (type.Kind === 'array' && inert(type.Element))
-        || (type.Kind === 'tuple' && type.Elements.every((e) => !e.InitializerNode && inert(e.Type))));
+      const inert = (type: Known): boolean => inertBoundary(type, true);
       provenLibraryOperations = ProvenLibraryOperations(root, surroundingAgent.currentRealmRecord,
         (annotation) => boundaryRunsNoUserCode(annotation, inert), (node) => !!establishedTypeObjectTarget(node));
       return provenLibraryOperations;
@@ -46652,12 +46672,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!provenLibraryBoundaries) {
       provingLibraryBoundaries = true;
       try {
-        const inert = (type: Known): boolean => !!type && (type.Kind === 'any' || type.Kind === 'void'
-          || (type.Kind === 'primitive' && knownNonObject(type)) || (type.Kind === 'literal' && inert(type.Base))
-          || (type.Kind === 'array' && inert(type.Element))
-          // A tuple of inert elements with no defaults runs no user code at its
-          // boundary, as the proved-operation pass above already holds.
-          || (type.Kind === 'tuple' && type.Elements.every((e) => !e.InitializerNode && inert(e.Type))));
+        const inert = (type: Known): boolean => inertBoundary(type, false);
         provenLibraryBoundaries = ProvenLibraryBoundaries(root, surroundingAgent.currentRealmRecord,
           (annotation) => resolveType(annotation.Type), inert);
       } finally {
@@ -46736,11 +46751,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (provingStaticLibraryOperations) return new Map();
     provingStaticLibraryOperations = true;
     try {
-      const inert = (type: Known): boolean => !!type && (type.Kind === 'any' || type.Kind === 'void'
-        || (type.Kind === 'primitive' && knownNonObject(type))
-        || (type.Kind === 'literal' && inert(type.Base))
-        || (type.Kind === 'array' && inert(type.Element))
-        || (type.Kind === 'tuple' && type.Elements.every((e) => !e.InitializerNode && inert(e.Type))));
+      const inert = (type: Known): boolean => inertBoundary(type, false);
       provenStaticLibraryOperations = ProvenStaticLibraryOperations(root, surroundingAgent.currentRealmRecord,
         (annotation) => {
           if (boundaryRunsNoUserCode(annotation, inert)) return true;
@@ -51186,14 +51197,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         // #sec-type-alias-declarations: reject a completed invalid graph before
         // contextual typing or canonicalization traverses its cyclic members.
-        if (isPlainAlias && resolved && !mentionsTypeParameter(placeholder)) {
-          const cycle = FirstInlineCycle(placeholder);
-          if (cycle !== null) {
-            reportType('rt-layout', n, '$1 contains itself through field $2, so it has no finite layout',
-              Value(n.BindingIdentifier.name), Value(cycle));
-            return;
-          }
-        }
+        if (isPlainAlias && resolved && !mentionsTypeParameter(placeholder)
+            && rejectAliasCycle(n, n.BindingIdentifier.name, placeholder)) return;
         // The prelude's generic alias can resolve to its unbound parameter.
         // Capture its declaration independently of whether its body resolved.
         if (n.BindingIdentifier.name === 'Identity' && n.TypeParameters && !getParsedIdentityDeclaration()) {
