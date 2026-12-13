@@ -60,7 +60,7 @@ export interface PropertyTypeRecord {
    * of one key did not intern together.
    */
   readonly initial?: Value;
-  /** Source of an unevaluated default, retained by the static checker. */
+  /** Source retained by the checker and by open interface defaults until specialization. */
   readonly InitializerNode?: ParseNode;
 }
 

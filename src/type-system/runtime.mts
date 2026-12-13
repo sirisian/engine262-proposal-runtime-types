@@ -48,7 +48,7 @@ import { MetadataObjectFor } from '../runtime-semantics/ClassDefinitionEvaluatio
 import { ResolveConstructorOperand, GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf, ClassCaseApplication } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
 import type { OverloadSignature } from './overloads.mts';
-import { PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
+import { DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
 import { EvaluateGenericSource } from './check-pass.mts';
 import type { GenericTypeCapture, TypeParameterRecord } from './records.mts';
 import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
@@ -4469,10 +4469,12 @@ export function SubstituteTypeArguments(
       if (r.Call) Object.assign(out, { Call: walk(r.Call) });
       if (r.ConstructFamilies) Object.assign(out, { ConstructFamilies: r.ConstructFamilies.map(walk) });
       if (r.Construct) Object.assign(out, { Construct: walk(r.Construct) });
-      (out as { Properties: unknown }).Properties = r.Properties.map((prop) => ({
-        ...prop, type: walk(prop.type as TypeRecord),
-        ...(prop.writeType ? { writeType: walk(prop.writeType) } : {}),
-      }));
+      (out as { Properties: unknown }).Properties = r.Properties.map((prop) => {
+        const type = walk(prop.type);
+        const initial = IntegerDefaultValue(prop.InitializerNode, type);
+        return { ...prop, type, ...(initial ? { initial } : {}),
+          ...(prop.writeType ? { writeType: walk(prop.writeType) } : {}) };
+      });
       // [[IndexSignatures]] was copied VERBATIM beside a [[Properties]] that is
       // walked, so a NOMINAL target kept its parameter:
       // `interface Box<T> { [k: string]: T }` at `Box.<uint8>` was satisfied by
@@ -4498,22 +4500,16 @@ export function SubstituteTypeArguments(
       return out;
     }
     if (r.Kind === 'tuple') {
-      // A NOMINAL reaches this walk where an ALIAS reaches
-      // `substituteTypeParameters` in `check.mts`, so
-      // `interface B<T> { n: [T, string] }` needs the arm here as well - it was
-      // the row that stayed REFUSED with only the checker's two edits.
-      //
-      // There is no ARRAY arm here and generic arrays work, so this walk is not
-      // reached for every kind; a tuple inside a nominal does reach it.
-      const withElements = r as unknown as { Elements?: readonly { Type?: TypeRecord }[] };
-      if (withElements.Elements) {
-        const out = { ...r } as TypeRecord;
-        seen.set(r, out);
-        (out as unknown as { Elements: unknown }).Elements = withElements.Elements.map((el) => (el?.Type
-          ? { ...el, Type: walk(el.Type) }
-          : el));
-        return out;
-      }
+      // Carry pending defaults through a generic interface, including
+      // tuples nested in a member's type. Never mutate the open template.
+      const out = { ...r };
+      seen.set(r, out);
+      out.Elements = r.Elements.map((el) => {
+        const Type = walk(el.Type);
+        const Initial = IntegerDefaultValue(el.InitializerNode, Type) ?? el.Initial;
+        return { ...el, Type, Initial };
+      });
+      return out;
     }
     // An ARRAY's element, and its EXTENT where that is a Type Record.
     //
@@ -7563,7 +7559,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       return { Kind: 'array', Element, Extent };
     }
     case 'TupleType': {
-      const Elements: { Type: TypeRecord, Rest: boolean, Initial: Value | 'none' }[] = [];
+      const Elements: TupleElementRecord[] = [];
       for (const e of node.TupleElementList) {
         const Type = Q(yield* TypeNodeToTypeRecord(e.Type));
         let Initial: Value | 'none' = 'none';
@@ -7586,7 +7582,8 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           Initial = Q(yield* evaluateTypeInitializer(e.Initializer, Type, 'a tuple element default'));
         }
         if (e.Rest && Type.Kind === 'tuple') Elements.push(...Type.Elements);
-        else Elements.push({ Type, Rest: e.Rest, Initial });
+        else Elements.push({ Type, Rest: e.Rest, Initial,
+          ...(e.Initializer && mentionsTypeParameter(Type) ? { InitializerNode: e.Initializer } : {}) });
       }
       const type = { Kind: 'tuple' as const, Elements };
       const placement = TupleDefaultPlacementError(type);
@@ -7765,7 +7762,8 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           initial = Q(yield* evaluateTypeInitializer(memberInitializer, type, 'an object member default'));
         }
         const keyDependency = member.PropertyName ? SymbolKeyDependencyOf(member.PropertyName) : undefined;
-        Properties.push({ key, keyDependency, type, optional: member.Optional, readonly: member.Readonly, initial });
+        Properties.push({ key, keyDependency, type, optional: member.Optional, readonly: member.Readonly, initial,
+          ...(memberInitializer && mentionsTypeParameter(type) ? { InitializerNode: memberInitializer } : {}) });
       }
       return operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots });
     }
@@ -8441,11 +8439,11 @@ export function* functionRecordFromSignature(params: readonly ParseNode.Function
     let Initial: Value | undefined;
     const initializer = (p as { Initializer?: ParseNode.Expression | null }).Initializer;
     if (initializer) {
-      const raw = Q(yield* GetValue(Q(yield* Evaluate(initializer))));
+      const raw = Q(yield* GetValue(Q(yield* Evaluate(DefaultInitializerFor(initializer, paramType)))));
       if (paramType.Kind === 'any') {
         Initial = raw;
       } else {
-        Initial = Q(yield* ConvertValue(raw, paramType));
+        Initial = Q(yield* ConvertValue(EvaluatedDefaultValue(initializer, paramType, false) ?? raw, paramType));
       }
     }
     // A signature's parameters are records.
@@ -8487,9 +8485,11 @@ export function* evaluateTypeInitializer(node: ParseNode, type: TypeRecord, subj
   BeginFragmentEvaluation();
   try {
     return Q(yield* EvaluateWithTypeBudget(subject, (function* (): PlainEvaluator<Value> {
-      const value = Q(yield* GetValue(Q(yield* Evaluate(node as ParseNode.AssignmentExpressionOrHigher))));
+      const value = Q(yield* GetValue(Q(yield* Evaluate(DefaultInitializerFor(node, type)))));
       if (mentionsTypeParameter(type)) return value;
-      return Q(yield* CheckedConvertValue(value, type));
+      const exact = EvaluatedDefaultValue(node, type);
+      if (exact === null) return Throw.TypeError('a default is not convertible to $1', Value(displayType(type)));
+      return Q(yield* CheckedConvertValue(exact ?? value, type));
     })()));
   } finally {
     EndFragmentEvaluation();

@@ -623,7 +623,7 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
       // writes it and how every other context is asked for.
       if (contextRecord.Kind === 'nominal' && contextRecord.LibraryName === 'Reflect.Type') {
         const subject = Q(yield* TypeNodeToTypeRecord(memberExpr.TypeArguments.TypeArgumentList[1]));
-        return Q(TypeStructureReflection(subject, surroundingAgent.currentRealmRecord));
+        return Q(yield* TypeStructureReflection(subject, surroundingAgent.currentRealmRecord));
       }
       // decorators.md's `ClassReflection`: `name`, `type`, `abstract`,
       // `metadata`. The whole-class read every other class-family read hangs
@@ -752,7 +752,9 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
         X(CreateDataProperty(reflection, Value('extends'), CreateArrayFromList(written.map((base) => GetTypeObject(base) as unknown as Value))));
         // Its members, inherited ones included: the node of its structural form.
         const form = interfaceRecord.Structure ? SubstituteTypeArguments(interfaceRecord.Structure, interfaceRecord.Declaration, interfaceRecord.Arguments) : undefined;
-        X(CreateDataProperty(reflection, Value('members'), form ? TypeStructureReflection(form, realm) : Value.undefined));
+        let members: Value = Value.undefined;
+        if (form) members = Q(yield* TypeStructureReflection(form, realm));
+        X(CreateDataProperty(reflection, Value('members'), members));
         // The keys this declaration states itself, as against those it inherits.
         const ownKeys: Value[] = [];
         const formProperties = (form as { Properties?: readonly { key: string | object }[] } | undefined)?.Properties ?? [];

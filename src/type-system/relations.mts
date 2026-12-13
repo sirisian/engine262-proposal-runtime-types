@@ -1,7 +1,7 @@
 import { SameValue, R } from '../abstract-ops/all.mts';
 import { NormalizeMetadataRecord } from '../abstract-ops/runtime-types.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { Value, NumberValue, isTypedNumber } from '../value.mts';
+import { Value, ObjectValue, NumberValue, isTypedNumber } from '../value.mts';
 import { TupleStorageShapeOf, TupleLengthRange, TupleStorageLengths, TupleStorageTypeAt, TupleStorageRun, TupleFixedPositions } from './tuple-storage.mts';
 import { MetadataKeys } from './metadata-keys.mts';
 import type { ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord } from './records.mts';
@@ -254,6 +254,9 @@ function sameDefault(a: unknown, b: unknown): boolean {
   if (absent(a) || absent(b)) {
     return absent(a) && absent(b);
   }
+  // Reflecting a copying aggregate produces a fresh value. Its contents
+  // still denote the same default when the type is reconstructed.
+  if (a instanceof ObjectValue && b instanceof ObjectValue) return SameValue(a, b);
   const left = a as { value?: unknown, stringValue?(): string };
   const right = b as { value?: unknown, stringValue?(): string };
   if ('value' in left && 'value' in right) {

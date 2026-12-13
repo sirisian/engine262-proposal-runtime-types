@@ -6,7 +6,7 @@ import {
 import { Q, X, type ValueCompletion } from '../completion.mts';
 import type { Realm } from '../execution-context/Realm.mts';
 import { orderKey, makePrimitive, type TypeRecord } from '../type-system/records.mts';
-import { RuntimeTypeOf } from '../type-system/runtime.mts';
+import { RuntimeTypeOf, SubstituteTypeArguments } from '../type-system/runtime.mts';
 import { ConvertValue } from '../abstract-ops/runtime-types.mts';
 import type { ValueEvaluator } from '../evaluator.mts';
 import { isTypeObject } from '../type-system/intern.mts';
@@ -400,7 +400,9 @@ export function* CompositeFromShape(shape: TypeRecord, source: Value): ValueEval
   // and has no `Structure` to read.
   const structural = shape.Kind === 'object' || shape.Kind === 'tuple' || shape.Kind === 'array'
     ? shape
-    : (shape as { Structure?: TypeRecord }).Structure;
+    : shape.Kind === 'nominal' && shape.Structure
+      ? SubstituteTypeArguments(shape.Structure, shape.Declaration, shape.Arguments)
+      : undefined;
   // composites.md, "Tuple Composites": "a homogeneous `Composite.<[].<T>>` covers
   // the variable-length case". A dynamic array shape is a tuple composite of
   // however many elements the source has, each at the element type. It was

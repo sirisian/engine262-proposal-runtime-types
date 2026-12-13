@@ -14,7 +14,7 @@ import { NumberValue, BigIntValue, isTypedNumber } from '../value.mts';
 import { InstallTypeLayoutProperties } from './layout-properties.mts';
 import { tieAliasKnot } from './resolving-aliases.mts';
 import type { TypeRecord } from './records.mts';
-import { neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
+import { mentionsTypeParameter, neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
 import { CountTypeConstructionRequest } from './budget.mts';
 import { AreDisjoint, IsSubtype, SameTypeStructural } from './relations.mts';
 import { ConversionResult } from './result-dependencies.mts';
@@ -421,6 +421,7 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
         readonly: p.readonly,
         ...(p.protected !== undefined ? { protected: p.protected } : {}),
         ...(p.initial !== undefined ? { initial: p.initial } : {}),
+        ...(p.InitializerNode && mentionsTypeParameter(p.type) ? { InitializerNode: p.InitializerNode } : {}),
       })),
     );
     const IndexSignatures = t.IndexSignatures

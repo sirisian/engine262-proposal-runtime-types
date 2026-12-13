@@ -10,9 +10,9 @@ import {
   Value, isTypedNumber, unwrapToNumber } from '../value.mts';
 import {
   IsOfType,
-  fitsNumericType,
+  SubstituteTypeArguments,
 } from '../type-system/runtime.mts';
-import { ConvertValue, NumericArmRank, type ConversionSource } from '../abstract-ops/runtime-types.mts';
+import { ConvertValue, ExactIntegerMember, type ConversionSource } from '../abstract-ops/runtime-types.mts';
 import { CaptureLiteralPropertySource, IsLiteralPropertySource } from '../type-system/result-dependencies.mts';
 import { TupleStorageShapeOf, TupleStorageTypeAt, TupleLengthRange, TuplePrefixLength, TuplePrefixElement } from '../type-system/tuple-storage.mts';
 import { ScalarRestsOf, ScalarRestLengthRange } from '../type-system/scalar-rests.mts';
@@ -510,21 +510,7 @@ function JSONIntegerMember(value: NumberValue, members: readonly TypeRecord[], s
   if (!width) return undefined;
   const integer = source ? JSONInteger(source.ParseNode.sourceText, width) : R(value);
   if (integer === undefined) return undefined;
-  let best: TypeRecord | undefined;
-  let rank = Infinity;
-  for (const m of members) {
-    if (m.Kind !== 'primitive' || (m.Name !== 'int' && m.Name !== 'uint')) continue;
-    const order = NumericArmRank(m);
-    if (order !== null && order < rank && fitsNumericType(integer, m.Name, m.Arguments)) {
-      best = m;
-      rank = order;
-    }
-  }
-  if (!best || best.Kind !== 'primitive') return undefined;
-  const bits = CanonicalWidthArgument(best.Arguments[0]!);
-  Assert(typeof bits === 'number');
-  const exact = BigInt(integer);
-  return new TypedNumberValue(bits > 53 ? exact : Number(exact), best);
+  return ExactIntegerMember(integer, members);
 }
 
 // A failed union member can replace a parsed property with another Number
@@ -916,7 +902,7 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string, source: JSONPars
       if (t.Structure) {
         // A type alias for a structural type (the common `type X = { ... }`
         // form) converts against that structure.
-        return Q(yield* CoerceJSON(value, t.Structure, path, source));
+        return Q(yield* CoerceJSON(value, SubstituteTypeArguments(t.Structure, t.Declaration, t.Arguments), path, source));
       }
       return jsonTypeError(path, t, value);
     }

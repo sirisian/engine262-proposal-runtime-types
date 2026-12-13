@@ -107,6 +107,16 @@ test('genericApplication preserves nominal declaration identity', async () => {
     === type Box.<string>`, 'class Box<T: type> {}')).toBe('ok');
 });
 
+test.each([
+  'std.required(type { id?: uint64 = 9007199254740993 }) === type { id: uint64 }',
+  'std.readonly(type { id?: uint64 = 9007199254740993 }) === type { readonly id?: uint64 = 9007199254740993n }',
+  'std.objectOf([std.prop("id", any, { optional: true, hasDefault: true })]) === type { id?: any = undefined }',
+  'std.parameters(type (x: uint64 = 9007199254740993) => void) === type [uint64 = 9007199254740993n]',
+  'std.mapElements(type [uint64 = 9007199254740993], t => t) === type [uint64 = 9007199254740993n]',
+])('kit default preservation: %s', async (expression) => {
+  expect(await holds(expression)).toBe('ok');
+});
+
 test('prop preserves its named type argument without shadowing the metatype', async () => {
   expect(await holds('p.name === "value" && p.type === uint8 && std.objectOf([p]) === type { value: uint8 }',
     'const p = std.prop(type: uint8, name: "value");')).toBe('ok');

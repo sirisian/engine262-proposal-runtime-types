@@ -1,14 +1,13 @@
-import { contextualTypeFor, RuntimeTypeOf, publishedReturnTypeOfFunction } from '../type-system/runtime.mts';
+import { contextualTypeFor, evaluateTypeInitializer, RuntimeTypeOf, publishedReturnTypeOfFunction } from '../type-system/runtime.mts';
 import { Value } from '../value.mts';
 import { Q, X, EnsureCompletion } from '../completion.mts';
 import { EvaluateResultValue } from '../type-system/result-dependencies.mts';
-import { FreshObjectLiteralTarget } from '../type-system/check.mts';
+import { FreshObjectLiteralTarget, IntegerDefaultValue } from '../type-system/check.mts';
 import { ConvertValue } from '../abstract-ops/runtime-types.mts';
-import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
+import { propertyKeyValue } from '../type-system/records.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { ValueEvaluator } from '../evaluator.mts';
 import { IsComposite } from '../intrinsics/Composite.mts';
-import { Evaluate } from '../evaluator.mts';
 import { OverloadSignatureOf } from '../abstract-ops/runtime-types.mts';
 import { ObjectMemberDecoratorContext } from './PropertyDefinitionEvaluation.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
@@ -16,7 +15,7 @@ import {
   PropertyDefinitionEvaluation_PropertyDefinitionList,
 } from './all.mts';
 import { FunctionDecoratorContext } from './FunctionDeclaration.mts';
-import { BeginObjectResult, EndObjectResult, CompleteObjectResult, type ObjectValue, surroundingAgent, OrdinaryObjectCreate, GetValue, IsArray, HasProperty, CreateDataProperty } from '#self';
+import { BeginObjectResult, EndObjectResult, CompleteObjectResult, type ObjectValue, surroundingAgent, OrdinaryObjectCreate, IsArray, HasProperty, CreateDataProperty } from '#self';
 
 /**
  * The value an unfolded member default evaluated to, keyed by its property
@@ -56,45 +55,31 @@ function* PopulateObjectLiteral(node: ParseNode.ObjectLiteral, obj: ObjectValue)
   // what the literal left out - the same order a typed composite creation uses.
   if (surroundingAgent.feature('runtime-types')) {
     const target = FreshObjectLiteralTarget(node as object);
-    if (target) {
-      for (const p of (target as { Properties: readonly { key: string, type: unknown, initial?: Value, InitializerNode?: ParseNode }[] }).Properties) {
-        // A default the CHECKER could not fold to a literal is carried as its
-        // source, and is evaluated here.
-        //
-        // `initial` is set only where the default folded, because the checker
-        // cannot evaluate - so `{ m?: any = new Map() }` and
-        // `{ m?: uint8 = Math.max(1, 2) }` filled NOTHING at a typed binding,
-        // while `{ m?: uint8 = 5 }` filled. The same defaults fill correctly for
-        // a tuple position and for `Composite.<I>({})`, because those consume
-        // records the RUNTIME resolver built, which does evaluate. This is the
-        // literal-only half of that split, on the one path that reads the
-        // checker's record.
-        //
-        // ONCE per property record, not once per literal. A default is evaluated
-        // in the compile-time-evaluable fragment, and the value it produces is a
-        // constant of the program: `Composite.<I>({})` twice yields the SAME
-        // Map today, and a tuple position does too, so filling a fresh one here
-        // would make this the one spelling that differs.
-        let initial = p.initial;
-        if (initial === undefined && p.InitializerNode) {
-          initial = evaluatedDefaults.get(p);
-          if (initial === undefined) {
-            BeginFragmentEvaluation();
-            try {
-              initial = Q(yield* GetValue(Q(yield* Evaluate(p.InitializerNode)) as never));
-            } finally {
-              EndFragmentEvaluation();
-            }
-            evaluatedDefaults.set(p, initial);
+    if (target?.Kind === 'object') {
+      // The checker decides freshness. A resolved runtime context already
+      // carries the converted defaults of this specialization. In particular,
+      // a default referring to T must not be evaluated in the caller's scope.
+      const context = contextualTypeFor(node);
+      const properties = context?.Kind === 'object' ? context.Properties : undefined;
+      for (const p of target.Properties) {
+        if (p.initial === undefined && !p.InitializerNode) continue;
+        const key = propertyKeyValue(p.key);
+        if (Q(yield* HasProperty(obj, key)) === Value.true) continue;
+        const formed = properties?.find((member) => member.key === p.key && member.initial !== undefined);
+        let initial = formed?.initial ?? evaluatedDefaults.get(p);
+        if (initial === undefined) {
+          // A literal can have only static context. Close any pending
+          // constant at this property type, once per property record.
+          initial = IntegerDefaultValue(p.InitializerNode, p.type) ?? p.initial;
+          if (initial === undefined && p.InitializerNode) {
+            initial = Q(yield* evaluateTypeInitializer(p.InitializerNode, p.type, 'an object member default'));
           }
+          if (initial !== undefined) evaluatedDefaults.set(p, initial);
         }
         if (initial === undefined) {
           continue;
         }
-        const key = Value(p.key);
-        if (Q(yield* HasProperty(obj, key)) === Value.false) {
-          X(CreateDataProperty(obj, key, Q(yield* ConvertValue(initial, p.type as never))));
-        }
+        X(CreateDataProperty(obj, key, Q(yield* ConvertValue(initial, formed?.type ?? p.type))));
       }
     }
   }

@@ -1412,6 +1412,27 @@ export function NumericArmRank(m: TypeRecord): number | null {
   return null;
 }
 
+/** Select an integer arm before any loss of precision in a Number. */
+export function ExactIntegerMember(integer: number | bigint, members: readonly TypeRecord[]): TypedNumberValue | undefined {
+  let best: TypeRecord | undefined;
+  let rank = Infinity;
+  for (const m of members) {
+    if (m.Kind !== 'primitive' || (m.Name !== 'int' && m.Name !== 'uint')) continue;
+    const width = CanonicalWidthArgument(m.Arguments[0]!);
+    if (typeof width !== 'number' || !Number.isInteger(width) || width < 1 || width > 65536) continue;
+    const order = NumericArmRank(m);
+    if (order !== null && order < rank && fitsNumericType(integer, m.Name, m.Arguments)) {
+      best = m;
+      rank = order;
+    }
+  }
+  if (!best || best.Kind !== 'primitive') return undefined;
+  const bits = CanonicalWidthArgument(best.Arguments[0]!);
+  Assert(typeof bits === 'number');
+  const exact = BigInt(integer);
+  return new TypedNumberValue(bits > 53 ? exact : Number(exact), best);
+}
+
 /**
  * Do the values of the numeric type _m_ include _v_ EXACTLY?
  *

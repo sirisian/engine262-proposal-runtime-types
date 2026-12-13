@@ -95,8 +95,8 @@ export function literalValue(T: type): any {
 // #sec-type-names: the parameter named type must not shadow its own annotation.
 type TypeObject = type;
 export function prop(name: string | symbol, type: TypeObject,
-    { optional = false, readonly = false, initial = undefined } = {}) {
-  return { name, type, optional, readonly, initial };
+    { optional = false, readonly = false, initial = undefined, hasDefault = initial !== undefined } = {}) {
+  return { name, type, optional, readonly, initial, hasDefault };
 }
 export function objectOf(properties: [].<any>, indexSignatures: [].<any> = []): type where (Reflect.getReflection(return).kind === 'object' || return === never) {
   return Reflect.makeType({ kind: 'object', properties, indexSignatures });
@@ -172,7 +172,7 @@ export function inverse(fn: any, c: any): void { Reflect.declareInverse(c, fn); 
 // the half that crosses a module boundary - so a wrong bound here fails at the
 // call sites of every consumer, not only inside this module.
 export function partial(T: type): type where Reflect.isAssignable(T, return)  { return mapProperties(T, p => ({ ...p, optional: true  })); }
-export function required(T: type): type where Reflect.isAssignable(return, T) { return mapProperties(T, p => ({ ...p, optional: false })); }
+export function required(T: type): type where Reflect.isAssignable(return, T) { return mapProperties(T, p => ({ ...p, optional: false, hasDefault: false, initial: undefined })); }
 export function readonly(T: type): type where Reflect.isAssignable(T, return) { return mapProperties(T, p => ({ ...p, readonly: true  })); }
 export function mutable(T: type): type  where Reflect.isAssignable(return, T) { return mapProperties(T, p => ({ ...p, readonly: false })); }
 
@@ -287,7 +287,7 @@ export function returnType(F: type): type {
 export function parameters(F: type): type where (Reflect.getReflection(return).kind === 'tuple' || return === never) {
   const [signature] = reflect(F).signatures;
   return Reflect.makeType({ kind: 'tuple',
-    elements: signature.parameters.map(p => ({ type: p.type, rest: p.rest, initial: p.initial })) });
+    elements: signature.parameters.map(p => ({ type: p.type, rest: p.rest, hasDefault: p.hasDefault, initial: p.initial })) });
 }
 
 // ---- literals and strings — §4.2, §4.4 -------------------------
@@ -501,7 +501,7 @@ export function constructorParameters(C: type): type {
   // over, so the diagnostic points at the engine gap instead of at the caller.
   if (signatures === undefined) throw new TypeError(\`constructorParameters: \${String(C)} reflects no constructor signatures\`);
   return Reflect.makeType({ kind: 'tuple',
-    elements: signatures[0].parameters.map(p => ({ type: p.type, rest: p.rest, initial: p.initial })) });
+    elements: signatures[0].parameters.map(p => ({ type: p.type, rest: p.rest, hasDefault: p.hasDefault, initial: p.initial })) });
 }
 // RETIRED. For a class it is the IDENTITY: §4.3 says "a class's type
 // object is the class and the class name is its instance type - there is no

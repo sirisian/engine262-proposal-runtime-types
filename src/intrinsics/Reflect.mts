@@ -1,18 +1,20 @@
 import { MetadataEntries } from '../type-system/metadata-keys.mts';
 import { registerIntrinsicEffectOrigins } from '../type-system/intrinsic-effect-origin.mts';
 import { ResolveConstructorOperand, SelectedDeclarationOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
-import { JSStringValue, ObjectValue, Value, type Arguments } from '../value.mts';
+import { JSStringValue, ObjectValue, ReferenceRunValue, ReferenceValue, Value, type Arguments } from '../value.mts';
 import { Q } from '../completion.mts';
 import {
   IsDecorationContextOpen, DeclareInverse } from '../abstract-ops/runtime-types.mts';
-import type { ClassLayout } from '../type-system/layout.mts';
+import { type ClassLayout, IsValueType } from '../type-system/layout.mts';
+import { CopyValueClassInstance } from '../abstract-ops/testing-comparison.mts';
+import { TupleDefaultPlacementError } from '../type-system/tuple-storage.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { ValueCompletion } from '../completion.mts';
 import { GetTypeObject, isTypeObject, TypeObjectOfDenotation, type TypeObject } from '../type-system/intern.mts';
 import { matchTypeStructurally, HasSlotInsideApplication } from '../type-system/relations.mts';
 import { CaseGroupMembers, SelectionOfValue } from '../abstract-ops/callable-selection.mts';
 import { SpecializationPatternsOf } from '../type-system/specialization-patterns.mts';
-import { SnapshotMetadataValue, CheckMetadataRecord, MetadataAsObject } from '../abstract-ops/runtime-types.mts';
+import { CheckedConvertValue, ConvertValue, SnapshotMetadataValue, CheckMetadataRecord, MetadataAsObject } from '../abstract-ops/runtime-types.mts';
 import { MetadataSubtypeJudgment } from '../type-system/check-pass.mts';
 import type { DeferredMetadataCheck } from '../type-system/check.mts';
 import { MemberDeclarationOf } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
@@ -498,6 +500,24 @@ function* readFamilyPattern(node: ObjectValue): PlainEvaluator<TypeRecord> {
   return finishFamilyPattern(template, [...holes].sort((a, b) => a - b).map((i) => `#family${i}`));
 }
 
+// #sec-reflect-maketype. Reflection carries values, never initializer
+// source. An explicit undefined is distinct from a missing default.
+function* reflectedDefault(node: ObjectValue, type: TypeRecord, allowed: boolean, parameterDefault = false): PlainEvaluator<Value | undefined> {
+  const initial = Q(yield* Get(node, Value('initial')));
+  const hasDefault = Q(yield* Get(node, Value('hasDefault')));
+  if (initial === Value.undefined && hasDefault !== Value.true) return undefined;
+  if (!allowed) return Throw.TypeError('a rest or required property cannot declare a default');
+  if (initial instanceof ReferenceValue || initial instanceof ReferenceRunValue) {
+    return Throw.TypeError('a reference cannot be a type default');
+  }
+  const converted = Q(yield* (parameterDefault ? ConvertValue(initial, type) : CheckedConvertValue(initial, type)));
+  if (!(converted instanceof ObjectValue)) return converted;
+  if (!IsValueType(type)) return Throw.TypeError('a type default must be a copying value');
+  const copy = Q(yield* CopyValueClassInstance(converted));
+  if (copy === converted && !IsValueType(RuntimeTypeOf(copy))) return Throw.TypeError('a type default must be a copying value');
+  return copy;
+}
+
 function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<TypeRecord> {
   const type = TypeObjectOfDenotation(node);
   if (type !== undefined) return type.TypeRecord;
@@ -584,11 +604,14 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
         }
         const type = Q(yield* nodeToTypeRecord(Q(yield* Get(el, Value('type')))));
         const restV = Q(yield* Get(el, Value('rest')));
-        out.push({ Type: type, Rest: restV === Value.true, Initial: 'none' });
+        const initial = Q(yield* reflectedDefault(el, type, restV !== Value.true));
+        out.push({ Type: type, Rest: restV === Value.true, Initial: initial ?? 'none' });
       }
       const record: TypeRecord = { Kind: 'tuple', Elements: out };
       const invalidRest = invalidTupleRest(record);
       if (invalidRest) return Throw.TypeError('$1', Value(`a tuple rest operand must be an array or tuple type, got ${displayType(invalidRest)}`));
+      const placement = TupleDefaultPlacementError(record);
+      if (placement) return Throw.TypeError('$1', Value(placement));
       return record;
     }
     case 'array': {
@@ -660,13 +683,13 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
         // The other half of the round trip: a default read back is a default
         // written back, or #sec-reflect-maketype's identity fails for every
         // object type carrying one.
-        const initialV = Q(yield* Get(p, Value('initial')));
+        const initialV = Q(yield* reflectedDefault(p, type, optionalV === Value.true));
         Properties.push({
           key: nameV.stringValue(),
           type,
           optional: optionalV === Value.true,
           readonly: readonlyV === Value.true,
-          ...(initialV === Value.undefined ? {} : { initial: initialV }),
+          ...(initialV === undefined ? {} : { initial: initialV }),
         });
       }
       const IndexSignatures: IndexSignatureRecord[] = [];
@@ -748,7 +771,11 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
               const initial = Q(yield* Get(p, Value('initial')));
               Parameters.push({ ...input, Ref: ref === Value.true, DeclaredDefault: hasDefault === Value.true,
                 Initial: initial !== Value.undefined || hasDefault === Value.true ? initial : undefined });
-            } else Parameters.push(input);
+            } else {
+              const initial = Q(yield* reflectedDefault(p, type, !input.Rest, true));
+              Parameters.push(initial === undefined ? input
+                : { ...input, Optional: true, DeclaredDefault: true, Initial: initial });
+            }
           }
         }
         const returnV = Q(yield* Get(sig, Value('return')));
@@ -904,7 +931,38 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
  * it, discriminated by `kind`. Exported so the context form of
  * `Reflect.getReflection` can ask for the same thing the value form does.
  */
-export function TypeStructureReflection(t: TypeRecord, realm: Realm): ObjectValue {
+export function* TypeStructureReflection(t: TypeRecord, realm: Realm): PlainEvaluator<ObjectValue> {
+  if (t.Kind === 'tuple' && t.Elements.some((e) => e.Initial instanceof ObjectValue)) {
+    const Elements: TupleElementRecord[] = [];
+    for (const e of t.Elements) {
+      let { Initial } = e;
+      if (Initial instanceof ObjectValue) Initial = Q(yield* CopyValueClassInstance(Initial));
+      Elements.push({ ...e, Initial });
+    }
+    return recordToNode({ ...t, Elements }, realm);
+  }
+  if (t.Kind === 'object' && t.Properties.some((p) => p.initial instanceof ObjectValue)) {
+    const Properties: PropertyTypeRecord[] = [];
+    for (const p of t.Properties) {
+      let { initial } = p;
+      if (initial instanceof ObjectValue) initial = Q(yield* CopyValueClassInstance(initial));
+      Properties.push({ ...p, initial });
+    }
+    return recordToNode({ ...t, Properties }, realm);
+  }
+  if (t.Kind === 'function' && t.Signatures.some((s) => s.Parameters.some((p) => p.Initial instanceof ObjectValue))) {
+    const Signatures: SignatureRecord[] = [];
+    for (const signature of t.Signatures) {
+      const Parameters: ParameterRecord[] = [];
+      for (const p of signature.Parameters) {
+        let { Initial } = p;
+        if (Initial instanceof ObjectValue) Initial = Q(yield* CopyValueClassInstance(Initial));
+        Parameters.push({ ...p, Initial });
+      }
+      Signatures.push({ ...signature, Parameters });
+    }
+    return recordToNode({ ...t, Signatures }, realm);
+  }
   return recordToNode(t, realm);
 }
 
@@ -1005,7 +1063,8 @@ function recordToNode(t: TypeRecord, realm: Realm, constructSlot = false): Objec
         const el = OrdinaryObjectCreate(realm.Intrinsics['%Object.prototype%']);
         X(CreateDataProperty(el, Value('type'), typeObj(e.Type)));
         X(CreateDataProperty(el, Value('rest'), e.Rest ? Value.true : Value.false));
-        X(CreateDataProperty(el, Value('initial'), Value.undefined));
+        X(CreateDataProperty(el, Value('initial'), e.Initial === 'none' ? Value.undefined : e.Initial));
+        X(CreateDataProperty(el, Value('hasDefault'), Value(e.Initial !== 'none')));
         return el as Value;
       });
       set('elements', CreateArrayFromList(elements));
@@ -1050,7 +1109,8 @@ function recordToNode(t: TypeRecord, realm: Realm, constructSlot = false): Objec
         // emitted: `partial(T)` and `readonly(T)` would strip a default while
         // appearing to preserve the member - the failure mode typeprogramming.md
         // names for `readonly`, on the same record.
-        X(CreateDataProperty(pr, Value('initial'), (p as { initial?: Value }).initial ?? Value.undefined));
+        X(CreateDataProperty(pr, Value('initial'), p.initial ?? Value.undefined));
+        X(CreateDataProperty(pr, Value('hasDefault'), Value(p.initial !== undefined)));
         return pr as Value;
       });
       set('properties', CreateArrayFromList(properties));
@@ -1078,11 +1138,11 @@ function recordToNode(t: TypeRecord, realm: Realm, constructSlot = false): Objec
           // node model needs and which the parameter record makes available to report.
           X(CreateDataProperty(p, Value('rest'), pr.Rest ? Value.true : Value.false));
           X(CreateDataProperty(p, Value('optional'), pr.Optional ? Value.true : Value.false));
-          if (constructSlot) {
-            X(CreateDataProperty(p, Value('ref'), Value(!!pr.Ref)));
-            X(CreateDataProperty(p, Value('hasDefault'), Value(!!pr.DeclaredDefault || pr.Initial !== undefined)));
-            X(CreateDataProperty(p, Value('initial'), pr.Initial ?? Value.undefined));
-          }
+          if (constructSlot) X(CreateDataProperty(p, Value('ref'), Value(!!pr.Ref)));
+          // A function declaration's executable initializer is not a
+          // default stored on a function type.
+          X(CreateDataProperty(p, Value('hasDefault'), Value((constructSlot && !!pr.DeclaredDefault) || pr.Initial !== undefined)));
+          X(CreateDataProperty(p, Value('initial'), pr.Initial ?? Value.undefined));
           if (pr.Name) {
             X(CreateDataProperty(p, Value('name'), Value(pr.Name)));
           }
@@ -1264,7 +1324,7 @@ function DeclarationReflection(value: ObjectValue, realm: Realm): ObjectValue | 
   return out;
 }
 
-function Reflect_getReflection([type = Value.undefined]: Arguments) {
+function* Reflect_getReflection([type = Value.undefined]: Arguments): ValueEvaluator {
   // A function value holding specialized declarations, or a specialization of
   // one, reflects its declarations; a type reflects its structure.
   if (!isTypeObject(type) && type instanceof ObjectValue && IsCallable(type)) {
@@ -1277,7 +1337,7 @@ function Reflect_getReflection([type = Value.undefined]: Arguments) {
   if (target === undefined) {
     return Throw.TypeError('$1 is not a type', type);
   }
-  return recordToNode(target.TypeRecord, surroundingAgent.currentRealmRecord);
+  return yield* TypeStructureReflection(target.TypeRecord, surroundingAgent.currentRealmRecord);
 }
 
 /** https://sirisian.github.io/proposal-runtime-types/#sec-reflection */

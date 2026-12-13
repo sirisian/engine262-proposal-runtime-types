@@ -29,7 +29,7 @@ import {
   DeclarationGroup, RecheckAfterTypeEvaluation, HasDeferredGuardChecks, HasPendingAliasContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
   TakeDeferredMetadataChecks, TakeDeferredCrossingChecks, TakeDeferredMeetChecks, TakeUnclaimedKeyChecks, TakeNarrowingRequests, SetNarrowingResolutions,
   SourceMetaClaimKeysOf,
-  TakeDefaultRequirements, GenericWhereChecksOf, DefaultConversionChecksOf, GenericDefaultChecksOf, SetEvaluatedGenericDefault,
+  DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, TakeDefaultRequirements, GenericWhereChecksOf, DefaultConversionChecksOf, GenericDefaultChecksOf, SetEvaluatedGenericDefault,
   type DeferredTypeCheck, type DeferredMetadataCheck, type NarrowingRequest, type NarrowingResolution, type GenericDefaultCheck,
 } from './check.mts';
 import { BeginTypeEvaluation, BudgetExhaustionKind, EndTypeEvaluation, IsBudgetExhausted } from './budget.mts';
@@ -745,6 +745,9 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
     const context = surroundingAgent.runningExecutionContext;
     let value = check.value;
     if (value === undefined && check.initializer) {
+      // Inlinable constants have a closed copy from the declaring scope.
+      // It can be evaluated even in an uncalled function with no live frame.
+      const initializer = DefaultInitializerFor(check.initializer, check.type, true);
       // The SYNTACTIC half of the fragment, and then what the initializer may
       // read. The allowed set was `new Set()` - empty - so any default naming a
       // global was skipped, and `Math` is a global. That skipped exactly the
@@ -759,7 +762,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
       // still skipped: #sec-evaluatetotypeobject only evaluates what it can read
       // at check time, and a name this pass cannot resolve is not one of them.
       if (FirstNonEvaluableForm(check.initializer)
-        || FirstFreeReference(check.initializer, new Set([...FRAGMENT_FLOOR, ...(check.bindings?.keys() ?? [])]))) continue;
+        || FirstFreeReference(initializer, new Set([...FRAGMENT_FLOOR, ...(check.bindings?.keys() ?? [])]))) continue;
       const outer = context.LexicalEnvironment;
       if (check.bindings?.size) {
         const scope = new DeclarativeEnvironmentRecord(outer);
@@ -774,10 +777,8 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
       BeginFragmentEvaluation();
       let evaluated;
       try {
-        evaluated = EnsureCompletion(yield* Evaluate(check.initializer));
-        if (evaluated.Type === 'normal' && evaluated.Value !== undefined) {
-          evaluated = EnsureCompletion(yield* GetValue(evaluated.Value));
-        }
+        const raw = EnsureCompletion(yield* Evaluate(initializer));
+        evaluated = raw.Type === 'normal' ? EnsureCompletion(yield* GetValue(raw.Value)) : raw;
       } finally {
         EndFragmentEvaluation();
         popTypeParameterFrame();
@@ -796,9 +797,12 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
       value = evaluated.Value;
     }
     if (value === undefined) continue;
-    const converted = EnsureCompletion(yield* (check.checked
-      ? CheckedConvertValue(value, check.type) : ConvertValue(value, check.type)));
-    if (converted.Type !== 'normal') {
+    const exact = check.value === undefined && check.initializer
+      ? EvaluatedDefaultValue(check.initializer, check.type, check.checked)
+      : IntegerDefaultValue(check.initializer, check.type, check.checked);
+    const converted = exact === null ? undefined : EnsureCompletion(yield* (check.checked
+      ? CheckedConvertValue(exact ?? value, check.type) : ConvertValue(exact ?? value, check.type)));
+    if (converted?.Type !== 'normal') {
       if (IsBudgetExhausted()) break;
       return CreateTypeDiagnostic('rt-default-conversion', check.initializer ?? root, 'pre-evaluation', 'a default is not convertible to $1', Value(displayType(check.type)));
     }

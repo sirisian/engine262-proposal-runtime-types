@@ -64,7 +64,7 @@ import { beginResolvingAlias, endResolvingAlias, tieAliasKnot, recordResolvedAli
 import { FirstInvalidAliasCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
 import { BindTypeParameterTyped, toNumericArgument,
-  SubstituteTypeArguments, GenericAliasDeclarationShape, ApplyGenericTypeDeclaration, IsOfType, TypeNodeToTypeRecord, spreadElementsOf,
+  SubstituteTypeArguments, GenericAliasDeclarationShape, ApplyGenericTypeDeclaration, IsOfType, TypeNodeToTypeRecord, evaluateTypeInitializer, spreadElementsOf,
   pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, operationSlotsFromMembers, RegisterSpecializedFunctionType, ResolveWrittenTypeArgument } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvironment, BindPartialClassSelf, BindTypeArgumentsInto, MetadataObjectFromType, publishedReturnTypeOfFunction, WithClassInterfaceChecks } from '../type-system/runtime.mts';
 import { InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
@@ -571,7 +571,7 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       pushTypeParameterFrame(ifaceFrame);
     }
     try {
-    const Properties: { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean, initial?: Value }[] = [];
+    const Properties: { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean, initial?: Value, InitializerNode?: ParseNode }[] = [];
     // An interface's INDEX SIGNATURES. The structure below hardcoded
     // `IndexSignatures: []` and this walk skipped every non-TypeMember, so a
     // declared signature was dropped HERE as well as in the checker - which is
@@ -764,17 +764,10 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
         // was not evaluable is the useful half of the diagnostic.
         // The same scope as the object-type walk: the two spellings mean one
         // thing, so an excluded built-in is refused in both.
-        BeginFragmentEvaluation();
-        try {
-          initial = Q(yield* GetValue(Q(EnsureCompletion(yield* Evaluate(memberInitializer))) as never));
-          if (!mentionsTypeParameter(resolved)) {
-            initial = Q(yield* CheckedConvertValue(initial, resolved));
-          }
-        } finally {
-          EndFragmentEvaluation();
-        }
+        initial = Q(yield* evaluateTypeInitializer(memberInitializer, resolved, 'an interface member default'));
       }
-      Properties.push({ key, type: resolved, optional: !!m.Optional, readonly: !!m.Readonly, initial });
+      Properties.push({ key, type: resolved, optional: !!m.Optional, readonly: !!m.Readonly, initial,
+        ...(memberInitializer && mentionsTypeParameter(resolved) ? { InitializerNode: memberInitializer } : {}) });
     }
     // proposal-runtime-types decorators.md, #sec-partial-classes: a `partial
     // interface` EXTENDS an interface someone else declared, and its members

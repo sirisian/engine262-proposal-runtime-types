@@ -18,7 +18,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { CyclicModuleRecord, SourceTextModuleRecord, type AbstractModuleRecord, type ResolvedBindingRecord } from '../modules.mts';
 import { setNodeParent } from '../parse.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
-import { type PrimitiveOperatorEntry, ContractFactsOf, NumericArmRank, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription } from '../abstract-ops/runtime-types.mts';
+import { type PrimitiveOperatorEntry, ContractFactsOf, ExactIntegerMember, NumericArmRank, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription } from '../abstract-ops/runtime-types.mts';
 import { SameValue, ToBoolean } from '../abstract-ops/all.mts';
 import { DecimalPartsRepresentable, DecimalValueRepresentable, ParseDecimalDigits, ReduceDecimal } from '../intrinsics/Decimal.mts';
 import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mts';
@@ -68,7 +68,7 @@ import { CompletionPaths, CompletionValues } from './completion-values.mts';
 import { templateArgumentType, isTemplateArgumentType, templateMembersType } from './template-argument.mts';
 import { intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 import { CheckReferencePermissions, ReferenceFunction, type ReferenceSlot, type ReferenceLocation, type ReferenceOperation } from './reference-permissions.mts';
-import { isWellKnownNumericConstant, integerContextOperands, bigIntComparisonOperands, exactConstantOperands } from './numeric-constants.mts';
+import { ProducingOperand, isWellKnownNumericConstant, integerContextOperands, bigIntComparisonOperands, exactConstantOperands } from './numeric-constants.mts';
 import { ForPatternPositions, PatternBindingNames, PatternHasGovernedPosition, PatternScopeOf } from './pattern-scopes.mts';
 import { resolvedAlias, resolvedAliasContext, resolvedAliasDeclaration, resolvedNamespaceBinding } from './resolving-aliases.mts';
 import { PublishedClassDenotation } from './class-denotation.mts';
@@ -2377,6 +2377,126 @@ function integerOfLiteral(node: ParseNode.NumericLiteral): bigint | null {
   if (exact.exponent >= 0) return exact.significand * 10n ** BigInt(exact.exponent);
   const scale = 10n ** BigInt(-exact.exponent);
   return exact.significand % scale === 0n ? exact.significand / scale : null;
+}
+
+/** The base a refinement narrows, or null where _t_ is not a refinement. */
+const refinementBaseOf = (t: TypeRecord): TypeRecord | null => {
+  if (t.Kind === 'parameterized' && Object.hasOwn(t.Metadata, 'where')) return t.Base;
+  if (t.Kind !== 'nominal') return null;
+  const refined = t as unknown as { Declaration?: { type?: string, WhereClauses?: readonly unknown[] | null }, Structure?: TypeRecord };
+  return refined.Declaration?.type === 'TypeAliasDeclaration' && (refined.Declaration.WhereClauses?.length ?? 0) > 0 && refined.Structure
+    ? refined.Structure : null;
+};
+
+/** The representation an integer type gives a constant's bitwise operators and shifts, or undefined. */
+const constantBitsOf = (type: Known): ConstantBits | undefined => {
+  const base = type?.Kind === 'parameterized' ? type.Base : type;
+  if (base?.Kind !== 'primitive') return undefined;
+  if (base.Name === 'bigint') return 'unbounded';
+  const size = (base.Arguments ?? [])[0];
+  return (base.Name === 'int' || base.Name === 'uint') && typeof size === 'number' && size > 0
+    ? { width: size, signed: base.Name === 'int' } : undefined;
+};
+
+// An inlinable constant may name other constants. Close over those names
+// in the declaring scope, leaving width-dependent operations for formation.
+const defaultConstants = new WeakMap<object, ParseNode>();
+
+// A mixed union can still take a decimal or float when the integer arm
+// cannot represent the written number. Contextual annotations belong on a
+// separate copy for each closed union, never on the shared initializer.
+interface DefaultUnionCopy {
+  readonly target: TypeRecord;
+  readonly value: ParseNode | null;
+}
+const defaultUnionCopies = new WeakMap<ParseNode, readonly DefaultUnionCopy[]>();
+
+function defaultUnionCopy(node: ParseNode, target: TypeRecord): DefaultUnionCopy | undefined {
+  return defaultUnionCopies.get(node)?.find((entry) => entry.target === target || SameType(entry.target, target));
+}
+
+export function DefaultInitializerFor(node: ParseNode, target: TypeRecord, checking = false): ParseNode.Expression {
+  const copy = defaultUnionCopy(node, target)?.value;
+  return (copy ?? (checking ? defaultConstants.get(node) : undefined) ?? node) as ParseNode.Expression;
+}
+
+// Only consult a selection immediately after evaluating it. A checker
+// fold or a later specialization must never read a previous selection.
+export function EvaluatedDefaultValue(node: ParseNode, type: TypeRecord, checked = true): Value | null | undefined {
+  const value = IntegerDefaultValue(node, type, checked);
+  if (value !== undefined || defaultUnionCopy(node, type)) return value;
+  const produced = ProducingOperand(node);
+  return produced === node ? undefined : IntegerDefaultValue(produced, type, checked);
+}
+
+/**
+ * #sec-literalvalueintype at a declared default. The same syntax can be
+ * closed over several different types. Only the record being formed receives
+ * the typed value. Undefined leaves the evaluated value alone. Null is a
+ * failed checked conversion.
+ */
+export function IntegerDefaultValue(node: ParseNode | undefined, type: TypeRecord, checked = true): Value | null | undefined {
+  if (!node) return undefined;
+  const adapted = defaultUnionCopy(node, type);
+  if (adapted) return adapted.value === null ? null : undefined;
+  const source = defaultConstants.get(node) ?? literalOperand(node);
+  if (!source) return undefined;
+  // Unwrap only for the representation. The original target still checks
+  // the predicate, including a named refinement in the static pass.
+  let base = type;
+  if (base.Kind === 'nominal' || base.Kind === 'parameterized') {
+    const seen = new Set<TypeRecord>();
+    while (!seen.has(base)) {
+      const next = refinementBaseOf(base);
+      if (!next) break;
+      seen.add(base);
+      base = next;
+    }
+  }
+  const members = base.Kind === 'union' ? base.Members : [base];
+  const bigint = members.some((m) => m.Kind === 'primitive' && m.Name === 'bigint');
+  if ((!bigint && !members.some(isIntegerValueType)) || members.some((m) => m.Kind === 'any'
+      || (m.Kind === 'primitive' && m.Name === 'number'))) return undefined;
+  if (mentionsTypeParameter(base)) return undefined;
+  // A mixed numeric union uses its usual adaptation if no integer arm
+  // fits. An integer-only target must fail before a Number can round in.
+  const refused = members.some((t) => t.Kind === 'primitive' && isNumericOperandName(t.Name)
+    && !isIntegerTypeName(t.Name) && t.Name !== 'bigint') ? undefined : null;
+  let value: bigint;
+  if (literalOperand(source)) {
+    const literal = innermostLiteral(source);
+    if (literal.type !== 'NumericLiteral' || typeof literal.value !== 'number' || literal.Imaginary) return undefined;
+    const exact = exactOfLiteralText(source);
+    if (!exact || exact.special !== undefined) return undefined;
+    const { significand, exponent } = exact;
+    if (significand === 0n || exponent === 0) value = significand;
+    else if (exponent > 0) {
+      // Bound the expansion before exponentiation, as for JSONInteger and
+      // the constant folder. No finite-width arm has more than 65536 bits.
+      if (exponent > (bigint ? 1000000 : 65536)) return refused;
+      value = significand * 10n ** BigInt(exponent);
+    } else {
+      const digits = (significand < 0n ? -significand : significand).toString();
+      const point = digits.length + exponent;
+      if (checked && (point <= 0 || /[1-9]/.test(digits.slice(point)))) return refused;
+      value = point <= 0 ? 0n : BigInt(digits.slice(0, point)) * (significand < 0n ? -1n : 1n);
+    }
+  } else {
+    const bits = constantBitsOf(base);
+    if (bits && bits !== 'unbounded' && (!Number.isInteger(bits.width) || bits.width > 65536)) return undefined;
+    const folded = foldIntegerConstant(source, undefined, bits);
+    if (bits && bits !== 'unbounded' && bits.refusedDistance !== undefined) return null;
+    if (folded === null) return undefined;
+    value = folded;
+  }
+  // Function type parameters use ConvertValue, which wraps. A member
+  // or tuple default must fit before it can be stored.
+  if (!checked && isIntegerValueType(base)) return new TypedNumberValue(wrapToType(value, base), base);
+  // Keep an existing Number literal member only if it really denotes this
+  // integer. A rounded neighbour must not win the membership test.
+  if (members.some((m) => m.Kind === 'literal' && m.Value instanceof NumberValue
+      && Number.isInteger(R(m.Value)) && BigInt(R(m.Value)) === value)) return undefined;
+  return ExactIntegerMember(value, members) ?? (bigint ? Value(value) : refused);
 }
 
 /** The two operands of a binary arithmetic node, in source order. */
@@ -9065,15 +9185,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (narrowFromTested(s, excluded) === empty && membershipStable(expandClosed(s)) && membershipStable(excluded)) return 'never-fails';
     return null;
   };
-  /** The base a refinement narrows, or null where _t_ is not a refinement. */
-  const refinementBaseOf = (t: TypeRecord): TypeRecord | null => {
-    if (t.Kind === 'parameterized' && Object.hasOwn(t.Metadata, 'where')) return t.Base;
-    if (t.Kind !== 'nominal') return null;
-    const refined = t as unknown as { Declaration?: { type?: string, WhereClauses?: readonly unknown[] | null }, Structure?: TypeRecord };
-    return refined.Declaration?.type === 'TypeAliasDeclaration' && (refined.Declaration.WhereClauses?.length ?? 0) > 0 && refined.Structure
-      ? refined.Structure : null;
-  };
-
   /**
    * #sec-falsy-and-truthy-parts: *true* where every value of _t_ is truthy,
    * *false* where every value is falsy, and *undefined* where the type does not
@@ -11763,13 +11874,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // so an interface and its inline form agree about what a fresh literal
           // at the type is filled with (#sec-object-types).
           const tmInit = (tm as { Initializer?: ParseNode | null }).Initializer;
-          let tmInitial;
-          if (tmInit) {
-            const it = staticType(tmInit as ParseNode);
-            if (it && it.Kind === 'literal') {
-              tmInitial = it.Value;
-            }
-          }
+          const tmInitial = tmInit ? staticDefaultValue(tmInit, memberType) : undefined;
           Properties.push({ key, type: memberType, optional: !!tm.Optional, readonly: !!(tm as { Readonly?: boolean }).Readonly, initial: tmInitial, InitializerNode: tmInit ?? undefined });
         }
         continue;
@@ -11863,13 +11968,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // so an interface and its inline form agree about what a fresh literal
         // at the type is filled with (#sec-object-types).
         const tmInit = (tm as { Initializer?: ParseNode | null }).Initializer;
-        let tmInitial;
-        if (tmInit) {
-          const it = staticType(tmInit as ParseNode);
-          if (it && it.Kind === 'literal') {
-            tmInitial = it.Value;
-          }
-        }
+        const tmInitial = tmInit ? staticDefaultValue(tmInit, t) : undefined;
         if (tmInit) checkFilledDefault(t, tmInit, tmInitial);
         Properties.push({ key, type: t, optional: tm.Optional === true, readonly: !!(tm as { Readonly?: boolean }).Readonly, initial: tmInitial, InitializerNode: tmInit ?? undefined });
       }
@@ -18050,6 +18149,53 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     checkCopyingDefault(member.Initializer, member.TypeAnnotation ? resolveType(member.TypeAnnotation.Type) : null);
   };
 
+  const prepareDefaultUnion = (node: ParseNode, type: TypeRecord): boolean => {
+    if (type.Kind !== 'union' || !type.Members.some(isIntegerValueType)
+        || !type.Members.some((t) => t.Kind === 'primitive' && isNumericOperandName(t.Name) && !isIntegerTypeName(t.Name)
+          && t.Name !== 'number' && t.Name !== 'bigint')
+        || type.Members.some((t) => t.Kind === 'primitive' && t.Name === 'number')
+        || mentionsTypeParameter(type)) return false;
+    if (defaultUnionCopy(node, type)) return true;
+    const source = defaultConstants.get(node) ?? literalOperand(node);
+    if (!source || IntegerDefaultValue(node, type) !== undefined) return false;
+    const copy = copyConstantExpression(source);
+    if (!copy) return false;
+    // The default has its own pre-evaluation diagnostic. Retain a refusal
+    // even when a speculative alias resolution discards its diagnostics.
+    const before = errors.length;
+    const adapted = adaptNumericToUnion(copy, type);
+    errors.length = before;
+    if (!adapted) return false;
+    const value = adapted === type ? null : copy;
+    journalSet(defaultUnionCopies, node, [...(defaultUnionCopies.get(node) ?? []), { target: type, value }]);
+    return true;
+  };
+
+  const constantByInitializer = new WeakMap<ParseNode, ParseNode>();
+  const staticDefaultValue = (node: ParseNode, type: Known, checked = true): Value | undefined => {
+    const folded = staticType(node);
+    const expression = patternExpression(node);
+    const operand = expression?.type === 'TypedConversionExpression' ? expression.Expression
+      : expression?.type === 'CallExpression' && expression.Arguments.length === 1 ? expression.Arguments[0] : undefined;
+    // An explicit conversion uses its own destination (and can wrap). Only a
+    // call of an actual Type Object consumes the recorded operand.
+    if (operand && isNumericConstantExpression(operand)) recordDeferredLiteral(operand);
+    if (!literalOperand(node) && isNumericConstantExpression(node) && !defaultConstants.has(node)) {
+      // A use of an alias can be checked in a scope shadowing an outer
+      // constant. Resolve each reference at the initializer that wrote it.
+      const closed = copyConstantExpression(node, (name) => {
+        const binding = ResolveBindingDeclaration(node, name);
+        return binding?.kind === 'const' && binding.initializer ? constantByInitializer.get(binding.initializer) ?? null : null;
+      });
+      if (closed) journalSet(defaultConstants, node, closed);
+    }
+    // Keep the checking evaluator and its budget for nonliteral defaults.
+    if ((type && prepareDefaultUnion(node, type)) || folded?.Kind !== 'literal') return undefined;
+    if (expression && ['ConditionalExpression', 'CommaOperator', 'CoalesceExpression',
+      'LogicalORExpression', 'LogicalANDExpression'].includes(expression.type)) return undefined;
+    return (type && IntegerDefaultValue(node, type, checked)) ?? folded.Value;
+  };
+
   const checkFilledDefault = (type: TypeRecord, initializer?: ParseNode, value?: Value, sourceBindings?: ReadonlyMap<string, TypeRecord>): void => {
     if ((initializer || value !== undefined) && !mentionsTypeParameter(type)) {
       const bindings = new Map<string, TypeRecord>();
@@ -18057,6 +18203,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (bound && !mentionsTypeParameter(bound)) bindings.set(name, bound);
         else bindings.delete(name);
       }
+      if (initializer && prepareDefaultUnion(initializer, type)) value = undefined;
       defaultConversions.push({ type, initializer, value, checked: true, bindings });
     }
   };
@@ -18430,10 +18577,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           checkCopyingDefault(initializer, r);
           defaultConversions.push({ type: r, initializer, checked: false });
         }
-        const initial = initializer ? staticType(initializer) : null;
+        const initial = initializer ? staticDefaultValue(initializer, r, false) : undefined;
         Parameters.push(parameter(r, {
           Name: pn.BindingIdentifier?.name ?? '', Rest: pn.Rest === true, Ref: p.Ref, Optional: pn.Optional === true || hasDefault, DeclaredDefault: hasDefault,
-          ...(initial?.Kind === 'literal' ? { Initial: initial.Value } : {}),
+          ...(initial !== undefined ? { Initial: initial } : {}),
         }));
       }
       checkAdjacentRestTypes(Parameters, declaration);
@@ -19982,7 +20129,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // Preserve a literal value immediately; other defaults retain their
           // source for the pre-evaluation phase. Arity needs only the presence
           // of a default, recorded independently in [[DeclaredDefault]].
-          const initial = e.Initializer ? staticType(e.Initializer) : null;
+          const initial = e.Initializer ? staticDefaultValue(e.Initializer, r) : undefined;
           // #sec-array-and-tuple-types: every closed default is validated at
           // formation, whether it folded or needs the checking evaluator.
           const sourceBindings = new Map<string, TypeRecord>();
@@ -20004,10 +20151,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
             sourceBindings.set(name, captured);
           }
-          if (e.Initializer) checkFilledDefault(r, e.Initializer, initial?.Kind === 'literal' ? initial.Value : undefined, sourceBindings);
+          if (e.Initializer) checkFilledDefault(r, e.Initializer, initial, sourceBindings);
           const Type = e.Rest ? CanonicalizeType(r) : r;
           if (e.Rest && Type.Kind === 'tuple') Elements.push(...Type.Elements);
-          else Elements.push({ Type, Rest: e.Rest, Initial: initial?.Kind === 'literal' ? initial.Value : 'none' as const,
+          else Elements.push({ Type, Rest: e.Rest, Initial: initial ?? 'none' as const,
             DeclaredDefault: !!e.Initializer, InitializerNode: e.Initializer ?? undefined,
             ...(e.Initializer ? { InitializerBindings: sourceBindings } : {}) });
         }
@@ -20225,10 +20372,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // is built, it arrives as an ordinary throw when the declaration
             // runs rather than as an early error against the source.
             checkMemberDefault(member);
-            const initializerType = staticType(memberInitializer as ParseNode);
-            if (initializerType && initializerType.Kind === 'literal') {
-              initial = initializerType.Value;
-            }
+            initial = staticDefaultValue(memberInitializer as ParseNode, r);
             if (r) checkFilledDefault(r, memberInitializer as ParseNode, initial);
           }
           Properties.push({ key, type: r, optional: member.Optional, readonly: member.Readonly, initial, InitializerNode: memberInitializer ?? undefined });
@@ -23492,15 +23636,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   /** `foldIntegerConstant` with this scope's constants resolvable. */
   const foldConstant = (node: ParseNode): bigint | null => foldIntegerConstant(node, constExactValue);
-  /** The representation an integer type gives a constant's bitwise operators and shifts, or undefined. */
-  const constantBitsOf = (type: Known): ConstantBits | undefined => {
-    const base = type?.Kind === 'parameterized' ? type.Base : type;
-    if (base?.Kind !== 'primitive') return undefined;
-    if (base.Name === 'bigint') return 'unbounded';
-    const size = (base.Arguments ?? [])[0];
-    return (base.Name === 'int' || base.Name === 'uint') && typeof size === 'number' && size > 0
-      ? { width: size, signed: base.Name === 'int' } : undefined;
-  };
   /**
    * `foldConstant` at a position of the type _type_ (#sec-contextual-types):
    * the arithmetic is exact as it is anywhere, and the bitwise operators and
@@ -23810,7 +23945,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // initializer, resolved here - so a use elsewhere cannot capture a
     // different binding of the same name.
     const closed = copyConstantExpression(initializer, constClosedInitializer);
-    if (closed) frame.constClosedInitializers.set(name, closed);
+    if (closed) {
+      frame.constClosedInitializers.set(name, closed);
+      journalSet(constantByInitializer, initializer, closed);
+    }
   };
 
   // Validate maximal expression roots whose value supplies no destination type.
