@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluatedSequence, expectStaticTypeError, ok } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectStaticTypeError, observeScript, ok } from '../harness.mts';
 
 test.each([
   ['replaced Proxy', 'Proxy=function(){};', 'function f(a:[].<uint8>){new Proxy(a,{});}f([1]);"ok";'],
@@ -24,4 +24,28 @@ test('an eval checks against its real outer lexical binding', () => {
 
 test('a canonical unused constructor alias is still known', () => {
   expectStaticTypeError('const P=Proxy;function f(a:[].<uint8>){new P(a,{});}');
+});
+
+test.each([
+  ['Proxy.revocable(new C(),{});', 'rt-proxy-storage'],
+  ['const b=new ArrayBuffer(64);new C(b,0);', 'rt-call-argument'],
+])('a proved intrinsic operation keeps the constructor at the following read: %s', (operation, rule) => {
+  expect(observeScript('value class C{n:uint8=1;}' + operation)).toMatchObject({
+    bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule, phase: 'static' },
+  });
+});
+
+test.each([
+  'Object.defineProperty(Proxy,"revocable",{get(){calls++;C=class{};return function(){};}});Proxy.revocable(new C(),{});',
+  'const Proxy={get revocable(){calls++;C=class{};return ()=>{};}};Proxy.revocable(new C(),{});',
+  'const ArrayBuffer=class {constructor(){calls++;C=class{constructor(b,i){}};}};const b=new ArrayBuffer(1);new C(b,0);',
+  'const b=new ArrayBuffer({valueOf(){calls++;C=class{constructor(b,i){}};return 1;}});new C(b,0);',
+  'const b=new ArrayBuffer(1,{get maxByteLength(){calls++;C=class{constructor(b,i){}};return 8;}});new C(b,0);',
+  'const s=new WeakSet.<object>();Object.defineProperty(s,"add",{get(){calls++;C=class{};return ()=>{};}});s.add(new C());',
+  'Object.defineProperty(WeakMap.prototype,"set",{get(){calls++;C=class{};return ()=>{};}});const m=new WeakMap.<object,uint8>();m.set(new C(),1);',
+  'Object.defineProperty(FinalizationRegistry.prototype,"unregister",{get(){calls++;C=class{};return ()=>{};}});'
+    + 'const m=new FinalizationRegistry.<uint32>((h)=>{});m.unregister(new C());',
+  'const seed={*[Symbol.iterator](){calls++;C=class{};yield {};}};const s=new WeakSet.<object>(seed);s.add(new C());',
+])('a getter, shadow, coercion or iterator can replace the later constructor once: %s', (source) => {
+  expect(evaluated('let calls=0;value class C{n:uint8=1;}' + source + 'String(calls);')).toBe('1');
 });

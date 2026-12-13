@@ -48,7 +48,10 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
       case 'nominal': {
         copy.Arguments = copy.Arguments.map((argument) => typeof argument === 'number' ? argument : walk(argument, context));
         if (keysOnly) break;
-        if (copy.Declaration.type === 'InterfaceDeclaration') {
+        // A higher-kinded alias argument carries the identity of the
+        // declaration's activation. Looking it up never applies the alias.
+        if (copy.Declaration.type === 'InterfaceDeclaration'
+          || copy.Declaration.type === 'TypeAliasDeclaration' && copy.Declaration.TypeParameters && !copy.Arguments.length) {
           let published = resolvedDeclaration(context, copy.Declaration);
           if (!published) {
             const source = declarationModuleEnvironment(context, copy.Declaration);

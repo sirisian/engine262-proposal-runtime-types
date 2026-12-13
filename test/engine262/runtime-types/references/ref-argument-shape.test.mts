@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { expectThrown, ok } from '../harness.mts';
+import { evaluated, expectThrown, ok } from '../harness.mts';
 
 /**
  * Spec: #sec-reference-parameters-and-arguments with #sec-type-errors. A `ref` parameter is
@@ -81,3 +81,17 @@ test('borrowing a const is permitted; the WRITE is what fails', () => {
   // only reads is an ordinary program.
   expect(ok(dead('function f(ref a: uint8) { } const n: uint8 = uint8(1); f(ref n);'))).toBe(true);
 });
+
+test.each(['Math.max', 'Math.max.call', 'new Object', 'new C', 'new D'])(
+  'abrupt reference decay restores the caller of %s', (callee) => {
+    expect(evaluated(`
+      let a: [].<uint8> = [1];
+      class C {}
+      class D extends C {}
+      let out = "";
+      try { ${callee}(ref a[0], (a.reserve(64), 7)); }
+      catch (e) { out = e.name + "/" + e.message; }
+      out + "/" + String(Math.max(1, 3));
+    `)).toMatch(/^TypeError\/.*array.*grown\/3$/);
+  },
+);

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, expectThrown } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * A conversion that cannot succeed, refused before running where its operands are known.
@@ -28,6 +28,8 @@ test('a primitive converts to a class only by a conversion the class declares', 
   const C = 'class V { x: uint8 = 0; constructor(n: uint8) { this.x = n; } } ';
   expect(evaluated(`${C}String((3 := V).x) + " " + String(V(4).x);`)).toBe('3 4');
   expectThrown(`${C}"s" := V;`, 'a string is not a conversion source');
-  // A class over a built-in is left to the run time.
-  expectThrown('class V extends Error { x: uint8 = 0; } "s" := V;', 'is not assignable to');
+  // Superclass forwarding declares no conversion to the derived class.
+  expect(observeScript('class V extends Error { x: uint8 = 0; } "s" := V;'))
+    .toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError',
+      diagnostic: { rule: 'rt-explicit-conversion', phase: 'static', arguments: [`"'s'"`, '"V"'] } });
 });

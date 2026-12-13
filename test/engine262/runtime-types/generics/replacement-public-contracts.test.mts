@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { expectStaticTypeError, ok } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectStaticTypeError, observeScript, ok } from '../harness.mts';
 
 // #sec-class-replacement-contracts
 
@@ -125,4 +125,142 @@ test('undefined-admitting replacement constructor preserves omission', () => {
 
 test('untyped replacement constructor accepts copied arguments', () => {
   expect(ok('class B<T: type> { constructor(x: T) {} } class B<uint8> { constructor(x) {} } new B.<uint8>(1);')).toBe(true);
+});
+
+// A case evaluates its heritage on selection. A script class binding may
+// change after the family is checked and before any application is made.
+const method = 'class B<T: type> { m(x: T): T { return x; } } class B<uint8> extends A {} ';
+
+test('a case inherits the method of the actual parent at selection', () => {
+  expect(evaluated('class A {} ' + method
+    + 'A = class { m(x: uint8): uint8 { return x; } }; const b = new B.<uint8>(); String(b.m(9));')).toBe('9');
+  expect(evaluatedSequence(['class A {} ' + method,
+    'A = class { m(x: uint8): uint8 { return x; } }; const b = new B.<uint8>(); String(b.m(9));'])).toBe('9');
+});
+
+test('failed publication does not cache a case and a successful retry does', () => {
+  expect(evaluated(`
+    let runs = 0;
+    class A { m(x: uint8): uint8 { return x; } }
+    class B<T: type> { m(x: T): T { return x; } }
+    class B<uint8> extends A { static { runs++; } }
+    A = class {};
+    let result = "";
+    try { B.<uint8>; } catch (e) { result = e.name; }
+    A = class { m(x: uint8): uint8 { return x; } };
+    const K = B.<uint8>;
+    A = class {};
+    result + "/" + String(runs) + "/" + String(K === B.<uint8>);
+  `)).toBe('TypeError/2/true');
+});
+
+test('closed incompatibilities still fail at the declaration', () => {
+  for (const source of [
+    'class A { m(x: string): string { return x; } } const Saved = A; ' + method.replace('extends A', 'extends Saved'),
+    'class A { constructor(x: string) {} } const Saved = A; class B<T: type> { constructor(x: T) {} } class B<uint8> extends Saved {}',
+    'class A {} class B<T: type> { constructor(x: T) {} } class B<uint8> extends A { constructor(x: string) { super(); } }',
+    'class A {} class B<T: type> { x: T; } class B<uint8> extends A { x: string = ""; }',
+  ]) {
+    expect(observeScript(source)).toMatchObject({
+      bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { code: 'RT_SPECIALIZATION_CONTRACT' },
+    });
+  }
+});
+
+test.each([
+  ['missing method', 'class A {} ' + method],
+  ['wrong method', 'class A { m(x: string): string { return x; } } ' + method],
+  ['method mode', 'class A { m(x: uint8): void {} } class B<T: type> { m(ref x: T): void {} } class B<uint8> extends A {}'],
+  ['readonly field', 'class A { readonly x: uint8 = 0; } class B<T: type> { x: T; } class B<uint8> extends A {}'],
+  ['narrow setter', 'class A { get x(): uint8 { throw 0; } set x(v: uint8) {} } class B<T: type> { get x(): T { throw 0; } set x(v: T | string) {} } class B<uint8> extends A {}'],
+  ['absent constructor', 'class A {} class B<T: type> { constructor(x: T) {} } class B<uint8> extends A {}'],
+  ['loss of omission', 'class A { constructor(x: uint8) {} } class B<T: type> { constructor(x?: T) {} } class B<uint8> extends A {}'],
+  ['wrong capture', 'class A<U: type> { constructor(x: U) {} } class B<T: type> { constructor(x: T) {} } class B<const E> extends A.<string> {}'],
+])('an unresolved base is checked before publication for %s', (_, declarations) => {
+  expect(observeScript(declarations + ' B.<uint8>;')).toMatchObject({
+    bodyEntered: true, errorClass: 'TypeError', completion: { Type: 'throw' },
+  });
+});
+
+test('checking the actual base never runs the getter, parameter default or constructor', () => {
+  expect(evaluated(`
+    function fail(): uint8 { throw 1; }
+    class A { constructor(x: uint8 = fail()) { throw 2; } get x(): uint8 { throw 3; } }
+    class B<T: type> { constructor(x?: T) {} get x(): T { throw 4; } }
+    class B<uint8> extends A {}
+    B.<uint8>; "ok";
+  `)).toBe('ok');
+});
+
+test('inherited contracts close in the selected ancestor frame', () => {
+  expect(evaluated(`
+    let result = "";
+    class A<U: type> { constructor(x: U) { result = String(x); } m(x: U): U { return x; } }
+    class B<T: type> { constructor(x: T) {} m(x: T): T { return x; } }
+    class B<const E> extends A.<E> {}
+    const b = new B.<uint8>(7);
+    result + "/" + String(b.m(9));
+  `)).toBe('7/9');
+});
+
+test('a saved specialization inherits a reference constructor and a reference method', () => {
+  expect(evaluated(`
+    class A { constructor(ref x: uint8) { x = 9; } m(ref x: uint8): void { x = 7; } }
+    class B<T: type> { constructor(ref x: T) {} m(ref x: T): void {} }
+    class B<uint8> extends A {}
+    let x: uint8 = 1;
+    const K = B.<uint8>;
+    const b = new K(ref x);
+    const first = x;
+    b.m(ref x);
+    String(first) + "/" + String(x);
+  `)).toBe('9/7');
+});
+
+test('an inherited value constructor cannot satisfy a reference contract', () => {
+  expect(evaluated(`
+    let calls = 0;
+    class A { constructor(x: uint8) { calls++; } }
+    class B<T: type> { constructor(ref x: T) {} }
+    class B<uint8> extends A {}
+    let result = "";
+    try { B.<uint8>; } catch (e) { result = e.name; }
+    result + "/" + String(calls);
+  `)).toBe('TypeError/0');
+});
+
+test('implicit typed constructor contracts preserve both zero and the largest accepted count', () => {
+  for (const source of [
+    'class B<T: type> { x: T; } class B<uint8> { x: uint8 = 0; constructor(x: uint8) {} }',
+    'class B<T: type> { x: T; constructor(x?: T) {} } class B<uint8> { x: uint8 = 0; }',
+  ]) {
+    expect(observeScript(source)).toMatchObject({ bodyEntered: false, diagnostic: { code: 'RT_SPECIALIZATION_CONTRACT' } });
+  }
+  for (const source of [
+    'class A { constructor(x: uint8) {} } class B<T: type> { x: T; } class B<uint8> extends A { x: uint8 = 0; }',
+    'class A {} class B<T: type> { x: T; constructor(x?: T) {} } class B<uint8> extends A { x: uint8 = 0; }',
+  ]) {
+    expect(observeScript(source + ' B.<uint8>;')).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  }
+  expect(evaluated('class B<T: type> { x: T; } class B<uint8> { x: uint8 = 0; constructor(x: uint8 = 7) { this.x = x; } }'
+    + 'String(new B.<uint8>().x);')).toBe('7');
+});
+
+test('public string keys beginning with # remain distinct from private names', () => {
+  expectStaticTypeError('class B<T: type> { "#x": T; } class B<uint8> {}');
+  expectStaticTypeError('class B<T: type> { ["#x"](): T { throw 0; } } class B<uint8> {}');
+  expect(evaluated('class B<T: type> { #x: T; } class B<uint8> {} B.<uint8>; "ok";')).toBe('ok');
+});
+
+test('inherited symbol keys compare by identity and use their description in diagnostics', () => {
+  const group = `
+    const key = Symbol("run");
+    const other = Symbol("run");
+    class A { [key](x: uint8): uint8 { return x; } }
+    class B<T: type> { [key](x: T): T { return x; } }
+    class B<uint8> extends A {}
+  `;
+  expect(evaluated(group + 'const b = new B.<uint8>(); String(b[key](9));')).toBe('9');
+  expect(evaluated(group.replace('class A { [key]', 'class A { [other]')
+    + 'let result = ""; try { B.<uint8>; } catch (e) { result = e.message; } result;')).toContain('[run]');
 });

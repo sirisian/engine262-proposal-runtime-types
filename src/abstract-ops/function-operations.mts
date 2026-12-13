@@ -157,6 +157,13 @@ export function isBuiltinFunctionObject(O: undefined | null | Value): O is Built
   return !!O && 'nativeFunction' in O;
 }
 
+// The implicit derived constructor forwards the original argument list to
+// the actual superclass. It has no parameter list of its own to bind.
+export function IsDefaultDerivedConstructor(F: FunctionObject): boolean {
+  return isBuiltinFunctionObject(F) && 'ConstructorKind' in F && F.ConstructorKind === 'derived'
+    && F.IsClassConstructor === Value.true;
+}
+
 export function isFunctionObject(O: Value): O is FunctionObject {
   return 'Call' in O;
 }
@@ -1155,11 +1162,11 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
   // on entry to %Function.prototype.call%, so the list it forwards to its
   // target carries values, and `bind` stores values in [[BoundArguments]]
   // rather than references.
-  // A specialization wrapper or overload dispatcher forwards to the selected
-  // function. Let that function distribute rests and enforce or decay
-  // references; these implementation wrappers are not value boundaries.
-  const forwardsArguments = SpecializedFunctionSignatureOf(F) !== undefined
+  // A specialization wrapper, overload dispatcher or default derived
+  // constructor leaves distribution and reference handling to the callee.
+  const forwardsResult = SpecializedFunctionSignatureOf(F) !== undefined
     || (F as { OverloadFunctions?: readonly Value[] }).OverloadFunctions !== undefined;
+  const forwardsArguments = forwardsResult || (isNew && IsDefaultDerivedConstructor(F));
   let decayed: Value[] | null = null;
   for (let i = 0; i < argumentsList.length; i += 1) {
     const arg = argumentsList[i]!;
@@ -1167,7 +1174,14 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
       if (decayed === null) {
         decayed = [...argumentsList] as Value[];
       }
-      decayed[i] = Q(yield* DecayReferenceValue(arg));
+      // A later argument can have invalidated this location. Restore the
+      // caller even when no native body is entered.
+      const read = EnsureCompletion(yield* DecayReferenceValue(arg));
+      if (read.Type !== 'normal') {
+        surroundingAgent.executionContextStack.pop(calleeContext);
+        return read;
+      }
+      decayed[i] = read.Value;
     }
   }
   if (decayed !== null) {
@@ -1202,7 +1216,7 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
     const returned = NormalCompletion(completion.Value || Value.undefined);
     // Dispatch/specialization wrappers forward the selected invocation's
     // checked result. The built-in call frame is not another value boundary.
-    if (forwardsArguments || SelectionOfValue(F) !== undefined) return TransferResultDependency(completion, returned);
+    if (forwardsResult || SelectionOfValue(F) !== undefined) return TransferResultDependency(completion, returned);
     // A genuine call adapter returns the target's checked constructor view.
     // This result grants no reference permission and carries no fresh literal.
     if (F.nativeFunction === FunctionProto_call || F.nativeFunction === FunctionProto_apply || F.nativeFunction === Reflect_apply) {

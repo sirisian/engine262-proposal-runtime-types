@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * A class applied to a HIGHER-KINDED argument specializes, and two such
@@ -19,9 +19,8 @@ import { evaluated, expectThrown } from '../harness.mts';
  * reported bare `B`, so every kinded application of one class was the same type
  * at run time - which the clause forbids in as many words.
  *
- * The checker was never fooled, which is why this went unnoticed: it types
- * `new B.<Id>()` as `B.<Id>` and refuses a mismatch statically, so no program was
- * wrongly accepted. Only reflection disagreed.
+ * Check both phases. An annotation can hide missing declaration identity in
+ * an inferred const, and a late admission failure can hide a missed mismatch.
  */
 
 const ID = 'type Id<T: type> = T; type Wrap<T: type> = [1].<T>; ';
@@ -47,10 +46,7 @@ test('two applications binding different declarations are distinct', () => {
   expect(evaluated(`${ID}${B} String((type B.<Id>) === (type B.<Wrap>));`)).toBe('false');
 });
 
-test('the checker was already right, and stays right', () => {
-  // These passed before the fix too. They are here because they are what made the
-  // defect survivable - no program was wrongly ACCEPTED - and because a fix to
-  // the runtime side must not disturb them.
+test('the receiving annotation and the constructed specialization agree', () => {
   expect(evaluated(`${ID}${B} const b: B.<Id> = new B.<Id>(); "ok";`)).toBe('ok');
   expectThrown(`${ID}${B} const b: B.<Wrap> = new B.<Id>();`, '"B.<Id>" is not assignable to "B.<Wrap>"');
   // A bare construction at an annotated position constructs the annotation's
@@ -74,4 +70,58 @@ test('kinded argument validation is unchanged', () => {
   expectThrown(`${B} let b: B.<uint8>;`,
     '"uint.<8>" is not a generic declaration; "W" expects one taking "1"');
   expect(evaluated(`type One<A: type> = A; ${B} let b: B.<One>; "ok";`)).toBe('ok');
+});
+
+test.each(['B', 'X', '(X)', 'Y'])('a kinded argument belongs to the proved target %s', (target) => {
+  const source = `${ID}${B} const X = B; const Y = X; const b: B.<Wrap> = new ${target}.<Id>();`;
+  expect(observeScript(source)).toMatchObject({
+    bodyEntered: false, errorClass: 'StaticTypeError',
+    diagnostic: { code: 'RT_ASSIGNABILITY', arguments: ['"B.<Id>"', '"B.<Wrap>"'] },
+  });
+});
+
+test('kinded argument positions follow the parameter names', () => {
+  expect(observeScript(`${ID} class Pair<W<_>: type, T: type> {}
+    const X = Pair; const b: Pair.<T: string, W: Wrap> = new X.<T: string, W: Id>();`)).toMatchObject({
+    bodyEntered: false, diagnostic: { code: 'RT_ASSIGNABILITY', arguments: ['"Pair.<Id, string>"', '"Pair.<Wrap, string>"'] },
+  });
+  expect(evaluated(`${ID}${B} const X = B; const b: B.<Id> = new X.<W: Id>(); String(Reflect.typeOf(b));`)).toBe('B.<Id>');
+});
+
+test('a kinded argument does not hide writes from specialization', () => {
+  expect(evaluated(`${ID}
+    let count = 0;
+    class A {}
+    class B<W<_>: type> { static { count++; A = class { constructor(x) {} }; } }
+    const b: B.<Id> = new B.<Id>();
+    new A(1);
+    String(count);
+  `)).toBe('1');
+});
+
+test('an inferred application closes the declaration argument through its own binding', () => {
+  expect(evaluated(`${ID}${B}
+    const X = B;
+    B = class<U: type> {};
+    const x = new X.<Id>();
+    String(Reflect.typeOf(x) === (type B.<Id>));
+  `)).toBe('true');
+  expect(evaluated(`${B} const a = new B.<Identity>(); String(Reflect.typeOf(a) === (type B.<Identity>));`)).toBe('true');
+  expect(evaluatedSequence([ID, `${B} const a = new B.<Id>(); String(Reflect.typeOf(a));`])).toBe('B.<Id>');
+  expect(evaluated(`${B}${ID} const X = B; const a = new X.<Id>(); String(Reflect.typeOf(a));`)).toBe('B.<Id>');
+  expect(observeScript(`${ID}${B} const X = B; const a = new X.<Id>(); const b: B.<Wrap> = a;`))
+    .toMatchObject({ bodyEntered: false, diagnostic: { code: 'RT_ASSIGNABILITY', arguments: ['"B.<Id>"', '"B.<Wrap>"'] } });
+});
+
+test('two evaluations of a local alias keep distinct captures and share within the activation', () => {
+  expect(evaluated(`${B}
+    function make<T: type>() {
+      type Local<X: type> = [T, X];
+      const x = new B.<Local>();
+      const y = new B.<Local>();
+      if (Reflect.typeOf(x) !== Reflect.typeOf(y)) throw 1;
+      return Reflect.typeOf(x);
+    }
+    String(make.<string>() === make.<uint8>());
+  `)).toBe('false');
 });

@@ -22,9 +22,10 @@ import {
 import { __ts_cast__, isArray } from '../utils/language.mts';
 import { isBoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
+import { RetainArrayLikeArgument } from '../type-system/result-dependencies.mts';
+import { IsDefaultDerivedConstructor } from './function-operations.mts';
 import { NamedCallItemsOf } from './named-call.mts';
 import { RetainPropertyResult, ProjectResultDependency, RetainCopiedPropertyKey } from '#self';
-import { RetainArrayLikeArgument } from '../type-system/result-dependencies.mts';
 import {
   surroundingAgent,
 } from '#self';
@@ -256,7 +257,7 @@ export function* Construct(F: FunctionObject, argumentsList: Arguments = [], new
   Assert(IsConstructor(F));
   Assert(IsConstructor(newTarget));
   const items = NamedCallItemsOf(argumentsList);
-  if (items && !(F as { OverloadFunctions?: readonly Value[] }).OverloadFunctions?.length) {
+  if (items && !IsDefaultDerivedConstructor(F) && !(F as { OverloadFunctions?: readonly Value[] }).OverloadFunctions?.length) {
     argumentsList = Q(yield* BindCallArgumentItems(items, F));
   }
   return Q(yield* F.Construct(argumentsList, newTarget));

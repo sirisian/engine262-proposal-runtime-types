@@ -100,15 +100,15 @@ export function resolvedAliasContext(environment: EnvironmentRecord | null | und
  * same script is (round 5 follow-up, Q20, A+). */
 export function resolvedAliasDeclaration(environment: EnvironmentRecord | null | undefined, name: string): ParseNode | undefined {
   const binding = resolvedBinding(environment, name);
-  return binding ? genericAliasByBinding.get(binding) : undefined;
+  return binding ? genericAliasByBinding.get(binding)?.declaration : undefined;
 }
 
-/** A generic alias is published apart from the plain ones: no reader of a
- * resolved record sees it, only the checker's application of the declaration. */
-const genericAliasByBinding = new WeakMap<object, ParseNode>();
-export function recordGenericAliasDeclaration(environment: EnvironmentRecord, name: JSStringValue, declaration: ParseNode): void {
+/** Keep the descriptor for declaration arguments separate from plain alias
+ * expansion. It belongs to the evaluated binding, including its captures. */
+const genericAliasByBinding = new WeakMap<object, { declaration: ParseNode, record: TypeRecord }>();
+export function recordGenericAliasDeclaration(environment: EnvironmentRecord, name: JSStringValue, declaration: ParseNode, record: TypeRecord): void {
   const binding = RefBindingHolder(environment, name)?.bindings.get(name);
-  if (binding?.initialized && !binding.indirect && !binding.refLocation) genericAliasByBinding.set(binding, declaration);
+  if (binding?.initialized && !binding.indirect && !binding.refLocation) genericAliasByBinding.set(binding, { declaration, record });
 }
 
 /** An initialized immutable slot can establish an outer namespace for direct
@@ -147,8 +147,12 @@ export function resolvedDeclaration(environment: EnvironmentRecord, declaration:
       const name = key.stringValue();
       if (names.has(name)) continue;
       names.add(name);
-      const record = resolvedPublication(at, name, declaration)?.record;
-      if (!record) continue;
+      const binding = resolvedBinding(at, name);
+      if (!binding) continue;
+      const published = declaration.type === 'TypeAliasDeclaration' && declaration.TypeParameters
+        ? genericAliasByBinding.get(binding) : resolvedByBinding.get(binding);
+      if (!published || published.declaration !== declaration) continue;
+      const { record } = published;
       if (found && found !== record) return undefined;
       found = record;
     }

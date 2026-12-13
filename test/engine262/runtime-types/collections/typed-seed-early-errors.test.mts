@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError } from '../harness.mts';
+import { evaluated, expectStaticTypeError, observeScript } from '../harness.mts';
 
 /**
  * Spec: #sec-collection-construction.
@@ -26,4 +26,23 @@ test('a seed that converts, or that the checker cannot type, is unchanged', () =
   expect(evaluated('let es: [].<[string, number]> = [["a", 1]]; const m = new Map.<string, uint8>(es); String(m.get("a"));')).toBe('1');
   expect(evaluated('let raw = ["a"]; let r = "no"; try { new Set.<uint8>(raw); } catch (e) { r = "run time"; } r;')).toBe('run time');
   expect(evaluated('let s1: Set.<uint8> = new Set([1]); const s2 = new Set.<uint8>(s1); String(s2.size);')).toBe('1');
+});
+
+test('WeakMap adoption checks only surviving values even when keys use new', () => {
+  const head = 'const shared={}; class R{constructor(){return shared;}}';
+  for (const form of ['const m=new WeakMap.<object,uint8>', 'const m:WeakMap.<object,uint8>=new WeakMap']) {
+    expect(evaluated(head + form + '([[new R(),"bad"],[new R(),7]]);String(m.get(shared));')).toBe('7');
+    expect(evaluated(head + form + '([[shared,"bad"],[new R(),7],[{},8]]);String(m.get(shared));')).toBe('7');
+  }
+  expect(evaluated('let saved:object={};class R{constructor(){saved=this;}}'
+    + 'const m=new WeakMap.<object,uint8>([[new R(),"bad"],[saved,7]]);String(m.get(saved));')).toBe('7');
+});
+
+test.each([
+  'class R{} new WeakMap.<object,uint8>([[new R(),"bad"],[new R(),7]]);',
+  'const a={}; class R{constructor(){return a;}} new WeakMap.<object,uint8>([[{},"bad"],[new R(),7]]);',
+  'const a={}; class R{constructor(){return a;}} new WeakMap.<object,uint8>([[a,7],[new R(),"bad"],[{},8]]);',
+  'const a={}; class R{constructor(){return a;}} new WeakMap.<object,uint8>([[new R(),7],[new R(),"bad"]]);',
+])('a proven surviving WeakMap value must convert: %s', (source) => {
+  expect(observeScript(source)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-collection-seed', phase: 'static' } });
 });

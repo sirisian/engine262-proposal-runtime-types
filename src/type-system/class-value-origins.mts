@@ -462,7 +462,13 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
           if (inHeritage) return undefined;
         }
         const selected = bindingAt(node, name);
-        if (selected?.declaration.kind === 'class' && selected.declaration.node === at) return { source: at };
+        if (selected?.declaration.kind === 'class') {
+          if (selected.declaration.node === at) return { source: at };
+          // Only the primary declares a family binding. Inside a selected
+          // case the immutable inner name denotes that case's application.
+          if (at.type === 'ClassDeclaration' && child === at.ClassTail && isClassCase(at)
+              && casesOf(selected.declaration.node).includes(at)) return { source: at };
+        }
       }
     }
     const binding = bindingAt(node, name);
@@ -680,7 +686,9 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
       case 'ParenthesizedExpression': return observe(node, visit(node.Expression, state));
       case 'TypeArgumentsExpression': {
         const base = visit(node.Expression, state);
-        applyTypeEffects(node.TypeArguments, state, node);
+        if (!mutations.inertIntrinsicOperation(node)) {
+          applyTypeEffects(node.TypeArguments, state, node);
+        }
         return observe(node, base && { ...base, arguments: node.TypeArguments });
       }
       case 'CommaOperator': return observe(node, visit(node.ExpressionList, state));
@@ -734,16 +742,33 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
           const origin = observations.get(read);
           return origin && !origin.deeper && !origin.arguments ? origin.source : undefined;
         };
-        if (!(node.type === 'NewExpression' && callee && !callee.deeper && !callee.arguments
-          && inertErrorConstruction(node, callee.source, establishedSource))) effect(state, node, directEval(node));
+        if (!(node.type === 'NewExpression' && (mutations.inertIntrinsicOperation(node)
+          || callee && !callee.deeper && !callee.arguments && inertErrorConstruction(node, callee.source, establishedSource)))) {
+          effect(state, node, directEval(node));
+        }
         return observe(node, undefined);
       }
       case 'MemberExpression':
         visit(node.MemberExpression, state);
         visit(node.Expression, state);
-        if (!inertFieldAccess(node)) effect(state, node);
+        if (!inertFieldAccess(node) && !mutations.inertIntrinsicOperation(node)) effect(state, node);
         // Module namespace origin is separately proved by the linked checker.
         return observe(node, { source: node });
+      case 'SwitchStatement': {
+        visit(node.Expression, state);
+        const block = node.CaseBlock;
+        // Search continues past default before entering any clause body.
+        // Account for possible range/instance tests between label reads.
+        for (const clause of [...(block.CaseClauses_a ?? []), ...(block.CaseClauses_b ?? [])]) {
+          visit(clause.Expression, state);
+          effect(state, clause as Node);
+          suppress(clause.StatementList);
+        }
+        suppress(block.DefaultClause?.StatementList);
+        // Breaks and fallthrough are not modelled by this pass.
+        effect(state, node, true, true);
+        return undefined;
+      }
       case 'IfStatement': case 'ConditionalExpression': {
         const condition = node.type === 'IfStatement' ? node.Expression : node.ShortCircuitExpression;
         visit(condition, state);
@@ -848,7 +873,12 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
         }
         return undefined;
       }
-      case 'TypeAliasDeclaration': case 'TypeAnnotation': case 'TypeOperatorExpression':
+      case 'TypeAliasDeclaration':
+        // A generic declaration captures its environment. Only an application
+        // can reach the alias body, even if the body contains another application.
+        if (!node.TypeParameters) typeEffects(node, state);
+        return undefined;
+      case 'TypeAnnotation': case 'TypeOperatorExpression':
         typeEffects(node, state);
         return undefined;
       case 'BindingRestElement':

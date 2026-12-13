@@ -1,16 +1,16 @@
 import { expect, test } from 'vitest';
-import { evaluated, observeScript, settledAfterJobs } from '../harness.mts';
+import { evaluated, evaluatedSequence, observeScript, settledAfterJobs } from '../harness.mts';
 import { observeModuleGraph } from '../module-observer.mts';
 
 const base = 'abstract class P { abstract m(x:uint8):string where x>100; }';
 const child = 'class C extends P { m(y:uint8):string { entries++; return "body"; } }';
 
 test('concrete constants and erased arguments enforce the same renamed precondition', () => {
-  expect(observeScript('let entries=0;' + base + child + 'function never(){new C().m(20);}'))
-    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
-  for (const label of ['x', 'y']) {
-    expect(observeScript('let entries=0;' + base + child + `function never(){new C().m(${label}:20);}`))
-      .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
+  const captured = 'let entries=0;' + base + child + 'const Saved=C;';
+  for (const prefix of ['', 'x:', 'y:']) {
+    expect(observeScript(captured + `function never(){new Saved().m(${prefix}20);}`))
+      .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied', phase: 'pre-evaluation' } });
+    expect(evaluated(captured + `function never(){new Saved().m(${prefix}201);} "ok";`)).toBe('ok');
   }
   const source = 'let entries=0;' + base + child + 'function call(n:any){try{return new C().m(n);}catch(e){return e.name;}}';
   expect(evaluated(source + 'String(call(20))+"/"+String(call(201))+"/"+String(entries);')).toBe('TypeError/body/1');
@@ -82,4 +82,12 @@ test('a borrowed method keeps the declaring factory activation with a different 
     + 'const a:any=create(10),b:any=create(50),v:any=20;';
   expect(evaluated(source + 'a.m.call(b,v);')).toBe('body');
   expect(evaluated(source + 'let r;try{r=b.m.call(a,v);}catch(e){r=e.name;}r;')).toBe('TypeError');
+});
+
+test('an uncalled body can read a replacement global before its first invocation', () => {
+  for (const prefix of ['', 'x:', 'y:']) {
+    expect(evaluated('let entries=0;' + base + child + `function never(){new C().m(${prefix}20);} "ok";`)).toBe('ok');
+  }
+  expect(evaluatedSequence(['let entries=0;' + base + child + 'function later(){return new C().m(20);} "ready";',
+    'C=class{m(z){return "other";}}; later()+"/"+String(entries);'])).toBe('other/0');
 });

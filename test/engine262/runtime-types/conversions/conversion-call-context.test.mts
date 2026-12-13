@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown } from '../harness.mts';
+import { evaluated, expectThrown, observeScript } from '../harness.mts';
 
 /**
  * A conversion call - one whose callee names a TYPE - and what the checker knows about it (#sec-conversions).
@@ -69,8 +69,9 @@ test('a conversion call answers its target type everywhere, and a boundary check
   // through `any`, one.
   const F = 'function f(): uint32 { return 10; } function f(): string { return "10"; } ';
   // The overloaded callee and the `any` route: both are refused.
-  expectThrown(`${F} function h(a: uint8) { return 1; } function h(a: string) { return 2; }`
-    + ' String(h(uint32(f())));', 'not assignable');
+  expect(observeScript(`${F} function h(a: uint8) { return 1; } function h(a: string) { return 2; }`
+    + ' String(h(uint32(f())));')).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError',
+    diagnostic: { rule: 'rt-call-argument', phase: 'static', arguments: ['"uint.<32>"'] } });
   expectThrown('function h(a: uint8) { return 1; } const v: any = uint32(1); String(h(v));', 'is not assignable to');
 });
 

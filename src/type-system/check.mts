@@ -30,7 +30,7 @@ import { VarDeclaredNames } from '../static-semantics/VarDeclaredNames.mts';
 import { PropName } from '../static-semantics/PropName.mts';
 import { ConstructorMethod, ConstructorMethods } from '../static-semantics/ConstructorMethod.mts';
 import { refineLeftHandSideExpression } from '../runtime-semantics/AssignmentExpression.mts';
-import { firstUnreadableControl, readClassControls, readFieldControls, layoutControlsIn } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
+import { HasSubTargetDecorators, firstUnreadableControl, readClassControls, readFieldControls, layoutControlsIn } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { FirstEvaluabilityViolation, FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
 import { isRangeObject, endpointOf, type RangeObject } from '../intrinsics/Range.mts';
 import { DeclarativeEnvironmentRecord, RefBindingHolder, ResolveInitializedBinding, type EnvironmentRecord } from '../execution-context/Environment.mts';
@@ -102,6 +102,8 @@ import { ExcludedGlobalReach } from './fragment-library.mts';
 import { TypeExpressionEvaluabilityViolation } from './builder-evaluability.mts';
 import { LexicalMutationAnalysis } from './lexical-mutations.mts';
 import { needsComputedArgumentKinds, typeArgumentCore, writtenArgumentParameter } from './type-argument-order.mts';
+import { ReplacementConstructorMismatch, ReplacementMemberMismatch, type ReplacementConstructor } from './class-replacement.mts';
+import { isClassCase } from './class-application-effects.mts';
 import { ClassValueOrigins } from './class-value-origins.mts';
 import {
   iterationInterfaceRecord, protocolInterfaceRecord, registerProtocolReceiver, identityRecord, setParsedIdentityDeclaration, getParsedIdentityDeclaration, generatorPropertyType, GeneratorTypeOfProtocol } from './iteration-types.mts';
@@ -116,7 +118,7 @@ import {
   typeArgumentNameOf as typeArgumentNameOfShared,
   assignTypeArguments as assignTypeArgumentsShared,
 } from './type-argument-order.mts';
-import { signatureResult, ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsCallableContractSubtype, IsConstructorSignatureSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeStructural, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { signatureResult, ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeStructural, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
@@ -1713,9 +1715,19 @@ export function SpecializedAccessorReadViolation(declaration: ParseNode, binding
 }
 // Foreign consumers reuse descriptions produced in the declaration's checker.
 // Instance, constructor and static contracts must cross that boundary together.
-type CheckedConstructSignature = { Parameters: ParameterRecord[] };
+type CheckedConstructSignature = { Parameters: ParameterRecord[], Untyped?: boolean };
 const publishedConstructSignatures = new WeakMap<ParseNode, CheckedConstructSignature[]>();
 const publishedClassObjectTypes = new WeakMap<ParseNode, Known>();
+
+// A typed class with a closed, constructor-free chain promises construction
+// with zero arguments. Keep this out of ordinary calls through erased values.
+function replacementSignatures(signatures: readonly ReplacementConstructor[], type: Known | undefined): readonly ReplacementConstructor[] {
+  return !signatures.length && type && sealedWithDeclaredMembers(type) ? [{ Parameters: [] }] : signatures;
+}
+
+export function PublishedConstructSignaturesOf(declaration: ParseNode): readonly ReplacementConstructor[] {
+  return replacementSignatures(publishedConstructSignatures.get(declaration) ?? [], PublishedClassTypeOf(declaration));
+}
 
 export function PublishedClassTypeOf(declaration: object): TypeRecord | undefined {
   return publishedClassTypes.get(declaration);
@@ -1739,6 +1751,8 @@ export function ConditionalPartialConflictsOf(part: ParseNode): readonly Conditi
 /** Declaration evidence, before interface members augment the lookup shape. */
 export interface DeclaredClassContract {
   UnresolvedInterfaceBase?: boolean;
+  UnresolvedReplacementBase?: boolean;
+  Constructors: readonly ReplacementConstructor[];
   Structure: Extract<TypeRecord, { Kind: 'object' }>;
   Fields: readonly (string | SymbolValue)[];
   Call: TypeRecord | 'noncallable' | null;
@@ -12052,7 +12066,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const classBodyOf = (cls: ParseNode): readonly ParseNode[] => (cls as unknown as {
     ClassTail?: { ClassBody?: readonly ParseNode[] | null } | null,
   }).ClassTail?.ClassBody ?? [];
-  type ClassOrigin = ImportedConstructorOrigin;
+  type ClassOrigin = ImportedConstructorOrigin & {
+    /** A bare read of the immutable name inside a selected class case. */
+    readonly self?: ParseNode.ClassDeclaration;
+  };
   const { observations: classValueOrigins, containsPartial } = ClassValueOrigins(root, globalBindingMutations, classCasesOf);
   const constructorSelections = new WeakMap<ParseNode, ConstructorSelection>();
   // Contribution queries can reach a const before its ordinary source walk.
@@ -12226,6 +12243,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (seen.has(node) || seen.size >= 256) return undefined;
     seen.add(node);
     if (node.type === 'ClassExpression' || node.type === 'ClassDeclaration') {
+      if (node.type === 'ClassDeclaration' && isClassCase(node)) {
+        const primary = partialPrimaryOf(node);
+        if (primary?.type !== 'ClassDeclaration' || isClassCase(primary)) return undefined;
+        return { declaration: primary, self: node };
+      }
       if (!classDecorators(node)?.length || decoratorsReplaceNothing(node)) return { declaration: node };
       return bounded ? { declaration: node, bounded: true } : undefined;
     }
@@ -12238,12 +12260,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if ((captured as { deeper?: boolean }).deeper && !narrowing) return undefined;
       if (captured.source !== node) {
         const origin = stableClassOrigin(captured.source, seen, bounded, narrowing);
-        return origin && (captured.arguments ? { ...origin, arguments: captured.arguments, selection: undefined } : origin);
+        return origin && (captured.arguments ? { ...origin, self: undefined, arguments: captured.arguments, selection: undefined } : origin);
       }
     }
     if (node.type === 'TypeArgumentsExpression') {
       const origin = stableClassOrigin(node.Expression, seen, bounded, narrowing);
-      return origin ? { ...origin, arguments: node.TypeArguments, selection: undefined } : undefined;
+      return origin ? { ...origin, self: undefined, arguments: node.TypeArguments, selection: undefined } : undefined;
     }
     const publishedOrigin = (declaration: ParseNode | undefined): ClassOrigin | undefined => {
       const exact = declaration && checkedClassOrigins.get(declaration);
@@ -12703,7 +12725,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const completed = environment ? InstantiateCheckedBindings(descriptions, environment) : descriptions;
       const construct = completed.get('construct');
       if (construct?.Kind === 'function') {
-        constructSignatures.set(n, construct.Signatures.map((signature) => ({ Parameters: [...signature.Parameters] })));
+        constructSignatures.set(n, construct.Signatures.map((signature) => ({
+          Parameters: [...signature.Parameters], Untyped: signature.Untyped,
+        })));
       }
       const family = completed.get('instance')!;
       const members = completed.get('members');
@@ -13625,7 +13649,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // than holds. Before the parser admitted a second, the last one written won
     // by overwriting; now the second would be silently discarded instead, which
     // is worse - it parses, type-checks, and never runs.
-    const construct: { Parameters: ParameterRecord[] }[] = [];
+    const construct: CheckedConstructSignature[] = [];
     const accessorKeys = new Set<string | SymbolValue>();
     const getterKeys = new Set<string | SymbolValue>();
     const setterKeys = new Set<string | SymbolValue>();
@@ -13740,7 +13764,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             construct.push({
               Parameters: cparams,
               Untyped: !(md.UniqueFormalParameters ?? []).some((p) => !!(p as { TypeAnnotation?: unknown }).TypeAnnotation || !!(p as { Ref?: boolean }).Ref),
-            } as { Parameters: ParameterRecord[] });
+            });
           }
           continue;
         }
@@ -14588,49 +14612,30 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       ? caseShape.Structure.Properties : kase.Properties;
     const primaryFields = primaryShape?.Kind === 'nominal' && primaryShape.InstanceFieldKeys
       ? new Set(primaryShape.InstanceFieldKeys) : primary.fieldProperties;
+    // A case reads its heritage when selected, possibly in another Script.
+    // Only the inherited portion can wait for the actual constructor.
+    const openBase = DeclaredClassContractOf(caseNode)?.UnresolvedReplacementBase;
     for (const member of primaryMembers) {
-      if ((typeof member.key === 'string' && member.key.startsWith('#')) || member.protected) continue;
-      const declaredOwn = caseMembers.find((m) => m.key === member.key);
-      const own = declaredOwn && applied ? { ...declaredOwn,
-        type: substituteTypeParameters(declaredOwn.type, applied.captures) ?? declaredOwn.type,
-        writeType: declaredOwn.writeType ? substituteTypeParameters(declaredOwn.writeType, applied.captures) ?? declaredOwn.writeType : undefined,
-      } : declaredOwn;
-      if (!own) {
-        fail(`it has no \`${member.key}\``);
-        continue;
-      }
-      // A read compared over a parameter is deferred to its bindings; the
-      // write below is judged on its own either way.
-      const wanted = substituteTypeParameters(member.type, bindings) ?? member.type;
-      if (!mentionsTypeParameter(wanted) && !mentionsTypeParameter(own.type) && (!IsAssignable(own.type, wanted)
-        || (own.type.Kind === 'function' && wanted.Kind === 'function' && !IsCallableContractSubtype(own.type, wanted)))) {
-        fail(`its \`${String(member.key)}\` is ${displayType(own.type)}, not assignable to ${displayType(wanted)}`);
-      }
-      // Methods are callable obligations. Fields and accessor setters also
-      // preserve every write the primary permits, independently of reads.
-      const write = member.writeType ?? (!member.readonly && primaryFields.has(member.key) ? member.type : null);
-      if (write) {
-        const wantedWrite = substituteTypeParameters(write, bindings) ?? write;
-        const actualWrite = own.writeType ?? (!own.readonly ? own.type : null);
-        if (!mentionsTypeParameter(wantedWrite) && (!actualWrite
-          || (!mentionsTypeParameter(actualWrite) && !IsAssignable(wantedWrite, actualWrite)))) {
-          fail(`its \`${String(member.key)}\` does not preserve the primary's writable contract`);
-        }
-      }
+      if (openBase && interfaceMemberKeyMayVary(caseNode, member.key, true)) continue;
+      const actual = caseMembers.find((m) => m.key === member.key);
+      const mismatch = ReplacementMemberMismatch({
+        ...member, type: substituteTypeParameters(member.type, bindings) ?? member.type,
+        writeType: substituteTypeParameters(member.writeType ?? null, bindings) ?? undefined,
+      }, primaryFields.has(member.key), actual && applied ? {
+        ...actual, type: substituteTypeParameters(actual.type, applied.captures) ?? actual.type,
+        writeType: substituteTypeParameters(actual.writeType ?? null, applied.captures) ?? undefined,
+      } : actual);
+      if (mismatch) fail(mismatch);
     }
-    for (const signature of constructSignatures.get(primaryNode) ?? primary.construct) {
-      const wanted = { ...signature, Parameters: signature.Parameters.map((q) => ({
+    if (openBase && caseNode.type === 'ClassDeclaration' && !ConstructorMethod(caseNode.ClassTail.ClassBody ?? [])) return;
+    const cases = replacementSignatures(constructSignatures.get(caseNode) ?? kase.construct, caseShape).map((candidate) => ({ ...candidate, Parameters: candidate.Parameters.map((q) => ({
+      ...q, Type: applied ? substituteTypeParameters(q.Type, applied.captures) ?? q.Type : q.Type,
+    })) }));
+    for (const signature of replacementSignatures(constructSignatures.get(primaryNode) ?? primary.construct, primaryShape)) {
+      const mismatch = ReplacementConstructorMismatch({ ...signature, Parameters: signature.Parameters.map((q) => ({
         ...q, Type: substituteTypeParameters(q.Type, bindings) ?? q.Type,
-      })), Return: voidType };
-      if (wanted.Parameters.some((q) => mentionsTypeParameter(q.Type))) continue;
-      const cases = (constructSignatures.get(caseNode) ?? kase.construct).map((candidate) => ({ ...candidate, Parameters: candidate.Parameters.map((q) => ({
-        ...q, Type: applied ? substituteTypeParameters(q.Type, applied.captures) ?? q.Type : q.Type,
-      })) }));
-      const accepts = (cases.length === 0 && wanted.Parameters.every((q) => q.Optional || q.Rest || q.DeclaredDefault))
-        || cases.some((candidate) => IsConstructorSignatureSubtype({ ...candidate, Return: voidType }, wanted));
-      if (!accepts) {
-        fail(`its constructor does not accept (${wanted.Parameters.map((q) => displayType(q.Type)).join(', ')})`);
-      }
+      })) }, cases);
+      if (mismatch) fail(mismatch);
     }
   };
   /** #sec-specialization-lists: an alias family's CASES, in the primary's own statement list. */
@@ -15121,6 +15126,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const unresolvedInterfaceBase = implemented.length > 0 && hasUnresolvedHeritage(n);
     declaredClassContracts.set(n, {
       UnresolvedInterfaceBase: unresolvedInterfaceBase || undefined,
+      UnresolvedReplacementBase: n.type === 'ClassDeclaration' && isClassCase(n) && hasUnresolvedHeritage(n) || undefined,
+      Constructors: construct,
       Structure: { Kind: 'object', Properties: declaredProperties.map((property) => ({ ...property, readonly: !!property.readonly })), IndexSignatures: [] },
       Fields: [...acc.fieldProperties.keys()],
       Call: implemented.length ? classCallCapability(n) : null,
@@ -15645,7 +15652,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (inherited?.length) {
         const contract = SubstituteTypeArguments({ Kind: 'function', Signatures: inherited.map((signature) => ({ ...signature, Return: instance })) } as TypeRecord,
           base.Declaration as ParseNode, base.Arguments);
-        if (contract.Kind === 'function') constructSignatures.set(n, contract.Signatures.map((signature) => ({ Parameters: [...signature.Parameters] })));
+        if (contract.Kind === 'function') constructSignatures.set(n, contract.Signatures.map((signature) => ({
+          Parameters: [...signature.Parameters], Untyped: signature.Untyped,
+        })));
       }
     }
     // The RUNTIME builds its own nominal
@@ -15812,10 +15821,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // argument for that slot; a bare alias is not an empty application here.
     const defaultParameter = node.parent;
     if (defaultParameter?.type === 'TypeParameter' && defaultParameter.TypeParameterDefault === node && (defaultParameter.Arity ?? 0) > 0) return true;
-    if (isHigherKindedArgument(node, (name) => declarationAt(node, name,
-      functionNodes.get(name) ?? classNodes.get(name) ?? aliasNodes.get(name) ?? interfaceNodes.get(name)))) return true;
     const list = node.parent;
     const application = list?.parent;
+    if (list?.type === 'TypeArguments' && application?.type === 'TypeArgumentsExpression') {
+      // An alias has no parameter list of its own. Ask the family captured
+      // by this application before treating a bare argument as a type.
+      const origin = stableClassOrigin(application.Expression);
+      if (origin) {
+        const parameters = origin.declaration.TypeParameters?.TypeParameterList ?? [];
+        const arg = node as ParseNode.Type;
+        return !!writtenArgumentParameter(parameters, arg, list.TypeArgumentList.indexOf(arg))?.Arity;
+      }
+    }
+    if (isHigherKindedArgument(node, (name) => declarationAt(node, name,
+      functionNodes.get(name) ?? classNodes.get(name) ?? aliasNodes.get(name) ?? interfaceNodes.get(name)))) return true;
     if (list?.type !== 'TypeArguments' || application?.type !== 'TypeArgumentsExpression') return false;
     // A member application gets its parameter list from the receiver's
     // callable contract, rather than from a top-level declaration name.
@@ -18999,12 +19018,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const argument = source === root ? LexicalTypeParameterArgument(checkingEnvironment, intrinsicName) : undefined;
           if (argument) return argument;
         }
+        const higherKindedArgument = !node.TypeArguments && isHigherKindedPosition(node);
         const selected = publishedClass?.declaration ?? qualified?.declaration ?? declarationAt(node.TypeName.IdentifierReference, intrinsicName,
           classNodes.get(intrinsicName) ?? aliasNodes.get(intrinsicName) ?? interfaceNodes.get(intrinsicName) ?? enumNodes.get(intrinsicName))
           // A generic alias an earlier script published is applied here as one
           // declared in this script would be (Q20, A+); a plain one is already
           // read from its publication by lookupAlias.
-          ?? (node.TypeArguments && !lexicalBinding && !parameterInScope && node.TypeName.MemberNames.length === 0
+          ?? ((node.TypeArguments || higherKindedArgument) && !lexicalBinding && !parameterInScope && node.TypeName.MemberNames.length === 0
             ? resolvedAliasDeclaration(checkingEnvironment, intrinsicName) as ParseNode.TypeAliasDeclaration | undefined : undefined);
         const aliasDeclaration = selected?.type === 'TypeAliasDeclaration' ? selected : undefined;
         // An immutable class-expression binding denotes the expression's
@@ -19036,7 +19056,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (node.TypeName.MemberNames.length === 0 && intrinsicParameters(intrinsicName)
             && !lexicalBinding && !parameterInScope && !shadowedByProgram(intrinsicName)
             && !aliasDeclaration && !classDeclaration && !interfaceDeclaration) {
-          if (!node.TypeArguments && isHigherKindedPosition(node)) return intrinsicDeclarationRecord(intrinsicName)!;
+          if (higherKindedArgument) return intrinsicDeclarationRecord(intrinsicName)!;
           const written = node.TypeArguments?.TypeArgumentList ?? [];
           const arguments_: (TypeRecord | number)[] = [];
           for (const argument of written) {
@@ -19062,7 +19082,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const appliedName = node.TypeName.IdentifierReference.name;
         const genericDeclaration = aliasDeclaration ?? interfaceDeclaration;
         const genericParameters = (genericDeclaration as ParseNode.TypeAliasDeclaration | ParseNode.InterfaceDeclaration | undefined)?.TypeParameters?.TypeParameterList ?? [];
-        const higherKindedArgument = !node.TypeArguments && isHigherKindedPosition(node);
+        if (higherKindedArgument && intrinsicName === 'Identity' && !node.TypeName.MemberNames.length
+            && !lexicalBinding && !selected && !parameterInScope) {
+          const identity = getParsedIdentityDeclaration();
+          if (identity) return identity;
+        }
         // #sec-higher-kinded-parameters: this position binds the declaration,
         // even when its alias body has a known structural shape.
         const constructorDeclaration = genericDeclaration ?? classDeclaration;
@@ -31017,7 +31041,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // supplies no inferred instance through its declaration's type name.
         if (origin && !application) {
           const declared = instanceTypeOf(origin.declaration);
-          return ownBodyConstruction(node, declared) ?? constructedType(node, declared);
+          return origin.self ? classBodySelfType(origin.self) : ownBodyConstruction(node, declared) ?? constructedType(node, declared);
         }
         if (target && target.type === 'IdentifierReference' && !application) {
           const targetName = (target as { name: string }).name;
@@ -35664,67 +35688,49 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       name: narrowableName(operand) ?? NON_PATH, type: s, subjectType: s, negated: false, verdict, display: `${operator} ${String(c)}`,
     } as NarrowingFact;
   };
-  /**
-   * #table-narrowing-forms, the `v === w` row: two operands each of one literal
-   * type over one base are equal exactly where their values are, so the
-   * comparison can never fail or never succeed.
-   */
-  let programWritten: Set<string> | undefined;
-  // A constructor that returns a value may return an existing object.
-  const constructorReturnsValue = (classNode: unknown): boolean => {
-    const tail = ((classNode as { ClassTail?: unknown }).ClassTail ?? classNode) as { ClassBody?: { ClassElementList?: readonly unknown[] } | readonly unknown[] | null };
-    const body = tail.ClassBody;
-    const elements = (Array.isArray(body) ? body : (body as { ClassElementList?: readonly unknown[] } | null)?.ClassElementList) ?? [];
-    const nameOf = (el: unknown): string | undefined => {
-      const e = el as { MethodDefinition?: unknown, ClassElementName?: unknown };
-      const n = (e.MethodDefinition as { ClassElementName?: unknown } | undefined)?.ClassElementName ?? e.ClassElementName;
-      const found = n as { name?: string, value?: string, PropertyName?: { name?: string, value?: string } } | undefined;
-      return found?.name ?? found?.value ?? found?.PropertyName?.name ?? found?.PropertyName?.value;
-    };
-    const nested = new Set(['FunctionExpression', 'FunctionDeclaration', 'ArrowFunction', 'AsyncArrowFunction', 'ClassExpression',
-      'ClassDeclaration', 'MethodDefinition', 'GeneratorExpression', 'AsyncFunctionExpression']);
-    const returns = (node: unknown, top: boolean): boolean => {
-      if (!node || typeof node !== 'object') return false;
-      if (Array.isArray(node)) return node.some((n) => returns(n, top));
-      const n = node as { type?: string, Expression?: unknown };
-      if (!top && n.type && nested.has(n.type)) return false;
-      if (n.type === 'ReturnStatement' && n.Expression) return true;
-      return Object.entries(node).some(([k, v]) => k !== 'parent' && k !== 'location' && returns(v, false));
-    };
-    return elements.some((el) => nameOf(el) === 'constructor' && returns(el, true));
-  };
-  /**
-   * #table-narrowing-forms, the `v === w` row: an object, array, function,
-   * arrow, class or regular-expression literal, or a `new` of a class binding
-   * the program never writes whose constructor returns no value, creates a
-   * value no other operand holds.
-   */
-  const isFresh = (node: ParseNode | null | undefined): boolean => {
-    const core = node ? unparenthesized(node) ?? node : null;
-    if (!core) return false;
-    if (['ObjectLiteral', 'ArrayLiteral', 'FunctionExpression', 'ArrowFunction', 'AsyncArrowFunction', 'AsyncFunctionExpression',
-      'GeneratorExpression', 'AsyncGeneratorExpression', 'ClassExpression', 'RegularExpressionLiteral'].includes(core.type)) return true;
-    if (core.type !== 'NewExpression') return false;
-    const callee = (core as unknown as { MemberExpression?: ParseNode }).MemberExpression;
-    const name = callee && callee.type === 'IdentifierReference' ? (callee as unknown as { name: string }).name : null;
-    if (!name) return false;
-    programWritten ??= flowWrites(root);
-    if (programWritten.has(name)) return false;
-    const declaration = classDeclarationOf(staticType(core) as TypeRecord) as { ClassTail?: { ClassHeritage?: unknown } } | undefined;
-    if (!declaration || declaration.ClassTail?.ClassHeritage) return false;
-    return !constructorReturnsValue(declaration);
+  // #sec-narrowing-flow: allocation excludes identities captured earlier.
+  // To exclude a later read, the result must also stay private until the
+  // expression completes. A constructor or static block can publish `this`.
+  const decoratedMember = (node: ParseNode): boolean =>
+    !!nodeField<readonly ParseNode.Decorator[]>(node, 'Decorators')?.length || HasSubTargetDecorators(node);
+  const freshIdentity = (expression: ParseNode, position: 'earlier' | 'later'): boolean => {
+    const core = unparenthesized(expression);
+    if (isFunctionLiteral(core)) return !decoratedMember(core);
+    switch (core.type) {
+      case 'ArrayLiteral': case 'RegularExpressionLiteral': return true;
+      case 'ObjectLiteral':
+        return position === 'later' || !core.Decorators?.length && !core.PropertyDefinitionList.some(decoratedMember);
+      case 'ClassExpression':
+        return !classDecorators(core)?.length && (position === 'later' || !core.ClassTail.ClassBody?.some((member) =>
+          decoratedMember(member) || member.type === 'ClassStaticBlock' || member.type === 'FieldDefinition' && member.static));
+      case 'NewExpression': {
+        if (core.PlacementArguments) return false;
+        // The result type can be absent, or promised by a construct signature
+        // whose implementation returns an existing object. Use the captured
+        // constructor instead. A derived constructor's super link is mutable.
+        const origin = stableClassOrigin(core.MemberExpression);
+        if (!origin) return false;
+        const cls = origin.declaration;
+        return [cls, ...classCasesOf(cls)].every((body) =>
+          (body.type === 'ClassDeclaration' || body.type === 'ClassExpression')
+          && !body.ClassModifiers?.includes('value') && !body.ClassTail.ClassHeritage
+          && constructionPreservesInstance(body)
+          && (position === 'later' || globalBindingMutations.transparentlyConstructed(body)));
+      }
+      default: return false;
+    }
   };
   const freshPairFact = (a: ParseNode, operator: string, b: ParseNode): NarrowingFact | undefined => {
     if (operator !== '===' && operator !== '!==') return undefined;
-    const fa = isFresh(a);
-    const fb = isFresh(b);
+    const fa = freshIdentity(a, 'earlier');
+    const fb = freshIdentity(b, 'later');
     if (!fa && !fb) return undefined;
     // An operand that does not participate gains no error.
     const other = fa ? b : a;
-    const t = staticType(other);
+    const t = fa && fb ? anyTypeRecord : staticType(other);
     if (!(fa && fb) && (!t || t.Kind === 'any')) return undefined;
     const negated = operator === '!==';
-    const s = (t ?? anyTypeRecord) as TypeRecord;
+    const s = t ?? anyTypeRecord;
     return { name: narrowableName(other) ?? NON_PATH, type: s, subjectType: s, negated,
       verdict: negated ? 'never-fails' as const : 'never-succeeds' as const, display: 'a fresh value' } as NarrowingFact;
   };
@@ -35871,6 +35877,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (canon.places.every((place) => !!lookup(`${place}.\u0000testT:${canon.key}`))) return !canon.negated;
     return undefined;
   };
+  // Two operands of one literal type over one base are equal exactly when their values are.
   const singletonPairFact = (a: ParseNode, operator: string, b: ParseNode): NarrowingFact | undefined => {
     // A place is read at its current flow type, as the `v === e` row reads it.
     const typeOf = (node: ParseNode): Known => {
@@ -45195,7 +45202,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!declaration) return null;
     const fact = invocationFact(declaration);
     return fact && application
-      ? { ...fact, classTargets: fact.classTargets?.map((target) => ({ ...target, arguments: application.TypeArguments })) }
+      ? { ...fact, classTargets: fact.classTargets?.map((target) => ({ ...target, self: undefined, arguments: application.TypeArguments, selection: undefined })) }
       : fact;
   };
   const declaresPrimitiveConversion = (declaration: ParseNode): boolean => {
@@ -49044,7 +49051,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   type InvocationFact = {
     callable: boolean, constructible: boolean, typed: boolean,
     abstractClass?: string, ordinaryObject?: boolean,
-    classTargets?: readonly { declaration: ParseNode.ClassDeclaration | ParseNode.ClassExpression, arguments?: ParseNode.TypeArguments }[],
+    classTargets?: readonly ClassOrigin[],
   };
   /**
    * #sec-function-types, #sec-falsy-and-truthy-parts: the value `a && b` yields
@@ -49063,7 +49070,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       ? { callable: false, constructible: false, typed: true } : null;
   };
   const appliedInvocationFact = (fact: InvocationFact | null, args?: ParseNode.TypeArguments): InvocationFact | null =>
-    fact && args ? { ...fact, classTargets: fact.classTargets?.map((target) => ({ ...target, arguments: args })) } : fact;
+    fact && args ? { ...fact, classTargets: fact.classTargets?.map((target) => ({ ...target, self: undefined, arguments: args, selection: undefined })) } : fact;
   const invocationFact = (expression: ParseNode, construct = false, scope = frames.length - 1,
     seen = new Set<InvocationOrigin>(), budget = { remaining: 256 }): InvocationFact | null => {
     if (budget.remaining-- <= 0) return null;
@@ -49494,11 +49501,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       entryPairs.push(pair);
     }
     if (name === 'WeakMap') {
-      // A WeakMap's keys are objects, so the primitive-key duplicate proof
-      // below never applies. A key the weak-holding rule refuses cannot undergo
-      // the conversion to its key type, whatever follows it. A value survives
-      // unless a later entry's key may be the same object: one entry has
-      // nothing after it, and fresh allocations are distinct from each other.
+      // Check weak holdability even for a key whose value might be replaced.
+      // Object keys require identity evidence beyond the primitive test below.
       const pairs = entryPairs;
       for (const [keyNode] of pairs) {
         const keyType = staticType(keyNode);
@@ -49507,10 +49511,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return;
         }
       }
-      const fresh = (n: ParseNode): boolean => ['ObjectLiteral', 'ArrayLiteral', 'NewExpression', 'FunctionExpression',
-        'ArrowFunction', 'ClassExpression'].includes(patternExpression(n)?.type ?? '');
-      if (pairs.length === 1 || pairs.every(([keyNode]) => fresh(keyNode))) {
-        for (const [, valueNode] of pairs) reject(valueNode, positions[1]);
+      // The last open key and every subsequent key survive. Earlier keys
+      // also survive if they could not escape to a later entry. An arbitrary
+      // `new` can instead return a key already in the seed.
+      let lastOpen = pairs.length - 1;
+      while (lastOpen > 0 && freshIdentity(pairs[lastOpen][0], 'later')) lastOpen -= 1;
+      for (const [index, [keyNode, valueNode]] of pairs.entries()) {
+        if (index >= lastOpen || freshIdentity(keyNode, 'earlier')) reject(valueNode, positions[1]);
       }
       return;
     }
@@ -51984,7 +51991,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 if (seenLabels.has(labelCanon.key)) pushImpossibleTest('never-succeeds', `case ${labelCanon.key}`, (node as ParseNode));
                 else seenLabels.add(labelCanon.key);
               }
-              if (isFresh(label)) pushImpossibleTest('never-succeeds', 'a fresh value', (node as ParseNode));
             }
           }
         }
@@ -52272,6 +52278,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const name = narrowableName(discriminant);
         const owner = name === null ? undefined : flowOwner(name);
         const subjectType = staticType(discriminant);
+        // A sealed switch uses instanceof. A range label invokes contains,
+        // even when an ordinary object view hides its range type.
+        const strictSwitch = !coverage && !(switchType?.Kind === 'nominal' && sealedSubclasses.has(switchType.Declaration));
+        let privateSubject = strictSwitch && freshIdentity(expression, 'earlier');
         flowBlock(() => {
           const block = n.CaseBlock;
           const ordered = [...(block.CaseClauses_a ?? []), ...(block.DefaultClause ? [block.DefaultClause] : []), ...(block.CaseClauses_b ?? [])];
@@ -52286,6 +52296,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           for (const clause of ordered) {
             if (clause.type === 'DefaultClause') continue;
             resumeFlow(failed);
+            const freshLabel = strictSwitch && freshIdentity(clause.Expression, 'later');
+            if (freshLabel && (privateSubject || switchType && switchType.Kind !== 'any')) {
+              pushImpossibleTest('never-succeeds', 'a fresh value', clause);
+            }
             if (booleanDiscriminant !== undefined) {
               const test = walkTest(clause.Expression);
               entries.set(clause, switchSelectionEdge(booleanDiscriminant ? test.whenTrue : test.whenFalse, evaluated.pending));
@@ -52311,6 +52325,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return type;
             });
             const labelTypeBefore = labelValue.value;
+            if (privateSubject && !freshLabel) {
+              if (everyProtocolAlternative(labelTypeBefore, (arm) => knownNonObject(arm)
+                || nominalClass(arm) || arm.Kind === 'function' || arm.Kind === 'array' || arm.Kind === 'tuple')) {
+                pushImpossibleTest('never-succeeds', 'a fresh value', clause);
+              } else {
+                // A range's contains call could publish the discriminant.
+                privateSubject = false;
+              }
+            }
             const pending = evaluated.pending || labelValue.pending;
             if (savedBoolean) {
               savedBoolean = effectOnTest(savedBoolean, () => previewFlowEffects(label));
@@ -53264,7 +53287,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // #sec-type-errors: an origin-preserving alias keeps the constructor
         // contract. Conditional alternatives are checked independently.
         const constructorTargets = (origin ? [origin] : invocation?.classTargets ?? []).map((selected) => ({
-          instance: instanceTypeOf(selected.declaration), arguments: selected.arguments, selection: constructorSelectionOf(selected),
+          instance: instanceTypeOf(selected.declaration), self: selected.self, arguments: selected.arguments, selection: constructorSelectionOf(selected),
         }));
         for (const constructorTarget of constructorTargets) {
           if (!target || !constructorTarget.instance || !Array.isArray(ne.Arguments)) continue;
@@ -53275,7 +53298,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const sigList = decl ? constructSignatures.get(decl) : undefined;
           if (sigList && sigList.length > 0) {
             const specialized = target.type === 'TypeArgumentsExpression' ? staticType(n, true) : null;
-            const own = specialized ? null : ownBodyConstruction(n, instance);
+            const own = specialized ? null : constructorTarget.self ? classBodySelfType(constructorTarget.self) : ownBodyConstruction(n, instance);
             const explicitBindings = new Map<string, TypeRecord>();
             const parameters = (decl as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList ?? [];
             if (constructorTarget.arguments && !constructorTarget.selection && target.type === 'TypeArgumentsExpression') bindExplicitTypeArguments(typeParameterRecordsOf(parameters),

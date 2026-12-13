@@ -115,3 +115,29 @@ test('an imported class family keeps its primary and rejects an incompatible cas
       : {status:'fulfilled',bodyEntries:['types','api','main']});
   }
 });
+
+test('a case constructor alias retains the selected arguments until explicitly reapplied', () => {
+  const primary = 'class D<T:type=boolean>{}';
+  for (const reverse of [false, true]) {
+    const family = (members: string) => {
+      const body = 'class D<string>{' + members + '}';
+      return reverse ? body + primary : primary + body;
+    };
+    for (const expr of ['new (D)()', 'new Alias()']) {
+      expect(observeScript(family(`m():D.<boolean>{const Alias=D;return ${expr};}`)))
+        .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-assignability', arguments: ['"D.<string>"', '"D.<boolean>"'] } });
+    }
+    expect(evaluated(family('static make():D{const A=D;return new A();} static other():D.<boolean>{const A=D;return new A.<boolean>();}')
+      + 'const K=D.<string>; D=class{}; String(Reflect.typeOf(K.make()))+"/"+String(Reflect.typeOf(K.other()));'))
+      .toBe('D.<string>/D.<boolean>');
+  }
+});
+
+test('self evidence reaches nested calls and constructor arguments and respects nearer bindings', () => {
+  const family = 'class D<T:type=boolean>{}class D<string>';
+  expect(observeScript(family + '{m():D.<boolean>{const Alias=D;function g():D.<boolean>{return new Alias();}return g();}}'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-assignability' } });
+  expect(observeScript('class D<T:type=boolean>{constructor(v:T){}}class D<string>{constructor(v:string){} static m(){const X=D;return new X(true);}}'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-assignability', arguments: ['"true"', '"string"'] } });
+  expect(evaluated(family + '{static m(D:any){return new D();}}const other=class Other{};String(D.<string>.m(other) instanceof other);')).toBe('true');
+});

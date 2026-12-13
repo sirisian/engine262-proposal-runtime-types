@@ -80,3 +80,43 @@ test('what the checker cannot read, and what declares nothing, is left alone', (
   expect(evaluated('class P { x: uint8 = 4; } function mk(C) { return new C(1, 2); } String(mk(P).x);')).toBe('4');
   expect(evaluated('class P { x: uint8 = 4; } String(Reflect.construct(P, [1]).x);')).toBe('4');
 });
+
+const forwarding = `
+  let entered = 0;
+  class Base { constructor(ref x: uint8, y: uint8) { entered++; x = y; } }
+  class A extends Base {}
+  class D extends A {}
+`;
+
+test('implicit derived constructors pass reference arguments through to the parameter list', () => {
+  for (const args of ['ref x, 7', 'ref x, ...[7]']) {
+    expect(evaluated(forwarding + `let x: uint8 = 1; new D(${args}); String(entered) + "/" + String(x);`)).toBe('1/7');
+  }
+  expect(observeScript(forwarding + 'let x: uint8 = 1; new D(x, 7);')).toMatchObject({
+    bodyEntered: false, diagnostic: { code: 'RT_REFERENCE_ARGUMENT' },
+  });
+});
+
+test('the base validates a reference after all forwarded arguments have run', () => {
+  expect(evaluated(forwarding + `
+    let a: [].<uint8> = [1];
+    let result = "";
+    try { new D(ref a[0], (a.reserve(64), 7)); } catch (e) { result = e.name; }
+    result + "/" + String(entered);
+  `)).toBe('TypeError/0');
+});
+
+test('named argument items bind at the actual parent after implicit forwarding', () => {
+  expect(evaluated(`
+    let out = "";
+    class Base { constructor(x: uint8, y: uint8) { out += String(x) + String(y); } }
+    class Alt { constructor(y: uint8, x: uint8) { out += String(y) + String(x); } }
+    class A extends Base {}
+    class D extends A {}
+    new D(y: 7, x: 1);
+    const K = D;
+    Object.setPrototypeOf(K, Alt);
+    new K(y: 7, x: 1);
+    out;
+  `)).toBe('1771');
+});

@@ -263,6 +263,14 @@ function resolveBindingDeclarationWalk(reference: ParseNode, name: string,
         if (found) return found;
       }
     }
+    // All labels and statements share the CaseBlock's lexical environment.
+    // A declaration in another clause shadows the outer name even in a label.
+    if (at.type === 'CaseBlock') {
+      for (const clause of [...(at.CaseClauses_a ?? []), ...(at.DefaultClause ? [at.DefaultClause] : []), ...(at.CaseClauses_b ?? [])]) {
+        const found = clause.StatementList && declarationInList(clause.StatementList, name);
+        if (found) return found;
+      }
+    }
     // Only a signature's predicate has value-parameter bindings. Parameter
     // and result type annotations still resolve names in the enclosing type scope.
     if (at.type === 'MethodSignature' && child?.type === 'WhereClause'

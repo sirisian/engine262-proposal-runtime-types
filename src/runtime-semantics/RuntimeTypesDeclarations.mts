@@ -9,6 +9,8 @@ import { LexicalFreeReferences, ResolveBindingDeclaration } from '../type-system
 import { InstallTypeLayoutProperties } from '../type-system/layout-properties.mts';
 import { RememberArrayCapacity } from '../type-system/array-capacity-origin.mts';
 import { IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, MergePartialStructures, RuntimePartialContributions, PartialBindings, type PartialStructureContribution } from '../type-system/partial-types.mts';
+import { ReplacementConstructorMismatch, ReplacementMemberMismatch, type ReplacementConstructor } from '../type-system/class-replacement.mts';
+import { ConstructorMethod } from '../static-semantics/ConstructorMethod.mts';
 import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
 import { OwnOrdinaryConversions } from '../type-system/ordinary-conversions.mts';
 import { OrdinaryClassPrototype } from '../type-system/nominal-prototype.mts';
@@ -25,7 +27,7 @@ import { IsGenericBuiltin } from '../type-system/generic-builtins.mts';
 import { BigIntValue, NumberValue, ObjectValue, SymbolValue, Value, isTypedNumber, wellKnownSymbols, Descriptor } from '../value.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
 import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
-import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
+import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedConstructSignaturesOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
 import { SelectClassCase, CaseGroupMembers, ExplicitOrdinaryMethod, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
@@ -918,7 +920,7 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
   }
   // A generic alias is published for a later script's checker too (Q20, A+).
   if (node.type === 'TypeAliasDeclaration' && node.TypeParameters && isTypeObject(value)) {
-    recordGenericAliasDeclaration(env, name, node);
+    recordGenericAliasDeclaration(env, name, node, value.TypeRecord);
   }
   // proposal-runtime-types decorators.md: `@f enum Count { @f Zero, ... }`.
   // decorators.md "Order" puts members before their container, so the
@@ -2964,6 +2966,73 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
   return captured ? yield* InCapturedTypeContext(captured, read) : yield* read();
 }
 
+// Follow the evaluated heritage chain for a default derived constructor.
+// The published signatures of a generic ancestor belong to its own frame.
+function replacementConstructors(body: ParseNode.ClassDeclaration, ctor: Value): readonly ReplacementConstructor[] {
+  const seen = new Set<Value>();
+  let node: ParseNode.ClassDeclaration | ParseNode.ClassExpression = body;
+  let typed = false;
+  let dynamic = false;
+  while (!seen.has(ctor)) {
+    seen.add(ctor);
+    if (ConstructorMethod(node.ClassTail.ClassBody ?? [])) {
+      const captured = classTypeContexts.get(ctor);
+      const frame = captured?.TypeParameterFrame;
+      return (DeclaredClassContractOf(node)?.Constructors ?? []).map((signature) => ({
+        ...signature, Parameters: signature.Parameters.map((q) => {
+          const type = frame ? instantiateTypeInFrame(q.Type, frame) : q.Type;
+          const closed = captured && InstantiateCheckedBindings(new Map([['input', type]]), captured.Environment).get('input');
+          return { ...q, Type: closed ?? type };
+        }),
+      }));
+    }
+    dynamic ||= !!node.ClassModifiers?.includes('dynamic');
+    typed ||= !!node.ClassModifiers?.includes('value') || !!node.ClassTail.ClassBody?.some((member) =>
+      member.type === 'FieldDefinition' && !member.static && !!member.TypeAnnotation);
+    if (!node.ClassTail.ClassHeritage) return typed && !dynamic ? [{ Parameters: [] }] : [];
+    const base = RuntimeClassBaseOf(ctor);
+    if (base?.Kind !== 'nominal' || !base.Constructor) break;
+    ctor = base.Constructor as Value;
+    const parent = selectedDeclarations.get(ctor as object) ?? base.Declaration;
+    if (parent.type !== 'ClassDeclaration' && parent.type !== 'ClassExpression') break;
+    node = parent;
+  }
+  return [];
+}
+
+/** A missing superclass origin is not a missing member. Complete these
+ * checks once per selected body before publishing the specialization. */
+function* verifyReplacementBase(primary: ParseNode.ClassDeclaration, body: ParseNode.ClassDeclaration,
+  ctor: Value, frame: ReadonlyMap<string, TypeRecord>, application: TypeRecord): PlainEvaluator<void> {
+  if (!DeclaredClassContractOf(body)?.UnresolvedReplacementBase) return;
+  const fail = (reason: string) => Throw.TypeError('the selected body of $1 does not keep its public contract: $2',
+    Value(primary.BindingIdentifier?.name ?? 'the class'), Value(reason));
+  const published = PublishedClassTypeOf(primary);
+  const environment = surroundingAgent.runningExecutionContext.LexicalEnvironment;
+  const close = (type: TypeRecord) => InstantiateCheckedBindings(new Map([['contract', instantiateTypeInFrame(type, frame)]]),
+    environment, application).get('contract')!;
+  if (published?.Kind === 'nominal' && published.Structure?.Kind === 'object' && published.Structure.Properties.length) {
+    const shape = close(published.Structure);
+    Assert(shape.Kind === 'object');
+    const evidence = Q(yield* declaredClassEvidence(body, ctor, application));
+    for (const member of shape.Properties) {
+      const actual = evidence.Properties.find((p) => p.key === member.key);
+      const mismatch = ReplacementMemberMismatch(member, !!published.InstanceFieldKeys?.includes(member.key), actual);
+      if (mismatch) return fail(mismatch);
+    }
+  }
+  const required = PublishedConstructSignaturesOf(primary);
+  if (required.length && !ConstructorMethod(body.ClassTail.ClassBody ?? [])) {
+    const actual = replacementConstructors(body, ctor);
+    for (const signature of required) {
+      const mismatch = ReplacementConstructorMismatch({
+        ...signature, Parameters: signature.Parameters.map((q) => ({ ...q, Type: close(q.Type) })),
+      }, actual);
+      if (mismatch) return fail(mismatch);
+    }
+  }
+}
+
 function interfaceMethodApplications(target: TypeRecord, method: ParseNode) {
   let owner: ParseNode | undefined = InterfaceOfSignature(method) ?? method.parent;
   while (owner && owner.type !== 'InterfaceDeclaration') owner = owner.parent;
@@ -3500,6 +3569,7 @@ function* SpecializeFromFrame(
       Implements: Q(yield* ResolveImplementedInterfaces(body, ctor, argRecords)),
       Base: RuntimeClassBaseOf(ctor) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
     }, body, RuntimePartialContributions(ClassFamilyIdentityOf(family))));
+    if (body !== declaration) Q(yield* verifyReplacementBase(declaration, body, ctor, frame, record));
     Q(ValidatePartialClassConversions(conversions));
     Q(yield* InstallTypeLayoutProperties(ctor as ObjectValue, record));
     Q(AssociateClassType(ctor, GetTypeObject(record)));

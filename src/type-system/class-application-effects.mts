@@ -31,9 +31,9 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
   const simpleType = (type: ParseNode.Type | undefined | null) => !type || type.type === 'LiteralType' || !!intrinsic(type);
   // A getter installed on the global object can change a later constructor
   // read even if it returns the expected intrinsic Type Object.
-  const inertArguments = (args: ParseNode.TypeArguments) => args.TypeArgumentList.every((arg) =>
-    !('IsSpread' in arg && arg.IsSpread) && simpleType(arg)
-      && (arg.type !== 'TypeReference' || !affects(arg.TypeName.IdentifierReference)));
+  const inertArgument = (arg: ParseNode.Type) => !('IsSpread' in arg && arg.IsSpread) && simpleType(arg)
+    && (arg.type !== 'TypeReference' || !affects(arg.TypeName.IdentifierReference));
+  const inertArguments = (args: ParseNode.TypeArguments) => args.TypeArgumentList.every(inertArgument);
   const simpleSelector = (cls: Class) => !cls.ClassTail.WhereClauses?.length
     && (cls.TypeParameters?.SpecializationEntryList ?? []).every(({ Pattern: p }) =>
       p.type === 'LiteralType' || p.type === 'TypeReference' && !p.TypeArguments
@@ -120,7 +120,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     const parameters = cls.TypeParameters?.TypeParameterList;
     if (!parameters?.length || cls.TypeParameters?.ListKind !== 'parameters' || cls.ClassModifiers?.length
       || !simpleMembers(cls, 'publish', cls)) return false;
-    return parameters.every((p) => !p.Arity && !p.IsVariadic && !p.TypeParameterDefault
+    return parameters.every((p) => !p.IsVariadic && !p.TypeParameterDefault
       && (p.IsValueParameter ? !!p.TypeParameterConstraint && !!intrinsic(p.TypeParameterConstraint) : !p.TypeParameterConstraint));
   };
   const reference = (operand: ParseNode | null | undefined, read: Read) => {
@@ -137,6 +137,16 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
       && !source.Decorators?.length && !(source.parent?.type === 'ExportDeclaration' && source.parent.Decorators?.length)
       && (!source.TypeParameters || !!origin?.arguments);
   };
+  // An argument at a higher-kinded slot names a declaration. It does
+  // not apply the alias, reach its defaults or evaluate its right hand side.
+  const declarationArgument = (arg: ParseNode.Type, arity: number): boolean => {
+    if (arg.type !== 'TypeReference' || arg.TypeArguments || arg.TypeName.MemberNames.length) return false;
+    const id = arg.TypeName.IdentifierReference;
+    const declaration = ResolveBindingDeclaration(id, id.name)?.node;
+    if (declaration?.type !== 'TypeAliasDeclaration' && declaration?.type !== 'InterfaceDeclaration'
+      && declaration?.type !== 'ClassDeclaration') return false;
+    return declaration.TypeParameters?.ListKind === 'parameters' && declaration.TypeParameters.TypeParameterList.length === arity;
+  };
   const recordApplication = (primary: Class, argsNode: ParseNode.TypeArguments, read: Read): boolean => {
     const family = families.get(primary);
     if (!family?.writes) return false;
@@ -146,14 +156,22 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     if (base && !ordinaryBase(base, read)) return false;
     const params = primary.TypeParameters!.TypeParameterList;
     const args = argsNode.TypeArgumentList;
-    if (!inertArguments(argsNode)) return false;
+    const kinded = params.some((p) => p.Arity);
+    if (kinded) {
+      // The scalar cache keys below cannot represent declaration identity.
+      if (family.writes.length || args.some((arg) => 'IsSpread' in arg && arg.IsSpread)) return false;
+    } else if (!inertArguments(argsNode)) return false;
     const ordered = assignTypeArguments(params.map((p) => ({
       Name: p.BindingIdentifier.name, Variadic: false, HasDefault: false,
     })), args, args.map(typeArgumentNameOf), () => true);
     if (!ordered.ok || !params.every((p, i) => {
+      const arg = ordered.runs[i][0];
+      if (!arg) return false;
+      if (p.Arity) return declarationArgument(arg, p.Arity);
+      if (kinded && !inertArgument(arg)) return false;
       if (!p.IsValueParameter) return true;
-      const arg = ordered.runs[i][0], domain = intrinsic(p.TypeParameterConstraint!);
-      return arg?.type === 'LiteralType' && !!domain && (domain === 'any' || domain === arg.kind
+      const domain = intrinsic(p.TypeParameterConstraint!);
+      return arg.type === 'LiteralType' && !!domain && (domain === 'any' || domain === arg.kind
         || arg.kind === 'number' && /^(?:u?int|float)\d*$/.test(domain));
     })) return false;
     let writes: readonly Write[] = family.writes;
@@ -264,6 +282,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
       return !!declaration && accounted(declaration, read);
     }
     if (node.type === 'ClassDeclaration') return definition(node, read);
+    if (node.type === 'TypeAliasDeclaration' && node.TypeParameters) return true;
     if (node.type === 'EmptyStatement' || node.type === 'FunctionDeclaration' && !node.Decorators?.length) return true;
     if (node.type === 'ExpressionStatement') return expression(node.Expression, read);
     if (node.type !== 'LexicalDeclaration' || node.Decorators?.length || node.LetOrConst === 'using' || node.BindingList.length !== 1) return false;
