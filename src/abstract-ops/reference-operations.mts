@@ -1,3 +1,4 @@
+import { CompletedBuilderOperand } from '../type-system/recursive-builders.mts';
 import { CheckWhereDependencies } from '../type-system/where-predicates.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { SetPendingCalleeContext } from '../type-system/runtime.mts';
@@ -18,6 +19,7 @@ import {
 import { VectorValue, type PropertyKeyValue } from '../value.mts';
 import { vectorGet, vectorSet } from '../type-system/vector-ops.mts';
 import {
+  NormalCompletion,
   Q,
   type PlainCompletion,
 } from '../completion.mts';
@@ -195,6 +197,8 @@ export function* GetValue(V: ReferenceRecord | Value): PlainEvaluator<Value> {
     // c. Return ? baseObj.[[Get]](V.[[ReferencedName]], GetThisValue(V)).
     const result = EnsureCompletion(yield* baseObj.Get(V.ReferencedName, GetThisValue(V)));
     if (result.Type !== 'normal') return result;
+    const completed = CompletedBuilderOperand(result.Value);
+    if (completed) return completed;
     ReadPropertyResult(V, V.ReferencedName, result);
     return result;
   } else { // 5. Else,
@@ -203,7 +207,10 @@ export function* GetValue(V: ReferenceRecord | Value): PlainEvaluator<Value> {
     // b. Assert: base is an Environment Record.
     Assert(base instanceof EnvironmentRecord);
     // c. Return ? base.GetBindingValue(V.[[ReferencedName]], V.[[Strict]]).
-    return yield* base.GetBindingValue(V.ReferencedName as JSStringValue, V.Strict);
+    const read = yield* base.GetBindingValue(V.ReferencedName as JSStringValue, V.Strict);
+    if (read instanceof ObjectValue) return CompletedBuilderOperand(read) ?? read;
+    if (read instanceof NormalCompletion) return CompletedBuilderOperand(read.Value) ?? read;
+    return read;
   }
 }
 

@@ -88,6 +88,17 @@ function run(body: string): Promise<string> {
  */
 const holds = (expr: string, setup = '') => run(`${setup}${NL}if (!(${expr})) { throw new Error("assertion failed"); }`);
 
+test('std:types deepPartial closes recursive objects and arrays before helper result checks', async () => {
+  expect(await holds('Draft === Expected && TreeDraft === ExpectedTree && std.deepPartial(Category) === Draft && std.deepPartial(Tree) === TreeDraft', `
+    type Category = { name: string, parent: Category | null };
+    type Draft = std.deepPartial(Category);
+    type Expected = { name?: string, parent?: Expected | null };
+    type Tree = { children: [].<Tree> };
+    type TreeDraft = std.deepPartial(Tree);
+    type ExpectedTree = { children?: [].<ExpectedTree> };
+  `)).toBe('ok');
+});
+
 // #sec-reflect-getreflection and #annex-standard-kit: kit consumers preserve
 // intrinsic String names, nominal bases, and completed arguments.
 test.each([

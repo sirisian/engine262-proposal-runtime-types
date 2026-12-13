@@ -449,7 +449,13 @@ export function* EvaluateGenericSource(check: Pick<GenericDefaultCheck, 'node' |
         bind(name, value);
       }
       // Cache the function before its dependencies, allowing mutual recursion.
-      if (source.type === 'FunctionDeclaration') functions.set(source, X(InstantiateFunctionObject(source, scope, context.PrivateEnvironment)));
+      if (source.type === 'FunctionDeclaration') {
+        const fn = X(InstantiateFunctionObject(source, scope, context.PrivateEnvironment));
+        functions.set(source, fn);
+        // LexicalFreeReferences omits the declaration's own name. A self
+        // call must see the reconstructed function with these captures.
+        if (source.BindingIdentifier && functionsOf(source).length === 1) bind(source.BindingIdentifier.name, fn);
+      }
       if (source.type === 'TypeAliasDeclaration' && source.TypeParameters) {
         // A default may apply a generic alias, including itself. Capture its
         // declaration environment before following dependencies; ordinary
@@ -579,7 +585,11 @@ function* prepareDeferredTypeEnvironment(obligation: DeferredTypeCheck): PlainEv
       // Publish the helper before following dependencies so mutual function
       // recursion reuses that helper and its own environment.
       if (source.type === 'FunctionDeclaration') {
-        functions.set(source, X(InstantiateFunctionObject(source, scope, context.PrivateEnvironment)));
+        const fn = X(InstantiateFunctionObject(source, scope, context.PrivateEnvironment));
+        functions.set(source, fn);
+        // A declaration's own name is local to it for LexicalFreeReferences.
+        // Falling through to the outer environment calls a different function.
+        if (source.BindingIdentifier && DeclarationGroup(source).length <= 1) bind(source.BindingIdentifier.name, fn);
       }
       if (source.type === 'TypeAliasDeclaration' && source.TypeParameters) {
         const descriptor = GetTypeObject(CreateGenericAliasRecord(source, scope, undefined));

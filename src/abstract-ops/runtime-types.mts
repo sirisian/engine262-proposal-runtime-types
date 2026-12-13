@@ -3,6 +3,7 @@ import { DecayReferenceValue } from './reference-operations.mts';
 import { BindingInitialization } from '../runtime-semantics/BindingInitialization.mts';
 import { BoundNames } from '../static-semantics/BoundNames.mts';
 import { DeclaringPatternsOf, type DeclaringPattern, ContractSubjectsOf, ContractPatternLayout, CorrespondingContractName, PotentialContractSubjects, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
+import { BuilderOperand, DeferBuilderContract } from '../type-system/recursive-builders.mts';
 import { FixedResultPositions } from '../type-system/named-arguments.mts';
 import { classResultPrefix, resultParameterSubtype } from '../type-system/inherited-method-contracts.mts';
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
@@ -38,7 +39,7 @@ import { ConsumeEvaluationSteps, IsBudgetExhausted, EnterTypeComputation, ExitTy
 import { CanonicalizeType, GetTypeObject, isTypeObject, ConvertToDecimal } from '../type-system/intern.mts';
 import { TypedBooleanValue, TypedBoolean, TypedSymbolValue, TypedSymbol, TypedBigIntValue, TypedBigInt, NumberValue, SymbolValue, TypedNumberValue, isTypedNumber, JSStringValue, TypedStringValue, TypedString, Value, ObjectValue, BigIntValue, BooleanValue, UndefinedValue, type NativeSteps, type Arguments, type FunctionCallContext, Descriptor } from '../value.mts';
 import { VectorValue } from '../value.mts';
-import { ReferenceValue } from '../value.mts';
+import { ReferenceRunValue, ReferenceValue } from '../value.mts';
 import { isBitLaneType, vectorShape } from '../type-system/vector-ops.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { skipDebugger } from '../evaluator.mts';
@@ -7440,6 +7441,22 @@ function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null
       continue;
     }
     if (phase !== 'all' && PredicateNamesReturn(predicate) !== (phase === 'result')) continue;
+    // #sec-evaluatebuildercall: do not expose a helper's open graph to a
+    // predicate, or silently drop its check. Preserve this activation's
+    // lexical and generic inputs until all of the result's edges close.
+    if (phase === 'result' && BuilderOperand(result)) {
+      if (args.some((arg) => arg instanceof ReferenceValue || arg instanceof ReferenceRunValue)) {
+        return Throw.TypeError('a recursive result check cannot retain a borrowed argument');
+      }
+      const context = surroundingAgent.runningExecutionContext;
+      const captured: CapturedTypeContext = {
+        Environment: context.LexicalEnvironment, PrivateEnvironment: context.PrivateEnvironment,
+        Realm: context.Realm, ScriptOrModule: context.ScriptOrModule, TypeParameterFrame: currentTypeParameterFrame(),
+      };
+      DeferBuilderContract(result, (type) => InCapturedTypeContext(captured,
+        () => VerifyContractClauses(fn, [clause], type, args, 'result', reading)));
+      continue;
+    }
     // EVERY clause, with `return` bound for every one. #sec-checked-contracts:
     // "at every concrete evaluation of the builder ... each clause is evaluated
     // with `return` bound to it, and a clause that is falsy is a type error".

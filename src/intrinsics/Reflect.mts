@@ -1,3 +1,4 @@
+import { BuilderOperand, PendingBuilderType, type BuilderEdges } from '../type-system/recursive-builders.mts';
 import { MetadataEntries } from '../type-system/metadata-keys.mts';
 import { registerIntrinsicEffectOrigins } from '../type-system/intrinsic-effect-origin.mts';
 import { ResolveConstructorOperand, SelectedDeclarationOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
@@ -324,6 +325,7 @@ function* Reflect_matchType([pattern = Value.undefined, subject = Value.undefine
 }
 
 function* Reflect_typeOf([value = Value.undefined]: Arguments) {
+  if (BuilderOperand(value)) return Throw.TypeError('the recursive type is not complete');
   // proposal-runtime-types #sec-runtimetypeof: "If _value_ is callable and has
   // declared signatures, return the ~function~ Type Record whose [[Signatures]]
   // are those signatures."
@@ -502,10 +504,11 @@ function* readFamilyPattern(node: ObjectValue): PlainEvaluator<TypeRecord> {
 
 // #sec-reflect-maketype. Reflection carries values, never initializer
 // source. An explicit undefined is distinct from a missing default.
-function* reflectedDefault(node: ObjectValue, type: TypeRecord, allowed: boolean, parameterDefault = false): PlainEvaluator<Value | undefined> {
+function* reflectedDefault(node: ObjectValue, type: TypeRecord, allowed: boolean, parameterDefault = false, pending = false): PlainEvaluator<Value | undefined> {
   const initial = Q(yield* Get(node, Value('initial')));
   const hasDefault = Q(yield* Get(node, Value('hasDefault')));
   if (initial === Value.undefined && hasDefault !== Value.true) return undefined;
+  if (pending || BuilderOperand(initial)) return Throw.TypeError('a default requires a completed type');
   if (!allowed) return Throw.TypeError('a rest or required property cannot declare a default');
   if (initial instanceof ReferenceValue || initial instanceof ReferenceRunValue) {
     return Throw.TypeError('a reference cannot be a type default');
@@ -518,7 +521,15 @@ function* reflectedDefault(node: ObjectValue, type: TypeRecord, allowed: boolean
   return copy;
 }
 
-function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<TypeRecord> {
+function* nodeToTypeRecord(node: Value, constructSlot = false, edges?: BuilderEdges): PlainEvaluator<TypeRecord> {
+  // Only recursive alias positions can carry unfinished types. For example,
+  // a default conversion or a generic constraint needs a completed type.
+  const operand = BuilderOperand(node);
+  if (operand) {
+    if (!edges) return Throw.TypeError('this position requires a completed type');
+    for (const edge of operand.edges) edges.add(edge);
+    return operand.record;
+  }
   const type = TypeObjectOfDenotation(node);
   if (type !== undefined) return type.TypeRecord;
   if (!(node instanceof ObjectValue)) {
@@ -533,10 +544,18 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
   }
   const kind = kindValue.stringValue();
 
+  // Default conversion needs this position's complete type, even if a
+  // sibling has already contributed an unfinished edge to the same node.
+  function* positionType(input: ObjectValue): PlainEvaluator<{ type: TypeRecord, pending: boolean }> {
+    const child = edges && new Set<TypeRecord>();
+    const type = Q(yield* nodeToTypeRecord(Q(yield* Get(input, Value('type'))), false, child));
+    if (child) for (const edge of child) edges!.add(edge);
+    return { type, pending: !!child?.size };
+  }
   // Read a required type-valued property as a Type Record.
-  function* typeProp(name: string): PlainEvaluator<TypeRecord> {
+  function* typeProp(name: string, nested?: BuilderEdges): PlainEvaluator<TypeRecord> {
     const v = Q(yield* Get(obj, Value(name)));
-    return Q(yield* nodeToTypeRecord(v));
+    return Q(yield* nodeToTypeRecord(v, false, nested));
   }
   // Read a List-valued property into a JS array of its element Values.
   function* listProp(name: string): PlainEvaluator<Value[]> {
@@ -568,7 +587,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
       // `makeType(getReflection(type shared uint32))` was `uint32`. That is a
       // different type: #sec-threading-memory-model has `shared T` and `T`
       // distinct, and the sharing is the whole of what the marker says.
-      return Q(yield* typeProp(kind === 'primitive' ? 'type' : 'target'));
+      return Q(yield* typeProp(kind === 'primitive' ? 'type' : 'target', edges));
     case 'shared':
       // The target is always a leaf - `shared` takes a numeric type or an alias
       // to one, and rejects an object, a class and an array - so there is no
@@ -576,6 +595,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
       return { Kind: 'shared', Target: Q(yield* typeProp('target')) };
     case 'literal': {
       const value = Q(yield* Get(node, Value('value')));
+      if (BuilderOperand(value)) return Throw.TypeError('a literal requires a completed value');
       const base = Q(yield* typeProp('base'));
       return { Kind: 'literal', Value: value, Base: base };
     }
@@ -583,7 +603,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
       const arms = Q(yield* listProp('members'));
       const members: TypeRecord[] = [];
       for (const a of arms) {
-        members.push(Q(yield* nodeToTypeRecord(a)));
+        members.push(Q(yield* nodeToTypeRecord(a, false, edges)));
       }
       return { Kind: 'union', Members: members };
     }
@@ -591,7 +611,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
       const ms = Q(yield* listProp('members'));
       const members: TypeRecord[] = [];
       for (const m of ms) {
-        members.push(Q(yield* nodeToTypeRecord(m)));
+        members.push(Q(yield* nodeToTypeRecord(m, false, edges)));
       }
       return { Kind: 'intersection', Members: members };
     }
@@ -602,20 +622,20 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
         if (!(el instanceof ObjectValue)) {
           return Throw.TypeError('$1 is not a tuple element', el);
         }
-        const type = Q(yield* nodeToTypeRecord(Q(yield* Get(el, Value('type')))));
+        const { type, pending } = Q(yield* positionType(el));
         const restV = Q(yield* Get(el, Value('rest')));
-        const initial = Q(yield* reflectedDefault(el, type, restV !== Value.true));
+        const initial = Q(yield* reflectedDefault(el, type, restV !== Value.true, false, pending));
         out.push({ Type: type, Rest: restV === Value.true, Initial: initial ?? 'none' });
       }
       const record: TypeRecord = { Kind: 'tuple', Elements: out };
-      const invalidRest = invalidTupleRest(record);
+      const invalidRest = edges?.size ? null : invalidTupleRest(record);
       if (invalidRest) return Throw.TypeError('$1', Value(`a tuple rest operand must be an array or tuple type, got ${displayType(invalidRest)}`));
       const placement = TupleDefaultPlacementError(record);
       if (placement) return Throw.TypeError('$1', Value(placement));
       return record;
     }
     case 'array': {
-      const element = Q(yield* typeProp('element'));
+      const element = Q(yield* typeProp('element', edges));
       const extentV = Q(yield* Get(node, Value('extent')));
       const Extent = extentV === Value.undefined ? 'dynamic' : R(Q(yield* ToNumber(extentV)));
       return { Kind: 'array', Element: element, Extent: Extent as number | 'dynamic' };
@@ -677,13 +697,13 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
           // Symbol-keyed properties are not yet representable in object records.
           return Throw.TypeError('$1 is not supported yet', Value('a symbol property key'));
         }
-        const type = Q(yield* nodeToTypeRecord(Q(yield* Get(p, Value('type')))));
+        const { type, pending } = Q(yield* positionType(p));
         const optionalV = Q(yield* Get(p, Value('optional')));
         const readonlyV = Q(yield* Get(p, Value('readonly')));
         // The other half of the round trip: a default read back is a default
         // written back, or #sec-reflect-maketype's identity fails for every
         // object type carrying one.
-        const initialV = Q(yield* reflectedDefault(p, type, optionalV === Value.true));
+        const initialV = Q(yield* reflectedDefault(p, type, optionalV === Value.true, false, pending));
         Properties.push({
           key: nameV.stringValue(),
           type,
@@ -701,7 +721,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
             return Throw.TypeError('$1 is not an index signature', ix);
           }
           const Key = Q(yield* nodeToTypeRecord(Q(yield* Get(ix, Value('key')))));
-          const ValueRec = Q(yield* nodeToTypeRecord(Q(yield* Get(ix, Value('value')))));
+          const ValueRec = Q(yield* nodeToTypeRecord(Q(yield* Get(ix, Value('value'))), false, edges));
           IndexSignatures.push({ Key, Value: ValueRec });
         }
       }
@@ -709,7 +729,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
       for (const [key, slot] of [['call', 'Call'], ['construct', 'Construct']] as const) {
         const value = Q(yield* Get(obj, Value(key)));
         if (value === Value.undefined) continue;
-        const fn = Q(yield* nodeToTypeRecord(value, slot === 'Construct'));
+        const fn = Q(yield* nodeToTypeRecord(value, slot === 'Construct', edges));
         if (fn.Kind !== 'function') return Throw.TypeError('$1 must describe signatures', Value(key));
         if (slot === 'Construct') {
           const signatures: SignatureRecord[] = [];
@@ -727,7 +747,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
         const forms = Q(yield* CreateListFromArrayLike(families));
         const records: FunctionRecord[] = [];
         for (const form of forms) {
-          const record = Q(yield* nodeToTypeRecord(form, true));
+          const record = Q(yield* nodeToTypeRecord(form, true, edges));
           if (record.Kind !== 'function') return Throw.TypeError('invalid construct family');
           records.push(record);
         }
@@ -759,7 +779,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
             const restV = Q(yield* Get(p, Value('rest')));
             const optionalV = Q(yield* Get(p, Value('optional')));
             const nameV = Q(yield* Get(p, Value('name')));
-            const type = Q(yield* nodeToTypeRecord(Q(yield* Get(p, Value('type')))));
+            const { type, pending } = Q(yield* positionType(p));
             const input = parameter(type, {
               Name: nameV instanceof JSStringValue ? nameV.stringValue() : '',
               Rest: restV === Value.true,
@@ -769,10 +789,13 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
               const ref = Q(yield* Get(p, Value('ref')));
               const hasDefault = Q(yield* Get(p, Value('hasDefault')));
               const initial = Q(yield* Get(p, Value('initial')));
+              if (BuilderOperand(initial) || (pending && (initial !== Value.undefined || hasDefault === Value.true))) {
+                return Throw.TypeError('a default requires a completed type');
+              }
               Parameters.push({ ...input, Ref: ref === Value.true, DeclaredDefault: hasDefault === Value.true,
                 Initial: initial !== Value.undefined || hasDefault === Value.true ? initial : undefined });
             } else {
-              const initial = Q(yield* reflectedDefault(p, type, !input.Rest, true));
+              const initial = Q(yield* reflectedDefault(p, type, !input.Rest, true, pending));
               Parameters.push(initial === undefined ? input
                 : { ...input, Optional: true, DeclaredDefault: true, Initial: initial });
             }
@@ -781,7 +804,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
         const returnV = Q(yield* Get(sig, Value('return')));
         let Return: TypeRecord | null = null;
         if (returnV instanceof ObjectValue) {
-          Return = Q(yield* nodeToTypeRecord(Q(yield* Get(returnV, Value('type')))));
+          Return = Q(yield* nodeToTypeRecord(Q(yield* Get(returnV, Value('type'))), false, edges));
         }
         // The signature's `thisType` supplies its [[ThisType]]. *undefined*
         // there is the absence, which is why the slot may be emitted uniformly
@@ -789,7 +812,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false): PlainEvaluator<T
         const thisV = Q(yield* Get(sig, Value('thisType')));
         let ThisType: TypeRecord | null = null;
         if (thisV instanceof ObjectValue) {
-          ThisType = Q(yield* nodeToTypeRecord(thisV));
+          ThisType = Q(yield* nodeToTypeRecord(thisV, false, edges));
         }
         // #sec-declared-narrowing: an optional `narrows` list, each entry a
         // { target, type } naming a parameter of the signature or "this".
@@ -1325,6 +1348,7 @@ function DeclarationReflection(value: ObjectValue, realm: Realm): ObjectValue | 
 }
 
 function* Reflect_getReflection([type = Value.undefined]: Arguments): ValueEvaluator {
+  if (BuilderOperand(type)) return Throw.TypeError('the recursive type is not complete');
   // A function value holding specialized declarations, or a specialization of
   // one, reflects its declarations; a type reflects its structure.
   if (!isTypeObject(type) && type instanceof ObjectValue && IsCallable(type)) {
@@ -1343,7 +1367,9 @@ function* Reflect_getReflection([type = Value.undefined]: Arguments): ValueEvalu
 /** https://sirisian.github.io/proposal-runtime-types/#sec-reflection */
 function* Reflect_makeType([node = Value.undefined]: Arguments): ValueEvaluator {
   // proposal-runtime-types #sec-reflect-maketype.
-  const record = Q(yield* nodeToTypeRecord(node));
+  const edges: BuilderEdges = new Set();
+  const record = Q(yield* nodeToTypeRecord(node, false, edges));
+  if (edges.size) return PendingBuilderType(record, edges);
   const invalidRest = invalidTupleRest(record);
   if (invalidRest) return Throw.TypeError('$1', Value(`a tuple rest operand must be an array or tuple type, got ${displayType(invalidRest)}`));
   // GetTypeObject canonicalizes and interns; canonicalization is where any
@@ -1352,6 +1378,7 @@ function* Reflect_makeType([node = Value.undefined]: Arguments): ValueEvaluator 
 }
 
 function* Reflect_isAssignable([source = Value.undefined, target = Value.undefined]: Arguments): ValueEvaluator {
+  if (BuilderOperand(source) || BuilderOperand(target)) return Throw.TypeError('the recursive type is not complete');
   // proposal-runtime-types #sec-reflect-isassignable: the checker's own
   // assignability judgment, exposed unchanged - "so what a builder branches on
   // and what the checker enforces cannot disagree".

@@ -1,3 +1,4 @@
+import { EvaluateBuilderBody, IsBuilderReentry } from '../type-system/recursive-builders.mts';
 import { Value, type Arguments } from '../value.mts';
 import {
   Completion,
@@ -110,11 +111,13 @@ export function* EvaluateBody_FunctionBody({ FunctionStatementList }: ParseNode.
       pushContextualType(declaredReturn.Type === 'normal' ? (declaredReturn.Value as TypeRecord | null) : null, functionObject.ECMAScriptCode as object);
       let result;
       try {
-        result = EnsureCompletion(yield* Evaluate_FunctionStatementList(FunctionStatementList));
+        result = EnsureCompletion(yield* EvaluateBuilderBody(functionObject, argumentsList,
+          declaredReturn.Type === 'normal' ? declaredReturn.Value : null, Evaluate_FunctionStatementList(FunctionStatementList)));
       } finally {
         popContextualType();
       }
       if (result.Type === 'return') {
+        if (IsBuilderReentry(result)) return result;
         const enforced = Q(yield* EnforceReturnType(functionObject, result.Value as Value, result));
         // The VERIFIED half. #sec-checked-contracts:
         // "at every concrete evaluation of the builder, once [it] has a result,
@@ -148,7 +151,7 @@ export function* EvaluateBody_FunctionBody({ FunctionStatementList }: ParseNode.
     }
   }
   // 2. Return the result of evaluating FunctionStatementList.
-  return yield* Evaluate_FunctionStatementList(FunctionStatementList);
+  return yield* EvaluateBuilderBody(functionObject, argumentsList, null, Evaluate_FunctionStatementList(FunctionStatementList));
 }
 
 /** https://tc39.es/ecma262/#sec-arrow-function-definitions-runtime-semantics-evaluation */
@@ -210,11 +213,13 @@ export function* EvaluateBody_ConciseBody({ ExpressionBody }: ParseNode.ConciseB
       pushContextualType(declaredReturn.Type === 'normal' ? (declaredReturn.Value as TypeRecord | null) : null, ((ExpressionBody as { AssignmentExpression?: object }).AssignmentExpression ?? ExpressionBody) as object);
       let result;
       try {
-        result = EnsureCompletion(yield* Evaluate(ExpressionBody));
+        result = EnsureCompletion(yield* EvaluateBuilderBody(functionObject, argumentsList,
+          declaredReturn.Type === 'normal' ? declaredReturn.Value : null, Evaluate(ExpressionBody)));
       } finally {
         popContextualType();
       }
       if (result.Type === 'return') {
+        if (IsBuilderReentry(result)) return result;
         const enforced = Q(yield* EnforceReturnType(functionObject, result.Value, result));
         return TransferResultDependency(result, new Completion({ Type: 'return', Value: enforced, Target: undefined }));
       }
@@ -226,7 +231,7 @@ export function* EvaluateBody_ConciseBody({ ExpressionBody }: ParseNode.ConciseB
     }
   }
   // 2. Return the result of evaluating ExpressionBody.
-  return yield* Evaluate(ExpressionBody);
+  return yield* EvaluateBuilderBody(functionObject, argumentsList, null, Evaluate(ExpressionBody));
 }
 
 // An async function has allocated its promise before preparing the call.

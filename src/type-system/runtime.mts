@@ -46,6 +46,7 @@ import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
 import { isTokenStream } from '../intrinsics/TokenStream.mts';
 import { MetadataObjectFor } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { ResolveConstructorOperand, GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf, ClassCaseApplication } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { BuilderOperand, WithBuilderCalls } from './recursive-builders.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
 import type { OverloadSignature } from './overloads.mts';
 import { DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
@@ -5019,7 +5020,7 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
   // only: retain the constructor value and its function runtime type. A carried
   // record on a numeric value is still not a type denotation.
   if (t.Kind === 'nominal' && (t as { LibraryName?: string }).LibraryName === 'Reflect.TypeObject') {
-    return TypeObjectOfDenotation(value) !== undefined;
+    return TypeObjectOfDenotation(value) !== undefined || BuilderOperand(value) !== undefined;
   }
   if (t.Kind === 'primitive' && t.Name === 'vector') {
     if (value.type !== 'Vector') {
@@ -6034,7 +6035,7 @@ export function primitiveMembership(value: Value, name: string, args: readonly (
   // among them - the clause's own recursive case, which follows from asking
   // what the value is rather than what it names.
   if (name === 'type') {
-    return TypeObjectOfDenotation(value) !== undefined;
+    return TypeObjectOfDenotation(value) !== undefined || BuilderOperand(value) !== undefined;
   }
   // proposal-runtime-types #sec-complex-types: the values of `complex.<T>` are
   // "the ordered pairs of a real part and an imaginary part, each a value of
@@ -6360,9 +6361,10 @@ export function* ResolveWrittenTypeArgument(argument: ParseNode.Type, parameter?
   if ((recordKind || parameter?.IsValueParameter) && core.type === 'ComputedType' && !(argument as { IsSpread?: boolean }).IsSpread) {
     const deferred = pendingComputedType(core);
     if (deferred) return deferred;
-    const completion = EnsureCompletion(yield* evaluateComputedType(core));
+    const completion = EnsureCompletion(yield* evaluateComputedType(core, true));
     if (completion.Type !== 'normal') return completion;
     const value = completion.Value;
+    if (BuilderOperand(value)) return Throw.TypeError('a generic argument requires a completed type');
     recordKind?.(!isTypeObject(value));
     if (isTypeObject(value)) {
       if (!recordKind) return Throw.TypeError('$1 is not a value of the declared parameter domain', value);
@@ -6743,7 +6745,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           // declaration probe, so the builder is evaluated once here.
           if (!sourceClass && argNode.type === 'ComputedType' && node.TypeArguments.TypeArgumentList.length === 1
               && builtinTypeRecord(name, []) !== null && !PrimitiveDeclaresParameters(name)) {
-            const computed = Q(yield* evaluateComputedType(argNode as never));
+            const computed = Q(yield* evaluateComputedType(argNode as never, true));
             if (isTypeObject(computed)) {
               argRecords.push(computed.TypeRecord as TypeRecord);
               continue;
@@ -7881,7 +7883,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         // itself - the design's `float32.<multiplyDimensions(D, D2)>` returns
         // a Dimensions object - which is the metadata of the type, not a type.
         if (args.length === 1 && (a as { type?: string }).type === 'ComputedType') {
-          const computed = Q(yield* evaluateComputedType(a as never));
+          const computed = Q(yield* evaluateComputedType(a as never, true));
           if (isTypeObject(computed)) {
             argRecords.push(computed.TypeRecord as TypeRecord);
             continue;
@@ -8508,20 +8510,20 @@ export function* evaluateTypeInitializer(node: ParseNode, type: TypeRecord, subj
   }
 }
 
-function* evaluateComputedType(node: ParseNode.ComputedType): PlainEvaluator<Value> {
+function* evaluateComputedType(node: ParseNode.ComputedType, argumentResult = false): PlainEvaluator<Value> {
   BeginFragmentEvaluation();
   try {
-    return yield* EvaluateWithTypeBudget(node.sourceText || 'a computed type', evaluateComputedTypeBody(node));
+    return yield* EvaluateWithTypeBudget(node.sourceText || 'a computed type', evaluateComputedTypeBody(node, argumentResult));
   } finally {
     EndFragmentEvaluation();
   }
 }
 
-function* evaluateComputedTypeBody(node: ParseNode.ComputedType): PlainEvaluator<Value> {
+function* evaluateComputedTypeBody(node: ParseNode.ComputedType, argumentResult: boolean): PlainEvaluator<Value> {
   let callee: Value;
   let receiver: Value | undefined;
   if (node.Callee.type === 'ComputedType') {
-    callee = Q(yield* evaluateComputedType(node.Callee));
+    callee = Q(yield* evaluateComputedType(node.Callee, true));
   } else {
     const ref = Q(yield* ResolveTypeName(Value(node.Callee.TypeName.IdentifierReference.name)));
     let v = Q(yield* GetValue(ref));
@@ -8536,7 +8538,7 @@ function* evaluateComputedTypeBody(node: ParseNode.ComputedType): PlainEvaluator
   if (violation !== undefined) return Throw.TypeError('a builder is not compile-time evaluable: $1', Value(violation));
   if (!typeArgs) {
     const args = Q(yield* evaluateBuilderArguments(node));
-    return yield* callBuilder(callee, args);
+    return yield* callBuilder(callee, args, receiver, argumentResult);
   }
   const name = node.Callee.type === 'TypeReference' ? node.Callee.TypeName.sourceText : 'the builder';
   const choice = Q(yield* PrepareExplicitCall(callee, typeArgs.TypeArgumentList, name, () => classFrameOfObject(receiver),
@@ -8552,7 +8554,7 @@ function* evaluateComputedTypeBody(node: ParseNode.ComputedType): PlainEvaluator
   const args = choice.arguments ?? Q(yield* evaluateBuilderArguments(node));
   pushTypeParameterFrame(choice.frame);
   try {
-    const invoke = () => callBuilder(choice.fn, args, choice.invoke);
+    const invoke = () => callBuilder(choice.fn, args, receiver, argumentResult, choice.invoke);
     return yield* (choice.selected ? WithSelectedInvocation(choice.fn, invoke) : invoke());
   } finally {
     popTypeParameterFrame();
@@ -8576,7 +8578,7 @@ function* evaluateBuilderArguments(node: ParseNode.ComputedType): PlainEvaluator
   return args;
 }
 
-function* callBuilder(callee: Value, args: readonly Value[], invoke = Call): ValueEvaluator {
+function* callBuilder(callee: Value, args: readonly Value[], receiver: Value | undefined, argumentResult: boolean, invoke = Call): ValueEvaluator {
   // #sec-iscompiletimeevaluable puts
   // the discipline on what the code can NAME: a compile-time-evaluable function
   // "reads only its parameters, its own local bindings, immutable bindings whose
@@ -8609,7 +8611,7 @@ function* callBuilder(callee: Value, args: readonly Value[], invoke = Call): Val
       }
     }
   }
-  return yield* invoke(callee as never, Value.undefined, args);
+  return yield* WithBuilderCalls(callee, argumentResult, invoke(callee as never, receiver ?? Value.undefined, args));
 }
 
 // CANONICALIZED, not merely substituted. A value argument arrives as the

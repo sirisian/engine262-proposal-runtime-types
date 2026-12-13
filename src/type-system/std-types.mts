@@ -350,16 +350,21 @@ export function zip(A: type, B: type): type where (Reflect.getReflection(return)
 // member's type is refused by writable-member invariance
 // (#sec-isobjectsubtype): an object of nested required members is not assignable
 // to the same shape made optional in depth - true of readonly members only.
+// Enter type evaluation even for an ordinary runtime call. Keep the
+// recursive worker private so a polyfill has exactly the same behavior.
 export function deepPartial(T: type): type {
+  return type partialTree(T);
+}
+function partialTree(T: type): type {
   const node = reflect(T);
   switch (node.kind) {
     case 'object':
       return objectOf(
-        node.properties.map(p => ({ ...p, optional: true, type: deepPartial(p.type) })),
-        node.indexSignatures.map(s => ({ ...s, value: deepPartial(s.value) })));
-    case 'array': return arrayOf(deepPartial(node.element), node.extent);
-    case 'tuple': return Reflect.makeType({ ...node, elements: node.elements.map(e => ({ ...e, type: deepPartial(e.type) })) });
-    case 'union': return union(node.members.map(deepPartial));
+        node.properties.map(p => ({ ...p, optional: true, type: partialTree(p.type) })),
+        node.indexSignatures.map(s => ({ ...s, value: partialTree(s.value) })));
+    case 'array': return arrayOf(partialTree(node.element), node.extent);
+    case 'tuple': return Reflect.makeType({ ...node, elements: node.elements.map(e => ({ ...e, type: partialTree(e.type) })) });
+    case 'union': return union(node.members.map(member => partialTree(member)));
     default:      return T;
   }
 }

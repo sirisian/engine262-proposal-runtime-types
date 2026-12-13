@@ -1,3 +1,4 @@
+import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, InTypeComputation, IsBudgetExhausted, CurrentTypeComputationSubject } from '../type-system/budget.mts';
 import { InFragmentEvaluation } from '../type-system/fragment-library.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
@@ -250,7 +251,9 @@ export function* OrdinaryCallEvaluateBody(F: ECMAScriptFunctionObject, arguments
     if (IsBudgetExhausted()) {
       return Throw.TypeError('the type evaluation budget was exhausted at $1', Value(CurrentTypeComputationSubject()));
     }
-    return yield* ordinaryCallEvaluateBody(F, argumentsList);
+    // Suspend the caller at each logical level. A callback or a builder
+    // with changing inputs can otherwise exhaust the host stack first.
+    return yield* CallEvaluator(ordinaryCallEvaluateBody(F, argumentsList));
   } finally {
     EndTypeEvaluation();
   }
