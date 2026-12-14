@@ -110,8 +110,8 @@ export const mentionsTypeName = (node: ParseNode | null | undefined, name: strin
  * reading it the argument check has nothing to compare against and the call
  * has no Static Type. Matching walks the parameter type and the argument type
  * together and binds a parameter position to whatever stands opposite it; the
- * first binding for a name wins, since a later disagreement is the caller's
- * error rather than a reason to rebind.
+ * direct contributions join before structural inference supplies any
+ * missing names. Existing explicit and contextual bindings stay fixed.
  *
  * The matching is the shared walk in unify.mts, over Static Types here, with
  * this checker's own `mentionsTypeParameter` and `substituteTypeParameters`

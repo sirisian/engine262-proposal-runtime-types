@@ -58,7 +58,7 @@ import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-library.mts';
 import type { ParameterRecord, SignatureRecord, TupleElementRecord, TypeRecord } from './records.mts';
 import { joinTypes } from './logical-types.mts';
-import { literalFitsNumericType } from './literal-fit.mts';
+import { literalFitsNumericType, scalarContribution, scalarDomain } from './literal-fit.mts';
 import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setCompositeInterfaceForm, compositeTreeShape, ArgumentWeight, GROWING_APPLICATION_LIMIT, setDeferredOperatorImpl, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
 import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
@@ -1983,6 +1983,8 @@ export interface InferenceArguments {
   typeOf(i: number): PlainEvaluator<TypeRecord>;
   /** The literal type of argument _i_, where the literal rule governs the parameter. */
   literalTypeOf(i: number): PlainEvaluator<TypeRecord>;
+  /** Borrowed slots are invariant, including at a constrained direct formal. */
+  locationType?(i: number): TypeRecord | undefined;
   /** Whether argument _i_ is of type _t_ - membership on a value, assignability on a Static Type. */
   satisfies(i: number, t: TypeRecord): PlainEvaluator<boolean>;
 }
@@ -2003,6 +2005,10 @@ export function valueArguments(args: readonly Value[]): InferenceArguments {
       // answers at any depth (#sec-function-types); the case this once carried by
       // hand for a top-level callback is the same path.
       return RuntimeTypeOf(Q(yield* referent(i)));
+    },
+    locationType(i) {
+      const value = args[i];
+      return value instanceof ReferenceValue ? DeclaredReferenceLocationType(value.Location) : undefined;
     },
     * literalTypeOf(i) {
       return literalTypeOf(Q(yield* referent(i)));
@@ -2307,7 +2313,8 @@ export function* InferGenericBindingsFrom(
         // Checker/contextual seeds bind this declaration just as the inferred
         // argument rung does. Captured contracts retain declaration identity.
         bindTypeParameter(frame, paramName, pre, tp);
-        if (checkerSupplied && tp.TypeParameterConstraint) {
+        if (tp.TypeParameterConstraint && (checkerSupplied || typeParameterFrames.some((entry) =>
+          borrowedBindings.has(entry) && declarationBindings.get(entry)?.get(tp) === pre))) {
           const preConstraint = Q(yield* TypeParameterSourceRecord(tp, tp.TypeParameterConstraint, frame, parameterRecords));
           if (tp.IsVariadic && tp.IsValueParameter) {
             bindTypeParameter(frame, paramName, Q(yield* AdmitValuePack(pre, preConstraint, paramName)), tp);
@@ -2371,7 +2378,11 @@ export function* InferGenericBindingsFrom(
           // widening `constraintWantsLiteral` to "any constraint" is what
           // #sec-computed-constraints requires, and it is right for every
           // argument that is a literal. What it cannot do is make an Object one.
-          if (literalRule || valueRule) {
+          const ref = (formals[i] as { Ref?: boolean }).Ref || effectiveInputs?.[i]?.Ref;
+          const location = ref && args.locationType?.(i);
+          if (location && location.Kind !== 'any') {
+            contributed = location;
+          } else if (!ref && (literalRule || valueRule)) {
             contributed = Q(yield* args.literalTypeOf(i));
           } else {
             contributed = Q(yield* args.typeOf(i));
@@ -2393,6 +2404,11 @@ export function* InferGenericBindingsFrom(
             && (contributed as { Value?: unknown }).Value instanceof ObjectValue) {
             const asArray = Q(yield* arrayElementLiteralTuple((contributed as { Value: Value }).Value));
             contributed = asArray ?? Q(yield* args.typeOf(i));
+          }
+          // Infer the admitted literal at each direct occurrence before the
+          // join. An out-of-range Number cannot wrap to satisfy a type bound.
+          if (!ref && !tp.IsValueParameter && constraint && scalarDomain(constraint) && contributed.Kind === 'literal') {
+            contributed = scalarContribution(contributed, constraint);
           }
           bound = bound === null ? contributed : joinTypes(bound, contributed);
         }
@@ -2441,7 +2457,8 @@ export function* InferGenericBindingsFrom(
       // the literal move: its VALUE becomes one of the constraint's, and its
       // BASE becomes the constraint, without which the check below refused a
       // default against its own declared constraint.
-      if (bound !== null && bound.Kind === 'literal' && constraint !== null && constraint.Kind === 'primitive') {
+      if (bound !== null && bound.Kind === 'literal' && constraint !== null && constraint.Kind === 'primitive'
+          && (tp.IsValueParameter || !ordIndices.length || !scalarDomain(constraint))) {
         const converted = EnsureCompletion(yield* ConvertValue(bound.Value, constraint));
         if (converted.Type === 'normal') {
           bound = { ...bound, Value: ValueAtUnderlyingType(converted.Value as Value, constraint), Base: constraint } as never;
@@ -2723,6 +2740,30 @@ function ownerNameOfTypeParameters(typeParameters: readonly ParseNode.TypeParame
   const list = first?.parent;
   const owner = list?.parent as { BindingIdentifier?: { name?: string } } | undefined;
   return owner?.BindingIdentifier?.name ?? null;
+}
+
+const borrowedBindings = new WeakSet<ReadonlyMap<string, TypeRecord>>();
+
+// Declaration instantiation binds a ref before the ordinary body inference
+// pass. Prepare only the declared storage evidence for direct ref formals.
+// Neither a getter nor a value argument may run early to supply a binding.
+export function directReferenceBindings(parameters: readonly ParseNode.TypeParameter[], formals: readonly ParseNode[],
+  args: readonly (Value | undefined)[]): Map<string, TypeRecord> | undefined {
+  const frame = new Map<string, TypeRecord>();
+  const bound = TypeParameterBindingsFor(parameters, currentTypeParameterFrame());
+  for (const [i, p] of formals.entries()) {
+    const value = args[i];
+    if (p.type === 'BindingRestElement') break;
+    if (!(value instanceof ReferenceValue) || p.type !== 'SingleNameBinding' || !p.Ref) continue;
+    const name = annotationTypeName(p.TypeAnnotation);
+    const tp = name && parameters.find((t) => t.BindingIdentifier.name === name);
+    if (!tp || tp.IsValueParameter || tp.IsVariadic || tp.Arity || bound.has(name) || frame.has(name)) continue;
+    const location = DeclaredReferenceLocationType(value.Location);
+    if (location && location.Kind !== 'any') bindTypeParameter(frame, name, location, tp);
+  }
+  if (!frame.size) return undefined;
+  borrowedBindings.add(frame);
+  return frame;
 }
 
 /** The type-parameter name a `: T` annotation names, or null if it is not a bare reference. */

@@ -18,12 +18,13 @@ import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribu
 import { Q } from '../completion.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
 import { OrdinaryConversionSource } from './ordinary-conversions.mts';
+import { joinTypes } from './logical-types.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } from './template-argument.mts';
 import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
-import { decimalWidthOf, hasNumberMember } from './literal-fit.mts';
-import { directOverloadBindings, excludedBySpecialization, nominalClass } from './direct-overload-inference.mts';
+import { scalarContribution, decimalWidthOf, hasNumberMember } from './literal-fit.mts';
+import { directInferenceEvidence, directOverloadBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { TupleStorageShapeOf } from './tuple-storage.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
@@ -528,7 +529,7 @@ function argumentTier(argType: TypeRecord, paramType: TypeRecord, describe?: Des
  * positions and the owning declared parameter.
  */
 type Receiver = NonNullable<ReturnType<ReturnType<typeof PlanReferenceArguments>['match']>>['receivers'];
-type RankedSignature = { bindings?: ReadonlyMap<string, TypeRecord>, inferred?: boolean, result?: TypeRecord, omittedPlain?: boolean, sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
+type RankedSignature = { contributions?: ReadonlyMap<number, TypeRecord>, bindings?: ReadonlyMap<string, TypeRecord>, inferred?: boolean, result?: TypeRecord, omittedPlain?: boolean, sig: OverloadSignature, tiers: Tier[], receivers: Receiver, indices: readonly number[], groups?: readonly number[][] };
 type ArgumentNames = readonly Pick<ArgumentItem<unknown>, 'name' | 'referenceRun'>[];
 type DescribeStructure = (type: TypeRecord) => TypeRecord | null;
 type DeclaredConversionAdmission = (index: number, target: TypeRecord) => boolean;
@@ -538,6 +539,8 @@ type NumericArgumentAdmission = (index: number, target: TypeRecord) => boolean |
 interface NumericSource {
   admits: NumericArgumentAdmission;
   literalAt: (index: number) => boolean;
+  singletonAt?: (index: number, constraint: TypeRecord) => TypeRecord | null;
+  defer?: () => void;
 }
 
 /** A borrow is invariant at a ref position and decays only at a value position. */
@@ -640,9 +643,13 @@ interface ConstructPlacement {
  * binding even to test admission. Use only forced source positions. Never
  * inspect a proposed creation, project a member or read a reference here. */
 export function dependentCallSignature(sig: OverloadSignature, values: readonly (TypeRecord | null)[], items?: ArgumentNames,
-  sources: readonly (TypeRecord | null)[] = values) {
+  sources: readonly (TypeRecord | null)[] = values, singletonAt?: NumericSource['singletonAt'],
+  context?: TypeRecord) {
   const binders = sig.TypeParameters ?? sig.View?.TypeParameters;
-  if (!binders?.length || !sig.Parameters.some((p) => p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type))) return undefined;
+  if (!binders?.length) return undefined;
+  const scalar = singletonAt && binders.some(scalarConstraint);
+  const borrowed = sig.Parameters.some((p) => p.Ref && !p.Rest && p.Type.Kind === 'parameter');
+  if (!scalar && !borrowed && !sig.Parameters.some((p) => p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type))) return undefined;
   if (sig.Parameters.some((p, i) => (p.Rest && (i !== sig.Parameters.length - 1 || mentionsTypeParameter(p.Type)))
       || ((p.Ref || p.Type.Kind === 'reference') && p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type)))) return undefined;
   const placed = placeSignature(sig, values.length, items, () => true);
@@ -658,20 +665,84 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
     const value = values[index];
     return value?.Kind === 'reference' ? value.Target : value && establishedNumberDomain(value);
   });
-  const bindings = directOverloadBindings(binders, written, supplied, true);
+  // #sec-computed-constraints. Keep the singleton evidence separate from
+  // the domain used to rank every other candidate. Missing evidence cannot
+  // select a default, an unrelated overload, or a construction context.
+  let fixed: Map<string, TypeRecord> | undefined;
+  let contributions: Map<number, TypeRecord> | undefined;
+  let excluded = false;
+  let pending = false;
+  // Only an independent, closed expectation for this declaration's own
+  // result parameter can fix a shape before the fresh arguments are read.
+  const result = sig.ReturnType;
+  const owner = context && result?.Kind === 'parameter' && binders.find((p) =>
+    p.Name === result.Name && (!result.CapturedDeclaration || p.Declaration === result.CapturedDeclaration));
+  if (owner && context && owner.Kind === 'type' && !owner.Arity && !owner.Variadic
+      && !owner.ConstraintNode && (!owner.Constraint || owner.Constraint.Kind === 'any')
+      && !written.some((t) => t.Kind === 'parameter' && t.Name === owner.Name) && directInferenceEvidence(context)) {
+    fixed = new Map([[owner.Name, context]]);
+  }
+  // Equality with a known location admits exactly one binding. Substitute
+  // that contract into every occurrence, including ordinary value positions,
+  // so a conflicting argument can eliminate the candidate before dispatch.
+  let invariant: Set<string> | undefined;
+  if (borrowed) {
+    for (const [i, formal] of written.entries()) {
+      if (formal.Kind !== 'parameter' || !placed.receivers[i].byReference) continue;
+      const source = sources[placed.indices[i]];
+      if (source?.Kind !== 'reference' || source.Target.Kind === 'any' || mentionsTypeParameter(source.Target)) continue;
+      const binder = binders.find((b) => b.Name === formal.Name && (!formal.CapturedDeclaration || b.Declaration === formal.CapturedDeclaration));
+      if (!binder || binder.Kind !== 'type' || binder.Arity || binder.Variadic) continue;
+      const constraint = scalarConstraint(binder);
+      if (!constraint && (binder.ConstraintNode || (binder.Constraint && binder.Constraint.Kind !== 'any'))) continue;
+      if (constraint && !IsAssignable(source.Target, constraint)) excluded = true;
+      const prior = fixed?.get(binder.Name);
+      if (prior && !SameType(prior, source.Target)) excluded = true;
+      (fixed ??= new Map()).set(binder.Name, source.Target);
+      (invariant ??= new Set()).add(binder.Name);
+    }
+  }
+  if (scalar) {
+    fixed ??= new Map();
+    for (const [i, formal] of written.entries()) {
+      if (formal.Kind !== 'parameter') continue;
+      const binder = binders.find((b) => b.Name === formal.Name && (!formal.CapturedDeclaration || b.Declaration === formal.CapturedDeclaration));
+      const constraint = binder && scalarConstraint(binder);
+      if (!constraint || !binder || invariant?.has(binder.Name)) continue;
+      const source = supplied[i];
+      if (!source) return undefined;
+      const index = placed.indices[i];
+      const ref = placed.receivers[i].byReference;
+      const seeded = binder === owner && context && SameType(context, constraint);
+      const singleton = ref ? source : singletonAt(index, constraint);
+      if (!singleton && !seeded && IsAssignable(source, constraint)) {
+        pending = true;
+        continue;
+      }
+      const contribution = singleton ? scalarContribution(singleton, constraint) : source;
+      if (!IsAssignable(contribution, constraint)) excluded = true;
+      const prior = fixed.get(binder.Name);
+      fixed.set(binder.Name, seeded ? constraint : prior ? joinTypes(prior, contribution) : contribution);
+      if (!ref) (contributions ??= new Map()).set(index, contribution);
+    }
+  }
+  // The other direct arguments may independently refute this candidate.
+  // Keep the open formals until placement has checked every closed sibling.
+  if (pending) return { Parameters: sig.Parameters, pending, excluded, original: new Map<ParameterRecord, ParameterRecord>() };
+  const bindings = directOverloadBindings(binders, written, supplied, true, fixed);
   if (!bindings) return undefined;
   const declarations = binders.map((b) => b.Declaration);
   const original = new Map<ParameterRecord, ParameterRecord>();
   const Parameters = sig.Parameters.map((p) => {
-    // Direct value slots keep their written type until rankDirectBinding,
+    // An unfixed direct slot keeps its written type until rankDirectBinding,
     // which also handles the ordinary Number default for a source literal.
-    if ((!p.Ref && p.Type.Kind === 'parameter') || !mentionsTypeParameter(p.Type)) return p;
+    if ((!p.Ref && p.Type.Kind === 'parameter' && !invariant?.has(p.Type.Name)) || !mentionsTypeParameter(p.Type)) return p;
     const applied = { ...p, Type: substituteFreeTypeParameters(p.Type, bindings, declarations)! };
     original.set(applied, p);
     return applied;
   });
   if (Parameters.some((p) => original.has(p) && mentionsTypeParameter(p.Type))) return undefined;
-  return { Parameters, bindings, original, excluded: excludedBySpecialization(binders, bindings) };
+  return { Parameters, bindings, original, contributions, pending, excluded: excluded || excludedBySpecialization(binders, bindings) };
 }
 
 function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[],
@@ -712,7 +783,7 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
       receiver.parameter = dependent.original.get(receiver.parameter) ?? receiver.parameter;
     }
   }
-  return { ...placement, sig, tiers, bindings: dependent?.bindings };
+  return { ...placement, sig, tiers, bindings: dependent?.bindings, contributions: dependent?.contributions };
 }
 
 type Admission = (index: number, target: TypeRecord, ref: boolean, optional?: boolean) => boolean;
@@ -1032,9 +1103,14 @@ export function resolveOverloadByTypes(
   source?: NumericSource,
   conversionAdmits?: DeclaredConversionAdmission, describe?: DescribeStructure,
 ): OverloadResolution {
-  const ranked = signatures.map((sig) => signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined, conversionAdmits, describe,
-    undefined, dependentCallSignature(sig, valueTypes, items, argTypes)))
-    .filter((candidate): candidate is RankedSignature => candidate !== null);
+  const ranked = signatures.map((sig) => {
+    const dependent = dependentCallSignature(sig, valueTypes, items, argTypes, source?.singletonAt, contextualType);
+    const row = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined,
+      conversionAdmits, describe, undefined, dependent);
+    if (row && dependent?.pending && (!sig.ReturnType || mentionsTypeParameter(sig.ReturnType)
+        || contextAdmits(row, contextualType))) source?.defer?.();
+    return row;
+  }).filter((candidate): candidate is RankedSignature => candidate !== null);
   return selectRankedOverloads(rankDirectBindings(ranked, valueTypes, contextualType, source), contextualType);
 }
 
@@ -1092,12 +1168,13 @@ function rankDirectBinding(row: RankedSignature, valueTypes: readonly TypeRecord
     const r = receivers[i];
     if (r.type.Kind !== 'parameter') continue;
     const type = bindings.get(r.type.Name)!;
-    const tier = argumentTier(valueTypes[indices[i]], type);
+    const contribution = row.contributions?.get(indices[i]);
+    const tier = argumentTier(contribution ?? valueTypes[indices[i]], type);
     if (tier === null) return undefined;
     // An unconstrained position can default a source literal to Number. It
     // supplies no competing numeric construction target of its own.
-    tiers[i] = tier === Tier.Exact && type.Kind === 'primitive' && type.Name === 'number'
-      && source?.literalAt(indices[i]) ? Tier.Literal : tier;
+    tiers[i] = tier === Tier.Exact && ((type.Kind === 'primitive' && type.Name === 'number' && source?.literalAt(indices[i]))
+      || (contribution?.Kind === 'literal' && !SameType(contribution.Base, valueTypes[indices[i]]))) ? Tier.Literal : tier;
     instantiated[i] = { ...r, type };
   }
   return { ...row, tiers, receivers: instantiated, inferred: true, result: result ?? undefined };
@@ -1217,9 +1294,13 @@ export function operatorTableKey(e: ParseNode.OperatorDefinition): string {
 }
 
 
+// Extra evidence for one checked call only. A catch-all need not have a
+// Number formal, even when a source occurrence has a fixed Number domain.
+export type CheckedNumberView = SignatureRecord & { readonly fixedNumberInputs?: readonly number[] };
+
 /** Runtime viability evaluates defaults before ranking, preserving abrupt failures. */
 export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, source?: NumericSource,
-  options?: { checkedView?: SignatureRecord, inheritedViews?: readonly (readonly OverloadSignature[])[], construct?: boolean }): PlainEvaluator<OverloadResolution> {
+  options?: { checkedView?: CheckedNumberView, inheritedViews?: readonly (readonly OverloadSignature[])[], construct?: boolean }): PlainEvaluator<OverloadResolution> {
   const { checkedView, inheritedViews, construct } = options ?? {};
   const args: TypeRecord[] = [];
   const valueTypes: TypeRecord[] = [];
@@ -1232,6 +1313,13 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     valueTypes.push(type);
     args.push(borrowed ? { Kind: 'reference', Target: DeclaredReferenceLocationType(value.Location) ?? type } : type);
   }
+  for (const i of checkedView?.fixedNumberInputs ?? []) {
+    const value = referents[i];
+    if (!(value instanceof NumberValue)) continue;
+    const fixed: TypeRecord = { Kind: 'literal', Base: valueTypes[i], Value: value, FixedNumericDomain: true };
+    valueTypes[i] = fixed;
+    if (args[i].Kind !== 'reference') args[i] = fixed;
+  }
   // Retained and hidden arms share the evaluated inputs and the admission
   // caches. A hidden equal-signature arm participates only in its former view.
   const views = inheritedViews ?? [];
@@ -1241,8 +1329,10 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
   // Compute it once per leaf contract, without converting borrowed storage.
   const admitted = args.map(() => new Map<TypeRecord, boolean>());
   let applied: Map<OverloadSignature, NonNullable<ReturnType<typeof dependentCallSignature>>> | undefined;
+  const singletonAt = (i: number): TypeRecord | null => referents[i] instanceof ObjectValue ? null
+    : valueTypes[i].Kind === 'literal' ? valueTypes[i] : { Kind: 'literal', Value: referents[i], Base: valueTypes[i] };
   for (const signature of candidates) {
-    const dependent = dependentCallSignature(signature, valueTypes, items, args);
+    const dependent = dependentCallSignature(signature, valueTypes, items, args, singletonAt, contextualType);
     if (dependent) (applied ??= new Map()).set(signature, dependent);
     for (const { type, byReference } of PlanReferenceArguments(dependent?.Parameters ?? signature.Parameters).contracts) {
       if (!byReference) continue;
@@ -1294,15 +1384,17 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
       && (arm.Name === 'int' || arm.Name === 'uint' || isFloatTypeName(arm.Name))
       && fitsNumericType(value.value, arm.Name, arm.Arguments));
   };
+  let newNumberEvidence = false;
   if (checkedView) {
     // Recover the actual receiving positions after name placement and spread
     // iteration, using only values already read during this resolution.
     const remember = (i: number, type: TypeRecord) => {
       const value = referents[i];
-      if (args[i].Kind === 'reference' || !(value instanceof NumberValue) || !hasNumberMember(type, value)) return;
+      if (args[i].Kind === 'reference' || valueTypes[i].Kind === 'literal' || !(value instanceof NumberValue) || !hasNumberMember(type, value)) return;
       const fixed: TypeRecord = { Kind: 'literal', Base: valueTypes[i], Value: value, FixedNumericDomain: true };
       args[i] = fixed;
       valueTypes[i] = fixed;
+      newNumberEvidence = true;
     };
     const parameters = checkedView.Parameters.map((p) => p.Initial === undefined ? p : { ...p, Optional: true });
     const placement = items?.some((item) => item.name !== undefined) ? 'named' : 'positional';
@@ -1336,6 +1428,16 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
       ranked?.receivers.forEach((receiver, position) => {
         if (!receiver.byReference) remember(ranked.indices[position], receiver.type);
       });
+    }
+  }
+  // The checked receiving view may have established a Number after
+  // reference admission. Its payload then has no adaptation privilege.
+  if (newNumberEvidence && applied) {
+    for (const signature of applied.keys()) {
+      if (!applied.get(signature)?.contributions) continue;
+      const fixed = dependentCallSignature(signature, valueTypes, items, args, singletonAt, contextualType);
+      if (fixed) applied.set(signature, fixed);
+      else applied.delete(signature);
     }
   }
   // Cache only the pairs actually queried by placement. A provisional yes

@@ -126,10 +126,10 @@ import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadat
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
-import { excludedBySpecialization, nominalClass } from './direct-overload-inference.mts';
+import { excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
-import { dependentCallSignature, independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
+import { type CheckedNumberView, dependentCallSignature, independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { ambiguousOnOmittedTail, changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
@@ -139,7 +139,7 @@ import { invalidTupleRest } from './tuple-rests.mts';
 import { isFloatTypeName, isIntegerTypeName, numericLibraryRows } from './numeric-signatures.mts';
 import { inferRegExpLiteralType } from './regexp-inference.mts';
 import { Atoms, AtomsOfType } from './Atoms.mts';
-import { admitNumericPattern, decimalWidthOf, eraseMetadata, hasNumberMember, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
+import { admitNumericPattern, scalarContribution, decimalWidthOf, eraseMetadata, hasNumberMember, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
 import { falsyPartOf, truthyPartOf, joinTypes, logicalResultType, shortCircuitPartOf } from './logical-types.mts';
 import {
   effectiveFunctionType, callableForm, sameConstructParameter, selectConstructSignature,
@@ -1358,8 +1358,8 @@ const contextualNumericConstantMembers = new WeakMap<object, TypeRecord>();
 
 // A later dynamic overload set may add a sized numeric candidate. Retain the
 // checked view so the dispatcher can identify already admitted Number values.
-const checkedNumberCallViews = new WeakMap<object, SignatureRecord>();
-export function CheckedNumberCallView(argumentsNode: object): SignatureRecord | undefined {
+const checkedNumberCallViews = new WeakMap<object, CheckedNumberView>();
+export function CheckedNumberCallView(argumentsNode: object): CheckedNumberView | undefined {
   return checkedNumberCallViews.get(argumentsNode);
 }
 
@@ -27644,17 +27644,88 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const node = argument.type === 'NamedArgument' ? argument.AssignmentExpression : argument;
     return node.type === 'RefExpression' ? callValueType(staticType(node)) : staticTypeIn(node, contextual);
   };
+  // A conversion expression has a domain as its Static Type. Recover its
+  // individual value for constrained inference only, without granting the
+  // expression numeric-literal syntax or calling a user-defined conversion.
+  const scalarArgument = (argument: ParseNode, type: Known, constraint: TypeRecord): Known => {
+    const node = commaFinalOperand(argument.type === 'NamedArgument' ? argument.AssignmentExpression : argument);
+    const eligible = isNumericConstantExpression(node);
+    if (eligible && isIntegerValueType(constraint)) {
+      // Use the same width and source digits as the eventual evaluation.
+      // Narrowing an existing Number to a singleton cannot confer this right.
+      const exact = foldConstantAt(node, constraint);
+      if (exact !== null) {
+        const value = ExactIntegerMember(exact, [constraint]);
+        if (value) return { Kind: 'literal', Base: constraint, Value: value };
+        return { Kind: 'literal', Base: makePrimitive('number'), Value: Value(Number(exact)), FixedNumericDomain: true };
+      }
+    }
+    if (eligible && (!type || type.Kind === 'literal' || hasNumberRepresentation(type)
+        || (type.Kind === 'primitive' && type.Name === 'number'))) {
+      const value = numberOfConstant(node);
+      if (value !== null) return { Kind: 'literal', Base: makePrimitive('number'), Value: Value(value) };
+    }
+    if (type?.Kind === 'literal') return type;
+    if (!type) return null;
+    if (isIntegerValueType(type)) {
+      const closed = convertedIntegerBound(node);
+      const value = closed && SameType(type, closed.type) ? closed.value
+        : node.type === 'IdentifierReference' ? constTypedValue(node.name) : null;
+      if (value !== null) return { Kind: 'literal', Base: type, Value: new TypedNumberValue(wrapToType(value, type), type) };
+    }
+    return null;
+  };
+  // A known domain is enough to reject an incompatible argument, but is
+  // not a singleton. Leave that parameter for evaluation, including when
+  // it has a default or occurs in another argument's type.
+  const inferCallInputs = (parameters: readonly { Type?: Known, Rest?: boolean, Ref?: boolean }[], passed: readonly Known[],
+    generic: readonly TypeParameterRecord[], bindings: Map<string, TypeRecord>): ReadonlySet<string> | undefined => {
+    const names = new Set(generic.map((p) => p.Name));
+    // A writable slot requires equality. Its declared contract already
+    // determines the only possible binding, including for later value slots.
+    for (const [i, p] of parameters.entries()) {
+      const t = p.Type, location = passed[i];
+      if (!p.Ref || p.Rest || t?.Kind !== 'parameter' || bindings.has(t.Name)
+          || !location || location.Kind === 'any' || mentionsTypeParameter(location)) continue;
+      const owner = generic.find((b) => b.Name === t.Name && (!t.CapturedDeclaration || b.Declaration === t.CapturedDeclaration));
+      if (owner?.Kind === 'type' && !owner.Arity && !owner.Variadic) bindings.set(t.Name, location);
+    }
+    let pending: Set<string> | undefined;
+    const incompatible = new Set<string>();
+    const inputs = passed.map((actual, i) => {
+      const p = parameters[i], t = p?.Type;
+      if (!actual || p?.Ref || p?.Rest || t?.Kind !== 'parameter' || bindings.has(t.Name)) return actual;
+      const param = generic.find((b) => b.Name === t.Name && (!t.CapturedDeclaration || b.Declaration === t.CapturedDeclaration));
+      const constraint = param && scalarConstraint(param);
+      if (!constraint) return actual;
+      const admitted = scalarContribution(actual, constraint);
+      if (actual.Kind !== 'any' && !IsAssignable(admitted, constraint)) {
+        incompatible.add(t.Name);
+        pending?.delete(t.Name);
+        names.add(t.Name);
+      } else if (actual.Kind !== 'literal' && !incompatible.has(t.Name)) {
+        (pending ??= new Set()).add(t.Name);
+        names.delete(t.Name);
+      }
+      return admitted;
+    });
+    // Unknown values do not erase a proven failure at another occurrence.
+    // Each rest has already been collected by argument placement.
+    bindTypeParametersFromArguments(parameters.map(({ Type }) => ({ Type })), inputs, names, bindings);
+    return pending;
+  };
   // A callback can infer an open result parameter from established input
   // positions. Give its fresh literal those inputs before inspecting its
   // return, without declaring the still-unsolved result as a body obligation.
   const genericCallbackArgumentType = (argument: ParseNode, formal: Known,
-    names: ReadonlySet<string>, bindings: ReadonlyMap<string, TypeRecord>): Known => {
+    generic: readonly TypeParameterRecord[], bindings: ReadonlyMap<string, TypeRecord>): Known => {
     // #sec-contextual-types: the comma's final operand receives the context.
     const node = commaFinalOperand(patternExpression(argument.type === 'NamedArgument' ? argument.AssignmentExpression : argument)!);
     const contextual = formal && substituteTypeParameters(formal, bindings);
     if (isFunctionLiteral(node) && contextual?.Kind === 'function' && contextual.Signatures.length === 1) {
       const signature = contextual.Signatures[0];
       const result = signature.Return;
+      const names = new Set(generic.map((p) => p.Name));
       if (!signature.TypeParameters?.length && result?.Kind === 'parameter' && names.has(result.Name)
         && !bindings.has(result.Name)) {
         const unknowns = new Map([...names].filter((name) => !bindings.has(name)).map((name) => [name, anyTypeRecord]));
@@ -27663,7 +27734,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           Signatures: [{ ...signature, Return: anyTypeRecord }] });
       }
     }
-    return argumentStaticType(argument);
+    const actual = argumentStaticType(argument);
+    if (formal?.Kind === 'parameter' && !bindings.has(formal.Name)) {
+      const owner = generic.find((p) => p.Name === formal.Name && (!formal.CapturedDeclaration || p.Declaration === formal.CapturedDeclaration));
+      const constraint = owner && scalarConstraint(owner);
+      if (constraint) return scalarArgument(argument, actual, constraint) ?? actual;
+    }
+    return actual;
   };
   const contributionSignature = (signature: SignatureRecord): SignatureRecord & { ProvisionalReturn?: Known } => {
     if (moduleResults && root.type === 'Module' && inferenceDepth > 0 && !trialDepth) {
@@ -30164,15 +30241,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               }
               const explicit = bindings.size > 0;
               const names = new Set(only.TypeParameters!.map((t) => t.Name));
-              let parameters = (only as unknown as { Parameters?: readonly { Type?: Known }[] }).Parameters ?? [];
+              let parameters = (only as unknown as SignatureRecord).Parameters ?? [];
               const suppliedArguments = (node as { Arguments?: readonly ParseNode[] }).Arguments ?? [];
-              let passed = suppliedArguments.map((a, i) => genericCallbackArgumentType(a, parameters[i]?.Type ?? null, names, bindings));
+              const directInput = (a: ParseNode, p?: ParameterRecord) => p?.Ref && !p.Rest && a.type === 'RefExpression'
+                ? locationType(a.Expression) ?? argumentStaticType(a)
+                : genericCallbackArgumentType(a, p?.Type ?? null, only.TypeParameters!, bindings);
+              let passed = suppliedArguments.map((a, i) => directInput(a, parameters[i]));
               if (suppliedArguments.some((arg) => arg.type === 'NamedArgument')) {
                 const declaredParameters = (only as unknown as SignatureRecord).Parameters;
                 const mapped = mapCallArguments(declaredParameters, suppliedArguments);
-                parameters = declaredParameters.map((parameter) => ({ Type: parameter.Type }));
+                parameters = declaredParameters;
                 passed = declaredParameters.map((parameter, slot) => {
-                  const supplied = mapped.entries.filter((entry) => entry.slot === slot).map((entry) => genericCallbackArgumentType(entry.node, parameter.Type, names, bindings));
+                  const supplied = mapped.entries.filter((entry) => entry.slot === slot).map((entry) => directInput(entry.node, parameter));
                   if (!parameter.Rest) return supplied[0] ?? null;
                   if (supplied.some((type) => !type)) return null;
                   return { Kind: 'tuple', Elements: supplied.map((type) => ({ Type: type!, Rest: false, Initial: 'none' as const })) } as TypeRecord;
@@ -30254,7 +30334,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               }
               if (!explicit) {
                 // Read the rest from what was passed; a binding already made keeps.
-                bindTypeParametersFromArguments(parameters, passed, names, bindings);
+                inferCallInputs(parameters, passed, only.TypeParameters, bindings);
               }
               if (declaredOrPublished && bindings.size > 0) {
                 const result = substituteFreeTypeParameters(declaredOrPublished, bindings, only.TypeParameters?.map((parameter) => parameter.Declaration));
@@ -47957,6 +48037,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // candidate must leave neither diagnostics nor contextual marks.
         // Binding and ranking can ask about the same source/target twice.
         let tried: Map<TypeRecord, boolean>[] | undefined;
+        let pendingScalar = false;
+        const singletonAt = (i: number, domain: TypeRecord) => sources[i] ? scalarArgument(sources[i], sourceTypes[i], domain) : null;
         const literalAt = (index: number) => !!sources[index] && isNumericConstantExpression(commaFinalOperand(sources[index]));
         const numericArgumentAdmits = (index: number, target: TypeRecord): boolean | undefined => {
           const original = sourceTypes[index];
@@ -48001,8 +48083,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               !!optional, (t) => literalAt(i) ? numericArgumentAdmits(i, t) : undefined);
           });
           if (possible) {
-            const applied = dependentCallSignature(possible, argTypes.map((t, i) => fresh.includes(i) ? null : t), namedItems);
-            const contexts = applied?.excluded ? undefined : ArgumentContexts(supplied, applied?.Parameters ?? possible.Parameters);
+            const withheld = argTypes.map((t, i) => fresh.includes(i) ? null : t);
+            const applied = dependentCallSignature(possible, withheld, namedItems, withheld, singletonAt, context);
+            const contexts = applied?.excluded || applied?.pending ? undefined : ArgumentContexts(supplied, applied?.Parameters ?? possible.Parameters);
             for (const i of fresh) {
               const destination = establishedComposite(contexts?.get(sources[i]) ?? null, possible.View!);
               if (destination) (destinations ??= new Map()).set(i, destination);
@@ -48041,7 +48124,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         const resolve = (types: TypeRecord[]) => resolveOverloadByTypes(
           candidates, types, context,
-          undefined, undefined, namedItems, { admits: numericArgumentAdmits, literalAt },
+          undefined, undefined, namedItems, { admits: numericArgumentAdmits, literalAt, singletonAt, defer: () => {
+            pendingScalar = true;
+          } },
           (i, target) => {
             const original = sourceTypes[i];
             const from = original?.Kind === 'reference' ? original.Target : original;
@@ -48066,7 +48151,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           });
           errors.length = before;
         }
-        resolution ??= resolve(ordinaryTypes);
+        if (!resolution) {
+          pendingScalar = false;
+          resolution = resolve(ordinaryTypes);
+        }
+        if (pendingScalar) return null;
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
           const completion = CreateTypeDiagnostic('rt-call-argument', n, diagnosticPhase, 'no declared signature accepts an argument of type $1', Value(argTypes.length ? displayType(argTypes[0] as TypeRecord) : '()')) as ThrowCompletion;
@@ -48736,7 +48825,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       const generic = (chosen as { TypeParameters?: readonly TypeParameterRecord[] }).TypeParameters;
       const bindings = inferred ?? new Map<string, TypeRecord>();
-      let pendingExplicitArguments: ReadonlySet<string> | undefined;
+      let pendingBindings: ReadonlySet<string> | undefined;
       const argumentAdmissions: ArgumentAdmissionCheck[] = [];
       if (generic && generic.length > 0) {
         // #sec-vector-masks: an unresolved lane parameter does not hide the
@@ -48754,7 +48843,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (argNodes && argNodes.length > 0) {
           // bindExplicitTypeArguments orders named arguments before binding
           // them, using the shared ordering for type application sites.
-          pendingExplicitArguments = bindExplicitTypeArguments(generic, argNodes, bindings);
+          pendingBindings = bindExplicitTypeArguments(generic, argNodes, bindings);
         } else {
           // THE CONTEXT RUNG, before the arguments. "A call binds from its
           // context before its arguments" - the run time does this and the
@@ -48778,8 +48867,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // supplying a callback's contextual parameter and return types.
           // bindTypeParametersFromArguments shares that inference with the
           // runtime's generic argument binding.
-          bindTypeParametersFromArguments(
-            chosen.Parameters.map((pr) => ({ Type: pr.Type })),
+          pendingBindings = inferCallInputs(
+            chosen.Parameters,
             chosen.Parameters.map((pr, pi) => {
             // A spread leaves this run undetermined, not empty. Preserve only
             // contributions whose destination is independent of its count.
@@ -48804,9 +48893,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               const kind = (entry.node as { type?: string }).type;
               return adaptTo && (kind === 'ObjectLiteral' || kind === 'ArrayLiteral')
                 ? staticTypeIn(entry.node, adaptTo)
-                : genericCallbackArgumentType(entry.node, pr.Type, new Set(generic.map((tp) => tp.Name)), bindings);
+                : genericCallbackArgumentType(entry.node, pr.Type, generic, bindings);
             });
             if (!pr.Rest) {
+              const arg = pr.Ref && mapped.entries.find((entry) => entry.slot === pi)?.node;
+              if (arg && arg.type === 'RefExpression') return locationType(arg.Expression) ?? supplied[0] ?? null;
               return supplied[0] ?? null;
             }
             if (!supplied.every((t) => t !== null)) return null;
@@ -48841,8 +48932,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             return supplied.length > 0
               ? { Kind: 'array', Element: supplied.reduce((a, t) => joinTypes(a!, t!))!, Extent: 'dynamic' } as TypeRecord : null;
           }),
-            new Set(generic.map((t) => t.Name)),
-            bindings,
+            generic, bindings,
           );
         }
         // #sec-inference-through-results: computed formals may still bind through
@@ -48872,7 +48962,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
         }
         finishTypeArgumentBindings(generic, bindings, {
-          pendingArguments: pendingExplicitArguments,
+          pendingArguments: pendingBindings,
           complete: !mapped.spread && !(argNodes?.some((argument) => !resolveType(argument as ParseNode.Type)))
             && mapped.entries.every(({ node }) => {
               const type = argumentStaticType(node);
@@ -49132,11 +49222,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // #sec-reference-parameters-and-arguments: an ordinary parameter receives the value
         // read from an explicit reference argument. Ref parameters were checked
         // against the exact location type above.
-        if (slot?.Ref) return;
-        const argType = argumentStaticType(arg, param);
-        if (param && !slot?.Ref && hasNumberRepresentation(param)) {
-          const operand = commaFinalOperand(arg);
-          if (isNumericConstantExpression(operand)) journalSet(contextualNumericConstantMembers, operand, param);
+        if (slot?.Ref) {
+          if (!slot.Rest && slot.Type.Kind === 'parameter' && param && param.Kind !== 'any' && !mentionsTypeParameter(param)
+              && arg.type === 'RefExpression') {
+            const location = locationType(arg.Expression);
+            if (location && location.Kind !== 'any' && !mentionsTypeParameter(location) && !SameType(location, param)) {
+              reportType('rt-reference-argument', n, 'the argument bound by ref to $1 does not satisfy its type annotation', Value(slot.Name || `parameter ${slotIndex + 1}`));
+            }
+          }
+          return;
+        }
+        const direct = slot?.Type;
+        const constrained = direct?.Kind === 'parameter' && generic?.find((b) => b.Name === direct.Name
+          && (!direct.CapturedDeclaration || b.Declaration === direct.CapturedDeclaration));
+        const domain = constrained && scalarConstraint(constrained);
+        const scalarTarget = domain && (param?.Kind === 'literal' || param?.Kind === 'union') ? domain : undefined;
+        const operand = commaFinalOperand(arg);
+        const contextual = scalarTarget && hasNumberRepresentation(scalarTarget) && isNumericConstantExpression(operand) ? scalarTarget : param;
+        const argType = argumentStaticType(arg, contextual);
+        if (contextual && hasNumberRepresentation(contextual) && isNumericConstantExpression(operand)) {
+          journalSet(contextualNumericConstantMembers, operand, contextual);
         }
         let checkedParam = param;
         // These APIs consume each produced callback value at a runtime boundary.
@@ -49155,19 +49260,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         const optionalHere = slot?.Optional === true;
         if (!(optionalHere && argType && (argType as { Name?: string }).Name === 'undefined')) {
-          requireValueAssignable(argType ?? enumeratorReceivedType(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg, checkedParam),
+          const singleton = scalarTarget && scalarArgument(arg, argType, scalarTarget);
+          const inferredLiteral = singleton && scalarTarget ? scalarContribution(singleton, scalarTarget) : null;
+          requireValueAssignable(inferredLiteral ?? argType ?? enumeratorReceivedType(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg, checkedParam),
             checkedParam, n as ParseNode);
         }
       });
       if (generic?.length) recordTypeArgumentApplication(n as GenericDefaultCheck['application'], generic, bindings,
-        pendingExplicitArguments, undefined, argumentAdmissions);
+        pendingBindings, undefined, argumentAdmissions);
       const effective = effectiveBindings
         ? (substituteTypeParameters({ Kind: 'function', Signatures: [chosen] }, effectiveBindings) as Extract<TypeRecord, { Kind: 'function' }>).Signatures[0]
         : chosen;
       checkedCallSignatures.set(c, effective);
-      if (effective.Parameters.some((p) => !p.Ref && (p.Rest
+      // A fixed Number that excludes a constrained candidate stays fixed
+      // even when the surviving declaration accepts any. Preserve source
+      // indices only when evaluation cannot insert or remove contributions.
+      let fixedNumberInputs: number[] | undefined;
+      if (callee.Signatures.length > 1 && callee.Signatures.some((s) => s.TypeParameters?.some(scalarConstraint))
+          && !c.Arguments.some((a) => a.type === 'AssignmentRestElement')) {
+        for (const [i, argument] of c.Arguments.entries()) {
+          const node = argument.type === 'NamedArgument' ? argument.AssignmentExpression : argument;
+          const type = argumentStaticType(node);
+          const domain = type?.Kind === 'literal' ? type.Base : type;
+          if (domain?.Kind === 'primitive' && domain.Name === 'number' && !isNumericConstantExpression(commaFinalOperand(node))) {
+            (fixedNumberInputs ??= []).push(i);
+          }
+        }
+      }
+      if (fixedNumberInputs || effective.Parameters.some((p) => !p.Ref && (p.Rest
         ? PlanReferenceArguments([p]).contracts.some((leaf) => !leaf.byReference && hasNumberMember(leaf.type)) : hasNumberMember(p.Type)))) {
-        journalSet(checkedNumberCallViews, c.Arguments, effective);
+        journalSet(checkedNumberCallViews, c.Arguments, fixedNumberInputs ? { ...effective, fixedNumberInputs } : effective);
       }
       if (fixedAbstractMethod(effective) || effective[ImplementedAbstractMethods]?.length
           || (effective[MethodContractDeclaration]?.type === 'MethodSignature' && supplied.some((arg) => arg.type === 'NamedArgument'))) {

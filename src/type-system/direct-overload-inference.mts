@@ -2,6 +2,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { ContractReadsCall } from './contract-parameters.mts';
 import { ContractPartsOf } from './predicate-implication.mts';
+import { scalarDomain } from './literal-fit.mts';
 import { SameType } from './relations.mts';
 import { intrinsicArgumentProblem } from './intrinsic-generics.mts';
 import { joinTypes } from './logical-types.mts';
@@ -83,14 +84,19 @@ export function excludedBySpecialization(parameters: readonly TypeParameterRecor
   });
 }
 
+export function scalarConstraint(p: TypeParameterRecord): TypeRecord | undefined {
+  return p.Kind === 'type' && !p.Arity && !p.Variadic && p.Constraint && scalarDomain(p.Constraint) ? p.Constraint : undefined;
+}
+
 /** Infer each candidate independently after placement. Each occurrence of a
  * direct formal contributes to the same union as ordinary parameter binding. */
 export function directOverloadBindings(binders: readonly TypeParameterRecord[], written: readonly TypeRecord[],
-  supplied: readonly (TypeRecord | null)[], dependent = false): ReadonlyMap<string, TypeRecord> | undefined {
-  if (binders.some((p) => p.Kind !== 'type' || p.Arity || p.Variadic || p.ConstraintNode
-      || (p.Constraint && p.Constraint.Kind !== 'any')) || written.length !== supplied.length) return undefined;
+  supplied: readonly (TypeRecord | null)[], dependent = false,
+  fixed?: ReadonlyMap<string, TypeRecord>): ReadonlyMap<string, TypeRecord> | undefined {
+  if (binders.some((p) => !fixed?.has(p.Name) && (p.Kind !== 'type' || p.Arity || p.Variadic || p.ConstraintNode
+      || (p.Constraint && p.Constraint.Kind !== 'any'))) || written.length !== supplied.length) return undefined;
   const names = new Map(binders.map((p) => [p.Name, p]));
-  const bindings = new Map<string, TypeRecord>();
+  const bindings = new Map<string, TypeRecord>(fixed);
   for (let i = 0; i < written.length; i += 1) {
     const formal = written[i];
     if (formal.Kind !== 'parameter') {
@@ -98,8 +104,9 @@ export function directOverloadBindings(binders: readonly TypeParameterRecord[], 
       continue;
     }
     const binder = names.get(formal.Name), actual = supplied[i];
-    if (!actual || !binder || (formal.CapturedDeclaration && formal.CapturedDeclaration !== binder.Declaration)
-        || !directInferenceEvidence(actual)) return undefined;
+    if (!actual || !binder || (formal.CapturedDeclaration && formal.CapturedDeclaration !== binder.Declaration)) return undefined;
+    if (fixed?.has(binder.Name)) continue;
+    if (!directInferenceEvidence(actual)) return undefined;
     const prior = bindings.get(binder.Name);
     bindings.set(binder.Name, prior ? joinTypes(prior, actual) : actual);
   }
@@ -111,7 +118,7 @@ export function directOverloadBindings(binders: readonly TypeParameterRecord[], 
       Type: supplied[i] && t.Kind !== 'parameter' && mentionsTypeParameter(t) && dataPattern(t, names) ? t : null,
     }));
     bindTypeParametersFromArguments(shapes, supplied, pending, bindings);
-    for (const type of bindings.values()) if (!directInferenceEvidence(type)) return undefined;
+    for (const name of pending) if (bindings.has(name) && !directInferenceEvidence(bindings.get(name)!)) return undefined;
   }
   // Only an already resolved closed default supplies evidence here.
   for (const p of binders) {

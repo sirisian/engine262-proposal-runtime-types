@@ -1815,6 +1815,9 @@ export function canonicalTypeText(t: TypeRecord, seen: readonly TypeRecord[] = [
       if (typeof v?.stringValue === 'function') {
         return JSON.stringify(v.stringValue()).replace(/^"|"$/g, "'");
       }
+      // The literal Type Object of a wide integer must print the same
+      // digits as its value. numberValue() would round it through Number.
+      if (t.Value instanceof TypedNumberValue && typeof t.Value.value === 'bigint') return String(t.Value.value);
       if (typeof v?.numberValue === 'function') {
         // eslint-disable-next-line @engine262/mathematical-value -- a literal's value is any literal Value, not only a NumberValue
         return String(v.numberValue());
@@ -1921,6 +1924,7 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
       if (v && typeof v.stringValue === 'function') {
         return `'${v.stringValue()}'`;
       }
+      if (t.Value instanceof TypedNumberValue && typeof t.Value.value === 'bigint') return String(t.Value.value);
       // A BigInt literal reads as written, `5n`: the generic value display
       // printed the engine's own object for it, `{ value: 5 }`.
       if (v && typeof (v as { value?: unknown }).value === 'bigint') {

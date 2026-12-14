@@ -2,7 +2,7 @@ import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, InTypeComputation, IsBudgetExhausted, CurrentTypeComputationSubject } from '../type-system/budget.mts';
 import { InFragmentEvaluation } from '../type-system/fragment-library.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
-import { RetainFunctionTypeParameterEnvironment, FunctionTypeParameterDeclarations } from '../type-system/runtime.mts';
+import { directReferenceBindings, RetainFunctionTypeParameterEnvironment, FunctionTypeParameterDeclarations } from '../type-system/runtime.mts';
 import { AdoptedReceiverTypeOf, SelfThisTypeRecord } from '../type-system/check.mts';
 import { SameType } from '../type-system/relations.mts';
 import { NoDefaultValueError } from '../type-system/intern.mts';
@@ -48,7 +48,7 @@ import {
 } from '../type-system/runtime.mts';
 import { resolveOverloadChecked } from '../type-system/overloads.mts';
 import { IsExcludedFromFragment } from '../type-system/fragment-library.mts';
-import { AdoptTypeParameters, AdoptedTypeParametersOf, InferGenericCallBindings, SignaturesOf } from './runtime-types.mts';
+import { AdoptTypeParameters, AdoptedTypeParametersOf, functionTypeParameters, InferGenericCallBindings, SignaturesOf } from './runtime-types.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { LookupTypeDefault, RequireType } from './runtime-types.mts';
 import { PlacementBackingOf, TakePendingPlacement, WritePlacedField } from './placement.mts';
@@ -306,7 +306,7 @@ function* ordinaryCallEvaluateBody(F: ECMAScriptFunctionObject, argumentsList: A
   if (toPush !== undefined) {
     pushTypeParameterFrame(toPush);
   }
-  let adoptedBindings = false;
+  let earlyBindings = false;
   try {
     if (AdoptedTypeParametersOf(F)?.length) {
       // Collected/destructured inputs enforce their retained contracts during
@@ -317,14 +317,21 @@ function* ordinaryCallEvaluateBody(F: ECMAScriptFunctionObject, argumentsList: A
       SetBodyContext(callContext);
       if (bindings) {
         pushTypeParameterFrame(bindings);
-        adoptedBindings = true;
+        earlyBindings = true;
+      }
+    } else if (surroundingAgent.feature('runtime-types') && F.FormalParameters?.some((p) => p.type === 'SingleNameBinding' && p.Ref)) {
+      const parameters = functionTypeParameters(F);
+      const bindings = parameters && directReferenceBindings(parameters, F.FormalParameters, argumentsList);
+      if (bindings) {
+        pushTypeParameterFrame(bindings);
+        earlyBindings = true;
       }
     }
     RetainFunctionTypeParameterEnvironment(F);
     // 1. Return the result of EvaluateBody of the parsed code that is F.[[ECMAScriptCode]] passing F and argumentsList as the arguments.
     return EnsureCompletion(yield* (EvaluateBody(F.ECMAScriptCode!, F, argumentsList)));
   } finally {
-    if (adoptedBindings) popTypeParameterFrame();
+    if (earlyBindings) popTypeParameterFrame();
     if (toPush !== undefined) {
       popTypeParameterFrame();
     }

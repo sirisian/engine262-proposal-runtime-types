@@ -467,6 +467,15 @@ export function unifyTypeParameters(
       }
     }
   };
+  // #sec-computed-constraints. Direct occurrences share one join. Freeze
+  // that evidence before walking nested types, independently of source order.
+  // A structural match can still supply a different, unbound parameter.
+  for (let i = 0; i < parameters.length; i += 1) {
+    const p = parameters[i];
+    if (p.Rest) break;
+    if (p.Type?.Kind === 'parameter') match(p.Type, argumentTypes[i] ?? null);
+  }
+  writtenHere.clear();
   for (let i = 0; i < parameters.length; i += 1) {
     const p = parameters[i]!;
     const pt = p.Type ?? null;
@@ -493,6 +502,6 @@ export function unifyTypeParameters(
       }
       break;
     }
-    match(pt, argumentTypes[i] ?? null);
+    if (pt?.Kind !== 'parameter') match(pt, argumentTypes[i] ?? null);
   }
 }

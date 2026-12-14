@@ -165,3 +165,19 @@ export function admitNumericPattern(argument: TypeRecord, domain?: TypeRecord | 
   if (typeof converted === 'number' && Number.isFinite(value) && !Number.isFinite(converted)) return argument;
   return { ...argument, Value: new TypedNumberValue(converted, domain), Base: domain };
 }
+
+/** A domain where direct literal inference needs no application of a
+ * builder, user code, or inspection of an object's current contents. */
+export function scalarDomain(t: TypeRecord): boolean {
+  if (t.Kind !== 'primitive') return false;
+  const name = t.Name;
+  return name === 'string' || name === 'boolean' || name === 'bigint' || name === 'number'
+    || name === 'float16' || name === 'float32' || name === 'float64'
+    || ((name === 'int' || name === 'uint') && typeof t.Arguments[0] === 'number');
+}
+
+// Only an adaptable Number literal can take a new domain. In particular,
+// uint16(2) supplies a different singleton from uint8(2).
+export function scalarContribution(actual: TypeRecord, constraint: TypeRecord): TypeRecord {
+  return actual.Kind === 'literal' && !actual.FixedNumericDomain ? admitNumericPattern(actual, constraint) : actual;
+}
