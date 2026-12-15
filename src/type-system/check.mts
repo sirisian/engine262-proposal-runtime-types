@@ -29603,6 +29603,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           use = use.parent;
         }
         const called = use.parent?.type === 'CallExpression' && use.parent.CallExpression === use;
+        // #sec-overload-resolution. The writable Script property carries
+        // no independent callable view. Screen its value here so a copy,
+        // contextual argument and diagnostic pass all see the same callee.
+        if (bound?.Kind === 'function' && globalBindingMutations.mayReplaceFunction(node)) return anyTypeRecord;
         // A bare group value publishes its owner's generic contract. Cases
         // remain candidates for calls/applications, not additional promises
         // of the value (and their captures are not bound by reading it).

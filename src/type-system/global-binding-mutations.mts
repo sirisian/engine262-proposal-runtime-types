@@ -74,6 +74,7 @@ const propertyKey = (node: Node): string | undefined => node.type === 'Identifie
  */
 export function GlobalBindingMutations(root: ParseNode, environment: EnvironmentRecord, realm: Realm): {
   affects: (expression: ParseNode) => boolean,
+  mayReplaceFunction: (node: ParseNode.IdentifierReference) => boolean,
   globalDataIs: (id: ParseNode.IdentifierReference, name: string, value: Value | undefined) => boolean,
   capturedErrorName: (node: ParseNode) => string | undefined,
   mayRelinkConstructor: (declaration: ParseNode, site?: ParseNode) => boolean,
@@ -91,6 +92,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   const bindings = new Map<ParseNode, Map<string, Binding>>();
   const inputs = new Map<Binding, Node[]>();
   const effects: Effect[] = [];
+  const replacements: Effect[] = [];
   const bindingAt = (node: ParseNode, name: string): Binding => {
     const declaration = ResolveBindingDeclaration(node, name);
     const owner = declaration?.node ?? root;
@@ -214,8 +216,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     }
     return new Set();
   };
-  const globalName = (node: ParseNode.IdentifierReference, objectOnly: boolean): boolean => {
-    const binding = ResolveBindingDeclaration(node, node.name);
+  const globalName = (node: ParseNode.IdentifierReference, objectOnly: boolean, binding = ResolveBindingDeclaration(node, node.name)): boolean => {
     if (!binding) {
       const external = ResolveInitializedBinding(environment, node.name);
       return !external || !objectOnly && external.mutable !== false
@@ -405,6 +406,8 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       return (declaration?.node as { TypeAnnotation?: ParseNode.TypeAnnotation } | undefined)?.TypeAnnotation?.Type;
     },
     opaqueGlobalRead: (node) => node.parent?.type !== 'TypeName' && !ResolveBindingDeclaration(node, node.name) && globalName(node, true) && externalValue(node.name) === undefined,
+    proxyConstructor: realm.Intrinsics['%Proxy%'],
+    globalGetter: (key) => realm.GlobalObject.properties.get(Value(key))?.Getter,
     opaqueGlobalStore: (key) => {
       const seen = new Set<ObjectValue>();
       for (let at: Value = realm.GlobalObject; at !== Value.null;) {
@@ -456,11 +459,16 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     values = collectValues();
   }
   const origins = (value: unknown): Set<string> => values.origins(isNode(value) ? value : undefined);
-  const record = (node: Node, key?: string | ReadonlySet<string>, lexical = false): void => {
+  const record = (node: ParseNode, key?: string | ReadonlySet<string>, kind: 'exposure' | 'ambient' | 'store' | 'external' = 'exposure'): void => {
+    const lexical = kind === 'ambient' || kind === 'external';
     const names = typeof key === 'string' ? new Set([key]) : key;
     const executions = values.executionSites(node);
-    effects.push({ node, names, lexical, deferredOnly: executions !== undefined });
-    for (const execution of executions ?? []) effects.push({ node: execution as Node, names, lexical, source: node });
+    const add = (effect: Effect): void => {
+      effects.push(effect);
+      if (kind === 'store' || kind === 'external') replacements.push(effect);
+    };
+    add({ node, names, lexical, deferredOnly: executions !== undefined });
+    for (const execution of executions ?? []) add({ node: execution, names, lexical, source: node });
   };
   const write = (value: unknown, at: Node): void => {
     const node = unwrap(value);
@@ -472,7 +480,13 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       return;
     }
     if (node.type === 'MemberExpression') {
-      if (origins(node.MemberExpression).has('global')) record(at, keyOf(node));
+      if (origins(node.MemberExpression).has('global')) {
+        // A widened inventory contains every capability. Keep the full
+        // result barrier but require a store route for signature withdrawal.
+        const key = keyOf(node);
+        const store = key !== undefined || !values.exhausted() || scalarOrigins(node.MemberExpression).has('global');
+        record(at, key, store ? 'store' : 'exposure');
+      }
       return;
     }
     // Only target positions, never a pattern's key or default expression.
@@ -517,20 +531,20 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     const summarizedBound = !kinds.size && values.boundInvocation(callee);
     if (!kinds.size && !summarizedBound && callee?.type === 'MemberExpression' && values.contained(callee.MemberExpression).has('global')) record(node);
     if (kinds.has('eval') || kinds.has('dynamic-function')) {
-      record(node, undefined, true);
+      record(node, undefined, 'ambient');
       continue;
     }
     if (!kinds.size && !summarizedBound) {
       const exposed = new Set(args.flatMap((arg) => [...values.contained(arg)]));
       if (exposed.has('global')) record(node);
-      if (['eval', 'Function', 'dynamic-function', 'opaque-callable', 'opaque-value'].some((kind) => exposed.has(kind))) record(node, undefined, true);
+      if (['eval', 'Function', 'dynamic-function', 'opaque-callable', 'opaque-value'].some((kind) => exposed.has(kind))) record(node, undefined, 'ambient');
     }
     if (!origins(args[0]).has('global')) continue;
     if (['set', 'defineProperty', 'reflect-defineProperty', 'deleteProperty'].some((kind) => kinds.has(kind as Origin))) {
-      record(node, stringKey(args[1]));
+      record(node, stringKey(args[1]), 'store');
     } else if (kinds.has('assign') || kinds.has('defineProperties')) {
       for (const source of kinds.has('assign') ? args.slice(1) : args.slice(1, 2)) {
-        record(node, objectKeys(source));
+        record(node, objectKeys(source), 'store');
       }
     } else if (!kinds.has('Function') && !kinds.has('create')) {
       // Giving an opaque operation the global object exposes every property.
@@ -540,8 +554,8 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   // Opaque lookup and prior-source invocation may run code with ambient
   // global access. Record the original operation site, not a speculative
   // getter execution or a source-wide spelling match.
-  for (const site of values.opaqueEffects()) record(site as Node, undefined, true);
-  for (const effect of values.globalWrites()) record(effect.site as Node, effect.key);
+  for (const site of values.opaqueEffects()) record(site, undefined, values.externalCalls().has(site) ? 'external' : 'ambient');
+  for (const effect of values.globalWrites()) record(effect.site, effect.key, 'store');
   const deferred = (node: ParseNode): boolean => {
     let child = node;
     for (let at = node.parent; at; child = at, at = at.parent) {
@@ -650,6 +664,16 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   const affected = (node: ParseNode.IdentifierReference, observation: ParseNode = node): boolean => !provenDelegationCallees.has(node) && (values.exhausted() && globalName(node, false) || effects.some((effect) =>
     globalName(node, !effect.lexical) && (!effect.names || effect.names.has(node.name)) && effectMayPrecede(effect, observation)));
+  // #sec-overload-resolution. A possible global property store or entry
+  // into external source can replace the entire group. A barrier to proving
+  // a result (e.g. a coercion or a named argument) alone supplies no such
+  // store. Compare at the actual read, before following any copies.
+  const mayReplaceFunction = (node: ParseNode.IdentifierReference): boolean => {
+    if (root.type !== 'Script' || !replacements.length || provenDelegationCallees.has(node)) return false;
+    const binding = ResolveBindingDeclaration(node, node.name);
+    return binding?.kind === 'function' && globalName(node, true, binding)
+      && replacements.some((effect) => (!effect.names || effect.names.has(node.name)) && effectMayPrecede(effect, node));
+  };
   const affects = (expression: ParseNode, seen = new Set<ParseNode>()): boolean => {
     const node = unwrap(expression);
     if (!node) return false;
@@ -878,5 +902,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   const mayRelinkConstructor = (declaration: ParseNode, site?: ParseNode): boolean => values.exhausted()
     || values.constructorRelinks(declaration).some((change) => site && contains(site, change) || mayPrecede(change, site));
-  return { mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, affects, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, affects, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

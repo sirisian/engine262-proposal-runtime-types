@@ -116,6 +116,8 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   admissionType: (node: ParseNode) => ParseNode.Type | undefined,
   primitiveConversion: (node: ParseNode.TypedConversionExpression) => boolean,
   opaqueGlobalRead: (node: ParseNode.IdentifierReference) => boolean,
+  proxyConstructor: ObjectValue,
+  globalGetter: (key: string) => Value | undefined,
   opaqueGlobalStore: (key: string | undefined) => boolean,
   nativeOrigins: (value: Value) => readonly string[],
   globalData: (key: string) => Value | undefined,
@@ -130,6 +132,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   element: (node: ParseNode | undefined, index: number) => Set<string>,
   exhausted: () => boolean,
   opaqueEffects: () => ReadonlySet<ParseNode>,
+  externalCalls: () => ReadonlySet<ParseNode>,
   constructorRelinks: (declaration: ParseNode) => readonly ParseNode[],
   admissionEffects: () => readonly AdmissionEffect[],
   executionSites: (site: ParseNode, within?: ParseNode, canProject?: (site: ParseNode, callable: ParseNode) => boolean) => readonly ParseNode[] | undefined,
@@ -140,6 +143,16 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   const functions = new Map<ParseNode, Callable>();
   const native = new Map<ObjectValue, Aggregate>();
   const opaqueEffects = new Set<ParseNode>();
+  // Subset of opaque operations with a route into external source. Never
+  // invoke an accessor or unwrap a proxy to discover what it will do.
+  const externalCalls = new Set<ParseNode>();
+  const externalCall = (site: ParseNode): void => {
+    externalCalls.add(site);
+    opaqueEffects.add(site);
+  };
+  const externalGetter = (getter: Value | undefined, site: ParseNode): void => {
+    if (getter instanceof ObjectValue && !isIntrinsicPrototypeGetter(getter)) externalCall(site);
+  };
   const admissionEffects: AdmissionEffect[] = [];
   const directSources = new Set<Flow>();
   const globalWrites: { site: ParseNode, key?: string }[] = [];
@@ -228,6 +241,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       return;
     }
     if (value.Get !== ObjectValue.prototype.Get) {
+      if ('ProxyTarget' in value) add(to, 'external-proxy');
       add(to, 'opaque-value');
       return;
     }
@@ -380,16 +394,20 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
           add(to, value);
           if (site) opaqueEffects.add(site);
         }
-        if (value === 'global') globalPropertyAt(key, to, site);
+        if (site && value === 'external-proxy') externalCall(site);
+        if (value === 'global') {
+          globalPropertyAt(key, to, site);
+          if (site && key !== undefined) externalGetter(options.globalGetter(key), site);
+        }
         if (value === 'global' && key === 'globalThis') add(to, 'global');
-        else if (value === 'global' && key && ['String', 'Symbol', 'Object', 'Reflect'].includes(key)) {
+        else if (value === 'global' && key && ['String', 'Symbol', 'Object', 'Reflect', 'eval', 'Function'].includes(key)) {
           const data = options.globalData(key);
           if (data) nativeValue(data, to);
           else {
             add(to, 'opaque-value');
             if (site) opaqueEffects.add(site);
           }
-        } else if (value === 'global' && key && ['eval', 'Function'].includes(key)) add(to, key);
+        }
       } else {
         const object = propertiesOf(value)!;
         if (object.sourceClass && key !== 'prototype') {
@@ -405,6 +423,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
         const next = new Set(path); next.add(object);
         const adapter = key !== undefined && ['call', 'apply', 'bind'].includes(key);
         const descriptor = key === undefined ? undefined : object.native?.properties.get(Value(key));
+        if (site && descriptor) externalGetter(descriptor.Getter, site);
         const inheritedOrdinary = path.size > 0 && object.native?.Get === ObjectValue.prototype.Get
           && object.native.GetOwnProperty === ObjectValue.prototype.GetOwnProperty
           && object.native.GetPrototypeOf === ObjectValue.prototype.GetPrototypeOf && 'Prototype' in object.native;
@@ -551,6 +570,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     path = new Set<Aggregate>()): void => watch(base, (value) => {
     const object = propertiesOf(value);
     if (!object) {
+      if (value === 'external-proxy') externalCall(site);
       if (value === 'opaque-value' || value === 'global' && path.size) opaqueEffects.add(site);
       return;
     }
@@ -651,7 +671,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     add(result, 'opaque-value');
     opaqueEffects.add(site);
   };
-  const pendingInvocations: { source: Flow, result: Flow, site: ParseNode, absent: boolean }[] = [];
+  const pendingInvocations: { source: Flow, result: Flow, site: ParseNode, absent: boolean, args: readonly Flow[] }[] = [];
   const pendingReceivers: { source: Flow, site: ParseNode, store: boolean }[] = [];
   const pendingLoads: { source: Flow, result: Flow, key?: string, site: ParseNode }[] = [];
   const pendingOperators: { sources: Flow[], result: Flow, site: ParseNode }[] = [];
@@ -796,8 +816,10 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
         for (const [name, descriptor] of value.native.properties) {
           const key = typeof name === 'string' ? name : 'stringValue' in name ? name.stringValue() : undefined;
           if (key !== undefined && excluded.has(key) || descriptor.Enumerable !== Value.true) continue;
-          if (descriptor.Value === undefined) opaque(slot(copy, key), site);
-          else {
+          if (descriptor.Value === undefined) {
+            externalGetter(descriptor.Getter, site);
+            opaque(slot(copy, key), site);
+          } else {
             const field = newFlow(); nativeValue(descriptor.Value, field); recordDataWrite(copy, key, field, site);
           }
         }
@@ -1427,16 +1449,14 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   };
   const invoke = (callee: Flow, args: readonly Flow[], receiver: Flow, result: Flow, packed?: Flow, site?: ParseNode, argumentNodes?: readonly ParseNode[], absent = false): void => {
     if (site) {
-      pendingInvocations.push({ source: callee, result, site, absent });
+      pendingInvocations.push({ source: callee, result, site, absent, args });
       // Named/packed invocation requires the actual signature's argument
       // assignment. Until that relation is represented here, keep its effect
       // boundary even when the positional may-flow supplies some candidates.
       if (argumentNodes?.some((argument) => argument.type === 'NamedArgument')) opaqueEffects.add(site);
     }
     watch(callee, (value) => {
-      if (value === 'eval' || value === 'dynamic-function') {
-        if (site) opaqueEffects.add(site);
-      }
+      if (site && (value === 'eval' || value === 'dynamic-function' || value === 'external-proxy')) externalCall(site);
       if (value === 'function-call' || value === 'function-apply' || value === 'function-bind') {
         const argument = (index: number): Flow => packed ? project(packed, String(index), site) : args[index] ?? newFlow();
         if (value === 'function-bind') {
@@ -1467,7 +1487,12 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
         } else invoke(receiver, args.slice(1), argument(0), result, undefined, site, argumentNodes?.slice(1));
         return;
       }
-      if (value === 'Function') add(result, 'dynamic-function');
+      if (value === 'Function') {
+        // Carry both the body origin and the callable's property surface.
+        // Looking up bind, call or apply does not yet execute the body.
+        add(result, 'dynamic-function');
+        add(result, functionProperties());
+      }
       if (value === 'String' || value === 'Symbol') result.knownPrimitive = site?.type !== 'NewExpression';
       // String/Symbol on a primitive literal cannot enter user coercion code. This is
       // a positive intrinsic summary, not trust in every native implementation.
@@ -1475,7 +1500,10 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       if ((value === 'String' || value === 'Symbol') && (site?.type !== 'CallExpression' || packed || args.length && !args[0].primitiveLiteral)) {
         // Successful calls return primitives even when coercion has effects.
         if (site?.type === 'NewExpression' && value === 'String') add(result, 'opaque-value');
-        if (site) opaqueEffects.add(site);
+        if (site) {
+          opaqueEffects.add(site);
+          if (!packed && args.length) pendingCoercions.push({ source: args[0], site });
+        }
       }
       if (value === 'opaque-callable' || value === 'opaque-value') {
         add(result, 'opaque-value');
@@ -1554,6 +1582,11 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
         }
       }
       if (typeof value !== 'string' && value.kind === 'aggregate' && value.native && site) {
+        if (site.type === 'NewExpression' && value.native === options.proxyConstructor) add(result, 'external-proxy');
+        // Invocation can run an earlier source body with access to the
+        // global object. Merely copying it or preparing a bound call cannot.
+        if ('ECMAScriptCode' in value.native || 'BoundTargetFunction' in value.native
+          || 'OverloadFunctions' in value.native) externalCall(site);
         const origin = options.nativeOrigins(value.native).find((kind) =>
           ['getOwnPropertyDescriptor', 'reflect-getOwnPropertyDescriptor', 'getOwnPropertyDescriptors'].includes(kind));
         if (origin) {
@@ -1570,6 +1603,12 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       }
       if (typeof value !== 'string' && value.kind === 'aggregate' && value.sourceClass && site) {
         const cls = value.sourceClass;
+        if (site.type === 'NewExpression') {
+          for (const element of cls.ClassTail.ClassBody ?? []) {
+            if (element.type === 'MethodDefinition' && !element.static && element.ClassElementName.type !== 'PrivateIdentifier'
+              && options.propertyKey(element.ClassElementName) === 'constructor') callable(element as Node).sites.add(site);
+          }
+        }
         const prototype = site.type === 'NewExpression' ? classPrototypes.get(cls) : undefined;
         if (prototype) add(result, instanceOf(cls, prototype, site));
         else if (cls.ClassTail.ClassHeritage || cls.ClassTail.ClassBody?.length || cls.Decorators?.length) opaque(result, site);
@@ -1682,7 +1721,10 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       edge(binding(node, node.name), result);
       if (options.globalBinding(node)) globalPropertyAt(node.name, result, node);
       nativeValue(options.external(node), result);
-      if (options.opaqueGlobalRead(node)) opaque(result, node);
+      if (options.opaqueGlobalRead(node)) {
+        externalGetter(options.globalGetter(node.name), node);
+        opaque(result, node);
+      }
     } else if (['ParenthesizedExpression', 'TypeArgumentsExpression'].includes(node.type)) edge(expression(node.Expression), result);
     // A reference reads the values its location holds; `ref x` carries those
     // of `x`, including the admission that initialized it.
@@ -1939,8 +1981,31 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   }
   settleOperators();
   settle();
-  for (const request of pendingCoercions) {
-    if (primitiveKeyState(request.source) !== 'primitive') opaqueEffects.add(request.site);
+  // An opaque invocation may enter a supplied callback. Likewise an
+  // implicit conversion can enter a method on its operand. Project only
+  // possible body effects to the operation, without assuming the call
+  // succeeds or contributing a return/parameter type.
+  const possibleCall = (flow: Flow | undefined, site: ParseNode): void => {
+    if (!flow) return;
+    for (const candidate of flow.values) {
+      if (typeof candidate !== 'string' && candidate.kind === 'callable') candidate.sites.add(site);
+    }
+  };
+  for (const request of pendingInvocations) {
+    if (request.source.values.has('opaque-callable') || request.source.values.has('opaque-value')) {
+      for (const arg of request.args) possibleCall(arg, request.site);
+    }
+  }
+  for (const { source, site } of pendingCoercions) {
+    if (primitiveKeyState(source) === 'primitive') continue;
+    opaqueEffects.add(site);
+    for (const candidate of source.values) {
+      const object = propertiesOf(candidate);
+      if (!object) continue;
+      possibleCall(object.slots.get('valueOf'), site);
+      possibleCall(object.slots.get('toString'), site);
+      possibleCall(object.slots.get(undefined), site);
+    }
   }
   for (const request of pendingDescriptorReads) {
     const facts = prototypeValueFacts(request.source, false);
@@ -2076,6 +2141,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     },
     exhausted: () => exhausted,
     opaqueEffects: () => opaqueEffects,
+    externalCalls: () => externalCalls,
     // Neither setPrototypeOf intrinsic nor the legacy setter is constructible.
     // A source constructor's own relink has a distinct call or assignment site.
     constructorRelinks: (declaration) => pendingPrototypeTargets.flatMap(({ source, site }) =>
