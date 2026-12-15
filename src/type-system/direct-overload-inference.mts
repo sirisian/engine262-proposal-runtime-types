@@ -3,12 +3,12 @@ import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { ContractReadsCall } from './contract-parameters.mts';
 import { ContractPartsOf } from './predicate-implication.mts';
 import { scalarDomain } from './literal-fit.mts';
-import { SameType } from './relations.mts';
+import { SameType, SameTypeStructural } from './relations.mts';
 import { intrinsicArgumentProblem } from './intrinsic-generics.mts';
 import { joinTypes } from './logical-types.mts';
 import { isFloatTypeName, isIntegerTypeName } from './numeric-signatures.mts';
 import { bindTypeParametersFromArguments } from './type-parameters.mts';
-import { builtinTypeRecord, makePrimitive, mentionsTypeParameter, substituteFreeTypeParameters, type TypeParameterRecord, type TypeRecord } from './records.mts';
+import { builtinTypeRecord, compositeShapeOf, makePrimitive, mentionsTypeParameter, substituteFreeTypeParameters, type TypeParameterRecord, type TypeRecord } from './records.mts';
 
 export function nominalClass(type: TypeRecord): type is Extract<TypeRecord, { Kind: 'nominal' }> {
   return type.Kind === 'nominal' && (type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression');
@@ -88,21 +88,46 @@ export function scalarConstraint(p: TypeParameterRecord): TypeRecord | undefined
   return p.Kind === 'type' && !p.Arity && !p.Variadic && p.Constraint && scalarDomain(p.Constraint) ? p.Constraint : undefined;
 }
 
-/** #sec-computed-constraints. Match this declaration's own result before
- * inspecting any arguments. An already resolved scalar bound can confirm
- * the whole expected domain, but cannot supply a missing expectation. */
-export function directResultParameter(binders: readonly TypeParameterRecord[], result: TypeRecord | null | undefined,
-  context: TypeRecord | null | undefined, inputs: readonly TypeRecord[]): TypeParameterRecord | undefined {
+/** #sec-computed-constraints. Only a declaration's own ordinary parameter
+ * can use a closed result position. A resolved scalar constraint confirms
+ * the whole domain, never an arbitrary subtype or a missing expectation. */
+function acceptsResultBinding(owner: TypeParameterRecord, type: TypeRecord): boolean {
+  if (owner.Kind !== 'type' || owner.Arity || owner.Variadic || !directInferenceEvidence(type)) return false;
+  if (!owner.ConstraintNode && (!owner.Constraint || owner.Constraint.Kind === 'any')) return true;
+  const bound = scalarConstraint(owner);
+  return !!bound && SameType(type, bound);
+}
+
+/** #sec-independent-result-bindings. The ordinary structural walk proposes
+ * bindings. Substitution must reproduce the ENTIRE expected construction,
+ * including every repeated occurrence, companion member and storage mode.
+ * A join, a width subtype or a partial match alone cannot establish it. */
+export function dataResultBindings(binders: readonly TypeParameterRecord[], result: TypeRecord | null | undefined,
+  context: TypeRecord | null | undefined): ReadonlyMap<string, TypeRecord> | undefined {
+  if (!result || !context || result.Kind !== context.Kind
+      || !(result.Kind === 'object' || result.Kind === 'tuple' || result.Kind === 'array' || compositeShapeOf(result))
+      || !mentionsTypeParameter(result)) return undefined;
+  const names = new Map(binders.map((p) => [p.Name, p]));
+  if (!dataPattern(result, names, true) || !dataPattern(context, new Map(), true)) return undefined;
+  const proposed = new Map<string, TypeRecord>();
+  bindTypeParametersFromArguments([{ Type: result }], [context], new Set(names.keys()), proposed);
+  if (!proposed.size) return undefined;
+  for (const [name, type] of proposed) {
+    if (!acceptsResultBinding(names.get(name)!, type)) return undefined;
+  }
+  const applied = substituteFreeTypeParameters(result, proposed, binders.map((p) => p.Declaration))!;
+  return SameTypeStructural(applied, context) ? proposed : undefined;
+}
+
+export function directResultBindings(binders: readonly TypeParameterRecord[], result: TypeRecord | null | undefined,
+  context: TypeRecord | null | undefined, inputs: readonly TypeRecord[]): ReadonlyMap<string, TypeRecord> | undefined {
   if (!context || result?.Kind !== 'parameter') return undefined;
   const owner = binders.find((p) => p.Name === result.Name
     && (!result.CapturedDeclaration || p.Declaration === result.CapturedDeclaration));
-  if (!owner || owner.Kind !== 'type' || owner.Arity || owner.Variadic || !directInferenceEvidence(context)) return undefined;
-  if (!owner.ConstraintNode && (!owner.Constraint || owner.Constraint.Kind === 'any')) {
-    // Unconstrained direct inputs still use their ordinary argument join.
-    return inputs.some((t) => t.Kind === 'parameter' && t.Name === owner.Name) ? undefined : owner;
-  }
-  const bound = scalarConstraint(owner);
-  return bound && SameType(context, bound) ? owner : undefined;
+  if (!owner || !acceptsResultBinding(owner, context)) return undefined;
+  // An unconstrained direct result with direct inputs uses their ordinary join.
+  if (!scalarConstraint(owner) && inputs.some((t) => t.Kind === 'parameter' && t.Name === owner.Name)) return undefined;
+  return new Map([[owner.Name, context]]);
 }
 
 /** Infer each candidate independently after placement. Each occurrence of a
@@ -148,7 +173,8 @@ export function directOverloadBindings(binders: readonly TypeParameterRecord[], 
 
 /** Only descend through data positions understood by ordinary structural
  * inference. Exclude recursion, nested scopes, builders and computed keys. */
-function dataPattern(type: TypeRecord, names: ReadonlyMap<string, TypeParameterRecord>, seen = new Map<TypeRecord, boolean>()): boolean {
+function dataPattern(type: TypeRecord, names: ReadonlyMap<string, TypeParameterRecord>, result = false,
+  seen = new Map<TypeRecord, boolean>()): boolean {
   if (type.Kind === 'parameter') {
     const binder = names.get(type.Name);
     return !!binder && (!type.CapturedDeclaration || type.CapturedDeclaration === binder.Declaration);
@@ -156,13 +182,15 @@ function dataPattern(type: TypeRecord, names: ReadonlyMap<string, TypeParameterR
   const known = seen.get(type);
   if (known !== undefined) return known;
   seen.set(type, false);
-  const visit = (t: TypeRecord) => dataPattern(t, names, seen);
+  const visit = (t: TypeRecord) => dataPattern(t, names, result, seen);
   let valid = false;
   if (type.Kind === 'object') {
     valid = !type.Call && !type.Construct && !type.ConstructFamilies?.length && !type.IndexSignatures.length
-      && type.Properties.every((p) => typeof p.key === 'string' && !p.writeType && visit(p.type));
+      && type.Properties.every((p) => typeof p.key === 'string' && !p.writeType
+        && !(result && p.InitializerNode && !p.initial) && visit(p.type));
   } else if (type.Kind === 'array') valid = typeof type.Extent !== 'object' && visit(type.Element);
-  else if (type.Kind === 'tuple') valid = type.Elements.every((e) => !e.Rest && visit(e.Type));
+  else if (type.Kind === 'tuple') valid = type.Elements.every((e) => !e.Rest
+    && !(result && e.DeclaredDefault && e.Initial === 'none') && visit(e.Type));
   else if (type.Kind === 'primitive' && type.Name === 'Composite' && typeof type.Arguments[0] === 'object') valid = visit(type.Arguments[0]);
   else valid = directInferenceEvidence(type);
   seen.set(type, valid);

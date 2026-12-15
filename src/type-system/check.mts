@@ -127,7 +127,7 @@ import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadat
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
-import { directResultParameter, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
+import { dataResultBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
 import { type CheckedNumberView, dependentCallSignature, independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
@@ -30554,7 +30554,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               // target through the walk.
               if (!explicit && declaredOrPublished && mentionsTypeParameter(declaredOrPublished)) {
                 const wanted = (node as unknown as { ContextualType?: Known }).ContextualType;
-                if (wanted) {
+                // Confirm all positions of a declared data result together.
+                // A fresh key checked without its destination cannot refute
+                // one binding while the other parameters are still open.
+                const exact = dataResultBindings(only.TypeParameters, only.Return, wanted);
+                if (exact) {
+                  for (const [name, type] of exact) bindings.set(name, type);
+                } else if (wanted) {
                   const seeds = new Map<string, TypeRecord>();
                   bindTypeParametersFromArguments([{ Type: declaredOrPublished as Known }], [wanted], names, seeds);
                   for (const [name, seed] of seeds) {
@@ -48371,14 +48377,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // nested field even when the spread's values and count are unknown. Use
     // only the determined source positions, never a guessed argument list.
     const binders = sig.TypeParameters;
-    const owner = binders?.length && context && directResultParameter(binders, sig.Return, context, sig.Parameters.map((p) => p.Type));
+    const fixed = binders?.length && context && (dataResultBindings(binders, sig.Return, context)
+      ?? directResultBindings(binders, sig.Return, context, sig.Parameters.map((p) => p.Type)));
     let parameters = sig.Parameters;
-    if (binders && owner && context) {
-      const fixed = new Map([[owner.Name, context]]);
-      if (!excludedBySpecialization(binders, fixed)) {
-        parameters = parameters.map((p) => mentionsTypeParameter(p.Type)
-          ? { ...p, Type: substituteFreeTypeParameters(p.Type, fixed, [owner.Declaration])! } : p);
-      }
+    if (binders && fixed && !excludedBySpecialization(binders, fixed)) {
+      const declarations = binders.map((p) => p.Declaration);
+      parameters = parameters.map((p) => mentionsTypeParameter(p.Type)
+        ? { ...p, Type: substituteFreeTypeParameters(p.Type, fixed, declarations)! } : p);
     }
     const contexts = ArgumentContexts(args, parameters);
     for (const source of fresh) {

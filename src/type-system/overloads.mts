@@ -25,7 +25,7 @@ import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord,
 import { CompositeMembership, HasCompositeSingleton, MayMatchComposite, PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
 import { compositeShapeOf, AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
 import { scalarContribution, decimalWidthOf, hasNumberMember } from './literal-fit.mts';
-import { directOverloadBindings, directResultParameter, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
+import { dataResultBindings, directOverloadBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { TupleStorageShapeOf } from './tuple-storage.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
@@ -653,7 +653,8 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
   if (!binders?.length) return undefined;
   const scalar = singletonAt && binders.some(scalarConstraint);
   const borrowed = sig.Parameters.some((p) => p.Ref && !p.Rest && p.Type.Kind === 'parameter');
-  if (!scalar && !borrowed && !sig.Parameters.some((p) => p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type))) return undefined;
+  const projected = dataResultBindings(binders, sig.ReturnType, context);
+  if (!scalar && !borrowed && !projected && !sig.Parameters.some((p) => p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type))) return undefined;
   if (sig.Parameters.some((p, i) => (p.Rest && (i !== sig.Parameters.length - 1 || mentionsTypeParameter(p.Type)))
       || ((p.Ref || p.Type.Kind === 'reference') && p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type)))) return undefined;
   const placed = placeSignature(sig, values.length, items, () => true);
@@ -672,14 +673,13 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
   // #sec-computed-constraints. Keep the singleton evidence separate from
   // the domain used to rank every other candidate. Missing evidence cannot
   // select a default, an unrelated overload, or a construction context.
-  let fixed: Map<string, TypeRecord> | undefined;
   let contributions: Map<number, TypeRecord> | undefined;
   let excluded = false;
   let pending = false;
   // Fix the expected domain before inspecting nested inputs or comparing
   // invariant locations. Direct contributions still have to fit below.
-  const owner = directResultParameter(binders, sig.ReturnType, context, written);
-  if (owner && context) fixed = new Map([[owner.Name, context]]);
+  const seeds = projected ?? directResultBindings(binders, sig.ReturnType, context, written);
+  let fixed = seeds && new Map(seeds);
   // Equality with a known location admits exactly one binding. Substitute
   // that contract into every occurrence, including ordinary value positions,
   // so a conflicting argument can eliminate the candidate before dispatch.
@@ -711,7 +711,7 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
       if (!source) return undefined;
       const index = placed.indices[i];
       const ref = placed.receivers[i].byReference;
-      const seeded = binder === owner;
+      const seeded = seeds?.has(binder.Name);
       const singleton = ref ? source : singletonAt(index, constraint);
       if (!singleton && !seeded && IsAssignable(source, constraint)) {
         pending = true;
@@ -734,7 +734,9 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
   const Parameters = sig.Parameters.map((p) => {
     // An unfixed direct slot keeps its written type until rankDirectBinding,
     // which also handles the ordinary Number default for a source literal.
-    if ((!p.Ref && p.Type.Kind === 'parameter' && !invariant?.has(p.Type.Name)) || !mentionsTypeParameter(p.Type)) return p;
+    if (!mentionsTypeParameter(p.Type)) return p;
+    if (!p.Ref && p.Type.Kind === 'parameter' && !invariant?.has(p.Type.Name)
+        && !projected?.has(p.Type.Name)) return p;
     const applied = { ...p, Type: substituteFreeTypeParameters(p.Type, bindings, declarations)! };
     original.set(applied, p);
     return applied;
