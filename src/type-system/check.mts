@@ -41,7 +41,7 @@ import { instantiateClassBodySelf, MethodContractDeclaration } from './records.m
 import { exactOfLiteralText, integerFromDigits, largeIntegerCount } from './exact-real.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
-import { TupleReplacementTypes, TupleStorageShapeOf, TupleSequenceLengthRange, TupleStorageTypeAt, TupleLengthRange, TupleIndexType, TuplePrefixElement, TuplePrefixLength, TupleDefaultPlacementError } from './tuple-storage.mts';
+import { TupleReplacementTypes, TupleSearchTypes, TupleStorageShapeOf, TupleSequenceLengthRange, TupleStorageTypeAt, TupleLengthRange, TupleIndexType, TuplePrefixElement, TuplePrefixLength, TupleDefaultPlacementError } from './tuple-storage.mts';
 import { MetadataKeys, MetadataEntries, MetadataKey } from './metadata-keys.mts';
 import { RawOperatorResultType } from './operator-result.mts';
 import { TypeDiagnosticOf, CreateTypeDiagnostic, ReportTypeDiagnostic } from './diagnostics.mts';
@@ -49,7 +49,7 @@ import type { TypeDiagnosticRule } from './diagnostic-catalog.mts';
 import { ClassifyDynamicFunction, IsCheckedCode } from './checked-code.mts';
 import { ClassParticipatesInTypes, TypedInvocationSignature } from './class-participation.mts';
 import { LibraryInstanceMembersOf } from './library-members.mts';
-import { IsArrayStoreMethod, ProvenArrayMembers } from './array-intrinsics.mts';
+import { IsArraySearchMethod, IsArrayStoreMethod, ProvenArrayMembers } from './array-intrinsics.mts';
 import { specializedVectorMethod, vectorSpecialization, SetVectorConstantIndex, vectorIndexOf } from './vector-specialization.mts';
 import { BlockCapturesOf, MatchSpecializationList, SpecializationPatternError, NestedComponentCapturesOf, PrimitiveDeclaresParameters, SpecializationPatternsOf, ValidateSpecializationList } from './specialization-patterns.mts';
 import { AnalyzeCallableGroup, CompareSpecificity, type SelectionResult, SelectApplicableSpecialization, RecordOwnerClauseRejection, RecordDisjointCases } from './specialization-selection.mts';
@@ -1490,20 +1490,6 @@ const staticCallResolutions = new WeakMap<object, TypeRecord & { Kind: 'primitiv
 
 export function TakeStaticCallResolution(node: object): (TypeRecord & { Kind: 'primitive' }) | undefined {
   return staticCallResolutions.get(node);
-}
-
-/**
- * #sec-array-defaults-and-stores: `includes`, `indexOf` and `lastIndexOf`
- * take their search element at the element type, and a literal argument
- * takes that type. The checker reads the element type from the receiver's
- * Static Type (#sec-array-literal-static-type), which an array literal has
- * though its storage is untyped, so the type is recorded per argument and
- * EvaluateCall builds the literal at it.
- */
-const searchLiteralTypes = new WeakMap<object, TypeRecord & { Kind: 'primitive' }>();
-
-export function SearchLiteralTypeOf(node: object): (TypeRecord & { Kind: 'primitive' }) | undefined {
-  return searchLiteralTypes.get(node);
 }
 
 // ---- published declaration types, read by the runtime records -------
@@ -3576,9 +3562,10 @@ function numericUnionCandidates(node: ParseNode, members: readonly TypeRecord[],
 // #sec-intrinsic-array-contracts. Keep only closed numeric syntax. The
 // producing operand is selected immediately after its ordinary evaluation,
 // before another argument can execute this same call site recursively.
-const arrayNumericSources = new WeakMap<ParseNode, ParseNode>();
+export type ArrayNumericInput = { source: ParseNode, searchElement?: TypeRecord };
+const arrayNumericSources = new WeakMap<ParseNode, ArrayNumericInput>();
 const arrayBitwiseValues = new WeakMap<ParseNode, bigint>();
-export function ArrayNumericSourceOf(node: ParseNode): ParseNode | undefined {
+export function ArrayNumericSourceOf(node: ParseNode): ArrayNumericInput | undefined {
   return arrayNumericSources.get(ProducingOperand(node));
 }
 
@@ -30811,6 +30798,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           if (key instanceof SymbolValue) return currentMethodRead(node, base, key, memberReadType(base, key));
           if (typeof key === 'string') {
+            if (base && IsArraySearchMethod(key) && (base.Kind === 'array' || base.Kind === 'tuple' || spanElementOfReceiver(base))) {
+              return arrayContract(node, base, key);
+            }
             if ((base?.Kind === 'array' || base?.Kind === 'tuple') && IsArrayStoreMethod(key)) {
               return arrayContract(node, base, key);
             }
@@ -30927,24 +30917,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // as a `number`, since the checker cannot tell `[1, 'a']` written
           // inline from a declared tuple and the run time answers a Number there.
           if (receiver && (receiver.Kind === 'array' || receiver.Kind === 'tuple') && m.IdentifierName
-              && (['sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'concat'].includes(m.IdentifierName.name) || IsArrayStoreMethod(m.IdentifierName.name))) {
+              && (['sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'concat'].includes(m.IdentifierName.name) || IsArrayStoreMethod(m.IdentifierName.name) || IsArraySearchMethod(m.IdentifierName.name))) {
             return arrayContract(node, receiver, m.IdentifierName.name);
           }
           if (receiver && receiver.Kind === 'tuple') {
             const tupleName = (m.IdentifierName as { name?: string } | undefined)?.name;
-            // #sec-array-defaults-and-stores: the search methods take their
-            // element at *t*, and "for a tuple, *t* is the union of its position
-            // types" - a rest position contributing its element.
-            // A literal then adopts the union, and an impossible search is
-            // refused as it is for an array.
-            if (tupleName === 'includes' || tupleName === 'indexOf' || tupleName === 'lastIndexOf') {
-              const positionUnion = receiver.Elements.reduce<TypeRecord>((sum, entry) => {
-                const t = entry.Rest && (entry.Type as TypeRecord).Kind === 'array' ? (entry.Type as { Element: TypeRecord }).Element : entry.Type as TypeRecord;
-                return joinTypes(sum, t);
-              }, neverType);
-              const sig = positionUnion.Kind === 'union' && positionUnion.Members.length === 0 ? null : ArrayMethodSignature(tupleName, positionUnion, receiver);
-              if (sig) return sig;
-            }
             if (tupleName === 'length') {
               let tupleReceiverNode = m.MemberExpression as ParseNode | undefined;
               while (tupleReceiverNode && tupleReceiverNode.type === 'ParenthesizedExpression') {
@@ -31005,7 +30982,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               }
               return literalArrayLengthType(receiver, indexTypeRecord());
             }
-            if (name === 'includes' || name === 'indexOf' || name === 'lastIndexOf') markSearchLiteral(m as unknown as ParseNode, receiver.Element as TypeRecord);
             const sig = ArrayMethodSignature(name, receiver.Element, receiver);
             if (sig) {
               return sig;
@@ -31069,6 +31045,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 errors.push(completion.Value as ObjectValue);
                 return null;
               }
+              if (IsArraySearchMethod(name)) return arrayContract(node, receiver!, name);
               // A writable window's prototype can supply a replacement.
               if (name === 'fill' || name === 'with' || name === 'toSpliced') return anyTypeRecord;
               const sig = ArrayMethodSignature(name, spanElement, receiver!);
@@ -35252,16 +35229,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     errors.splice(errorMark);
     if (decided.length === 0) return undefined;
     return decided.length === 1 ? decided[0] : COUNTER_CONFLICT;
-  };
-  /** Records the element type for a numeric literal first argument of an element-typed search call on `member`. */
-  const markSearchLiteral = (member: ParseNode, element: TypeRecord): void => {
-    const call = (member as { parent?: ParseNode }).parent;
-    if (call?.type !== 'CallExpression' || (call as ParseNode.CallExpression).CallExpression !== member) return;
-    const first = ((call as ParseNode.CallExpression).Arguments as readonly ParseNode[] | undefined)?.[0];
-    if (!first || !isNumericLiteralNode(first)) return;
-    const base = element.Kind === 'literal' ? element.Base as TypeRecord : element;
-    if (base?.Kind !== 'primitive' || base.Name === 'number' || !(integerLimits(base) !== null || isFloatTypeName(base.Name as string))) return;
-    journalSet(searchLiteralTypes, first, base as TypeRecord & { Kind: 'primitive' });
   };
   /** A Number literal's value at a float type it is adopted into: rounded as a float literal rounds (#sec-literalvalueintype). */
   const roundedInto = (n: number, base: TypeRecord & { Kind: 'primitive' }): number => (base.Name === 'float32' ? Math.fround(n) : base.Name === 'float16' ? f16round(n) : n);
@@ -48165,6 +48132,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const arrayContract = (member: ParseNode, receiver: TypeRecord, name: string): Known => {
     provenArrayMembers ??= ProvenArrayMembers(root, surroundingAgent.currentRealmRecord);
     if (!provenArrayMembers.has(member)) return anyTypeRecord;
+    if (IsArraySearchMethod(name)) {
+      // Search uses one union, including the elements of nested rests and
+      // excluding zero-length runs. Keep value-dependent partitions dynamic.
+      const shape = receiver.Kind === 'tuple' ? TupleStorageShapeOf(receiver) : undefined;
+      const element = receiver.Kind === 'array' ? receiver.Element
+        : shape ? TupleSearchTypes(shape).reduce<Known>((sum, type) => sum ? joinTypes(sum, type) : type, null)
+          : spanElementOfReceiver(receiver);
+      if (!element || !(element.Kind === 'union' ? element.Members : [element])
+        .every((type) => ['primitive', 'literal', 'any'].includes(type.Kind))) return anyTypeRecord;
+      return ArrayMethodSignature(name, element, receiver);
+    }
     if (receiver.Kind !== 'array' && receiver.Kind !== 'tuple') return anyTypeRecord;
     const elements = receiver.Kind === 'array' ? [receiver.Element]
       : receiver.Elements.map((element) => element.Rest ? restElementType(element.Type) : element.Type);
@@ -48940,13 +48918,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return { contexts, numericInputs };
   };
 
-  const recordArrayInput = (node: ParseNode): void => {
+  const recordArrayInput = (node: ParseNode, searchElement: () => TypeRecord | undefined): void => {
     for (const operand of producedOperands(node)) {
       journalDelete(arrayNumericSources, operand);
       if (!isNumericConstantExpression(operand)) continue;
       const source = closeNumericSource(operand, constClosedInitializer);
       if (!source || mathSources.has(source)) continue;
-      journalSet(arrayNumericSources, operand, source);
+      journalSet(arrayNumericSources, operand, { source, searchElement: searchElement() });
       // A shift in a non-integer context contributes its ordinary Number.
       // Keep the original operands too, for an integer of a specific width.
       constantParts(source, (part) => {
@@ -48964,15 +48942,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // The property may be an alias or a getter. No argument context or
       // diagnostic follows from this candidate alone. EvaluateCall guards
       // the selected function. The intrinsic determines the destination.
-      if (c.CallExpression && (n.type === 'CallExpression' || n.type === 'OptionalExpression')
-          && patternExpression(c.CallExpression)?.type === 'MemberExpression') {
+      const member = patternExpression(c.CallExpression);
+      if (member?.type === 'MemberExpression' && (n.type === 'CallExpression' || n.type === 'OptionalExpression')) {
+        // #sec-array-literal-static-type. An inferred array need not have
+        // typed storage. Its element is a fallback for a selected original
+        // search only, never a reason to evaluate an argument in that type.
+        let receiver: Known | undefined;
+        const searchElement = (): TypeRecord | undefined => {
+          if (receiver === undefined) receiver = IsCheckedCode(n) ? staticType(member.MemberExpression) : null;
+          return receiver?.Kind === 'array' ? receiver.Element : undefined;
+        };
         for (const argument of c.Arguments) {
           if (argument.type === 'AssignmentRestElement') {
             for (const source of producedOperands(argument.AssignmentExpression)) {
               if (source.type !== 'ArrayLiteral') continue;
-              for (const item of source.ElementList) if (item.type !== 'SpreadElement') recordArrayInput(item);
+              for (const item of source.ElementList) if (item.type !== 'SpreadElement') recordArrayInput(item, searchElement);
             }
-          } else if (argument.type !== 'NamedArgument') recordArrayInput(argument);
+          } else if (argument.type !== 'NamedArgument') recordArrayInput(argument, searchElement);
         }
       }
       journalDelete(abstractCallSignatures, c.Arguments);

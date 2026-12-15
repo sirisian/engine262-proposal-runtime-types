@@ -6,7 +6,6 @@ import {
   Descriptor,
   INDEX_TYPE,
   JSStringValue,
-  NumberValue,
   ObjectValue,
   TypedNumberValue,
   UndefinedValue,
@@ -24,14 +23,9 @@ import { displayType, type TypeRecord } from '../type-system/records.mts';
 import { SameType as SameTypeRecord } from '../type-system/relations.mts';
 import { __ts_cast__ } from '../utils/language.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
-import type { NumericStoreInput } from '../type-system/store-admission.mts';
-import { ArrayInputOf, EvaluateResultValue } from '../type-system/result-dependencies.mts';
-import { LiteralOperandText } from '../type-system/arithmetic.mts';
-import { ArrayStoreTargets, ArrayStoreConstant } from '../type-system/check.mts';
-import { LiteralTextValueAt } from '../static-semantics/NumericValue.mts';
-import { IsOfType, pushContextualType, popContextualType } from '../type-system/runtime.mts';
+import { IsOfType } from '../type-system/runtime.mts';
 import { assignProps } from './bootstrap.mts';
-import { bootstrapArrayPrototypeShared, SortIndexedProperties } from './ArrayPrototypeShared.mts';
+import { ArrayElementArgument, ArrayStoreArgument, bootstrapArrayPrototypeShared, SortIndexedProperties } from './ArrayPrototypeShared.mts';
 import { RequireType, surroundingAgent, ToIndexType } from '#self';
 import {
   ArrayCreate,
@@ -221,33 +215,6 @@ function* ArrayProto_copyWithin([target = Value.undefined, start = Value.undefin
 function ArrayProto_entries(_args: Arguments, { thisValue }: FunctionCallContext): ValueCompletion {
   const O = Q(ToObject(thisValue));
   return CreateArrayIterator(O, 'key+value');
-}
-
-// #sec-intrinsic-array-contracts. Carry the evaluated occurrence to the
-// ordinary store. Only the receiving boundary knows its actual target,
-// especially when several ordered scalar rests can own the position.
-function ArrayStoreArgument(args: Arguments, index: number): NumericStoreInput | undefined {
-  const value = args[index];
-  const source = ArrayInputOf(args, index);
-  if (!source || !(value instanceof NumberValue)) return undefined;
-  return function* (type: TypeRecord): ValueEvaluator {
-    const targets = ArrayStoreTargets(source, type, value.value);
-    if (!targets) return value;
-    for (const target of targets) {
-      const exact = Q(ArrayStoreConstant(source, target));
-      if (exact === null) continue;
-      if (exact === undefined) return LiteralTextValueAt(source, target) ?? value;
-      if (exact instanceof Value) return exact;
-      pushContextualType(target, exact, () => target);
-      try {
-        return yield* EvaluateResultValue(exact);
-      } finally {
-        popContextualType();
-      }
-    }
-    const text = source.type === 'NumericLiteral' || source.type === 'UnaryExpression' ? LiteralOperandText(source) : undefined;
-    return Throw.RangeError('$1 is not in the range of $2', text ? Value(text) : value, Value(displayType(type)));
-  };
 }
 
 /** https://tc39.es/ecma262/#sec-array.prototype.fill */
@@ -967,17 +934,6 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
   return A;
 }
 
-// #sec-intrinsic-array-contracts. The copy is still an ordinary array
-// during construction. Apply the established contract at the point that
-// takes this item, using the original argument list for spread placement.
-function* ArrayCopyArgument(args: Arguments, index: number, target: TypeRecord | undefined): ValueEvaluator {
-  let value = args[index] ?? Value.undefined;
-  if (target === undefined) return value;
-  const input = ArrayStoreArgument(args, index);
-  if (input) value = Q(yield* input(target));
-  return yield* RequireType(value, target);
-}
-
 /** https://tc39.es/ecma262/#sec-array.prototype.tospliced */
 function* ArrayProto_toSpliced(args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   const [start = Value.undefined, skipCount = Value.undefined] = args;
@@ -1024,7 +980,7 @@ function* ArrayProto_toSpliced(args: Arguments, { thisValue }: FunctionCallConte
   }
   for (let item = 0; item < insertCount; item += 1) {
     const Pi = X(ToString(F(i)));
-    const inserted = Q(yield* ArrayCopyArgument(args, item + 2, element));
+    const inserted = Q(yield* ArrayElementArgument(args, item + 2, element));
     X(CreateDataPropertyOrThrow(A, Pi, inserted));
     i += 1;
   }
@@ -1063,7 +1019,7 @@ function* ArrayProto_with(args: Arguments, { thisValue }: FunctionCallContext): 
   const withShape = tupleShapeOf(O);
   const element = copyElementType(O);
   const target = withShape ? TupleStorageTypeAt(withShape, actualIndex, len) : element;
-  const inserted = Q(yield* ArrayCopyArgument(args, 1, target));
+  const inserted = Q(yield* ArrayElementArgument(args, 1, target));
   const A = Q(ArrayCreate(len));
   let k = 0;
   while (k < len) {

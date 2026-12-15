@@ -1,4 +1,4 @@
-import { IsArrayStoreIntrinsic } from '../type-system/array-intrinsics.mts';
+import { IsArrayInputIntrinsic } from '../type-system/array-intrinsics.mts';
 import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
 import { CheckWhereCall } from '../type-system/where-predicates.mts';
 import { OriginalFragmentFunction, ReplacedFragmentReach } from '../type-system/fragment-library.mts';
@@ -13,9 +13,8 @@ import { wrapToType } from '../type-system/arithmetic.mts';
 import { isTypeObject } from '../type-system/intern.mts';
 import { CompositeArgumentContexts } from '../type-system/argument-construction.mts';
 import { AbstractMethodDeclaration, compositeShapeOf, substituteTypeParameters, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
-import { TakeStaticCallResolution, SearchLiteralTypeOf, AbstractCallSignaturesOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
+import { TakeStaticCallResolution, AbstractCallSignaturesOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
-import { fitsNumericType } from '../type-system/runtime.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { CheckedNumberCallView, type CallNumericInputs } from '../type-system/check.mts';
 import { CallArgumentItems, NamedCallArguments, CasePlacementOf, SetCasePlacement, NamedCallItemsOf, SetCheckedNumberView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
@@ -225,9 +224,9 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
       const numbers = numberView?.numberSources && { sources: numberView.numberSources, placed: [] as number[] };
       // Lookup fixes the callable. A later argument or index coercion can
       // still give an ordinary array its first backing contract. Only the
-      // reached store can decide whether to use the closed source.
-      const arrayStore = !signature && surroundingAgent.feature('runtime-types') && IsArrayStoreIntrinsic(func);
-      argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers, arrayStore));
+      // receiving operation can decide whether to use the closed source.
+      const arrayInput = !signature && surroundingAgent.feature('runtime-types') && IsArrayInputIntrinsic(func);
+      argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers, arrayInput));
       if (numberView && numbers) numberView = { ...numberView, fixedNumberInputs: numbers.placed };
     }
     // proposal-runtime-types #sec-overload-resolution: the checking side
@@ -257,17 +256,6 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
       }
     }
     return Throw.TypeError('$1 is not a function', func);
-  }
-  // #sec-array-defaults-and-stores: a literal search element of `includes`,
-  // `indexOf` or `lastIndexOf` takes the receiver's element type, which the
-  // checker read from its Static Type (#sec-array-literal-static-type).
-  if (surroundingAgent.feature('runtime-types') && Array.isArray(args) && args.length >= 1 && argList && argList.length >= 1) {
-    const searchType = SearchLiteralTypeOf(args[0] as object);
-    const first = argList[0] as Value;
-    if (searchType && first instanceof NumberValue && !isTypedNumber(first)
-        && fitsNumericType(R(first) as number, searchType.Name as string, searchType.Arguments ?? [])) {
-      argList = CopyArgumentResults(argList, [new TypedNumberValue(wrapToType(R(first) as number, searchType), searchType), ...argList.slice(1)]) as typeof argList;
-    }
   }
   // #sec-arithmetic-never-promotes: the literal rule reaches the original
   // `Object.is`, so a numeric literal argument takes the other argument's

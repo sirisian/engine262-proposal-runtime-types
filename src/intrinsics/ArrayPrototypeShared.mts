@@ -1,5 +1,6 @@
 import { ArraySpanBackingOf, ArrayViewBackingOf } from '../abstract-ops/array-view.mts';
 import { TupleSearchTypes, type TupleStorageShape } from '../type-system/tuple-storage.mts';
+import { isArrayExoticObject } from '../abstract-ops/array-objects.mts';
 import { ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
 import {
   NormalCompletion,
@@ -12,7 +13,13 @@ import {
 } from '../value.mts';
 import { sort } from '../host-defined/sort.mts';
 import { CanonicalizeType } from '../type-system/intern.mts';
-import type { TypeRecord } from '../type-system/records.mts';
+import type { NumericStoreInput } from '../type-system/store-admission.mts';
+import { ArrayInputOf, EvaluateResultValue } from '../type-system/result-dependencies.mts';
+import { LiteralOperandText } from '../type-system/arithmetic.mts';
+import { ArrayStoreTargets, ArrayStoreConstant } from '../type-system/check.mts';
+import { LiteralTextValueAt } from '../static-semantics/NumericValue.mts';
+import { pushContextualType, popContextualType } from '../type-system/runtime.mts';
+import { displayType, type TypeRecord } from '../type-system/records.mts';
 import { assignProps } from './bootstrap.mts';
 import { ValidateTypedArray } from './TypedArray.mts';
 import { RequireType, surroundingAgent } from '#self';
@@ -76,6 +83,43 @@ export function* SortIndexedProperties(obj: ObjectValue, len: number, SortCompar
     return completion;
   }
   return items;
+}
+
+// #sec-intrinsic-array-contracts. Carry the evaluated occurrence to the
+// receiving operation. Only that boundary knows its actual target,
+// especially when several ordered scalar rests can own the position.
+export function ArrayStoreArgument(args: Arguments, index: number): NumericStoreInput | undefined {
+  const value = args[index];
+  const source = ArrayInputOf(args, index)?.source;
+  if (!source || !(value instanceof NumberValue)) return undefined;
+  return function* (type: TypeRecord): ValueEvaluator {
+    const targets = ArrayStoreTargets(source, type, value.value);
+    if (!targets) return value;
+    for (const target of targets) {
+      const exact = Q(ArrayStoreConstant(source, target));
+      if (exact === null) continue;
+      if (exact === undefined) return LiteralTextValueAt(source, target) ?? value;
+      if (exact instanceof Value) return exact;
+      pushContextualType(target, exact, () => target);
+      try {
+        return yield* EvaluateResultValue(exact);
+      } finally {
+        popContextualType();
+      }
+    }
+    const text = source.type === 'NumericLiteral' || source.type === 'UnaryExpression' ? LiteralOperandText(source) : undefined;
+    return Throw.RangeError('$1 is not in the range of $2', text ? Value(text) : value, Value(displayType(type)));
+  };
+}
+
+// Copies and searches take the argument once their receiving type is known.
+// Use the evaluated argument list, including actual spread placement.
+export function* ArrayElementArgument(args: Arguments, index: number, target: TypeRecord | undefined): ValueEvaluator {
+  let value = args[index] ?? Value.undefined;
+  if (target === undefined) return value;
+  const input = ArrayStoreArgument(args, index);
+  if (input) value = Q(yield* input(target));
+  return yield* RequireType(value, target);
 }
 
 export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValue, kind: 'Array' | 'TypedArray') {
@@ -257,27 +301,10 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
     return Value.undefined;
   }
 
-  /**
-   * proposal-runtime-types: a search over a TYPED array takes its needle AT the
-   * array's element type, exactly as any other typed parameter does. The design
-   * gives a typed collection element-typed method signatures - `has(value: T)`
-   * on a `WeakSet<T>` - so `a.includes(65)` is a literal at a parameter of type
-   * `uint16` and adopts by the ordinary literal rule.
-   *
-   * A needle the element type cannot hold is a TYPE ERROR rather than a *false*
-   * answer, and the proposal's own rule says why: "it is a type error to apply
-   * a narrowing form where the test can never succeed... the branch it guards
-   * is then dead code the program did not intend". `a.includes(70000)` on a
-   * `[].<uint16>` can never succeed, so answering *false* would hide a mistake
-   * the types can see. An earlier draft of this returned *false* on the
-   * reasoning that a search "asks a question with a perfectly good answer";
-   * that invented a search-versus-store split the proposal does not have, and
-   * a parameter is a parameter.
-   */
-  function* searchNeedleAtElementType(O: Value, needle: Value): PlainEvaluator<Value> {
-    if (!surroundingAgent.feature('runtime-types')) {
-      return needle;
-    }
+  // #sec-intrinsic-array-contracts. Take the needle after argument effects
+  // and ToObject, even for an empty receiver, before length and fromIndex.
+  function* searchNeedleAtElementType(O: Value, args: Arguments): ValueEvaluator {
+    if (kind !== 'Array' || !surroundingAgent.feature('runtime-types')) return args[0] ?? Value.undefined;
     let element = (O as { TypedElement?: TypeRecord }).TypedElement;
     // A typed tuple searches at the union of its position types (a rest
     // contributing its element), as #sec-array-defaults-and-stores gives a
@@ -290,25 +317,26 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
         element = members.length === 1 ? members[0] : CanonicalizeType({ Kind: 'union', Members: members } as TypeRecord);
       }
     }
-    // #sec-span-type: a window searches at the element type it carries, as the
-    // array beneath it would. Without this a literal needle stayed an untyped
-    // Number and found nothing: `w.includes(3)` on a `Span.<uint32>` over
-    // `[3, 1]` answered *false*.
+    // #sec-span-type. Use the exposed element, including any widening
+    // of a readonly window, without reading the source or testing liveness.
     if (element === undefined && O instanceof ObjectValue) {
       element = ArraySpanBackingOf(O as unknown as object)?.Element ?? ArrayViewBackingOf(O as unknown as object)?.Element;
     }
-    if (element === undefined) {
-      return needle;
+    if (element === undefined && isArrayExoticObject(O)) {
+      // Only eligible numeric inputs carry a static fallback. An inferred
+      // element imposes no storage contract on ordinary forwarded values.
+      element = ArrayInputOf(args, 0)?.searchElement;
     }
-    return Q(yield* RequireType(needle, element));
+    return yield* ArrayElementArgument(args, 0, element);
   }
 
   /** https://tc39.es/ecma262/#sec-array.prototype.includes */
   /** https://tc39.es/ecma262/#sec-%typedarray%.prototype.includes */
-  function* ArrayProto_includes([searchElement = Value.undefined, fromIndex = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  function* ArrayProto_includes(args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
     Q(Validate?.(thisValue));
     const O = Q(ToObject(thisValue));
-    searchElement = Q(yield* searchNeedleAtElementType(O, searchElement));
+    const searchElement = Q(yield* searchNeedleAtElementType(O, args));
+    const [, fromIndex = Value.undefined] = args;
     const len = Q(yield* ToLength(O));
     if (len === 0) {
       return Value.false;
@@ -339,10 +367,11 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
 
   /** https://tc39.es/ecma262/#sec-array.prototype.indexof */
   /** https://tc39.es/ecma262/#sec-%typedarray%.prototype.indexof */
-  function* ArrayProto_indexOf([searchElement = Value.undefined, fromIndex = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  function* ArrayProto_indexOf(args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
     Q(Validate?.(thisValue));
     const O = Q(ToObject(thisValue));
-    searchElement = Q(yield* searchNeedleAtElementType(O, searchElement));
+    const searchElement = Q(yield* searchNeedleAtElementType(O, args));
+    const [, fromIndex = Value.undefined] = args;
     const len = Q(yield* ToLength(O));
     if (len === 0) {
       return F(-1);
@@ -412,10 +441,11 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
 
   /** https://tc39.es/ecma262/#sec-array.prototype.lastindexof */
   /** https://tc39.es/ecma262/#sec-%typedarray%.prototype.lastindexof */
-  function* ArrayProto_lastIndexOf([searchElement = Value.undefined, fromIndex]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  function* ArrayProto_lastIndexOf(args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
     Q(Validate?.(thisValue));
     const O = Q(ToObject(thisValue));
-    searchElement = Q(yield* searchNeedleAtElementType(O, searchElement));
+    const searchElement = Q(yield* searchNeedleAtElementType(O, args));
+    const [, fromIndex] = args;
     const len = Q(yield* ToLength(O));
     if (len === 0) {
       return F(-1);

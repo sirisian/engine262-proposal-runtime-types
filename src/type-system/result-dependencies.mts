@@ -6,7 +6,7 @@ import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBind
   surroundingAgent, EnsureCompletion, Evaluate, GetValue, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
   ClassFamilyOf, NumberValue, isTypedNumber, Value as MakeValue } from '#self';
-import { ArrayNumericSourceOf, ConstructOperandView } from './check.mts';
+import { type ArrayNumericInput, ArrayNumericSourceOf, ConstructOperandView } from './check.mts';
 import { DeclaredPropertyLocationType, DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 
 // These keys are internal completions, immutable bindings or data descriptors, never returned values,
@@ -150,14 +150,14 @@ export function CaptureSpreadDataResult(source: ReturnType<typeof SpreadConstruc
 }
 
 // Numeric evidence belongs to this evaluated argument, never to a shared
-// Number. Only an original array store reads it, at the reached write.
-const arrayInputs = new WeakMap<object, ParseNode>();
+// Number. Only a selected intrinsic takes it at its receiving type.
+const arrayInputs = new WeakMap<object, ArrayNumericInput>();
 export function CaptureArrayInput(node: ParseNode, result: { Value: Value }): void {
   if (!(result.Value instanceof NumberValue) || isTypedNumber(result.Value)) return;
   const source = ArrayNumericSourceOf(node);
   if (source) arrayInputs.set(result, source);
 }
-export function ArrayInputOf(args: readonly (Value | undefined)[], index: number): ParseNode | undefined {
+export function ArrayInputOf(args: readonly (Value | undefined)[], index: number) {
   const result = ArgumentResultOf(args, index);
   return result && arrayInputs.get(result);
 }

@@ -3,14 +3,18 @@ import type { Realm } from '../execution-context/Realm.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { AddWrittenNames, EffectFreeConstruction, IsDeclaredEnumeratorRead, IsDirectEvalCall, intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 
-const methods = new Set(['with', 'toSpliced', 'sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'splice', 'concat', 'push', 'pop', 'shift', 'unshift', 'reverse', 'copyWithin', 'fill']);
+const searchMethods = new Set(['includes', 'indexOf', 'lastIndexOf']);
+const methods = new Set([...searchMethods, 'with', 'toSpliced', 'sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'splice', 'concat', 'push', 'pop', 'shift', 'unshift', 'reverse', 'copyWithin', 'fill']);
 const storeMethods = new Set(['push', 'unshift', 'splice', 'fill', 'with', 'toSpliced']);
-const stores = new WeakSet<Value>();
+const inputs = new WeakSet<Value>();
 export function IsArrayStoreMethod(name: string): boolean {
   return storeMethods.has(name);
 }
-export function IsArrayStoreIntrinsic(func: Value): boolean {
-  return stores.has(func);
+export function IsArraySearchMethod(name: string): boolean {
+  return searchMethods.has(name);
+}
+export function IsArrayInputIntrinsic(func: Value): boolean {
+  return inputs.has(func);
 }
 const originals = new WeakMap<Realm, Map<string, Value>>();
 const species = new WeakMap<Realm, Descriptor>();
@@ -19,7 +23,7 @@ const species = new WeakMap<Realm, Descriptor>();
 export function RememberArrayIntrinsics(realm: Realm, prototype: ObjectValue): void {
   const original = new Map([...methods].map((name) => [name, intrinsicData(prototype, Value(name))!]));
   originals.set(realm, original);
-  for (const name of storeMethods) stores.add(original.get(name)!);
+  for (const name of [...storeMethods, ...searchMethods]) inputs.add(original.get(name)!);
   const constructor = realm.Intrinsics['%Array%'];
   const descriptor = constructor?.properties.get(wellKnownSymbols.species);
   if (descriptor) species.set(realm, descriptor);
@@ -122,13 +126,18 @@ export function ProvenArrayMembers(root: ParseNode, realm: Realm): ReadonlySet<P
       || currentSpecies.Getter !== originalSpecies.Getter || currentSpecies.Value !== originalSpecies.Value
       || intrinsicData(prototype, Value('constructor')) !== constructor
       || (typedPrototype as ObjectValue & { Prototype: Value }).Prototype !== prototype || typedPrototype.properties.has(Value('constructor'))) return result;
+  const methodName = (node: ParseNode.MemberExpression): string | undefined => node.IdentifierName?.name
+    ?? (node.Expression?.type === 'StringLiteral' && (IsArrayStoreMethod(node.Expression.value) || IsArraySearchMethod(node.Expression.value))
+      ? node.Expression.value : undefined);
   const safe = (node: ParseNode): boolean => {
     if (node.type === 'MemberExpression' && fresh(node.MemberExpression)) {
-      const name = node.IdentifierName?.name ?? (node.Expression?.type === 'StringLiteral'
-        && IsArrayStoreMethod(node.Expression.value) ? node.Expression.value : undefined);
+      const name = methodName(node);
       if (name === 'length') return node.parent?.type !== 'AssignmentExpression';
       if (!name || !methods.has(name) || node.parent?.type !== 'CallExpression' || node.parent.CallExpression !== node) return false;
       if (typedPrototype.properties.has(Value(name)) || intrinsicData(prototype, Value(name)) !== originals.get(realm)!.get(name)) return false;
+      // Windows copy the original functions onto independent prototypes.
+      if (IsArraySearchMethod(name) && [realm.Intrinsics['%Span.prototype%'], realm.Intrinsics['%ReadonlySpan.prototype%']]
+        .some((proto) => intrinsicData(proto, Value(name)) !== originals.get(realm)!.get(name))) return false;
       // A callback with an unavailable body can mutate a dependency before a
       // later call in this source. Keep such sources at the dynamic boundary.
       if (['sort', 'toSorted', 'reduce', 'reduceRight', 'filter', 'map', 'flatMap', 'forEach'].includes(name)) {
@@ -142,7 +151,11 @@ export function ProvenArrayMembers(root: ParseNode, realm: Realm): ReadonlySet<P
         && node.CallExpression.name === 'String' && stringIsStable && !definitions.has('String')
         && intrinsicData(realm.GlobalObject, Value('String')) === realm.Intrinsics['%String%']) {
       return node.Arguments.every((arg) => ['StringLiteral', 'NumericLiteral', 'BooleanLiteral'].includes(arg.type)
-        || (arg.type === 'MemberExpression' && arg.IdentifierName?.name === 'length' && fresh(arg.MemberExpression)));
+        || (arg.type === 'MemberExpression' && arg.IdentifierName?.name === 'length' && fresh(arg.MemberExpression))
+        // Both search results are primitive. The call and its arguments
+        // still have to pass the independent source screen below.
+        || (arg.type === 'CallExpression' && arg.CallExpression.type === 'MemberExpression'
+          && IsArraySearchMethod(methodName(arg.CallExpression) ?? '') && safe(arg.CallExpression)));
     }
     return false;
   };
@@ -176,6 +189,11 @@ export function ProvenArrayMembers(root: ParseNode, realm: Realm): ReadonlySet<P
       }
     }
     if (enclosed) continue;
+    // A checked literal has a static search type even without typed storage.
+    if (IsArraySearchMethod(methodName(node) ?? '')) {
+      result.add(node);
+      continue;
+    }
     const receiver = unwrap(node.MemberExpression);
     if (receiver.type !== 'IdentifierReference') continue;
     const declaration = definitions.get(receiver.name);
