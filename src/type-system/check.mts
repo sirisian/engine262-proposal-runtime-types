@@ -1359,8 +1359,12 @@ const contextualNumericConstantMembers = new WeakMap<object, TypeRecord>();
 
 // A later dynamic overload set may add a sized numeric candidate. Retain the
 // checked view so the dispatcher can identify already admitted Number values.
-const checkedNumberCallViews = new WeakMap<object, CheckedNumberView>();
-export function CheckedNumberCallView(argumentsNode: object): CheckedNumberView | undefined {
+// With spreads, indices are known only as the call evaluates. Record
+// direct occurrences, names of own data properties and fixed tuple offsets.
+export type NumberSources = ReadonlyMap<object, true | ReadonlySet<string | number>>;
+type NumberCallSite = CheckedNumberView & { readonly numberSources?: NumberSources };
+const checkedNumberCallViews = new WeakMap<object, NumberCallSite>();
+export function CheckedNumberCallView(argumentsNode: object): NumberCallSite | undefined {
   return checkedNumberCallViews.get(argumentsNode);
 }
 
@@ -32445,10 +32449,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    *   on how a position's type reaches `staticTypeIn`, and that has to be
    *   traced rather than guessed.
    */
-  const expandValueSpreads = (elements: readonly ParseNode[]): readonly ParseNode[] => elements.flatMap((element) => {
+  const expandValueSpreads = (elements: readonly ParseNode[], positions?: Map<object, ParseNode[]>): readonly ParseNode[] => elements.flatMap((element) => {
     if (element.type !== 'SpreadElement' && element.type !== 'AssignmentRestElement') return [element];
     const contribution = StaticIterationContribution(staticType(element.AssignmentExpression), structureOf);
-    return contribution.positions?.map((type) => typedExpressionView(element.AssignmentExpression, type)) ?? [element];
+    if (!contribution.positions) return [element];
+    const views = contribution.positions.map((type) => typedExpressionView(element.AssignmentExpression, type));
+    positions?.set(element, views);
+    return views;
   });
 
   const checkArrayLiteralArityAgainstTuple = (node: ParseNode.ArrayLiteral, target: TypeRecord & { Kind: 'tuple' }) => {
@@ -46876,7 +46883,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * %Object.prototype% has none), so it is judged as the named arguments it
    * stands for (#sec-bindarguments). Anything else keeps its run-time check.
    */
-  const objectSpreadItems = (arg: ParseNode): ArgumentItem<ParseNode>[] | null => {
+  const objectSpreadItems = (arg: ParseNode, includeReplaced = false): ArgumentItem<ParseNode>[] | null => {
     if (arg.type !== 'AssignmentRestElement') return null;
     const operand = patternExpression((arg as { AssignmentExpression?: ParseNode }).AssignmentExpression);
     if (operand?.type !== 'ObjectLiteral') return null;
@@ -46892,6 +46899,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (typeof key !== 'string' || key === '__proto__') return null;
       items.push({ name: key, value: member.AssignmentExpression as ParseNode });
     }
+    // A single object contributes each own key once, even to a named
+    // rest. Redefinition changes the value but keeps the key's position.
+    if (!includeReplaced && items.length > 1) return [...new Map(items.map((item) => [item.name, item])).values()];
     return items;
   };
 
@@ -48106,6 +48116,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   type CallEvidence = {
     bindings?: ReadonlyMap<string, TypeRecord>;
     results?: readonly OperatorSignature[];
+    fixedNumbers?: Set<ParseNode>;
   };
   // #sec-published-return-types: selection uses declared signatures alone;
   // result inference and argument checking ask the same resolver in the current context.
@@ -48125,12 +48136,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (decoratorCalls.has(c)) return null;
       const context = contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType;
       if (spreadCompositeContexts(n, supplied, callee.Signatures, context ?? null, diagnose)) return null;
-      // #sec-overload-resolution, statically: rank the declared
-      // signatures against the argument types by the SHARED resolver, so
-      // the checker selects the row the run time would. An
-      // argument whose static type is unknown is ~any~, and the clause
-      // says such a resolution is performed at run time, so the whole
-      // call is left to the run time rather than guessed at.
+      // #sec-erased-overload-arguments. Keep an explicit any in its source
+      // position. The shared resolver can check the other arguments and
+      // determine whether that occurrence survives name placement.
       // Rank ordinary matches by the value's domain. A numeric constant
       // can also take a candidate's receiving type when its source fits;
       // the selected signature supplies the context for evaluation.
@@ -48144,15 +48152,33 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (a.type === 'AssignmentRestElement') return null;
         const t = a.type === 'RefExpression' ? staticType(a) : argumentStaticType(a);
         if (!t) {
+          if (a.type === 'RefExpression') return { Kind: 'reference' as const, Target: anyTypeRecord };
           const operand = commaFinalOperand(a);
+          // A plain parameter has an implicit any contract. Other missing
+          // inputs (including unfinished inference) supply no type yet.
+          if (operand.type === 'IdentifierReference') {
+            const binding = ResolveBindingDeclaration(operand, operand.name);
+            if (binding?.kind === 'parameter') {
+              const formals = (binding.node as { ArrowParameters?: readonly ParseNode[] }).ArrowParameters ?? ContractFormals(binding.node);
+              if (formals.some((p) => p.type === 'SingleNameBinding' && !p.TypeAnnotation && p.BindingIdentifier?.name === operand.name)) return anyTypeRecord;
+            }
+          }
           if (isNumericConstantExpression(operand) && numberOfConstant(operand) !== null) return makePrimitive('number');
         }
-        if ((namedItems || checkedAbstractGroup || dependentInputs) && (!t || t.Kind === 'any' || mentionsTypeParameter(t))) return null;
+        if ((namedItems || checkedAbstractGroup || dependentInputs) && mentionsTypeParameter(t)) return null;
         return t;
       });
       const argTypes = sourceTypes.map((t) => t?.Kind === 'literal' ? t.Base : t);
-      if (decoratorCalls.has(c as unknown as object)) {
-        argTypes.push(anyTypeRecord as TypeRecord);
+      const erased = argTypes.some((t) => t?.Kind === 'any' || (t?.Kind === 'reference' && t.Target.Kind === 'any'));
+      // Preserve each established Number independently of the winner. A
+      // fallback can have no numeric formal and a pending call has no view.
+      if (diagnose && evidence) {
+        for (const [i, type] of argTypes.entries()) {
+          const domain = type?.Kind === 'reference' ? type.Target : type;
+          if (domain?.Kind === 'primitive' && domain.Name === 'number' && !isNumericConstantExpression(commaFinalOperand(sources[i]))) {
+            (evidence.fixedNumbers ??= new Set()).add(sources[i]);
+          }
+        }
       }
       // A preceding effect can replace the global. A guarded use can still
       // receive a context, but cannot promise a result to static callers.
@@ -48219,7 +48245,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (possible) {
             const withheld = argTypes.map((t, i) => fresh.includes(i) ? null : t);
             const applied = dependentCallSignature(possible, withheld, namedItems, withheld, singletonAt, context);
-            const contexts = applied?.excluded || applied?.pending ? undefined : ArgumentContexts(supplied, applied?.Parameters ?? possible.Parameters);
+            const contexts = applied?.excluded || applied?.pending ? undefined : ArgumentContexts(supplied, applied?.Parameters ?? possible.Parameters, complete ? namedItems : undefined);
             for (const i of fresh) {
               const destination = establishedComposite(contexts?.get(sources[i]) ?? null, possible.View!);
               if (destination) (destinations ??= new Map()).set(i, destination);
@@ -48229,12 +48255,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         // Unknown siblings still have ordinary runtime admission. A guarded
         // callee gets its source context only when the intrinsic was captured.
-        if (!complete) {
+        const applyDestinations = () => {
           if (diagnose && destinations) {
             for (const [i, type] of destinations) argumentStaticType(sources[i], type);
           }
           return null;
-        }
+        };
+        if (!complete) return applyDestinations();
         // Runtime shape discovery reads ordinary data descriptors. An accessor
         // on a fresh literal supplies no dispatch member. A saved literal can
         // have been redefined, including to data of a different type.
@@ -48259,7 +48286,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const resolve = (types: TypeRecord[]) => resolveOverloadByTypes(
           candidates, types, context,
           undefined, undefined, namedItems, {
-            admits: numericArgumentAdmits, literalAt, singletonAt,
+            admits: numericArgumentAdmits, literalAt, singletonAt, erased,
             compositeAt: (i) => sources[i] && compositeInput(sources[i]),
           },
           (i, target) => {
@@ -48281,14 +48308,32 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               types[i] = actual;
             }
             const checked = resolve(types);
-            if (errors.length === before && checked.Kind === 'resolved' && checked.Signature === proposed) resolution = checked;
+            if (errors.length === before && (checked.Pending || (checked.Kind === 'resolved' && checked.Signature === proposed))) resolution = checked;
             return false;
           });
           errors.length = before;
         }
         resolution ??= resolve(ordinaryTypes);
         if (evidence) evidence.results = resolution.PossibleResults;
-        if (resolution.Pending) return null;
+        if (resolution.Pending) {
+          // A fresh numeral can still have an independent destination.
+          // In particular, preserve digits beyond Number precision when
+          // the other placements are excluded by arity or a known sibling.
+          if (diagnose && !checkedAbstractGroup && resolution.DeferredPlacements?.length && sources.some((_, i) => literalAt(i))) {
+            const mappings = resolution.DeferredPlacements.map((s) => ArgumentContexts(supplied, s.Parameters, namedItems));
+            for (const [i, source] of sources.entries()) {
+              if (!literalAt(i)) continue;
+              const type = mappings[0].get(source);
+              if (!type || !mappings.every((m) => m.has(source) && SameType(m.get(source)!, type))) continue;
+              const operand = commaFinalOperand(source);
+              if (type.Kind === 'union' || (type.Kind === 'primitive' && isNumericOperandName(type.Name))) {
+                argumentStaticType(source, type);
+                if (hasNumberRepresentation(type)) journalSet(contextualNumericConstantMembers, operand, type);
+              }
+            }
+          }
+          return applyDestinations();
+        }
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
           const completion = CreateTypeDiagnostic('rt-call-argument', n, diagnosticPhase, 'no declared signature accepts an argument of type $1', Value(argTypes.length ? displayType(argTypes[0] as TypeRecord) : '()')) as ThrowCompletion;
@@ -48668,7 +48713,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
       }
     }
-    const supplied = expandValueSpreads(c.Arguments);
+    const spreadPositions = callee.Signatures.length > 1 && c.Arguments.some((a) => a.type === 'AssignmentRestElement')
+      ? new Map<object, ParseNode[]>() : undefined;
+    const supplied = expandValueSpreads(c.Arguments, spreadPositions);
     if (!decoratorCalls.has(c) && callee.Signatures.length > 0
       && callee.Signatures.every((signature) => trailingSpreadCannotBind(signature.Parameters, supplied, callee.Signatures.length > 1))) {
       reportType('rt-call-argument', n, 'no argument count for this spread can satisfy the required parameter contracts');
@@ -48676,8 +48723,34 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     checkedCallSignatures.delete(c);
     const evidence: CallEvidence | undefined = callee.Signatures.length > 1 ? {} : undefined;
     const sig = selectCallSignature(c, supplied, callee, n, true, evidence);
+    // Fixed indices suffice without spreads. Otherwise retain the source
+    // until evaluation determines the index, including after a dynamic run.
+    let numbers: { fixedNumberInputs: number[], numberSources?: NumberSources } | undefined;
+    const fixed = evidence?.fixedNumbers;
+    if (fixed) {
+      const indices: number[] = [];
+      const sources = spreadPositions && new Map<object, true | Set<string | number>>();
+      for (const [i, arg] of c.Arguments.entries()) {
+        if (arg.type === 'AssignmentRestElement') {
+          const keys = new Set<string | number>();
+          for (const item of objectSpreadItems(arg) ?? []) {
+            if (fixed.has(item.value)) keys.add(item.name!);
+          }
+          spreadPositions?.get(arg)?.forEach((view, index) => {
+            if (fixed.has(view)) keys.add(index);
+          });
+          if (keys.size) sources?.set(arg, keys);
+        } else if (fixed.has(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg)) {
+          if (sources) sources.set(arg, true);
+          else indices.push(i);
+        }
+      }
+      if (indices.length || sources?.size) numbers = { fixedNumberInputs: indices, numberSources: sources };
+    }
     if (!sig && callee.Signatures.some(fixedAbstractMethod)) {
       journalSet(abstractCallSignatures, c.Arguments, { signatures: callee.Signatures, deferred: true, ...deferredMethodInputs(c.Arguments, callee.Signatures) });
+    } else if (!sig && numbers) {
+      journalSet(checkedNumberCallViews, c.Arguments, numbers);
     }
     // #sec-callable-overload-contracts: a call into a group holding a
     // specialized case - a method's as well as a function's - in a form
@@ -49249,7 +49322,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // position's context, but they contribute no argument admission.
       const retainedArguments = new Set(mapped.entries.map((entry) => entry.node));
       for (const argument of supplied) {
-        const named = objectSpreadItems(argument)
+        const named = objectSpreadItems(argument, true)
           ?? (argument.type === 'NamedArgument' ? [{ name: argument.Name, value: argument.AssignmentExpression }] : []);
         for (const item of named) {
           if (retainedArguments.has(item.value)) continue;
@@ -49421,24 +49494,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         ? (substituteTypeParameters({ Kind: 'function', Signatures: [chosen] }, effectiveBindings) as Extract<TypeRecord, { Kind: 'function' }>).Signatures[0]
         : chosen;
       if (!evidence?.results?.length) checkedCallSignatures.set(c, effective);
-      // A fixed Number that excludes a constrained candidate stays fixed
-      // even when the surviving declaration accepts any. Preserve source
-      // indices only when evaluation cannot insert or remove contributions.
-      let fixedNumberInputs: number[] | undefined;
-      if (callee.Signatures.length > 1 && callee.Signatures.some((s) => s.TypeParameters?.some(scalarConstraint))
-          && !c.Arguments.some((a) => a.type === 'AssignmentRestElement')) {
-        for (const [i, argument] of c.Arguments.entries()) {
-          const node = argument.type === 'NamedArgument' ? argument.AssignmentExpression : argument;
-          const type = argumentStaticType(node);
-          const domain = type?.Kind === 'literal' ? type.Base : type;
-          if (domain?.Kind === 'primitive' && domain.Name === 'number' && !isNumericConstantExpression(commaFinalOperand(node))) {
-            (fixedNumberInputs ??= []).push(i);
-          }
-        }
-      }
-      if (fixedNumberInputs || effective.Parameters.some((p) => !p.Ref && (p.Rest
+      if (numbers || effective.Parameters.some((p) => !p.Ref && (p.Rest
         ? PlanReferenceArguments([p]).contracts.some((leaf) => !leaf.byReference && hasNumberMember(leaf.type)) : hasNumberMember(p.Type)))) {
-        journalSet(checkedNumberCallViews, c.Arguments, fixedNumberInputs ? { ...effective, fixedNumberInputs } : effective);
+        journalSet(checkedNumberCallViews, c.Arguments, numbers ? { ...effective, ...numbers } : effective);
       }
       if (fixedAbstractMethod(effective) || effective[ImplementedAbstractMethods]?.length
           || (effective[MethodContractDeclaration]?.type === 'MethodSignature' && supplied.some((arg) => arg.type === 'NamedArgument'))) {

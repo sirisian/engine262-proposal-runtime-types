@@ -555,7 +555,7 @@
             "completion": "normal",
             "bodyEntered": true,
             "scriptBodies": 1,
-            "value": "A/e/2"
+            "value": "A/e/1"
           }
         }
       ]
@@ -569,7 +569,49 @@
             "completion": "normal",
             "bodyEntered": true,
             "scriptBodies": 1,
-            "value": "A/e/2"
+            "value": "A/e/1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a missing trailing property leaves the default to the body",
+      "steps": [
+        {
+          "source": "function f(a:string=\"d\",b:string=\"e\"){return a+\"/\"+b+\"/\"+String(arguments.length)+\"/\"+Object.hasOwn(arguments,\"1\");}const args:any={a:\"A\"};const g:any=f;g(...args);",
+          "expected": {
+            "completion": "normal",
+            "bodyEntered": true,
+            "scriptBodies": 1,
+            "value": "A/e/1/false"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a getter that replaces the trailing value with undefined keeps its slot",
+      "steps": [
+        {
+          "source": "function f(a:string=\"d\",b:string=\"e\"){return a+\"/\"+b+\"/\"+String(arguments.length)+\"/\"+Object.hasOwn(arguments,\"1\");}const args:any={get a(){args.b=undefined;return \"A\";},b:\"B\"};const g:any=f;g(...args);",
+          "expected": {
+            "completion": "normal",
+            "bodyEntered": true,
+            "scriptBodies": 1,
+            "value": "A/e/2/true"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a supplied later property preserves the preceding hole",
+      "steps": [
+        {
+          "source": "function f(a:string=\"d\",b:string=\"e\"){return a+\"/\"+b+\"/\"+String(arguments.length)+\"/\"+Object.hasOwn(arguments,\"1\");}const args:any={b:\"B\"};const g:any=f;g(...args);",
+          "expected": {
+            "completion": "normal",
+            "bodyEntered": true,
+            "scriptBodies": 1,
+            "value": "d/B/2/true"
           }
         }
       ]

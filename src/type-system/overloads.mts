@@ -31,7 +31,7 @@ import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
 import { BindNamedArguments, SameArgumentPlacement, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
-import { ArrayWithMembers, ClassImplements, ClassValueFitsInterface, InterfaceExtends, IsAssignable, IsSubtype, SameType, SameTypeStructural } from './relations.mts';
+import { AreDisjoint, ArrayWithMembers, ClassImplements, ClassValueFitsInterface, InterfaceExtends, IsAssignable, IsSubtype, SameType, SameTypeStructural } from './relations.mts';
 import { RuntimeTypeOf, ConstraintAdmits, fitsNumericType, IsOfType, OrdinaryMemberEvidence, OrdinaryDataReadSupported } from './runtime.mts';
 
 /**
@@ -543,6 +543,8 @@ interface ArgumentEvidence {
   values?: readonly Value[];
   singletonAt?: (index: number, constraint: TypeRecord) => TypeRecord | null;
   compositeAt?: (index: number) => CompositeInput | undefined;
+  /** Only checked source calls may defer a supplied any. */
+  erased?: boolean;
 }
 
 /** A borrow is invariant at a ref position and decays only at a value position. */
@@ -1144,12 +1146,15 @@ export function resolveOverloadByTypes(
   /** Checking can defer selection even when all successful results have a known type. */
   readonly Pending?: boolean;
   readonly PossibleResults?: readonly OverloadSignature[];
+  /** Only admissible placements can establish a literal context. */
+  readonly DeferredPlacements?: readonly OverloadSignature[];
 } {
   // #sec-composite-overload-results. Keep possible placements out of
   // ordinary admission, binding and ranking. A later value check can
   // select a declaration that could not admit this call on its own.
   const compositeAt = source?.compositeAt;
-  const checkResults = compositeAt && valueTypes.some(hasComposite);
+  const erased = source?.erased;
+  const checkResults = compositeAt && (erased || valueTypes.some(hasComposite));
   let possible: RankedSignature[] | undefined;
   let pending = false;
   let unresolved = false;
@@ -1164,7 +1169,8 @@ export function resolveOverloadByTypes(
         });
     };
     const row = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined,
-      conversionAdmits, describe, undefined, dependent, member);
+      conversionAdmits, describe, undefined, dependent, member,
+      erased ? (i, target) => mentionsTypeParameter(target) && !AreDisjoint(valueTypes[i], target) : undefined);
     if (!row && checkResults && !dependent?.excluded) {
       // Retry the same placement, including names, rest distribution and
       // invariant positions. A union can also dispatch on a non-Composite
@@ -1174,23 +1180,38 @@ export function resolveOverloadByTypes(
           const from = valueTypes[i];
           if (from.Kind === 'union') return from.Members.some((arm) =>
             receivingTier(arm, arm, target, false, optional, describe) !== null || MayMatchComposite(arm, target));
+          // A stored base-class value can have a more specific runtime
+          // type. Like a union arm, this only contributes a possible result.
+          if (erased && nominalClass(from) && IsAssignable(target, from)) return true;
           // Membership already failed. If removing explicit data would
           // restore it, that payload independently refutes this candidate.
           return MayMatchComposite(from, target) && !(compositeAt(i) && PossibleCompositeMembership(from, target));
         });
       if (alternative) (possible ??= []).push(rankDirectBinding(alternative, valueTypes, source) ?? alternative);
     }
-    if (source?.compositeAt && row) {
-      const erased = row.receivers.some((r, i) => !r.byReference && valueTypes[row.indices[i]].Kind === 'any'
-        && compositeShapeOf(r.type) && HasCompositeSingleton(r.type));
-      if ((pendingComposite || erased || dependent?.pending) && (!sig.ReturnType || mentionsTypeParameter(sig.ReturnType)
-          || contextAdmits(row, contextualType))) {
-        pending = true;
-        if (erased || dependent?.pending) unresolved = true;
-      }
+    if (compositeAt && row && (pendingComposite || dependent?.pending)
+        && (!sig.ReturnType || mentionsTypeParameter(sig.ReturnType) || contextAdmits(row, contextualType))) {
+      pending = true;
+      if (dependent?.pending) unresolved = true;
     }
     return row;
   }).filter((candidate): candidate is RankedSignature => candidate !== null);
+  // #sec-erased-overload-arguments. Never compare a provisional match
+  // against a concrete rank. Only a surviving occurrence can defer a
+  // choice. A fixed name overwritten by a later argument contributes no
+  // uncertainty, while repeated contributions to a named rest all count.
+  const eligible = (row: RankedSignature) => contextAdmits(row, contextualType)
+    || mentionsTypeParameter(row.result ?? row.sig.ReturnType ?? null);
+  const resultOf = (row: RankedSignature) => row.result ? { ...row.sig, ReturnType: row.result } : row.sig;
+  if (erased) {
+    const live = (row: RankedSignature) => row.indices.some((i) => valueTypes[i].Kind === 'any');
+    const viable = ranked.map((row) => rankDirectBinding(row, valueTypes, source) ?? row).filter(eligible);
+    if (viable.some(live)) {
+      const placements = viable.map(resultOf);
+      const results = possible ? placements.concat(possible.filter(eligible).map(resultOf)) : placements;
+      return { Kind: 'none', Pending: true, DeferredPlacements: placements, PossibleResults: results };
+    }
+  }
   const admitted = rankDirectBindings(ranked, valueTypes, contextualType, source);
   const selection = selectRankedOverloads(admitted, contextualType);
   if (unresolved) return { ...selection, Pending: true };
@@ -1198,12 +1219,9 @@ export function resolveOverloadByTypes(
 
   // A result context filters declared returns only. Include the ordinary
   // contenders too, since a pending payload can displace the current winner.
-  const eligible = (row: RankedSignature) => contextAdmits(row, contextualType)
-    || mentionsTypeParameter(row.result ?? row.sig.ReturnType ?? null);
   const rivals = possible?.filter(eligible) ?? [];
   if (!pending && !rivals.length) return selection;
-  const results = admitted.filter(eligible).concat(rivals).map((row) =>
-    row.result ? { ...row.sig, ReturnType: row.result } : row.sig);
+  const results = admitted.filter(eligible).concat(rivals).map(resultOf);
   return { ...selection, Pending: pending, PossibleResults: results };
 }
 
@@ -1390,7 +1408,8 @@ export function operatorTableKey(e: ParseNode.OperatorDefinition): string {
 
 // Extra evidence for one checked call only. A catch-all need not have a
 // Number formal, even when a source occurrence has a fixed Number domain.
-export type CheckedNumberView = SignatureRecord & { readonly fixedNumberInputs?: readonly number[] };
+export type CheckedNumberView = (SignatureRecord & { readonly fixedNumberInputs?: readonly number[] })
+  | { readonly Parameters?: undefined, readonly fixedNumberInputs: readonly number[] };
 
 /** Runtime viability evaluates defaults before ranking, preserving abrupt failures. */
 export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, source?: ArgumentEvidence,
@@ -1479,7 +1498,7 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
       && fitsNumericType(value.value, arm.Name, arm.Arguments));
   };
   let newNumberEvidence = false;
-  if (checkedView) {
+  if (checkedView?.Parameters) {
     // Recover the actual receiving positions after name placement and spread
     // iteration, using only values already read during this resolution.
     const remember = (i: number, type: TypeRecord) => {

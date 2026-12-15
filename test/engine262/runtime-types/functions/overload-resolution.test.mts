@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest';
 import {
-  evaluated, expectStaticTypeError, expectThrown, runFlagOff,
+  evaluated, expectStaticTypeError, expectThrown, observeScript, runFlagOff,
 } from '../harness.mts';
 
 /**
@@ -257,10 +257,15 @@ test('a Boolean reaches a String overload by explicit conversion, not by selecti
   // overload", and asserted exactly that. The algorithm rules it out.
   const f = 'function f(x: uint8): string { return "u"; } function f(x: string): string { return x; } ';
   expectStaticTypeError(`${f}f(true);`);
-  // Through `any`, BOTH signatures are viable - `any` is assignable to each -
-  // and they tie on rank and on specificity, so the call is ambiguous rather
-  // than resolved.
-  expectThrown(`${f}let b: any = true; f(b);`, 'ambiguous');
+  // The evaluated Boolean fits neither arm. The same boundary can also
+  // deliver a String or a uint8, each of which has exactly one match.
+  const noMatch = `${f}let b: any = true; f(b);`;
+  for (const mode of ['automatic', 'forced'] as const) {
+    expect(observeScript(noMatch, mode)).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  }
+  expectThrown(noMatch, 'no overload');
+  expect(evaluated(`${f}let b: any = "s"; f(b);`)).toBe('s');
+  expect(evaluated(`${f}let b: any = uint8(5); f(b);`)).toBe('u');
   // A Boolean does reach the String overload, by saying so: the explicit
   // conversion produces a `string`, which that signature accepts.
   expect(evaluated(`${f}f(true := string);`)).toBe('true');

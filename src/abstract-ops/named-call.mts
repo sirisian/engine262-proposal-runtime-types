@@ -1,6 +1,7 @@
 import { ArgumentResultOf, CopyArgumentResults, RetainArgumentResult, TransferResultDependency } from '../type-system/result-dependencies.mts';
 import { Value, type Arguments, type SymbolValue } from '../value.mts';
 import type { ParameterRecord, SignatureRecord } from '../type-system/records.mts';
+import type { CheckedNumberView } from '../type-system/overloads.mts';
 import type { ArgumentItem } from '../type-system/named-arguments.mts';
 
 // Invocation-owned metadata: neither user-visible function properties nor a
@@ -22,11 +23,11 @@ export function AbstractMethodCallOf(args: Arguments, target: Value): AbstractMe
   return call?.target === target ? call : undefined;
 }
 
-const checkedNumberViews = new WeakMap<Arguments, { target: Value, view: SignatureRecord }>();
-export function SetCheckedNumberView(args: Arguments, target: Value, view: SignatureRecord): void {
+const checkedNumberViews = new WeakMap<Arguments, { target: Value, view: CheckedNumberView }>();
+export function SetCheckedNumberView(args: Arguments, target: Value, view: CheckedNumberView): void {
   checkedNumberViews.set(args, { target, view });
 }
-export function CheckedNumberViewOf(args: Arguments, target: Value): SignatureRecord | undefined {
+export function CheckedNumberViewOf(args: Arguments, target: Value): CheckedNumberView | undefined {
   const entry = checkedNumberViews.get(args);
   return entry?.target === target ? entry.view : undefined;
 }

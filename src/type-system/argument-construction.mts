@@ -1,6 +1,6 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { anyType, type TypeRecord } from './records.mts';
-import { PrepareNamedArguments } from './named-arguments.mts';
+import { PrepareNamedArguments, type ArgumentItem } from './named-arguments.mts';
 import { TupleStorageShapeOf, TupleStorageTypeAt } from './tuple-storage.mts';
 
 /** A finite fresh source supplies potential indices without running iteration. */
@@ -41,7 +41,7 @@ export function CompositeArgumentContexts(args: ParseNode.Arguments, type: TypeR
  * do not borrow a neighbouring parameter's context. */
 export function ArgumentContexts(args: readonly ParseNode[], parameters: readonly {
   Name: string, Rest: boolean, Ref?: boolean, Optional?: boolean, Type?: TypeRecord | null,
-}[]): ReadonlyMap<object, TypeRecord> {
+}[], contributions?: readonly ArgumentItem<ParseNode>[]): ReadonlyMap<object, TypeRecord> {
   const contexts = new Map<object, TypeRecord>();
   let namedSpreadContext: TypeRecord | undefined;
   // Even an overwritten named expression is evaluated in its fixed contract.
@@ -70,20 +70,26 @@ export function ArgumentContexts(args: readonly ParseNode[], parameters: readonl
   // Positional source indices are construction sites under the potential
   // ordinary array traversal, not a proof of the actual iterator's output.
   const arrays = new Map<ParseNode, ParseNode.ArrayLiteral>();
-  const expanded = args.flatMap((arg): ParseNode[] => {
-    if (arg.type !== 'AssignmentRestElement') return [arg];
-    const source = FreshArraySpreadSource(arg);
-    if (!source) return [arg];
-    arrays.set(arg.AssignmentExpression, source);
-    return [...source.ElementList];
-  });
-  if (expanded.some((arg) => arg.type === 'AssignmentRestElement')) return contexts;
-  const plan = PrepareNamedArguments(parameters.map((p) => ({ ...p, Optional: p.Optional ?? false })),
-    expanded.map((arg) => arg.type === 'NamedArgument'
-      ? { name: arg.Name, value: arg.AssignmentExpression } : { value: arg }));
+  // The overload checker may already have established the individual
+  // contributions of a plain object spread. Use those exact source nodes
+  // for both pinning and contextualization, including a positional prefix.
+  let items = contributions;
+  if (!items) {
+    const expanded = args.flatMap((arg): ParseNode[] => {
+      if (arg.type !== 'AssignmentRestElement') return [arg];
+      const source = FreshArraySpreadSource(arg);
+      if (!source) return [arg];
+      arrays.set(arg.AssignmentExpression, source);
+      return [...source.ElementList];
+    });
+    if (expanded.some((arg) => arg.type === 'AssignmentRestElement')) return contexts;
+    items = expanded.map((arg) => arg.type === 'NamedArgument'
+      ? { name: arg.Name, value: arg.AssignmentExpression } : { value: arg });
+  }
+  const plan = PrepareNamedArguments(parameters.map((p) => ({ ...p, Optional: p.Optional ?? false })), items);
   if (plan.error) return contexts;
   const restIndex = plan.remaining.findIndex(({ p }) => p.Rest);
-  const named = args.some((arg) => arg.type === 'NamedArgument');
+  const named = items.some((item) => item.name !== undefined);
   const determined = (restIndex < 0 || restIndex === plan.remaining.length - 1)
     && (!named || restIndex < 0 || !plan.remaining.slice(0, restIndex).some(({ p }) => p.Optional));
   if (determined) {

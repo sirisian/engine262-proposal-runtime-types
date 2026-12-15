@@ -180,6 +180,7 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     && func instanceof ObjectValue && isTypeObject(func)
     ? (func as { TypeRecord?: TypeRecord }).TypeRecord
     : undefined;
+  let numberView = surroundingAgent.feature('runtime-types') ? CheckedNumberCallView(args) : undefined;
   let argList;
   if (evaluatedArguments) {
     const items = NamedCallItemsOf(evaluatedArguments);
@@ -219,7 +220,11 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     if (checked?.deferred && Array.isArray(args)) {
       const items = Q(yield* ArgumentListEvaluationItems(args as ParseNode.Arguments, contexts, checked.numericInputs));
       argList = NamedCallArguments(items);
-    } else argList = Q(yield* ArgumentListEvaluation(args, contexts));
+    } else {
+      const numbers = numberView?.numberSources && { sources: numberView.numberSources, placed: [] as number[] };
+      argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers));
+      if (numberView && numbers) numberView = { ...numberView, fixedNumberInputs: numbers.placed };
+    }
     // proposal-runtime-types #sec-overload-resolution: the checking side
     // resolved this call to a numeric value family from its CONTEXT
     // (TakeStaticCallResolution records only calls whose every argument is a
@@ -283,7 +288,10 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
         argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, methodView, callContext, selected?.groups, numeric));
       }
     } else if (items || needsViewDefaults) {
-      argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, signature, callContext));
+      const numbers = numberView?.fixedNumberInputs && { source: new Set(numberView.fixedNumberInputs), placed: [] as number[] };
+      argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, signature, callContext,
+        undefined, undefined, undefined, numbers));
+      if (numberView && numbers) numberView = { ...numberView, fixedNumberInputs: numbers.placed };
     }
   }
   // #sec-this-adoption: enforce a typed call's receiver view even when the
@@ -308,7 +316,7 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   let result;
   if (surroundingAgent.feature('runtime-types')) {
     if ((func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions) {
-      const view = CheckedNumberCallView(args) ?? (checked?.deferred ? methodView : undefined);
+      const view = numberView ?? (checked?.deferred ? methodView : undefined);
       if (view) SetCheckedNumberView(argList, func, view);
     }
     if (methodView?.[AbstractMethodDeclaration] && key !== undefined && (func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions) {
