@@ -1160,8 +1160,10 @@ function TypedNumericMismatch(value: Value, record: TypeRecord): ThrowCompletion
   if (value instanceof ReferenceValue) {
     return undefined;
   }
+  // Composite has a primitive Type Record but denotes a frozen Object.
+  // Its final membership may depend on a canonical scalar in that Object.
   const scalarNumeric = (t: TypeRecord | undefined) => t?.Kind === 'primitive'
-    && !['string', 'boolean', 'symbol', 'undefined', 'null', 'void', 'never', 'object', 'vector'].includes((t as { Name: string }).Name);
+    && !['string', 'boolean', 'symbol', 'undefined', 'null', 'void', 'never', 'object', 'vector', 'Composite'].includes(t.Name);
   const target = scalarNumeric(record)
     || (record.Kind === 'union' && (record as { Members: readonly TypeRecord[] }).Members.every((m) => m.Kind === 'primitive' && (m as { Name: string }).Name !== 'vector'));
   const source = value instanceof TypedNumberValue || value instanceof TypedBigIntValue
@@ -1991,6 +1993,8 @@ function* ConvertValueUnbacked(value: Value, t: TypeRecord, observations?: Struc
     ? { object: value, elements: new Map() } : undefined;
   const already = Q(yield* IsOfType(value, t, storage, selection, sequenceObservation, undefined, observations));
   if (already) {
+    // A frozen tuple never acquires defaults or writable backing storage.
+    if (t.Kind === 'tuple' && IsComposite(value)) return value;
     if (selection.construction) value = Q(yield* CompleteTupleDefaultConstruction([selection.construction], observations));
     else if (selection.member) value = Q(yield* MaterializeGenericCallable(value, selection.member));
     Q(yield* CompleteStructuralAdmission(storage, observations));
@@ -2977,6 +2981,8 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
   const selection: UnionMemberAdmission = {};
   const already = shortOfADefault ? false : Q(yield* IsOfType(value, t, storage, selection, sequenceObservation, choices, observations));
   if (already) {
+    // A frozen tuple never acquires defaults or writable backing storage.
+    if (t.Kind === 'tuple' && IsComposite(value)) return value;
     if (selection.construction) value = Q(yield* CompleteTupleDefaultConstruction([selection.construction], observations));
     else if (selection.member) value = Q(yield* MaterializeGenericCallable(value, selection.member));
     Q(yield* CompleteStructuralAdmission(storage, observations));

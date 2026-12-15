@@ -22,7 +22,8 @@ import { joinTypes } from './logical-types.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } from './template-argument.mts';
 import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
-import { AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
+import { CompositeMembership, HasCompositeSingleton, PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
+import { compositeShapeOf, AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
 import { scalarContribution, decimalWidthOf, hasNumberMember } from './literal-fit.mts';
 import { directInferenceEvidence, directOverloadBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { TupleStorageShapeOf } from './tuple-storage.mts';
@@ -30,7 +31,7 @@ import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
 import { BindNamedArguments, SameArgumentPlacement, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
-import { ArrayWithMembers, ClassImplements, ClassValueFitsInterface, InterfaceExtends, IsAssignable, IsSubtype, SameType } from './relations.mts';
+import { ArrayWithMembers, ClassImplements, ClassValueFitsInterface, InterfaceExtends, IsAssignable, IsSubtype, SameType, SameTypeStructural } from './relations.mts';
 import { RuntimeTypeOf, ConstraintAdmits, fitsNumericType, IsOfType, OrdinaryMemberEvidence, OrdinaryDataReadSupported } from './runtime.mts';
 
 /**
@@ -534,12 +535,14 @@ type ArgumentNames = readonly Pick<ArgumentItem<unknown>, 'name' | 'referenceRun
 type DescribeStructure = (type: TypeRecord) => TypeRecord | null;
 type DeclaredConversionAdmission = (index: number, target: TypeRecord) => boolean;
 type NumericArgumentAdmission = (index: number, target: TypeRecord) => boolean | undefined;
-/** Construction evidence belongs to this source occurrence, never to the
- * evaluated Number or the identity of its type. */
-interface NumericSource {
-  admits: NumericArgumentAdmission;
-  literalAt: (index: number) => boolean;
+/** Per-call evidence for overload resolution. Actual values are supplied
+ * only for evaluated arguments. Static payloads cannot confer literal syntax. */
+interface ArgumentEvidence {
+  admits?: NumericArgumentAdmission;
+  literalAt?: (index: number) => boolean;
+  values?: readonly Value[];
   singletonAt?: (index: number, constraint: TypeRecord) => TypeRecord | null;
+  compositeAt?: (index: number) => CompositeInput | undefined;
   defer?: () => void;
 }
 
@@ -643,7 +646,7 @@ interface ConstructPlacement {
  * binding even to test admission. Use only forced source positions. Never
  * inspect a proposed creation, project a member or read a reference here. */
 export function dependentCallSignature(sig: OverloadSignature, values: readonly (TypeRecord | null)[], items?: ArgumentNames,
-  sources: readonly (TypeRecord | null)[] = values, singletonAt?: NumericSource['singletonAt'],
+  sources: readonly (TypeRecord | null)[] = values, singletonAt?: ArgumentEvidence['singletonAt'],
   context?: TypeRecord) {
   const binders = sig.TypeParameters ?? sig.View?.TypeParameters;
   if (!binders?.length) return undefined;
@@ -748,12 +751,16 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
 function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[],
   referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission,
   establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission,
-  describe?: DescribeStructure, construct?: ConstructPlacement, dependent?: ReturnType<typeof dependentCallSignature>): RankedSignature | null {
+  describe?: DescribeStructure, construct?: ConstructPlacement, dependent?: ReturnType<typeof dependentCallSignature>,
+  frozenMember?: (index: number, target: TypeRecord) => boolean): RankedSignature | null {
   if (dependent?.excluded) return null;
   const tierAt = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
     if (!ref && argTypes[i].Kind !== 'reference' && establishedMember?.(i, target)) return Tier.Exact;
     const tier = receivingTier(argTypes[i], valueTypes[i], target, ref, optional, describe);
     if (ref || target.Kind === 'reference') return tier;
+    if (tier === null && compositeShapeOf(valueTypes[i]) && frozenMember?.(i, target)) {
+      return compositeShapeOf(target) ? Tier.Exact : Tier.StructuralNominal;
+    }
     if (tier === null && conversionAdmits?.(i, target)) return Tier.DeclaredConversion;
     if (construct && (valueTypes[i].Kind === 'object' || valueTypes[i] === opaqueObjectArgument || tier === null)
         && (target.Kind === 'object' || target.Kind === 'nominal' || target.Kind === 'union' || target.Kind === 'intersection')) {
@@ -1039,6 +1046,31 @@ function compareFamilyConstraints(a: RankedSignature, b: RankedSignature): numbe
   return sign;
 }
 
+// Among equally ranked composite parameters, prefer a strictly narrower
+// contract only if it is at least as specific at every supplied position.
+function compareCompositePositions(a: RankedSignature, b: RankedSignature): number {
+  if (!a.receivers.some((r) => compositeShapeOf(r.type))) return 0;
+  let sign = 0;
+  for (let i = 0; i < a.receivers.length; i += 1) {
+    const left = a.receivers[i]?.type;
+    const right = b.receivers[i]?.type;
+    if (!left || !right || a.indices[i] !== b.indices[i]) return 0;
+    if (left === right) continue;
+    if (!compositeShapeOf(left) || !compositeShapeOf(right) || a.receivers[i].byReference || b.receivers[i].byReference
+        || (!HasCompositeSingleton(left) && !HasCompositeSingleton(right))) {
+      if (SameTypeStructural(left, right)) continue;
+      return 0;
+    }
+    const ab = IsSubtype(left, right, []), ba = IsSubtype(right, left, []);
+    if (!ab && !ba) return 0;
+    if (ab === ba) continue;
+    const here = ab ? -1 : 1;
+    if (sign && sign !== here) return 0;
+    sign = here;
+  }
+  return sign;
+}
+
 function compareWrittenPositions(a: RankedSignature, b: RankedSignature): number {
   let aBetter = false, bBetter = false;
   for (let i = 0; i < a.receivers.length; i += 1) {
@@ -1084,7 +1116,8 @@ export type OverloadResolution =
  * equally-best is `ambiguous`; exactly one best is `resolved`.
  */
 export function resolveOverload(signatures: readonly OverloadSignature[], argValues: readonly Value[], contextualType?: TypeRecord): OverloadResolution {
-  return resolveOverloadByTypes(signatures, argValues.map(runtimeArgumentType), contextualType);
+  return resolveOverloadByTypes(signatures, argValues.map(runtimeArgumentType), contextualType,
+    undefined, undefined, undefined, { values: argValues });
 }
 
 /**
@@ -1100,14 +1133,23 @@ export function resolveOverloadByTypes(
   valueTypes: readonly TypeRecord[] = argTypes.map((type) => type.Kind === 'reference' ? type.Target : type),
   referenceAdmits?: (index: number, target: TypeRecord) => boolean,
   items?: ArgumentNames,
-  source?: NumericSource,
+  source?: ArgumentEvidence,
   conversionAdmits?: DeclaredConversionAdmission, describe?: DescribeStructure,
 ): OverloadResolution {
   const ranked = signatures.map((sig) => {
     const dependent = dependentCallSignature(sig, valueTypes, items, argTypes, source?.singletonAt, contextualType);
+    let pendingComposite = false;
     const row = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined,
-      conversionAdmits, describe, undefined, dependent);
-    if (row && dependent?.pending && (!sig.ReturnType || mentionsTypeParameter(sig.ReturnType)
+      conversionAdmits, describe, undefined, dependent, (i, target) => {
+        if (source?.values) return CompositeMembership(source.values[i], target);
+        return !!source?.compositeAt && PossibleCompositeMembership(valueTypes[i], target, source.compositeAt(i),
+          () => {
+            pendingComposite = true;
+          });
+      });
+    if (source?.defer && row?.receivers.some((r, i) => !r.byReference && valueTypes[row.indices[i]].Kind === 'any'
+        && compositeShapeOf(r.type) && HasCompositeSingleton(r.type))) pendingComposite = true;
+    if (row && (pendingComposite || dependent?.pending) && (!sig.ReturnType || mentionsTypeParameter(sig.ReturnType)
         || contextAdmits(row, contextualType))) source?.defer?.();
     return row;
   }).filter((candidate): candidate is RankedSignature => candidate !== null);
@@ -1154,7 +1196,7 @@ function contextAdmits(row: RankedSignature, context?: TypeRecord): boolean {
 
 /** Keep the declared callable, the written positions for specificity and the
  * original groups for invocation. Only the receiving ranks and result change. */
-function rankDirectBinding(row: RankedSignature, valueTypes: readonly TypeRecord[], source?: NumericSource): RankedSignature | undefined {
+function rankDirectBinding(row: RankedSignature, valueTypes: readonly TypeRecord[], source?: ArgumentEvidence): RankedSignature | undefined {
   const { sig, receivers, indices } = row;
   const binders = sig.TypeParameters ?? sig.View?.TypeParameters;
   if (!binders?.length) return row.tiers.includes(Tier.Generic) ? undefined : row;
@@ -1173,14 +1215,14 @@ function rankDirectBinding(row: RankedSignature, valueTypes: readonly TypeRecord
     if (tier === null) return undefined;
     // An unconstrained position can default a source literal to Number. It
     // supplies no competing numeric construction target of its own.
-    tiers[i] = tier === Tier.Exact && ((type.Kind === 'primitive' && type.Name === 'number' && source?.literalAt(indices[i]))
+    tiers[i] = tier === Tier.Exact && ((type.Kind === 'primitive' && type.Name === 'number' && source?.literalAt?.(indices[i]))
       || (contribution?.Kind === 'literal' && !SameType(contribution.Base, valueTypes[indices[i]]))) ? Tier.Literal : tier;
     instantiated[i] = { ...r, type };
   }
   return { ...row, tiers, receivers: instantiated, inferred: true, result: result ?? undefined };
 }
 
-function rankDirectBindings(candidates: RankedSignature[], valueTypes: readonly TypeRecord[], context?: TypeRecord, source?: NumericSource): RankedSignature[] {
+function rankDirectBindings(candidates: RankedSignature[], valueTypes: readonly TypeRecord[], context?: TypeRecord, source?: ArgumentEvidence): RankedSignature[] {
   if (!candidates.some(({ sig }) => (sig.TypeParameters ?? sig.View?.TypeParameters)?.length)) return candidates;
   const computed = candidates.map((row) => rankDirectBinding(row, valueTypes, source));
   const pending = candidates.filter((_, i) => !computed[i]);
@@ -1246,7 +1288,8 @@ function selectRankedOverloads(candidates: readonly RankedSignature[], contextua
     compareTiers(a.tiers, b.tiers, counts)
       || compareByLiteralRank(a, b)
       || compareWrittenPositions(a, b)
-      || compareFamilyConstraints(a, b);
+      || compareFamilyConstraints(a, b)
+      || compareCompositePositions(a, b);
   // Specificity is a partial order: retain every undominated candidate so an
   // incomparable signature cannot disappear merely because it was declared first.
   let best = distinct.filter((candidate) => !distinct.some((other) => compare(other, candidate) < 0));
@@ -1299,7 +1342,7 @@ export function operatorTableKey(e: ParseNode.OperatorDefinition): string {
 export type CheckedNumberView = SignatureRecord & { readonly fixedNumberInputs?: readonly number[] };
 
 /** Runtime viability evaluates defaults before ranking, preserving abrupt failures. */
-export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, source?: NumericSource,
+export function* resolveOverloadChecked(signatures: readonly OverloadSignature[], values: readonly Value[], contextualType?: TypeRecord, items?: ArgumentNames, source?: ArgumentEvidence,
   options?: { checkedView?: CheckedNumberView, inheritedViews?: readonly (readonly OverloadSignature[])[], construct?: boolean }): PlainEvaluator<OverloadResolution> {
   const { checkedView, inheritedViews, construct } = options ?? {};
   const args: TypeRecord[] = [];
@@ -1469,12 +1512,13 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     return target.Kind === 'literal' && SameValue(value, target.Value);
   } : undefined;
   const numericAdmission: NumericArgumentAdmission = source
-    ? (i, target) => source.admits(i, target) ?? numericArgumentAdmits(i, target) : numericArgumentAdmits;
+    ? (i, target) => source.admits?.(i, target) ?? numericArgumentAdmits(i, target) : numericArgumentAdmits;
   function* place(signature: OverloadSignature, placement?: ConstructPlacement): PlainEvaluator<RankedSignature | null> {
     const dependent = applied?.get(signature);
     let ranked: RankedSignature | null;
     for (;;) {
-      ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission, singleton, conversionAdmits, undefined, placement, dependent);
+      ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission, singleton, conversionAdmits, undefined, placement, dependent,
+        (i, target) => CompositeMembership(referents[i], target));
       if (!pending.length) break;
       for (const { index, target } of pending) {
         const plan = Q(yield* PlanOrdinaryNominalConversion(referents[index], target, sources.get(index)));

@@ -280,6 +280,24 @@ export function TupleCopyPositions(shape: TupleStorageShape, length: number): re
   return Array.from({ length }, (_, index) => TupleStorageTypeAt(shape, index, length)!);
 }
 
+// A stored tuple has a distinct position for every value. Static shapes
+// can use compact runs. A comparison over a run must hold for all of it.
+export function TupleStorageSatisfies(sourceShape: TupleStorageShape, targetShape: TupleStorageShape,
+  position: (source: TypeRecord, target: TypeRecord, index: number) => boolean): boolean {
+  const from = TupleLengthRange(sourceShape);
+  const to = TupleLengthRange(targetShape);
+  if (from.min < to.min || from.max > to.max) return false;
+  for (const length of TupleStorageLengths([sourceShape, targetShape], from.min, from.max)) {
+    for (let i = 0; i < length;) {
+      const source = TupleStorageTypeAt(sourceShape, i, length);
+      const target = TupleStorageTypeAt(targetShape, i, length);
+      if (!source || !target || !position(source, target, i)) return false;
+      i += Math.min(length - i, TupleStorageRun(sourceShape, i, length), TupleStorageRun(targetShape, i, length));
+    }
+  }
+  return true;
+}
+
 /** Representative lengths for every prefix/suffix alignment. Contracts only
  * change when a prefix boundary meets a suffix boundary. Counts never expand
  * into per-position records or a loop over the numeric extent. */

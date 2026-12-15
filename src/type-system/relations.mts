@@ -2,9 +2,9 @@ import { SameValue, R } from '../abstract-ops/all.mts';
 import { NormalizeMetadataRecord } from '../abstract-ops/runtime-types.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value, ObjectValue, NumberValue, isTypedNumber } from '../value.mts';
-import { TupleStorageShapeOf, TupleLengthRange, TupleStorageLengths, TupleStorageTypeAt, TupleStorageRun, TupleFixedPositions } from './tuple-storage.mts';
+import { TupleStorageShapeOf, TupleLengthRange, TupleStorageSatisfies, TupleFixedPositions } from './tuple-storage.mts';
 import { MetadataKeys } from './metadata-keys.mts';
-import type { ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord } from './records.mts';
+import type { ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord, PropertyTypeRecord } from './records.mts';
 import { IsFamilyRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { IsPlainData, IsValueType, SubclassAddsStorageOver } from './layout.mts';
 import { AssignScalarRests, ScalarRestsOf } from './scalar-rests.mts';
@@ -1701,18 +1701,7 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
       const sourceShape = TupleStorageShapeOf(s);
       const targetShape = TupleStorageShapeOf(tt);
       if (sourceShape && targetShape) {
-        const from = TupleLengthRange(sourceShape);
-        const to = TupleLengthRange(targetShape);
-        if (from.min < to.min || from.max > to.max) return false;
-        for (const length of TupleStorageLengths([sourceShape, targetShape], from.min, from.max)) {
-          for (let i = 0; i < length;) {
-            const source = TupleStorageTypeAt(sourceShape, i, length);
-            const target = TupleStorageTypeAt(targetShape, i, length);
-            if (!source || !target || !position(source, target)) return false;
-            i += Math.min(length - i, TupleStorageRun(sourceShape, i, length), TupleStorageRun(targetShape, i, length));
-          }
-        }
-        return true;
+        return TupleStorageSatisfies(sourceShape, targetShape, position);
       }
 
       // An unresolved/general shape supplies no proof against a finite run.
@@ -1899,7 +1888,10 @@ function keyTypeAdmitsStringKey(keyType: TypeRecord): boolean {
 }
 
 /** Width subtyping: s has every property t requires, at a subtype. */
-function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: Extract<TypeRecord, { Kind: 'object' }>, assumptions: readonly Assumption[]): boolean {
+export function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: Extract<TypeRecord, { Kind: 'object' }>, assumptions: readonly Assumption[],
+  frozenMember?: (key: string | undefined, source: TypeRecord, target: TypeRecord) => boolean): boolean {
+  const read = (key: PropertyTypeRecord['key'] | undefined, source: TypeRecord, target: TypeRecord) =>
+    frozenMember && (key === undefined || typeof key === 'string') ? frozenMember(key, source, target) : IsSubtype(source, target, assumptions);
   if (t.Call && (!s.Call || !IsSubtype(s.Call, t.Call, assumptions))) return false;
   if (t.Construct && (!s.Construct || !IsConstructViewSubtype(s.Construct.Signatures, t.Construct.Signatures, assumptions))) return false;
   const propsOk = t.Properties.every((tp) => {
@@ -1940,7 +1932,7 @@ function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: Extract<
       }
       return SameTypeStrict(sp.type, tp.type, assumptions);
     }
-    return IsSubtype(sp.type, tp.type, assumptions);
+    return read(sp.key, sp.type, tp.type);
   });
   /**
    * Each of t's index signatures is covered by one of s's, OR - where s declares
@@ -1976,12 +1968,12 @@ function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: Extract<
    * A property t declares BY NAME is t's own business and is judged by the
    * property loop above, so it is skipped here.
    */
-  const indexOk = t.IndexSignatures.every((tx) => s.IndexSignatures.some((sx) => SameType(sx.Key, tx.Key) && IsSubtype(sx.Value, tx.Value, assumptions))
+  const indexOk = t.IndexSignatures.every((tx) => s.IndexSignatures.some((sx) => SameType(sx.Key, tx.Key) && read(undefined, sx.Value, tx.Value))
     || (s.IndexSignatures.length === 0
       && s.Properties.every((sp) => typeof sp.key !== 'string'
         || !keyTypeAdmitsStringKey(tx.Key)
         || t.Properties.some((tp) => tp.key === sp.key)
-        || IsSubtype(sp.type, tx.Value, assumptions))));
+        || read(sp.key, sp.type, tx.Value))));
   return propsOk && indexOk;
 }
 

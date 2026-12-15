@@ -1,11 +1,13 @@
 import {
-  Value, ObjectValue, JSStringValue, SymbolValue, NumberValue,
+  Value, ObjectValue, JSStringValue, SymbolValue, NumberValue, BooleanValue, BigIntValue,
+  TypedStringValue, TypedBigIntValue, TypedBooleanValue, TypedString,
   Descriptor, TypedNumberValue, unwrapToNumber, wellKnownSymbols,
   type PropertyKeyValue, type Arguments,
 } from '../value.mts';
 import { Q, X, type ValueCompletion } from '../completion.mts';
 import type { Realm } from '../execution-context/Realm.mts';
 import { anyType, orderKey, makePrimitive, validateCompositeShape, type TypeRecord } from '../type-system/records.mts';
+import { SameTypeStructural } from '../type-system/relations.mts';
 import { IsOfType, RuntimeTypeOf } from '../type-system/runtime.mts';
 import { TupleLengthRange, TuplePrefixElement, TuplePrefixLength, TupleStorageShapeOf, TupleStorageTypeAt } from '../type-system/tuple-storage.mts';
 import { ConvertValue, RequireType } from '../abstract-ops/runtime-types.mts';
@@ -73,9 +75,8 @@ export function IsComposite(value: Value): boolean {
  * `sec-canonicalizecompositevalue`.
  *
  * The canonical representative of _value_'s SameValueZero equivalence class
- * within its type, so that a composite's contents do not depend on which member
- * reached the creation. Values of distinct types are never SameValueZero-equal,
- * so the class is always within one type.
+ * within its stored domain, after removing incidental literal evidence.
+ * A refinement can distinguish payloads that compare equal as primitives.
  *
  * The classes with more than one member are the signed zeros - for Number and
  * for each binary float width - and the decimal cohorts. Every other value is
@@ -98,6 +99,20 @@ export function IsComposite(value: Value): boolean {
  * creation order.
  */
 export function CanonicalizeCompositeValue(value: Value): Value {
+  // Discard transient literal evidence before interning and storage. An
+  // enum's underlying value argument can also carry the primitive type
+  // itself. Its wrapper must give the same key as the plain primitive.
+  if (value instanceof TypedStringValue) {
+    const type = value.TypeRecord as TypeRecord;
+    const base = type.Kind === 'literal' ? type.Base : type;
+    if (base.Kind === 'primitive' && base.Name === 'string') return Value(value.stringValue());
+    if (base !== type) return TypedString(value.stringValue(), base);
+  }
+  if (value instanceof TypedBigIntValue || value instanceof TypedBooleanValue) {
+    const type = value.TypeRecord as TypeRecord;
+    if (type.Kind === 'primitive' && type.Name === 'bigint' && value instanceof TypedBigIntValue) return Value(R(value));
+    if (type.Kind === 'primitive' && type.Name === 'boolean' && value instanceof TypedBooleanValue) return Value(value.booleanValue());
+  }
   // Detected with SameValue against `-0`, NOT by reading a mathematical value:
   // a mathematical value has no signed zero, so `R(v)` erases the very thing
   // this step exists to find. The lint rule that asks for `R` is about
@@ -110,10 +125,7 @@ export function CanonicalizeCompositeValue(value: Value): Value {
     if (NumberValue.sameValue(asNumber, Value(-0)) === Value.true) {
       // The positive zero OF THAT TYPE, not a plain +0: a composite stores the
       // value at its own type, and the two are not interchangeable here.
-      const positive = (value as unknown as { withNumber?: (n: number) => Value }).withNumber;
-      if (typeof positive === 'function') {
-        return positive.call(value, +0);
-      }
+      return new TypedNumberValue(+0, value.TypeRecord);
     }
   }
   // A decimal reduces to the member with no trailing zeros - `1.00` stores as
@@ -174,22 +186,46 @@ function registryKeyFor(kind: 'record' | 'tuple', entries: readonly CompositeEnt
   return `${kind}:${parts.join('')}`;
 }
 
-function valueKeyFor(value: Value): string {
-  const v = value as unknown as {
-    TypeRecord?: { Name?: string }, numberValue?: () => number, stringValue?: () => string,
-  };
-  if (value instanceof TypedNumberValue) {
-    // The TYPE is part of the key, through the type system's own canonical
-    // order key rather than a field read off the record. Reading `.Name`
-    // produced the same string for every typed number, so `uint8(1)` and
-    // `uint16(1)` interned together - SameValueZero tells them apart and the
-    // registry did not, which is the one place those two must agree.
-    const record = (value as unknown as { TypeRecord?: TypeRecord }).TypeRecord;
-    const typeKey = record ? orderKey(record) : '?';
-    // SameValueZero distinguishes adjacent wide integers even when their
-    // Number projections coincide. Interpolate the stored payload directly.
-    return `t:${typeKey}:${value.value}`;
+// A nontrivial carrier can distinguish equal payloads. An ordering key
+// alone need not distinguish nominal activations. Compare the records
+// themselves, without materializing a public Type Object during interning.
+const carriedDomains = new WeakMap<object, { buckets: Map<string, TypeRecord[]>, ids: WeakMap<TypeRecord, number> }>();
+function domainKey(type: TypeRecord): string {
+  if (type.Kind === 'primitive') return orderKey(type);
+  let domains = carriedDomains.get(surroundingAgent);
+  if (!domains) {
+    domains = { buckets: new Map(), ids: new WeakMap() };
+    carriedDomains.set(surroundingAgent, domains);
   }
+  let id = domains.ids.get(type);
+  if (id === undefined) {
+    const key = orderKey(type);
+    let records = domains.buckets.get(key);
+    if (!records) {
+      records = [];
+      domains.buckets.set(key, records);
+    }
+    const prior = records.find((other) => SameTypeStructural(other, type));
+    if (!prior) records.push(type);
+    id = objectIdentity(prior ?? type);
+    domains.ids.set(type, id);
+  }
+  return `@${id}`;
+}
+
+function valueKeyFor(value: Value): string {
+  if (value instanceof TypedNumberValue) {
+    // Interpolate the stored payload directly to keep adjacent wide integers distinct.
+    return `t:${domainKey(value.TypeRecord as TypeRecord)}:${value.value}`;
+  }
+  if (value instanceof TypedStringValue || value instanceof TypedBooleanValue || value instanceof TypedBigIntValue) {
+    return `carried:${domainKey(value.TypeRecord as TypeRecord)}:${value.value}`;
+  }
+  // The wrapper's host toString is shared by unrelated primitives.
+  if (value === Value.null) return 'null';
+  if (value === Value.undefined) return 'undefined';
+  if (value instanceof BooleanValue) return value.booleanValue() ? 'true' : 'false';
+  if (value instanceof BigIntValue) return `bigint:${R(value)}`;
   // A FLOAT128 keys on its value as SameValueZero sees it: both zeroes one key,
   // NaN one key, and a finite value its stored pair, which is already canonical.
   if (isFloat128Object(value)) {
@@ -225,16 +261,11 @@ function valueKeyFor(value: Value): string {
     return `n:${R(value as NumberValue)}`;
   }
   if (value instanceof JSStringValue) {
-    return `s:${v.stringValue!()}`;
+    return `s:${value.stringValue()}`;
   }
-  if (value instanceof ObjectValue || (value as { type?: string }).type === 'Symbol') {
-    // Identity, not contents: "an object field compares by identity, so
-    // `Composite({ v: {} }) !== Composite({ v: {} })` while two mentions of the
-    // SAME object are one key". A nested composite lands here too and keys
-    // correctly, because interning has already made equal contents one object.
-    return `o:${objectIdentity(value as unknown as object)}`;
-  }
-  return `p:${String((value as unknown as { toString(): string }).toString())}`;
+  // Symbols and ordinary Objects compare by identity. A nested composite
+  // already has the unique identity for its own contents.
+  return `o:${objectIdentity(value)}`;
 }
 
 let nextIdentity = 0;
@@ -414,9 +445,21 @@ export function* CompositeFromShape(shape: TypeRecord, source: Value): ValueEval
   // An existing value must keep its extra fields, omissions and widths.
   // A new value must also support the promised view. In particular, an
   // ordinary object contributes only 'any', even after a successful
-  // member conversion. Check the stored type without another source walk.
+  // member conversion. Check the frozen result without another source walk.
   const result = IsComposite(source) ? source : Q(yield* BuildCompositeFromShape(shape, source));
   return Q(yield* RequireType(result, CompositeTypeOver(shape)));
+}
+
+// A successful conversion to a String literal can replace the carrier
+// with its singleton proof. Preserve the domain that supplied that String.
+// Run the declared conversion exactly once, including for defaults.
+function* ConvertCompositeField(value: Value, target: TypeRecord): ValueEvaluator {
+  const result = Q(yield* ConvertValue(value, target));
+  if (value instanceof TypedStringValue && result instanceof TypedStringValue
+      && (result.TypeRecord as TypeRecord).Kind === 'literal' && value.stringValue() === result.stringValue()) {
+    return CanonicalizeCompositeValue(value);
+  }
+  return CanonicalizeCompositeValue(result);
 }
 
 function* BuildCompositeFromShape(shape: TypeRecord, source: ObjectValue): ValueEvaluator {
@@ -430,14 +473,14 @@ function* BuildCompositeFromShape(shape: TypeRecord, source: ObjectValue): Value
     const elements: Value[] = [];
     for (let i = 0; i < len; i += 1) {
       const v = Q(yield* Get(source, Value(String(i))));
-      elements.push(CanonicalizeCompositeValue(Q(yield* ConvertValue(v, shape.Element))));
+      elements.push(Q(yield* ConvertCompositeField(v, shape.Element)));
     }
     return Q(FindOrCreateTupleComposite(elements));
   }
   if (shape.Kind === 'tuple') {
     const len = Q(yield* LengthOfArrayLike(source));
     const positions = TupleStorageShapeOf(shape);
-    const runs = !positions && ScalarRestsOf(shape);
+    const runs = !positions && ScalarRestsOf(shape, true);
     const domain = positions ?? (runs ? ScalarRestShape(runs) : undefined);
     if (!domain) return Throw.TypeError('cannot determine the positions of this tuple composite');
     const range = TupleLengthRange(domain);
@@ -458,7 +501,7 @@ function* BuildCompositeFromShape(shape: TypeRecord, source: ObjectValue): Value
       const v = i < len ? Q(yield* Get(source, Value(String(i)))) : TuplePrefixElement(shape, i)?.Initial;
       if (v === undefined || v === 'none') return Throw.TypeError('missing element of a tuple composite');
       const target = TupleStorageTypeAt(domain, i, filled)!;
-      elements.push(CanonicalizeCompositeValue(Q(yield* ConvertValue(v, target))));
+      elements.push(Q(yield* ConvertCompositeField(v, target)));
     }
     return Q(FindOrCreateTupleComposite(elements));
   }
@@ -489,8 +532,7 @@ function* BuildCompositeFromShape(shape: TypeRecord, source: ObjectValue): Value
         return Throw.TypeError('$1 is not a member of this type', key);
       }
       const v = Q(yield* Get(source, key));
-      const converted = Q(yield* ConvertValue(v, target));
-      entries.push({ Key: key, Value: CanonicalizeCompositeValue(converted) });
+      entries.push({ Key: key, Value: Q(yield* ConvertCompositeField(v, target)) });
     }
   }
   for (const declared of properties) {
@@ -504,8 +546,7 @@ function* BuildCompositeFromShape(shape: TypeRecord, source: ObjectValue): Value
       // where `Composite.<K>({id: 7, page: 0})` stored a `uint8` - so the two
       // spellings of one key did NOT intern, which is the property the clause's
       // own example asserts.
-      const convertedDefault = Q(yield* ConvertValue(initial, declared.type));
-      entries.push({ Key: Value(declared.key as string), Value: CanonicalizeCompositeValue(convertedDefault) });
+      entries.push({ Key: Value(declared.key as string), Value: Q(yield* ConvertCompositeField(initial, declared.type)) });
       continue;
     }
     if (!declared.optional) {
@@ -527,10 +568,6 @@ function* CompositeFunction([source = Value.undefined]: Arguments, { NewTarget }
   }
   const isArray = Q(IsArray(source));
   if (isArray === Value.true) {
-    // The tuple kind is not implemented. Refused rather than
-    // silently treated as a record: `sec-composite-deviations` keeps the array
-    // form and gives it its OWN kind in the intern key, so answering with a
-    // record here would produce an object that a later phase must invalidate.
     // "`Array.isArray` on the argument decides the kind": an array source makes
     // a TUPLE composite from its elements 0 through length - 1.
     const len = Q(yield* LengthOfArrayLike(source));

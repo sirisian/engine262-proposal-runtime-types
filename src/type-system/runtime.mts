@@ -46,6 +46,7 @@ import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
 import { isTokenStream } from '../intrinsics/TokenStream.mts';
 import { MetadataObjectFor } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { ResolveConstructorOperand, GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf, ClassCaseApplication } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { CompositeMembership } from './composite-membership.mts';
 import { BuilderOperand, WithBuilderCalls } from './recursive-builders.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
 import type { OverloadSignature } from './overloads.mts';
@@ -2853,7 +2854,10 @@ function ValueAtUnderlyingType(value: Value, t: TypeRecord): Value {
 
 /** The literal type of a value (its value with its widened base), used for literal inference. */
 function literalTypeOf(value: Value): TypeRecord {
-  return { Kind: 'literal', Value: value, Base: RuntimeTypeOf(value) };
+  const type = RuntimeTypeOf(value);
+  // A string can already carry its singleton. Use the same contribution
+  // as checked inference and dispatch, including for an erased single call.
+  return type.Kind === 'literal' ? type : { Kind: 'literal', Value: value, Base: type };
 }
 
 /**
@@ -5137,11 +5141,7 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
     return false;
   }
   if (t.Kind === 'primitive' && t.Name === 'Composite') {
-    const composite = CompositeTypeRecordOf(value);
-    if (!composite) {
-      return false;
-    }
-    return IsSubtype(composite, t, []);
+    return CompositeMembership(value, t);
   }
   switch (t.Kind) {
     case 'any':
@@ -5275,9 +5275,7 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
       // checker refuses it where the type is known; this is the run time's half.
       // A ~tuple~ target is not refused here: the clause says a tuple composite
       // IS a subtype of the tuple types its shape is a subtype of.
-      if (t.Kind === 'array' && CompositeTypeRecordOf(value) !== undefined) {
-        return false;
-      }
+      if (CompositeTypeRecordOf(value)) return t.Kind === 'tuple' && CompositeMembership(value, t);
       const lenValue = Q(yield* ObserveSequenceLength(value, sequence));
       // proposal-runtime-types: a TYPED array reports a typed `length` - a
       // `uint32` rather than a plain Number - so testing for NumberValue alone
@@ -5906,9 +5904,8 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
     case 'object': {
       // A composite has an immutable content-derived type. Admission is
       // check-only, including through an interface's structural form.
-      // Never collect backing stores or read a member to establish a view.
-      const composite = CompositeTypeRecordOf(value);
-      if (composite) return IsSubtype(composite, t, []);
+      // Never collect backing stores or perform an observable member read.
+      if (CompositeTypeRecordOf(value)) return CompositeMembership(value, t);
       // #sec-isoftype: structural membership reads the value's properties.
       if (!(value instanceof ObjectValue)) {
         return false;

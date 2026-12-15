@@ -1,11 +1,13 @@
+import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { ObjectValue, TypedNumberValue, NumberValue, BooleanValue, BigIntValue, SymbolValue, Value, JSStringValue, type Descriptor } from '../value.mts';
+import { scalarDomain } from './literal-fit.mts';
 import type { TypeRecord } from './records.mts';
 import { SameType } from './relations.mts';
 import { TupleBackingLength } from './tuple-storage.mts';
 import { CanonicalizeType } from './intern.mts';
 import { OrdinaryNominalPrototype, OrdinaryNominalPath, IsValueTypeClass } from '#self';
 
-export type ScalarRestType = TypeRecord & { Kind: 'primitive' | 'nominal' };
+export type ScalarRestType = TypeRecord & { Kind: 'primitive' | 'nominal' | 'literal' };
 export type ScalarRestRunRecord = { Type: ScalarRestType, Min: number, Max: number };
 export type ScalarRestPattern = readonly ScalarRestRunRecord[];
 export type ScalarRestStorage = ObjectValue & { ScalarRestGuards?: readonly ScalarRestPattern[] };
@@ -32,19 +34,25 @@ export function ScalarRestLengthAllowed(object: ObjectValue, length: number): bo
 /** Compact required scalar positions, finite array runs and dynamic runs.
  * Defaults, metadata, object elements and unresolved counts stay outside this
  * specialization. Do not expand a declared extent into individual records. */
-export function ScalarRestsOf(type: TypeRecord): ScalarRestPattern | undefined {
-  return OrdinaryRestsOf(type, false);
+export function ScalarRestsOf(type: TypeRecord, frozen = false): ScalarRestPattern | undefined {
+  return OrdinaryRestsOf(type, false, frozen);
 }
 
 /** Identity class values can carry a correlated ordinary prototype guard.
  * Effectful constructor candidates require a separate selected plan. */
-export function OrdinaryRestsOf(type: TypeRecord, nominal = true): ScalarRestPattern | undefined {
+export function OrdinaryRestsOf(type: TypeRecord, nominal = true, frozen = false): ScalarRestPattern | undefined {
   if (type.Kind !== 'tuple') return undefined;
   const result: ScalarRestRunRecord[] = [];
   const active = new Set<TypeRecord>();
   const append = (item: TypeRecord, Min: number, Max: number): boolean => {
     if (item.Kind === 'nominal' && nominal && OrdinaryNominalPrototype(item) && !IsValueTypeClass(item)
         && !(item.Declaration as { TypeParameters?: { TypeParameterList?: readonly unknown[] } }).TypeParameters?.TypeParameterList?.length) {
+      if (Max > 0) result.push({ Type: item, Min, Max });
+      return true;
+    }
+    // Only a frozen sequence can use singleton guards without acquiring
+    // a new storage contract. A guard never authorizes a trial conversion.
+    if (frozen && item.Kind === 'literal' && scalarDomain(item.Base)) {
       if (Max > 0) result.push({ Type: item, Min, Max });
       return true;
     }
@@ -111,6 +119,8 @@ export function ScalarRestRun(pattern: ScalarRestPattern, index: number, length:
 }
 
 export function ScalarRestMember(value: Value, type: ScalarRestType): boolean {
+  if (type.Kind === 'literal') return type.Base.Kind === 'primitive'
+    && ScalarRestMember(value, type.Base) && SameValue(value, type.Value);
   if (type.Kind === 'nominal') {
     const target = OrdinaryNominalPrototype(type);
     return value instanceof ObjectValue && target !== undefined && Array.isArray(OrdinaryNominalPath(value, target));
