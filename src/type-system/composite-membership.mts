@@ -3,8 +3,8 @@ import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
 import { ObjectValue, type Value } from '../value.mts';
 import { SubclassAddsStorageOver } from './layout.mts';
 import { scalarDomain } from './literal-fit.mts';
-import { compositeShapeOf, UnderlyingOf, type TypeRecord } from './records.mts';
-import { IsObjectSubtype, IsSubtype } from './relations.mts';
+import { compositeShapeOf, makePrimitive, UnderlyingOf, type TypeRecord } from './records.mts';
+import { AreDisjoint, IsObjectSubtype, IsSubtype } from './relations.mts';
 import { AppliedInterfaceStructure } from './runtime.mts';
 import { AssignScalarRests, ScalarRestsOf } from './scalar-rests.mts';
 import { TupleStorageSatisfies, TupleStorageShapeOf } from './tuple-storage.mts';
@@ -26,6 +26,26 @@ export function CompositeMembership(value: Value, target: TypeRecord): boolean {
  * alive. Only the value boundary can discharge that remaining obligation. */
 export function PossibleCompositeMembership(source: TypeRecord, target: TypeRecord, input?: CompositeInput, defer?: () => void): boolean {
   return !!compositeShapeOf(source) && HasCompositeSingleton(target) && matches(source, target, input, [], defer);
+}
+
+/** #sec-composite-overload-results. A frozen value can have a more
+ * precise shape than its static view. This possibility cannot admit a
+ * call, confer a rank or establish a type argument. */
+export function MayMatchComposite(source: TypeRecord, target: TypeRecord): boolean {
+  if (source.Kind !== 'primitive' || source.Name !== 'Composite') return false;
+  if (target.Kind === 'primitive' && target.Name === 'Composite' && !target.Arguments.length) return true;
+  if (target.Kind === 'union') return target.Members.some((arm) => MayMatchComposite(source, arm));
+  if (target.Kind === 'intersection') return target.Members.every((arm) => IsSubtype(source, arm, []) || MayMatchComposite(source, arm));
+  if (target.Kind === 'nominal' && !target.LibraryName && target.Declaration.type === 'InterfaceDeclaration') {
+    const structure = AppliedInterfaceStructure(target);
+    return !!structure && structure.Kind === 'object' && MayMatchComposite(source, structure);
+  }
+  if (target.Kind === 'object' || target.Kind === 'tuple') {
+    if (target.Kind === 'object' && (target.Call || target.Construct || target.ConstructFamilies?.length
+        || target.IndexSignatures.length || target.Properties.some((p) => !p.readonly || (!p.optional && typeof p.key !== 'string')))) return false;
+    target = makePrimitive('Composite', [target]);
+  }
+  return !!compositeShapeOf(target) && !AreDisjoint(source, target);
 }
 
 // A constrained tag can itself carry a refined scalar domain. Keep the

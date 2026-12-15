@@ -22,7 +22,7 @@ import { joinTypes } from './logical-types.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } from './template-argument.mts';
 import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
-import { CompositeMembership, HasCompositeSingleton, PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
+import { CompositeMembership, HasCompositeSingleton, MayMatchComposite, PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
 import { compositeShapeOf, AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
 import { scalarContribution, decimalWidthOf, hasNumberMember } from './literal-fit.mts';
 import { directInferenceEvidence, directOverloadBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
@@ -543,7 +543,6 @@ interface ArgumentEvidence {
   values?: readonly Value[];
   singletonAt?: (index: number, constraint: TypeRecord) => TypeRecord | null;
   compositeAt?: (index: number) => CompositeInput | undefined;
-  defer?: () => void;
 }
 
 /** A borrow is invariant at a ref position and decays only at a value position. */
@@ -752,7 +751,8 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
   referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission,
   establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission,
   describe?: DescribeStructure, construct?: ConstructPlacement, dependent?: ReturnType<typeof dependentCallSignature>,
-  frozenMember?: (index: number, target: TypeRecord) => boolean): RankedSignature | null {
+  frozenMember?: (index: number, target: TypeRecord) => boolean,
+  possibleValue?: (index: number, target: TypeRecord, optional?: boolean) => boolean): RankedSignature | null {
   if (dependent?.excluded) return null;
   const tierAt = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
     if (!ref && argTypes[i].Kind !== 'reference' && establishedMember?.(i, target)) return Tier.Exact;
@@ -762,6 +762,7 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
       return compositeShapeOf(target) ? Tier.Exact : Tier.StructuralNominal;
     }
     if (tier === null && conversionAdmits?.(i, target)) return Tier.DeclaredConversion;
+    if (tier === null && possibleValue?.(i, target, optional)) return Tier.DeferredStructure;
     if (construct && (valueTypes[i].Kind === 'object' || valueTypes[i] === opaqueObjectArgument || tier === null)
         && (target.Kind === 'object' || target.Kind === 'nominal' || target.Kind === 'union' || target.Kind === 'intersection')) {
       const state = construct.evidence(i, target);
@@ -1120,6 +1121,10 @@ export function resolveOverload(signatures: readonly OverloadSignature[], argVal
     undefined, undefined, undefined, { values: argValues });
 }
 
+function hasComposite(type: TypeRecord): boolean {
+  return type.Kind === 'union' ? type.Members.some(hasComposite) : type.Kind === 'primitive' && type.Name === 'Composite';
+}
+
 /**
  * #sec-overload-resolution over argument TYPES rather than argument values, so
  * the checker can resolve a call the same way the run time does instead of
@@ -1135,25 +1140,71 @@ export function resolveOverloadByTypes(
   items?: ArgumentNames,
   source?: ArgumentEvidence,
   conversionAdmits?: DeclaredConversionAdmission, describe?: DescribeStructure,
-): OverloadResolution {
+): OverloadResolution & {
+  /** Checking can defer selection even when all successful results have a known type. */
+  readonly Pending?: boolean;
+  readonly PossibleResults?: readonly OverloadSignature[];
+} {
+  // #sec-composite-overload-results. Keep possible placements out of
+  // ordinary admission, binding and ranking. A later value check can
+  // select a declaration that could not admit this call on its own.
+  const compositeAt = source?.compositeAt;
+  const checkResults = compositeAt && valueTypes.some(hasComposite);
+  let possible: RankedSignature[] | undefined;
+  let pending = false;
+  let unresolved = false;
   const ranked = signatures.map((sig) => {
     const dependent = dependentCallSignature(sig, valueTypes, items, argTypes, source?.singletonAt, contextualType);
     let pendingComposite = false;
+    const member = (i: number, target: TypeRecord) => {
+      if (source?.values) return CompositeMembership(source.values[i], target);
+      return !!source?.compositeAt && PossibleCompositeMembership(valueTypes[i], target, source.compositeAt(i),
+        () => {
+          pendingComposite = true;
+        });
+    };
     const row = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined,
-      conversionAdmits, describe, undefined, dependent, (i, target) => {
-        if (source?.values) return CompositeMembership(source.values[i], target);
-        return !!source?.compositeAt && PossibleCompositeMembership(valueTypes[i], target, source.compositeAt(i),
-          () => {
-            pendingComposite = true;
-          });
-      });
-    if (source?.defer && row?.receivers.some((r, i) => !r.byReference && valueTypes[row.indices[i]].Kind === 'any'
-        && compositeShapeOf(r.type) && HasCompositeSingleton(r.type))) pendingComposite = true;
-    if (row && (pendingComposite || dependent?.pending) && (!sig.ReturnType || mentionsTypeParameter(sig.ReturnType)
-        || contextAdmits(row, contextualType))) source?.defer?.();
+      conversionAdmits, describe, undefined, dependent, member);
+    if (!row && checkResults && !dependent?.excluded) {
+      // Retry the same placement, including names, rest distribution and
+      // invariant positions. A union can also dispatch on a non-Composite
+      // arm, here or at a sibling position. Never enumerate their product.
+      const alternative = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined,
+        conversionAdmits, describe, undefined, dependent, member, (i, target, optional) => {
+          const from = valueTypes[i];
+          if (from.Kind === 'union') return from.Members.some((arm) =>
+            receivingTier(arm, arm, target, false, optional, describe) !== null || MayMatchComposite(arm, target));
+          // Membership already failed. If removing explicit data would
+          // restore it, that payload independently refutes this candidate.
+          return MayMatchComposite(from, target) && !(compositeAt(i) && PossibleCompositeMembership(from, target));
+        });
+      if (alternative) (possible ??= []).push(rankDirectBinding(alternative, valueTypes, source) ?? alternative);
+    }
+    if (source?.compositeAt && row) {
+      const erased = row.receivers.some((r, i) => !r.byReference && valueTypes[row.indices[i]].Kind === 'any'
+        && compositeShapeOf(r.type) && HasCompositeSingleton(r.type));
+      if ((pendingComposite || erased || dependent?.pending) && (!sig.ReturnType || mentionsTypeParameter(sig.ReturnType)
+          || contextAdmits(row, contextualType))) {
+        pending = true;
+        if (erased || dependent?.pending) unresolved = true;
+      }
+    }
     return row;
   }).filter((candidate): candidate is RankedSignature => candidate !== null);
-  return selectRankedOverloads(rankDirectBindings(ranked, valueTypes, contextualType, source), contextualType);
+  const admitted = rankDirectBindings(ranked, valueTypes, contextualType, source);
+  const selection = selectRankedOverloads(admitted, contextualType);
+  if (unresolved) return { ...selection, Pending: true };
+  if (!pending && (!possible || selection.Kind !== 'resolved')) return selection;
+
+  // A result context filters declared returns only. Include the ordinary
+  // contenders too, since a pending payload can displace the current winner.
+  const eligible = (row: RankedSignature) => contextAdmits(row, contextualType)
+    || mentionsTypeParameter(row.result ?? row.sig.ReturnType ?? null);
+  const rivals = possible?.filter(eligible) ?? [];
+  if (!pending && !rivals.length) return selection;
+  const results = admitted.filter(eligible).concat(rivals).map((row) =>
+    row.result ? { ...row.sig, ReturnType: row.result } : row.sig);
+  return { ...selection, Pending: pending, PossibleResults: results };
 }
 
 /** A forced placement already identifies each receiver. Use the usual match

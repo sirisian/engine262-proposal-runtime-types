@@ -27755,7 +27755,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return signature;
   };
-  const flatteningSignatureResult = (signature: SignatureRecord): Known => {
+  const signatureContributionResult = (signature: SignatureRecord): Known => {
     if (signature.TypeParameters?.length) return null;
     const only = contributionSignature(signature) as SignatureRecord & { ProvisionalReturn?: Known };
     if (!only.Return && only.ProvisionalReturn === undefined && !only.InferredReturn && !inferencesInProgress.has(only)) driveInference(only);
@@ -27775,7 +27775,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       const fn = effectiveFunctionType(callableForm(type));
       if (fn?.Kind !== 'function' || fn.Signatures.length === 0) return null;
-      const results = fn.Signatures.map(flatteningSignatureResult);
+      const results = fn.Signatures.map(signatureContributionResult);
       return results.every((result) => result !== null) ? CanonicalizeType({ Kind: 'union', Members: results as TypeRecord[] }) : null;
     };
     return resultOf(callback);
@@ -30163,9 +30163,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return returns.length && returns.every((type) => type !== null)
             ? CanonicalizeType({ Kind: 'union', Members: returns as TypeRecord[] }) : null;
         }
-        const inferred = callee?.Kind === 'function' && callee.Signatures.length > 1 ? new Map<string, TypeRecord>() : undefined;
+        const evidence: CallEvidence | undefined = callee?.Kind === 'function' && callee.Signatures.length > 1 ? {} : undefined;
         const selected = callee?.Kind === 'function'
-          ? selectCallSignature(node, expandValueSpreads(node.Arguments ?? []), callee, node, false, inferred) : null;
+          ? selectCallSignature(node, expandValueSpreads(node.Arguments ?? []), callee, node, false, evidence) : null;
+        if (evidence?.results?.length) {
+          // The statically admitted signature need not be the implementation
+          // invoked. A common result is evidence about the value only.
+          const name = patternExpression(node.CallExpression);
+          if (name?.type === 'IdentifierReference' && !immutablyBound(name.name, name)) return null;
+          const results = evidence.results.map((sig) => {
+            const result = sig.View && !sig.View.TypeParameters?.length ? signatureContributionResult(sig.View) : sig.ReturnType;
+            if (!result || result.Kind === 'any' || result.Kind === 'reference' || result.Kind === 'void'
+                || mentionsTypeParameter(result)) return null;
+            return retainIndependentResultContract(result);
+          });
+          return joinMemberReads(results);
+        }
         if (selected) {
           if (selected.IteratorFlattening) {
             const name = patternExpression(node.CallExpression);
@@ -30174,7 +30187,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const supplied = mapped.certainEntries.filter((entry) => entry.slot === 0);
             const result = supplied.length === 1 ? flatteningCallbackResult(supplied[0].node, selected.Parameters[0].Type) : null;
             return iteratorHelperType(StaticFlatteningContribution(result, structureOf,
-              erasedForJudgment, knownNonObject, flatteningSignatureResult,
+              erasedForJudgment, knownNonObject, signatureContributionResult,
               (signature, receiver) => protocolReceiverFails(signature, receiver)
                 || protocolArgumentsFail(signature.Parameters, [])).element ?? anyTypeRecord);
           }
@@ -30212,7 +30225,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             } | undefined;
             const argNodes = spec?.type === 'TypeArgumentsExpression' ? spec.TypeArguments?.TypeArgumentList : undefined;
             {
-              const bindings = inferred ?? new Map<string, TypeRecord>();
+              const bindings = new Map<string, TypeRecord>(evidence?.bindings);
               // Explicit arguments are ordered by name before they bind. A
               // list the ordering refuses binds NOTHING here - the runtime
               // raises the diagnostic - rather than binding the wrong thing.
@@ -42776,7 +42789,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (expr?.type === 'CallExpression') {
       const callee = callableForm(staticType(expr.CallExpression));
       if (callee?.Kind === 'function') {
-        const signature = selectCallSignature(expr, expandValueSpreads(expr.Arguments ?? []), callee, expr, false);
+        const evidence: CallEvidence = {};
+        const signature = selectCallSignature(expr, expandValueSpreads(expr.Arguments ?? []), callee, expr, false, evidence);
+        if (evidence.results?.length) return !!t && t.Kind !== 'any';
         if (signature) {
           const view = contributionSignature(signature);
           const result = view.Return ?? view.InferredReturn;
@@ -48024,9 +48039,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const checkedCallSignatures = new WeakMap<object, SignatureRecord>();
+  type CallEvidence = {
+    bindings?: ReadonlyMap<string, TypeRecord>;
+    results?: readonly OperatorSignature[];
+  };
   // #sec-published-return-types: selection uses declared signatures alone;
   // result inference and argument checking ask the same resolver in the current context.
-  const selectCallSignature = (c: object, supplied: readonly ParseNode[], callee: TypeRecord & { Kind: 'function' }, n: ParseNode, diagnose: boolean, inferred?: Map<string, TypeRecord>): SignatureRecord | null => {
+  const selectCallSignature = (c: object, supplied: readonly ParseNode[], callee: TypeRecord & { Kind: 'function' }, n: ParseNode, diagnose: boolean,
+    evidence?: CallEvidence): SignatureRecord | null => {
     let sig: SignatureRecord | null = callee.Signatures.length === 1 ? callee.Signatures[0] : null;
     // An object-literal spread supplies names too (#sec-bindarguments), and
     // selects the signature in view by them as written names do.
@@ -48088,7 +48108,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // candidate must leave neither diagnostics nor contextual marks.
         // Binding and ranking can ask about the same source/target twice.
         let tried: Map<TypeRecord, boolean>[] | undefined;
-        let pendingScalar = false;
         const singletonAt = (i: number, domain: TypeRecord) => sources[i] ? scalarArgument(sources[i], sourceTypes[i], domain) : null;
         const literalAt = (index: number) => !!sources[index] && isNumericConstantExpression(commaFinalOperand(sources[index]));
         const numericArgumentAdmits = (index: number, target: TypeRecord): boolean | undefined => {
@@ -48178,9 +48197,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           undefined, undefined, namedItems, {
             admits: numericArgumentAdmits, literalAt, singletonAt,
             compositeAt: (i) => sources[i] && compositeInput(sources[i]),
-            defer: () => {
-              pendingScalar = true;
-            },
           },
           (i, target) => {
             const original = sourceTypes[i];
@@ -48206,11 +48222,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           });
           errors.length = before;
         }
-        if (!resolution) {
-          pendingScalar = false;
-          resolution = resolve(ordinaryTypes);
-        }
-        if (pendingScalar) return null;
+        resolution ??= resolve(ordinaryTypes);
+        if (evidence) evidence.results = resolution.PossibleResults;
+        if (resolution.Pending) return null;
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
           const completion = CreateTypeDiagnostic('rt-call-argument', n, diagnosticPhase, 'no declared signature accepts an argument of type $1', Value(argTypes.length ? displayType(argTypes[0] as TypeRecord) : '()')) as ThrowCompletion;
@@ -48220,7 +48234,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           reportType('rt-ambiguous-call', n, 'the call is ambiguous between two declared signatures');
         } else if (resolution.Kind === 'resolved') {
           sig = resolution.Signature.View ?? null;
-          if (inferred && resolution.Bindings) for (const [name, type] of resolution.Bindings) inferred.set(name, type);
+          if (evidence) evidence.bindings = resolution.Bindings;
         }
       }
     }
@@ -48596,8 +48610,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       reportType('rt-call-argument', n, 'no argument count for this spread can satisfy the required parameter contracts');
     }
     checkedCallSignatures.delete(c);
-    const inferred = callee.Signatures.length > 1 ? new Map<string, TypeRecord>() : undefined;
-    const sig = selectCallSignature(c, supplied, callee, n, true, inferred);
+    const evidence: CallEvidence | undefined = callee.Signatures.length > 1 ? {} : undefined;
+    const sig = selectCallSignature(c, supplied, callee, n, true, evidence);
     if (!sig && callee.Signatures.some(fixedAbstractMethod)) {
       journalSet(abstractCallSignatures, c.Arguments, { signatures: callee.Signatures, deferred: true, ...deferredMethodInputs(c.Arguments, callee.Signatures) });
     }
@@ -48638,7 +48652,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     if (sig) {
-      checkedCallSignatures.set(c, sig as SignatureRecord);
+      // A possible competing body cannot establish this signature's predicate.
+      if (!evidence?.results?.length) checkedCallSignatures.set(c, sig as SignatureRecord);
       const chosen = sig;
       let effectiveBindings: ReadonlyMap<string, TypeRecord> | undefined;
       const mapped = mapCallArguments(chosen.Parameters, supplied);
@@ -48879,7 +48894,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         });
       }
       const generic = (chosen as { TypeParameters?: readonly TypeParameterRecord[] }).TypeParameters;
-      const bindings = inferred ?? new Map<string, TypeRecord>();
+      const bindings = new Map<string, TypeRecord>(evidence?.bindings);
       let pendingBindings: ReadonlySet<string> | undefined;
       const argumentAdmissions: ArgumentAdmissionCheck[] = [];
       if (generic && generic.length > 0) {
@@ -49326,7 +49341,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const effective = effectiveBindings
         ? (substituteTypeParameters({ Kind: 'function', Signatures: [chosen] }, effectiveBindings) as Extract<TypeRecord, { Kind: 'function' }>).Signatures[0]
         : chosen;
-      checkedCallSignatures.set(c, effective);
+      if (!evidence?.results?.length) checkedCallSignatures.set(c, effective);
       // A fixed Number that excludes a constrained candidate stays fixed
       // even when the surviving declaration accepts any. Preserve source
       // indices only when evaluation cannot insert or remove contributions.
