@@ -8,6 +8,23 @@ import { intrinsicEffectOrigin } from './intrinsic-effect-origin.mts';
 import { GlobalEffectValues, TransparentInstanceElements, TransparentlyConstructedClass } from './global-effect-values.mts';
 import { OrdinaryPrototypeLacks } from './literal-prototype.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
+import { ForPatternPositions } from './pattern-scopes.mts';
+
+/** Classify a direct child by whether loop control can revisit it. */
+function loopPosition(loop: ParseNode, child: ParseNode): 'entry' | 'repeat' | undefined {
+  switch (loop.type) {
+    case 'ForStatement': {
+      const { test, update } = ForPatternPositions(loop);
+      return child === test || child === update || child === loop.Statement ? 'repeat' : 'entry';
+    }
+    case 'ForInStatement': return child === loop.Expression ? 'entry' : 'repeat';
+    case 'ForOfStatement':
+    case 'ForAwaitStatement': return child === loop.AssignmentExpression ? 'entry' : 'repeat';
+    case 'WhileStatement':
+    case 'DoWhileStatement': return 'repeat';
+    default: return undefined;
+  }
+}
 
 type Node = ParseNode & Record<string, unknown>;
 type Origin = 'global' | 'eval' | 'Function' | 'dynamic-function' | 'Object' | 'Reflect'
@@ -530,11 +547,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     for (let at = node.parent; at; child = at, at = at.parent) {
       if ((at.type === 'MethodDefinition' || at.type === 'FieldDefinition')
         && (at.ClassElementName === child || at.Decorators?.some((decorator) => decorator === child))) continue;
-      // The iterable is evaluated once on entry, before any loop protocol or body.
-      if ((at.type === 'ForInStatement' && at.Expression === child
-        || (at.type === 'ForOfStatement' || at.type === 'ForAwaitStatement') && at.AssignmentExpression === child)) continue;
-      if (functionKeys.some((key) => key in at) || at.type === 'FieldDefinition' && !at.static
-        || ['ForStatement', 'ForInStatement', 'ForOfStatement', 'ForAwaitStatement', 'WhileStatement', 'DoWhileStatement'].includes(at.type)) return true;
+      if (functionKeys.some((key) => key in at) || at.type === 'FieldDefinition' && !at.static) return true;
     }
     return false;
   };
@@ -586,50 +599,53 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     }
     return undefined;
   };
-  const beforeInActivation = (effect: ParseNode, read: ParseNode, owner: ParseNode): boolean => {
-    // An effect after a capture can precede its next loop iteration, but an
-    // ordinary later operation cannot erase that capture in this activation.
-    for (let at = read.parent; at && at !== owner; at = at.parent) {
-      if (/^(For|While|DoWhile)/.test(at.type) && contains(at, effect)) return true;
-    }
-    return precedes(effect, read);
-  };
-  // An iterable expression runs once before this loop's protocol, stores and
-  // body. An enclosing repeating loop can still run those effects before the
-  // next evaluation of the inner iterable, so it cancels this ordering proof.
-  const sourcePrecedesLoopEffect = (read: ParseNode, effect: ParseNode): boolean => {
+  // Compare the actual observations within one Script or one invocation.
+  // Only a shared back edge can put a later loop effect before a read. A
+  // repeated outer loop can revisit even the entry of an inner loop.
+  const beforeInActivation = (effect: ParseNode, read: ParseNode, owner?: ParseNode): boolean => {
+    let afterSource = false;
     let child = read;
-    let before = false;
-    for (let at = read.parent; at; child = at, at = at.parent) {
-      if (functionKeys.some((key) => key in at)) break;
-      if (!/^(For|While|DoWhile)/.test(at.type) || !contains(at, effect)) continue;
-      const source = at.type === 'ForInStatement' ? at.Expression
-        : at.type === 'ForOfStatement' || at.type === 'ForAwaitStatement' ? at.AssignmentExpression : undefined;
-      if (source === child && (effect === at || !contains(source, effect))) before = true;
-      else return false;
+    for (let at = read.parent; at && at !== owner; child = at, at = at.parent) {
+      const position = loopPosition(at, child);
+      if (!position || !contains(at, effect)) continue;
+      if (position === 'repeat') return true;
+      // In for-in/of/await, the RHS runs before protocol work and assignment
+      // to the target, even though the target is written first in the text.
+      if (at.type !== 'ForStatement' && !contains(child, effect)) afterSource = true;
     }
-    return before;
+    return !afterSource && precedes(effect, read);
   };
   const effectMayPrecede = (effect: Effect, read: ParseNode): boolean => {
     const owner = activationOwner(read);
-    if (!owner && sourcePrecedesLoopEffect(read, effect.node)) return false;
-    if (!owner) return !effect.deferredOnly && (deferred(read) || deferred(effect.node) || precedes(effect.node, read));
+    if (!owner) return !effect.deferredOnly && (deferred(read) || deferred(effect.node) || beforeInActivation(effect.node, read));
     if (effect.deferredOnly) {
-      const sites = values.executionSites(effect.node, owner);
-      return sites === undefined || sites.some((site) => beforeInActivation(site, read, owner));
+      // A helper and a write in its caller can project to the same top-level
+      // call. Compare them in each common activation, before losing that order.
+      return values.executionSites(read, undefined, (point, callable) => {
+        const sites = values.executionSites(effect.node, callable);
+        return sites !== undefined && sites.every((site) => {
+          // Preparing this call precedes entry. Effects projected from inside
+          // it are ordered in the callee, or by a previous invocation.
+          if (point !== read && contains(point, site) && (point !== site || site === effect.node)) return false;
+          return !beforeInActivation(site, point, callable);
+        });
+      }) === undefined;
     }
-    const reads = values.executionSites(read);
+    // A generator call evaluates parameters but does not run the body.
+    // Iterator creation cannot order a suspended read against other effects.
+    const reads = values.executionSites(read, undefined, (point, callable) =>
+      !('GeneratorBody' in callable && callable.GeneratorBody && contains(callable.GeneratorBody, point))
+      && !('AsyncGeneratorBody' in callable && contains(callable.AsyncGeneratorBody, point)));
     // An uncalled body's declaration still sees effects that actually execute
     // in the surrounding source before a possible later activation.
     if (!reads?.length) return true;
     return reads.some((site) => {
-      // The original body effect above supplies ordering within this same
-      // invocation. Its projected call boundary must not precede itself.
-      // Opaque invocation work (for example apply's argument access) and
-      // evaluation of the callee and arguments precede entry to the body.
-      if (effect.node === site) return !effect.source || values.activationMayRepeat(read);
+      // Only repetition of this outer call can put its projected body
+      // effect before itself. Inner calls were compared in their own callers.
+      // Opaque call preparation (e.g. apply's argument access) precedes entry.
+      if (effect.node === site) return !effect.source || beforeInActivation(site, site);
       if (contains(site, effect.node)) return true;
-      return deferred(site) || deferred(effect.node) || precedes(effect.node, site);
+      return deferred(site) || deferred(effect.node) || beforeInActivation(effect.node, site);
     });
   };
   const affected = (node: ParseNode.IdentifierReference, observation: ParseNode = node): boolean => !provenDelegationCallees.has(node) && (values.exhausted() && globalName(node, false) || effects.some((effect) =>
@@ -641,8 +657,14 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     seen.add(node);
     if (node.type === 'IdentifierReference') {
       const binding = ResolveBindingDeclaration(node, node.name);
-      if (binding?.kind === 'const' && binding.initializer && !(binding.node as Node).TypeAnnotation && !(binding.node as Node).Ref) {
-        return affects(binding.initializer, seen);
+      if (binding?.kind === 'const') {
+        // A counted loop resolves to the whole declaration. Follow only
+        // this name's own plain declarator, never an iteration binding.
+        const head = binding.node.type === 'LexicalDeclaration'
+          ? binding.node.BindingList.find((part) => part.BindingIdentifier?.name === node.name) : undefined;
+        const declaration = (head ?? binding.node) as Node;
+        const initializer = head?.Initializer ?? binding.initializer;
+        if (initializer && !declaration.TypeAnnotation && !declaration.Ref) return affects(initializer, seen);
       }
       return affected(node);
     }

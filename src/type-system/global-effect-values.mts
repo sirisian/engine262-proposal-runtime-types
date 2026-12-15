@@ -133,7 +133,6 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   constructorRelinks: (declaration: ParseNode) => readonly ParseNode[],
   admissionEffects: () => readonly AdmissionEffect[],
   executionSites: (site: ParseNode, within?: ParseNode, canProject?: (site: ParseNode, callable: ParseNode) => boolean) => readonly ParseNode[] | undefined,
-  activationMayRepeat: (site: ParseNode) => boolean,
   globalWrites: () => readonly { site: ParseNode, key?: string }[],
 } {
   const expressions = new Map<ParseNode, Flow>();
@@ -1130,6 +1129,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
           : /^(?:number|bigint|uint|int|float)/.test(receiver) ? receiver : 'number';
     }
   };
+  const parameterTypes = new Map<Flow, ParseNode.Type>();
   // Completed receiving operations may establish membership for a later
   // admission. This is value flow from enforcement, not a callable annotation
   // promoted to an observed result. Unknown/direct alternatives and cycles
@@ -1139,7 +1139,14 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     if (source.admittedType) return proof(undefined, target, source.admittedType);
     if (source.expression && proof(source.expression, target)) return true;
     const sources = inputs.get(source);
-    if (directSources.has(source) || !sources?.size) return false;
+    if (directSources.has(source)) return false;
+    if (!sources?.size) {
+      // An uncalled forwarder has no argument flow. Reaching its body still
+      // requires admitting each required value parameter. This does not
+      // discharge the first admission or supply a value for other analyses.
+      const parameter = parameterTypes.get(source);
+      return !!parameter && proof(undefined, target, parameter);
+    }
     seen.add(source);
     const answer = [...sources].every((input) => admissionSourceProven(input, target, proof, seen, budget));
     seen.delete(source);
@@ -1251,6 +1258,9 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     }
     for (const parameter of parameters) {
       const annotation = (parameter as { TypeAnnotation?: ParseNode.TypeAnnotation }).TypeAnnotation?.Type;
+      if (annotation && parameter.type === 'SingleNameBinding' && !parameter.Optional && !parameter.Ref) {
+        parameterTypes.set(binding(parameter.BindingIdentifier, parameter.BindingIdentifier.name), annotation);
+      }
       const kind = annotation && options.intrinsicAdmission(annotation);
       if (kind && kind !== 'any' && kind !== 'void' && isNode(parameter.BindingIdentifier)) {
         const flow = binding(parameter.BindingIdentifier, parameter.BindingIdentifier.name as string);
@@ -2020,32 +2030,6 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     }
     return undefined;
   };
-  const repeatedActivations = new Map<ParseNode, boolean>();
-  const activationMayRepeat = (site: ParseNode): boolean => {
-    const cached = repeatedActivations.get(site);
-    if (cached !== undefined) return cached;
-    const pending = [site], seen = new Set<Callable>();
-    let repeat = false;
-    while (pending.length && !repeat) {
-      if (--remaining < 0 || seen.size >= 256) {
-        exhausted = true; repeat = true; break;
-      }
-      const next = pending.pop()!;
-      for (let at = next.parent; at; at = at.parent) {
-        if (/^(For|While|DoWhile)/.test(at.type)) {
-          repeat = true; break;
-        }
-        if (parameterKeys.some((key) => key in at)) break;
-      }
-      const fn = owner(next);
-      if (fn === false || fn && seen.has(fn)) repeat = true;
-      else if (fn) {
-        seen.add(fn); pending.push(...fn.sites);
-      }
-    }
-    repeatedActivations.set(site, repeat);
-    return repeat;
-  };
   const executionSites = (site: ParseNode, within?: ParseNode, canProject?: (site: ParseNode, callable: ParseNode) => boolean): readonly ParseNode[] | undefined => {
     if (exhausted) return undefined;
     if (owner(site) === undefined) return within ? [] : undefined;
@@ -2062,15 +2046,18 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       // Some proofs require more than possible execution sites: each step
       // from an observation to its caller must preserve the requested fact.
       if (canProject && (fn === false || fn && !canProject(next, fn.definition))) return undefined;
+      // Keep walking after finding a common caller. A recursive invocation
+      // can also reach this caller, at an earlier point than the local write.
+      // The visited sites above bound direct and mutual recursion.
       if (within && fn === functions.get(within)) result.add(next);
-      else if (fn === undefined) {
+      if (fn === undefined) {
         if (!within) result.add(next);
       } else if (fn) pending.push(...fn.sites);
     }
     return [...result];
   };
   return {
-    executionSites, activationMayRepeat,
+    executionSites,
     // This proves only that invocation flow already accounts for the bound
     // target/arguments. It supplies no purity or receiving-result contract.
     boundInvocation: (node) => {
