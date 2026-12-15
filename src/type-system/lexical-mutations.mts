@@ -6,7 +6,7 @@ type Node = ParseNode & Record<string, unknown>;
 interface Scope {
   readonly outer?: Scope;
   readonly names: Set<string>;
-  readonly writes: Set<string>;
+  readonly firstWrites: Map<string, number>;
   readonly capturedWrites: Set<string>;
   variable: Scope;
   callable: Scope;
@@ -45,6 +45,7 @@ function bindingNames(value: unknown, result: string[] = []): string[] {
  */
 export function LexicalMutationAnalysis(root: ParseNode): {
   unassigned: (node: ParseNode, name: string) => boolean | undefined,
+  mayHaveWritten: (node: ParseNode, name: string) => boolean,
   capturedWrite: (node: ParseNode, name: string) => boolean | undefined,
   exposedParameters: ReadonlySet<string>,
 } {
@@ -55,7 +56,7 @@ export function LexicalMutationAnalysis(root: ParseNode): {
   let dynamic = false;
   const argumentsExposed = new Set<Scope>();
   const makeScope = (outer?: Scope, variable = false): Scope => {
-    const scope = { outer, names: new Set<string>(), writes: new Set<string>(), capturedWrites: new Set<string>() } as Scope;
+    const scope = { outer, names: new Set<string>(), firstWrites: new Map<string, number>(), capturedWrites: new Set<string>() } as Scope;
     scope.variable = variable || !outer ? scope : outer.variable;
     scope.callable = outer?.callable ?? scope;
     scope.argumentsOwner = outer?.argumentsOwner;
@@ -174,6 +175,10 @@ export function LexicalMutationAnalysis(root: ParseNode): {
       }
       for (const name of bindingNames(node.ForBinding)) writes.push({ node, name });
     }
+    // A writable alias can replace the value without another syntactic
+    // assignment to the original name. Track exposure of the location too.
+    if (node.type === 'RefExpression' || node.type === 'RefRebindingStatement') targetWrites(node.Expression);
+    if (node.type === 'LexicalBinding' && node.Ref) targetWrites(node.Initializer);
     if (node.type === 'AssignmentExpression') targetWrites(node.LeftHandSideExpression);
     if (node.type === 'UpdateExpression') targetWrites(node.LeftHandSideExpression ?? node.UnaryExpression);
     if (loops.has(node.type)) targetWrites(node.LeftHandSideExpression);
@@ -191,8 +196,10 @@ export function LexicalMutationAnalysis(root: ParseNode): {
   };
   for (const write of writes) {
     const owner = binding(write.node, write.name);
-    owner?.writes.add(write.name);
-    if (owner && scopes.get(write.node)?.callable !== owner.callable) owner.capturedWrites.add(write.name);
+    if (!owner) continue;
+    const first = owner.firstWrites.get(write.name) ?? Infinity;
+    owner.firstWrites.set(write.name, Math.min(first, write.node.location.startIndex));
+    if (scopes.get(write.node)?.callable !== owner.callable) owner.capturedWrites.add(write.name);
   }
   const knownBinding = (node: ParseNode, name: string): Scope | undefined => {
     if (dynamic || uncertain.has(name)) return undefined;
@@ -205,7 +212,22 @@ export function LexicalMutationAnalysis(root: ParseNode): {
     exposedParameters: new Set([...argumentsExposed].flatMap((scope) => [...scope.mappedParameters ?? []])),
     unassigned: (node, name) => {
       const scope = knownBinding(node, name);
-      return scope ? !scope.writes.has(name) : undefined;
+      return scope ? !scope.firstWrites.has(name) : undefined;
+    },
+    // Negative evidence only. A syntactic write can invalidate the original
+    // callable even where a separate dynamic operation prevents a stability
+    // proof. A later write in straight-line code cannot change an earlier copy.
+    mayHaveWritten: (node, name) => {
+      const owner = binding(node, name);
+      const first = owner?.firstWrites.get(name);
+      if (!owner || first === undefined) return false;
+      if (owner.capturedWrites.has(name) || scopes.get(node)?.callable !== owner.callable
+        || first <= node.location.startIndex) return true;
+      // An earlier iteration can already have performed a later source write.
+      for (let at = node.parent; at && scopes.get(at)?.callable === owner.callable; at = at.parent) {
+        if (loops.has(at.type) || at.type === 'WhileStatement' || at.type === 'DoWhileStatement') return true;
+      }
+      return false;
     },
     // A mapped arguments object can expose parameter cells without a lexical
     // write in a nested function. Do not infer isolation from this inventory.

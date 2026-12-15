@@ -7660,6 +7660,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       ?? !assignedNames.has(name);
   };
 
+  // An unannotated declaration result belongs to its original function
+  // value. Neither public nor provisional evidence constrains replacements.
+  const replaceableCallable = (type: Extract<TypeRecord, { Kind: 'function' }>): TypeRecord => ({
+    ...type,
+    Signatures: type.Signatures.map((signature) => ({
+      ...signature, InferredReturn: undefined, ProvisionalReturn: undefined,
+    })),
+  });
+
   const establishedCallable = (expression: ParseNode | undefined, seen = new Set<ParseNode>()): ParseNode | undefined => {
     const node = patternExpression(expression);
     if (!node || seen.has(node) || seen.size >= 256) return undefined;
@@ -29379,18 +29388,34 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             bound = { ...bound, Signatures: bound.Signatures.filter((signature) => !isCase(signature)) };
           }
         }
+        // A branch join or captured write can restore the declaration's
+        // storage type without proving that it still holds the original value.
+        // Keep the global-effect screen in immutablyBound. Losing an
+        // optimization proof there does not itself identify a lexical store.
+        if (!called && bound?.Kind === 'function' && lexicalMutations.mayHaveWritten(node, referenced)
+          && ResolveBindingDeclaration(node, referenced)?.kind === 'function') {
+          return replaceableCallable(bound);
+        }
         // Direct calls complete their selected signature after overload selection.
         if (!called && bound?.Kind === 'function' && immutablyBound(referenced, node)) {
           for (const signature of bound.Signatures) {
             observeInferenceInputs(signature);
             const task = pendingBySignature.get(signature);
-            if (!signature.Return && task?.local) {
+            // Completing a captured binding invalidates the earlier result.
+            // A value consumer needs the same fresh answer as a direct call.
+            if (!signature.Return && task && (task.local || task.signature.ProvisionalReturn === undefined
+              && task.inputs?.size && [...task.inputs].every(bindingReady))) {
               // A stable alias does not prove that its initializer still
               // denoted the original declaration after a captured write.
               const origin = nameOfDeclaration(task.fn);
               if (hasDirectEval || !task.storedName && (!origin
                 || !(lexicalUnassigned(task.fn.parent ?? task.fn, origin) ?? !assignedNames.has(origin)))) continue;
-              driveInference(signature);
+              // A contribution can be the first consumer of a mutually
+              // recursive local group. Settle that group's back edges before
+              // the enclosing query consumes an intermediate never result.
+              if (!publicationFor(task) && !inferencesInProgress.has(signature)
+                && task.signature.ProvisionalReturn === undefined) publishInferredReturns([task]);
+              else driveInference(signature);
               observeInferenceInputs(signature);
             }
           }
@@ -41823,8 +41848,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // wave can revisit a recursive result; ordinary checking can request a task
   // again after a captured binding acquires its initializer contract.
   let inferenceWave: Set<object> | undefined;
-  let changedInferences: Set<ReturnInference> | undefined;
-  let inferenceConsumers: Map<object, Set<ReturnInference>> | undefined;
+  // Contribution-local tasks are recreated for each declaration environment.
+  // Iterate their dependencies within that environment. An outer dependency
+  // still schedules its enclosing query on the original worklist.
+  type Publication = { changed: Set<ReturnInference>, consumers: Map<object, Set<ReturnInference>> };
+  const publications = new Map<Frame | undefined, Publication>();
+  const publicationScope = (item: ReturnInference) => item.local ? item.frames.at(-1) : undefined;
+  const publicationFor = (item: ReturnInference) => publications.get(publicationScope(item));
   const activeReturnInferences: ReturnInference[] = [];
 
   const inDeclarationScope = <T,>(item: InferenceScope, action: () => T): T => {
@@ -41877,6 +41907,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const publishOrdinaryReturn = (item: ReturnInference, inferred: Known, anchorage: ReturnAnchorage): boolean => {
+    // A completed any join gives neither a public contract nor a private
+    // result for another declaration to promote. Explicit results bypass this.
+    if (inferred?.Kind === 'any') inferred = null;
     let changed = updateProvisionalReturn(item, inferred);
     if (inferenceResources.exhausted) return false;
     // A completed unknown contribution withdraws both the signature and its
@@ -42099,13 +42132,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // Preparation may use a contract independent of the initializer's
         // incoming flow. A generic/overloaded call or an ordinary binding read
         // can depend on narrowing at that position; leave it to the normal walk.
-        if (expression.type === 'IdentifierReference') {
+        const value = commaFinalOperand(expression);
+        const source = value.type === 'TypeArgumentsExpression' ? patternExpression(value.Expression) : value;
+        if (source?.type === 'IdentifierReference') {
           for (let i = frames.length - 1; i >= 0; i -= 1) {
-            if (frames[i].declaredNames.has(expression.name)) {
-              const type = preparedBindingType(frames[i], expression.name);
+            const owner = frames[i];
+            if (owner.dynamicBindings) return null;
+            if (!owner.declaredNames.has(source.name)) continue;
+            if (preparedBindings.get(owner)?.has(source.name)) {
+              if (expression.type !== 'IdentifierReference') return null;
+              const type = preparedBindingType(owner, source.name);
               if (type) binding.type = type;
               return type;
             }
+            // A stable hoisted declaration has no prepared lexical binding.
+            // Use the ordinary value projection in the initializer's scope
+            // so earlier callbacks see the same signatures as later ones.
+            const candidate = owner.bindings.get(source.name);
+            if (candidate?.Kind !== 'function' || binding.pattern || owner.narrowed?.has(source.name)
+              || binding.node.parent?.type !== 'LexicalDeclaration' || binding.node.parent.LetOrConst !== 'const'
+              || establishedCallable(source)?.type !== 'FunctionDeclaration') return null;
+            // Applying arguments copies a signature. Only prepare a closed
+            // application with independent results and no value computation.
+            if (value.type === 'TypeArgumentsExpression' && (!candidate.Signatures.every((signature) =>
+              signature.Return && signature.TypeParameters?.every((parameter) => parameter.Kind === 'type'))
+              || !value.TypeArguments.TypeArgumentList.every((arg) => arg.type === 'TypeReference'
+                && !arg.TypeArguments && !arg.TypeName.MemberNames.length && builtinTypeRecord(arg.TypeName.IdentifierReference.name)))) return null;
+            const type = staticType(value);
+            if (type?.Kind !== 'function' || binding.constant && namedCallableProvenance(type) !== true) return null;
+            binding.type = type;
+            return type;
           }
           return null;
         }
@@ -42156,14 +42212,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   const observeInferenceInputs = (signature: object): void => {
     moduleResults?.observeQuery(signature);
-    if (inferenceConsumers && pendingBySignature.has(signature)) {
-      let consumers = inferenceConsumers.get(signature);
-      if (!consumers) inferenceConsumers.set(signature, consumers = new Set());
-      // A contribution-local signature is reconstructed with its enclosing
-      // query. Record that query as a consumer of the stable dependency too.
-      for (const consumer of activeReturnInferences) if (!consumer.local) consumers.add(consumer);
+    const item = pendingBySignature.get(signature);
+    const publication = item && publicationFor(item);
+    if (publication) {
+      let consumers = publication.consumers.get(signature);
+      if (!consumers) publication.consumers.set(signature, consumers = new Set());
+      for (const consumer of activeReturnInferences) {
+        if (publicationFor(consumer) === publication) consumers.add(consumer);
+      }
     }
-    for (const input of pendingBySignature.get(signature)?.inputs ?? []) observeBindingInput(input);
+    for (const input of item?.inputs ?? []) observeBindingInput(input);
   };
 
   const completePreparedBinding = (frame: Frame, name: string, type: Known): void => {
@@ -42272,7 +42330,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     thisTypes: Known[], classes: ParseNode[], returns: Known[], generators: Known[],
     asynchronous: boolean[], patterns: Set<ParseNode>, gate: ParseNode | undefined,
   };
-  type InitializerObligation = { context: InitializerContext, expression: ParseNode, target: Known, inputs: Set<PreparedBinding>, provenance: boolean };
+  type InitializerObligation = {
+    context: InitializerContext, expression: ParseNode, target: Known, inputs: Set<PreparedBinding>, provenance: boolean,
+    callSite?: ParseNode,
+  };
   const initializerObligations: InitializerObligation[] = [];
   type TestObligation = { context: InitializerContext, test: ParseNode, deciding: boolean, truthiness: boolean, inputs: Set<PreparedBinding> };
   const testObligations: TestObligation[] = [];
@@ -42381,9 +42442,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     initializerInputs = inputs;
     const mark = errors.length;
     try {
-      const source = receivedTypeIn(expression, target);
+      const call = obligation?.callSite;
+      const source = call ? receivedArgumentType(expression, target) : receivedTypeIn(expression, target);
       if (provenance) withProvenance(expression, () => requireValueAssignable(source, target, expression));
-      else requireValueAssignable(source, target, expression);
+      else requireValueAssignable(source, target, call ?? expression, expression);
     } finally {
       initializerInputs = previous;
     }
@@ -42580,7 +42642,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               if ((item.asyncFunction || item.receiver) && !(item.storedName && item.local)) journalSet(publishedReturnTypes, item.fn, result);
             } else changed = withdrawInferredReturn(item) || changed;
           }
-          if (changed && !item.local) changedInferences?.add(item);
+          if (changed) publicationFor(item)?.changed.add(item);
         } finally {
           if (item.receiver) {
             classContext.pop();
@@ -42859,14 +42921,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (queue.length === 0 || inferenceResources.exhausted) return;
     for (const item of queue) pendingBySignature.set(item.signature, item);
     const outerWave = inferenceWave;
-    const outerChanges = changedInferences;
-    const outerConsumers = inferenceConsumers;
+    const scope = publicationScope(queue[0]);
+    const outer = publications.get(scope);
+    const changedInferences = new Set<ReturnInference>();
+    const inferenceConsumers = new Map<object, Set<ReturnInference>>();
+    publications.set(scope, { changed: changedInferences, consumers: inferenceConsumers });
     let work = queue;
     try {
-      inferenceConsumers = new Map();
       while (work.length && !inferenceResources.exhausted) {
         inferenceWave = new Set();
-        changedInferences = new Set();
+        changedInferences.clear();
         for (const item of work) driveInference(item.signature);
         if (!changedInferences.size) break;
         const next = new Set<ReturnInference>();
@@ -42892,8 +42956,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     } finally {
       inferenceWave = outerWave;
-      changedInferences = outerChanges;
-      inferenceConsumers = outerConsumers;
+      if (outer) publications.set(scope, outer);
+      else publications.delete(scope);
     }
   };
 
@@ -44656,7 +44720,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // #sec-effectivesignaturereturn: publication describes the function
       // value, not an unwritten storage promise on its replaceable binding.
       if (declared?.Kind === 'function' && ResolveBindingDeclaration(target, target.name)?.kind === 'function') {
-        return { ...declared, Signatures: declared.Signatures.map((signature) => ({ ...signature, InferredReturn: undefined })) };
+        return replaceableCallable(declared);
       }
       return declared;
     }
@@ -49332,8 +49396,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (!(optionalHere && argType && (argType as { Name?: string }).Name === 'undefined')) {
           const singleton = scalarTarget && scalarArgument(arg, argType, scalarTarget);
           const inferredLiteral = singleton && scalarTarget ? scalarContribution(singleton, scalarTarget) : null;
+          const mark = errors.length;
           requireValueAssignable(inferredLiteral ?? argType ?? enumeratorReceivedType(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg, checkedParam),
             checkedParam, n as ParseNode, arg);
+          // The selected by-value callback may still await a captured
+          // initializer. Recheck this comparison with the original argument
+          // context, without reselecting an overload or replaying the call.
+          if (argType?.Kind === 'function' && checkedParam?.Kind === 'function' && errors.length === mark
+            && !trialDepth && !inferenceDepth) {
+            const inputs = new Set<PreparedBinding>();
+            for (const signature of argType.Signatures) {
+              for (const input of pendingBySignature.get(signature)?.inputs ?? []) {
+                if (!bindingReady(input)) inputs.add(input);
+              }
+            }
+            if (inputs.size) initializerObligations.push({ context: captureInitializerContext(), expression: arg,
+              target: checkedParam, inputs, provenance: false, callSite: n });
+          }
         }
       });
       if (generic?.length) recordTypeArgumentApplication(n as GenericDefaultCheck['application'], generic, bindings,
