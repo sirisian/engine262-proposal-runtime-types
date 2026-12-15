@@ -1,4 +1,4 @@
-import { SetArrayMove, BeginArrayInsertion, SetArrayInsertion, FinishArrayInsertion, BeginArrayRemoval, SetArrayRemoval, DeleteArrayRemoval, FinishArrayRemoval } from '../abstract-ops/array-objects.mts';
+import { isArrayExoticObject, SetArrayMove, BeginArrayInsertion, SetArrayInsertion, FinishArrayInsertion, BeginArrayRemoval, SetArrayRemoval, DeleteArrayRemoval, FinishArrayRemoval } from '../abstract-ops/array-objects.mts';
 import { TupleStorageTypeAt, TupleCopyPositions, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
 import {
@@ -29,7 +29,7 @@ import { ArrayInputOf, EvaluateResultValue } from '../type-system/result-depende
 import { LiteralOperandText } from '../type-system/arithmetic.mts';
 import { ArrayStoreTargets, ArrayStoreConstant } from '../type-system/check.mts';
 import { LiteralTextValueAt } from '../static-semantics/NumericValue.mts';
-import { pushContextualType, popContextualType } from '../type-system/runtime.mts';
+import { IsOfType, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { assignProps } from './bootstrap.mts';
 import { bootstrapArrayPrototypeShared, SortIndexedProperties } from './ArrayPrototypeShared.mts';
 import { RequireType, surroundingAgent, ToIndexType } from '#self';
@@ -75,6 +75,7 @@ function* ArrayProto_concat(args: Arguments, { thisValue }: FunctionCallContext)
   // it. An array's copy joins its arguments' element types and stays a plain
   // array, as before.
   const element = windowElementOf(O);
+  const borrowed = borrowedElement(O);
   let n = 0;
   const items = [O, ...args];
   let fromReceiver = true;
@@ -93,6 +94,7 @@ function* ArrayProto_concat(args: Arguments, { thisValue }: FunctionCallContext)
         const exists = Q(yield* HasProperty(E, P));
         if (exists === Value.true) {
           let subElement = Q(yield* Get(E, P));
+          if (fromReceiver && borrowed) Q(yield* CheckWindowCopy(borrowed, subElement));
           if (element !== undefined && !fromReceiver) {
             subElement = Q(yield* RequireType(subElement, element));
           }
@@ -127,16 +129,35 @@ function windowElementOf(O: ObjectValue): TypeRecord | undefined {
   if (!surroundingAgent.feature('runtime-types')) {
     return undefined;
   }
-  // A window by its prototype: an array placed on a buffer is viewed too, and
-  // is an array, whose copy joins its arguments' element types.
-  const intrinsics = surroundingAgent.currentRealmRecord.Intrinsics;
-  const proto = (O as unknown as { Prototype?: unknown }).Prototype;
-  if (proto !== intrinsics['%Span.prototype%'] && proto !== intrinsics['%ReadonlySpan.prototype%']) {
-    return undefined;
+  // A foreign window has a different prototype. A placed array also has
+  // a byte backing, but is an Array exotic with its own storage contract.
+  if (isArrayExoticObject(O)) return undefined;
+  return ArraySpanBackingOf(O)?.Element ?? ArrayViewBackingOf(O)?.Element;
+}
+
+/** The exposed element type includes any widening through ReadonlySpan.
+ * Never infer a contract from the first observed value or a tuple projection. */
+function copyElementType(source: ObjectValue): TypeRecord | undefined {
+  if (!surroundingAgent.feature('runtime-types')) return undefined;
+  return (source as { TypedElement?: TypeRecord }).TypedElement ?? windowElementOf(source);
+}
+
+/** A window can borrow an ordinary array through `any`. Another alias can
+ * replace a value after the original window admission. Check only the
+ * contribution actually copied, without converting it or reading it again. */
+function borrowedElement(source: ObjectValue): TypeRecord | undefined {
+  if (!surroundingAgent.feature('runtime-types')) return undefined;
+  const span = ArraySpanBackingOf(source);
+  if (!span) return undefined;
+  const stored = (span.Source as { TypedElement?: TypeRecord }).TypedElement;
+  if (stored && SameTypeRecord(stored, span.Element)) return undefined;
+  return span.Element;
+}
+
+function* CheckWindowCopy(type: TypeRecord, value: Value): PlainEvaluator<void> {
+  if (!Q(yield* IsOfType(value, type))) {
+    return Throw.TypeError('$1 is not assignable to $2', value, Value(displayType(type)));
   }
-  return ArraySpanBackingOf(O as unknown as object)?.Element
-    ?? ArrayViewBackingOf(O as unknown as object)?.Element
-    ?? (O as unknown as { TypedElement?: TypeRecord }).TypedElement;
 }
 
 /** https://tc39.es/ecma262/#sec-array.prototype.copywithin */
@@ -267,10 +288,13 @@ function* ArrayProto_fill(args: Arguments, { thisValue }: FunctionCallContext): 
 function* ArrayProto_filter([callbackfn = Value.undefined, thisArg = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
+  const borrowed = borrowedElement(O);
   if (!IsCallable(callbackfn)) {
     return Throw.TypeError('$1 is not a function', callbackfn);
   }
   const A = Q(yield* ArraySpeciesCreate(O, 0));
+  const element = copyElementType(O);
+  const tuple = tupleShapeOf(O);
   let k = 0;
   let to = 0;
   while (k < len) {
@@ -280,14 +304,15 @@ function* ArrayProto_filter([callbackfn = Value.undefined, thisArg = Value.undef
       const kValue = Q(yield* Get(O, Pk));
       const selected = ToBoolean(Q(yield* Call(callbackfn, thisArg, [kValue, F(k), O])));
       if (selected === Value.true) {
+        if (borrowed) Q(yield* CheckWindowCopy(borrowed, kValue));
         Q(yield* CreateDataPropertyOrThrow(A, X(ToString(F(to))), kValue));
         to += 1;
       }
     }
     k += 1;
   }
-  Q(yield* copyInlineElements(O, A));
-  propagateElementType(O, A);
+  if (element || tuple) Q(yield* copyInlineElements(O, A));
+  if (element !== undefined) StampTypedArray(A, element);
   return A;
 }
 
@@ -734,6 +759,7 @@ function* ArrayProto_shift(_args: Arguments, { thisValue }: FunctionCallContext)
 function* ArrayProto_slice([start = Value.undefined, end = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
+  const borrowed = borrowedElement(O);
   const relativeStart = Q(yield* ToIntegerOrInfinity(start));
   let k;
   if (relativeStart < 0) {
@@ -757,12 +783,18 @@ function* ArrayProto_slice([start = Value.undefined, end = Value.undefined]: Arg
   const windowStart = k;
   const count = Math.max(final - k, 0);
   const A = Q(yield* ArraySpeciesCreate(O, count));
+  const element = copyElementType(O);
+  const sliceShape = tupleShapeOf(O);
+  const window = windowElementOf(O);
   let n = 0;
   while (k < final) {
     const Pk: JSStringValue = X(ToString(F(k)));
     const kPresent = Q(yield* HasProperty(O, Pk));
-    if (kPresent === Value.true) {
+    // A disappearing window index must fail the access, or the typed
+    // result would have a hole at a position counted before coercion.
+    if (kPresent === Value.true || window !== undefined) {
       const kValue = Q(yield* Get(O, Pk));
+      if (borrowed) Q(yield* CheckWindowCopy(borrowed, kValue));
       const nStr = X(ToString(F(n)));
       Q(yield* CreateDataPropertyOrThrow(A, nStr, kValue));
     }
@@ -770,11 +802,10 @@ function* ArrayProto_slice([start = Value.undefined, end = Value.undefined]: Arg
     n += 1;
   }
   Q(yield* Set(A, Value('length'), F(n), Value.true));
-  Q(yield* copyInlineElements(O, A));
-  propagateElementType(O, A);
+  if (element || sliceShape) Q(yield* copyInlineElements(O, A));
+  if (element !== undefined) StampTypedArray(A, element);
   // A slice is a WINDOW on the positions, and the indices are known here even
   // where they were not known statically, so the window is exact.
-  const sliceShape = tupleShapeOf(O);
   const slicePositions = sliceShape && TupleCopyPositions(sliceShape, len);
   if (slicePositions !== undefined) {
     propagateTupleShape(A, slicePositions.slice(windowStart, final));
@@ -815,6 +846,9 @@ function* ArrayProto_toSorted([comparator = Value.undefined]: Arguments, { thisV
   }
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
+  const borrowed = borrowedElement(O);
+  const element = copyElementType(O);
+  const sortedShape = tupleShapeOf(O);
   const A = Q(ArrayCreate(len));
   const SortCompare = function* SortCompare(x: Value, y: Value) {
     return yield* CompareArrayElements(x, y, comparator);
@@ -822,17 +856,17 @@ function* ArrayProto_toSorted([comparator = Value.undefined]: Arguments, { thisV
   const sortedList = Q(yield* SortIndexedProperties(O, len, SortCompare, 'read-through-holes'));
   let j = 0;
   while (j < len) {
+    if (borrowed) Q(yield* CheckWindowCopy(borrowed, sortedList[j]!));
     X(CreateDataPropertyOrThrow(A, X(ToString(F(j))), sortedList[j]));
     j += 1;
   }
-  Q(yield* copyInlineElements(O, A));
-  propagateElementType(O, A);
+  if (element || sortedShape) Q(yield* copyInlineElements(O, A));
+  if (element !== undefined) StampTypedArray(A, element);
   propagateFixedExtent(O, A);
   // A sort permutes positions, so the result's shape is knowable only where
   // permuting cannot change it - every position the same type. A heterogeneous
   // tuple sorted by an arbitrary comparator has no position types this
   // operation can state, and stamping the source's would be a lie.
-  const sortedShape = tupleShapeOf(O);
   const sortedPositions = sortedShape && TupleCopyPositions(sortedShape, len);
   if (sortedPositions !== undefined
       && sortedPositions.every((position) => SameTypeRecord(position, sortedPositions[0]!))) {
@@ -933,11 +967,23 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
   return A;
 }
 
+// #sec-intrinsic-array-contracts. The copy is still an ordinary array
+// during construction. Apply the established contract at the point that
+// takes this item, using the original argument list for spread placement.
+function* ArrayCopyArgument(args: Arguments, index: number, target: TypeRecord | undefined): ValueEvaluator {
+  let value = args[index] ?? Value.undefined;
+  if (target === undefined) return value;
+  const input = ArrayStoreArgument(args, index);
+  if (input) value = Q(yield* input(target));
+  return yield* RequireType(value, target);
+}
+
 /** https://tc39.es/ecma262/#sec-array.prototype.tospliced */
 function* ArrayProto_toSpliced(args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
-  const [start = Value.undefined, skipCount = Value.undefined, ...items] = args as Value[];
+  const [start = Value.undefined, skipCount = Value.undefined] = args;
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
+  const borrowed = borrowedElement(O);
   const relativeStart = Q(yield* ToIntegerOrInfinity(start));
   let actualStart;
   if (relativeStart === -Infinity) {
@@ -947,7 +993,7 @@ function* ArrayProto_toSpliced(args: Arguments, { thisValue }: FunctionCallConte
   } else {
     actualStart = Math.min(relativeStart, len);
   }
-  const insertCount = items.length;
+  const insertCount = Math.max(0, args.length - 2);
   let actualSkipCount;
   if (args[0] === undefined) {
     actualSkipCount = 0;
@@ -962,26 +1008,23 @@ function* ArrayProto_toSpliced(args: Arguments, { thisValue }: FunctionCallConte
     return Throw.TypeError('Cannot make length of array-like object surpass the bounds of an integer index');
   }
   const A = Q(ArrayCreate(newLen));
+  // Select the copy contract once after argument coercion, before reading
+  // the prefix. A getter can type the source while returning an unrelated
+  // value. Never apply a later contract retroactively to that value.
+  const element = copyElementType(O);
+  const tuple = tupleShapeOf(O);
   let i = 0;
   let r = actualStart + actualSkipCount;
   while (i < actualStart) {
     const Pi = X(ToString(F(i)));
     const iValue = Q(yield* Get(O, Pi));
+    if (borrowed) Q(yield* CheckWindowCopy(borrowed, iValue));
     X(CreateDataPropertyOrThrow(A, Pi, iValue));
     i += 1;
   }
-  // proposal-runtime-types #sec-intrinsic-array-contracts: the copy has "the
-  // element contract that the operation establishes" - the receiver's element
-  // type - so each inserted item is converted to it, as `with` converts its
-  // value, before the copy is stamped with it.
-  const element = surroundingAgent.feature('runtime-types')
-    ? (O as unknown as { TypedElement?: TypeRecord }).TypedElement : undefined;
-  for (const E of items) {
+  for (let item = 0; item < insertCount; item += 1) {
     const Pi = X(ToString(F(i)));
-    let inserted = E;
-    if (element !== undefined) {
-      inserted = Q(yield* RequireType(E, element));
-    }
+    const inserted = Q(yield* ArrayCopyArgument(args, item + 2, element));
     X(CreateDataPropertyOrThrow(A, Pi, inserted));
     i += 1;
   }
@@ -989,19 +1032,22 @@ function* ArrayProto_toSpliced(args: Arguments, { thisValue }: FunctionCallConte
     const Pi = X(ToString(F(i)));
     const from = X(ToString(F(r)));
     const fromValue = Q(yield* Get(O, from));
+    if (borrowed) Q(yield* CheckWindowCopy(borrowed, fromValue));
     X(CreateDataPropertyOrThrow(A, Pi, fromValue));
     i += 1;
     r += 1;
   }
-  Q(yield* copyInlineElements(O, A));
-  propagateElementType(O, A);
+  if (element || tuple) Q(yield* copyInlineElements(O, A));
+  if (element !== undefined) StampTypedArray(A, element);
   return A;
 }
 
 /** https://tc39.es/ecma262/#sec-array.prototype.with */
-function* ArrayProto_with([index = Value.undefined, value = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+function* ArrayProto_with(args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  const [index = Value.undefined] = args;
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
+  const borrowed = borrowedElement(O);
   const relativeIndex = Q(yield* ToIntegerOrInfinity(index));
   let actualIndex;
   if (relativeIndex >= 0) {
@@ -1012,32 +1058,12 @@ function* ArrayProto_with([index = Value.undefined, value = Value.undefined]: Ar
   if (actualIndex >= len || actualIndex < 0) {
     return Throw.RangeError('$1 is out of range', index);
   }
-  // `with` WRITES a position, so
-  // #sec-array-defaults-and-stores' rule that "a method of the array that takes
-  // or returns an ELEMENT takes or returns it at the element type" governs its
-  // value argument - and for a tuple that has to mean the type of the position
-  // it writes, since the positions differ. It checked nothing, so
-  // `a.with(0, "no")` on a `[].<uint8>` answered a copy holding a String; once
-  // a copy took the receiver's element type, the copy was stamped
-  // `uint8` AROUND a String, which is worse than the hole it replaced. The
-  // check belongs here rather than at the stamp: the value is entering a typed
-  // position, and RequireType returns the value OF the type to store.
-  let inserted = value;
-  if (surroundingAgent.feature('runtime-types')) {
-    const typed = O as unknown as {
-      TypedTuple?: TupleStorageShape,
-      TypedElement?: TypeRecord,
-    };
-    const tuple = typed.TypedTuple;
-    if (tuple !== undefined) {
-      const positionType = TupleStorageTypeAt(tuple, actualIndex, len);
-      if (positionType !== undefined) {
-        inserted = Q(yield* RequireType(value, positionType));
-      }
-    } else if (typed.TypedElement !== undefined) {
-      inserted = Q(yield* RequireType(value, typed.TypedElement));
-    }
-  }
+  // Keep the selected type across conversion and source reads. The replaced
+  // index is never read, even when its old value would fail a check.
+  const withShape = tupleShapeOf(O);
+  const element = copyElementType(O);
+  const target = withShape ? TupleStorageTypeAt(withShape, actualIndex, len) : element;
+  const inserted = Q(yield* ArrayCopyArgument(args, 1, target));
   const A = Q(ArrayCreate(len));
   let k = 0;
   while (k < len) {
@@ -1047,16 +1073,14 @@ function* ArrayProto_with([index = Value.undefined, value = Value.undefined]: Ar
       fromValue = inserted;
     } else {
       fromValue = Q(yield* Get(O, Pk));
+      if (borrowed) Q(yield* CheckWindowCopy(borrowed, fromValue));
     }
     X(CreateDataPropertyOrThrow(A, Pk, fromValue));
     k += 1;
   }
-  Q(yield* copyInlineElements(O, A));
-  propagateElementType(O, A);
+  if (element || withShape) Q(yield* copyInlineElements(O, A));
+  if (element !== undefined) StampTypedArray(A, element);
   propagateFixedExtent(O, A);
-  // `with` replaces one position with a value already checked against that
-  // position's type, so the shape is the source's.
-  const withShape = tupleShapeOf(O);
   const withPositions = withShape && TupleCopyPositions(withShape, len);
   if (withPositions !== undefined) {
     propagateTupleShape(A, withPositions, withShape);
@@ -1142,31 +1166,6 @@ function* ArrayProto_at([index = Value.undefined]: Arguments, { thisValue }: Fun
 }
 
 /**
- * Give a COPY the element type of the array it
- * was copied from.
- *
- * `#sec-array-defaults-and-stores` says a method that takes or returns an
- * ELEMENT does so at the element type, and says nothing about a method that
- * returns an ARRAY - so `slice()` on a `[].<uint8>` handed back something that
- * accepted a String at any index and grew without limit. That is a type
- * laundering hole, not a lenience: the copy holds the receiver's elements, so
- * it holds values of the receiver's element type.
- *
- * Only for methods whose result draws ONLY from the receiver. `map` is
- * excluded on purpose - its callback returns whatever it likes - and so is
- * `concat`, whose other operand may have a different element type or none.
- */
-function propagateElementType(source: Value, copy: Value): void {
-  if (!surroundingAgent.feature('runtime-types')) {
-    return;
-  }
-  const element = (source as { TypedElement?: TypeRecord }).TypedElement;
-  if (element !== undefined && copy instanceof ObjectValue) {
-    StampTypedArray(copy, element);
-  }
-}
-
-/**
  * #sec-intrinsic-array-contracts: "`toSorted`, `toReversed` and `with` on an
  * array of fixed length give an array of that length." Each of the three
  * answers as many elements as the receiver holds, and an array of fixed length
@@ -1243,7 +1242,7 @@ function tupleShapeOf(source: Value): TupleShape | undefined {
  * The tuple half: give a copy the tuple shape the
  * operation produced.
  *
- * `propagateElementType` covers an array, whose copy has the same element type
+ * `copyElementType` covers an array, whose copy has the same element type
  * whatever the operation did. A tuple's does not: `toReversed` permutes the
  * positions, `slice` takes a window of them, `with` leaves them alone. So the
  * caller passes the positions its own operation produced. An unchanged domain
@@ -1265,21 +1264,24 @@ function propagateTupleShape(copy: Value, positions: readonly TypeRecord[], doma
 function* ArrayProto_toReversed(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
+  const borrowed = borrowedElement(O);
+  const element = copyElementType(O);
+  const reversedShape = tupleShapeOf(O);
   const A = Q(ArrayCreate(len));
   let k = 0;
   while (k < len) {
     const from = X(ToString(F(len - 1 - k)));
     const Pk = X(ToString(F(k)));
     const fromValue = Q(yield* Get(O, from));
+    if (borrowed) Q(yield* CheckWindowCopy(borrowed, fromValue));
     X(CreateDataPropertyOrThrow(A, Pk, fromValue));
     k += 1;
   }
-  Q(yield* copyInlineElements(O, A));
-  propagateElementType(O, A);
+  if (element || reversedShape) Q(yield* copyInlineElements(O, A));
+  if (element !== undefined) StampTypedArray(A, element);
   propagateFixedExtent(O, A);
   // The reverse of `[uint8, string]` is `[string, uint8]`: the positions are
   // the source's, read backwards.
-  const reversedShape = tupleShapeOf(O);
   const reversedPositions = reversedShape && TupleCopyPositions(reversedShape, len);
   if (reversedPositions !== undefined) {
     propagateTupleShape(A, [...reversedPositions].reverse());

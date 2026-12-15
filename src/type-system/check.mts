@@ -41,7 +41,7 @@ import { instantiateClassBodySelf, MethodContractDeclaration } from './records.m
 import { exactOfLiteralText, integerFromDigits, largeIntegerCount } from './exact-real.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
-import { TupleStorageShapeOf, TupleSequenceLengthRange, TupleStorageTypeAt, TupleLengthRange, TupleIndexType, TuplePrefixElement, TuplePrefixLength, TupleDefaultPlacementError } from './tuple-storage.mts';
+import { TupleReplacementTypes, TupleStorageShapeOf, TupleSequenceLengthRange, TupleStorageTypeAt, TupleLengthRange, TupleIndexType, TuplePrefixElement, TuplePrefixLength, TupleDefaultPlacementError } from './tuple-storage.mts';
 import { MetadataKeys, MetadataEntries, MetadataKey } from './metadata-keys.mts';
 import { RawOperatorResultType } from './operator-result.mts';
 import { TypeDiagnosticOf, CreateTypeDiagnostic, ReportTypeDiagnostic } from './diagnostics.mts';
@@ -30814,6 +30814,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if ((base?.Kind === 'array' || base?.Kind === 'tuple') && IsArrayStoreMethod(key)) {
               return arrayContract(node, base, key);
             }
+            if (IsArrayStoreMethod(key) && spanElementOfReceiver(base)) {
+              return staticType({ ...node, Expression: undefined, IdentifierName: { type: 'IdentifierName', name: key } } as unknown as ParseNode);
+            }
             const libraryMember = collectionMemberType(base, key) ?? VectorMaskMethodSignature(base, key);
             if (libraryMember) return libraryMember;
           }
@@ -30924,7 +30927,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // as a `number`, since the checker cannot tell `[1, 'a']` written
           // inline from a declared tuple and the run time answers a Number there.
           if (receiver && (receiver.Kind === 'array' || receiver.Kind === 'tuple') && m.IdentifierName
-              && (['with', 'toSpliced', 'sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'concat'].includes(m.IdentifierName.name) || IsArrayStoreMethod(m.IdentifierName.name))) {
+              && (['sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'concat'].includes(m.IdentifierName.name) || IsArrayStoreMethod(m.IdentifierName.name))) {
             return arrayContract(node, receiver, m.IdentifierName.name);
           }
           if (receiver && receiver.Kind === 'tuple') {
@@ -31067,7 +31070,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 return null;
               }
               // A writable window's prototype can supply a replacement.
-              if (name === 'fill') return anyTypeRecord;
+              if (name === 'fill' || name === 'with' || name === 'toSpliced') return anyTypeRecord;
               const sig = ArrayMethodSignature(name, spanElement, receiver!);
               if (sig) {
                 return sig;
@@ -31234,10 +31237,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const numericKey = literalIndex !== undefined || (computedKeyBase?.Kind === 'primitive' && isNumericValueTypeName((computedKeyBase as { Name?: string }).Name));
           // A computed name may select a method. Keep the element
           // judgment for numeric indices and canonical index strings.
-          if (!numericKey && (receiver?.Kind === 'array' || receiver?.Kind === 'tuple')
-              && node.parent?.type === 'CallExpression' && node.parent.CallExpression === node) {
-            const keys = memberKeys(m);
-            if (!keys?.every((key) => typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key))) return anyTypeRecord;
+          if (!numericKey && (receiver?.Kind === 'array' || receiver?.Kind === 'tuple' || spanElementOfReceiver(receiver))) {
+            let use: ParseNode = node;
+            while (use.parent?.type === 'ParenthesizedExpression') use = use.parent;
+            if ((use.parent?.type === 'CallExpression' && use.parent.CallExpression === use)
+                || (use.parent?.type === 'OptionalExpression' && use.parent.MemberExpression === use)
+                || use.parent?.type === 'OptionalChain') {
+              const keys = memberKeys(m);
+              if (!keys?.every((key) => typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key))) return anyTypeRecord;
+            }
           }
           if (numericKey && receiver && receiver.Kind === 'primitive' && (receiver as { Name?: string }).Name === 'vector') {
             const lane = (receiver as { Arguments: readonly unknown[] }).Arguments[0];
@@ -48174,32 +48182,38 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const args = member.parent?.type === 'CallExpression' ? member.parent.Arguments : [];
     if (name === 'with') {
       let target: TypeRecord = element;
+      const index = args[0] ? staticType(args[0]) : null;
+      const literal = index?.Kind === 'literal' ? index.Value : undefined;
+      const numericIndex = literal instanceof NumberValue ? R(literal)
+        : literal instanceof JSStringValue ? Number(literal.stringValue())
+          : literal === Value.true ? 1 : literal === Value.false || literal === Value.null || literal === Value.undefined ? 0 : undefined;
+      const relative = numericIndex === undefined ? undefined : Number.isNaN(numericIndex) ? 0 : Math.trunc(numericIndex);
       if (receiver.Kind === 'tuple') {
-        const index = args[0] ? staticType(args[0]) : null;
-        const literal = index?.Kind === 'literal' ? index.Value : undefined;
-        const numericIndex = literal instanceof NumberValue ? R(literal)
-          : literal instanceof JSStringValue ? Number(literal.stringValue())
-            : literal === Value.true ? 1 : literal === Value.false || literal === Value.null ? 0 : undefined;
-        const value = numericIndex === undefined ? undefined : Number.isNaN(numericIndex) ? 0 : Math.trunc(numericIndex);
-        const fixed = receiver.Elements.every((entry) => !entry.Rest && !entry.DeclaredDefault && entry.Initial === 'none');
-        if (value !== undefined && Number.isFinite(value) && (value >= 0 || fixed)) {
-          target = elements[value < 0 ? elements.length + value : value] ?? anyTypeRecord;
-        } else {
-          // A replacement must fit every possible destination, not merely one
-          // member of the tuple's union. Unknown values remain gradual.
-          target = CanonicalizeType({ Kind: 'intersection', Members: elements as TypeRecord[] });
-        }
+        const shape = TupleStorageShapeOf(receiver);
+        const candidates = shape ? TupleReplacementTypes(shape, relative) : [];
+        // A literal can fit two distinct numeric positions without there
+        // being a single value type common to both. Keep their contextual
+        // judgments separate until the actual length is known.
+        const input = args[1];
+        if (!candidates.length) target = anyTypeRecord;
+        else if (candidates.every((type) => SameType(type, candidates[0]!))) target = candidates[0]!;
+        else if (input && isNumericConstantExpression(input)
+            && candidates.every((type) => !!numericCallDestination(input, type))) target = anyTypeRecord;
+        else target = CanonicalizeType({ Kind: 'intersection', Members: candidates });
+      } else if (relative !== undefined && typeof receiver.Extent === 'number'
+          && (relative >= receiver.Extent || relative < -receiver.Extent)) {
+        // An invalid index never takes the replacement.
+        target = anyTypeRecord;
       }
       return make([parameter(anyTypeRecord), parameter(target)], receiver.Kind === 'tuple'
         ? receiver.Elements.every((entry) => !entry.Rest) ? receiver : anyTypeRecord : sameLength);
     }
-    // #sec-intrinsic-array-contracts: `toSpliced` creates an ordinary array copy
-    // like `with` and `splice`, whose element contract is the receiver's, so
-    // each inserted item is checked against it. A tuple's copy keeps no
-    // positional shape.
     if (name === 'toSpliced') {
+      // No positional tuple shape survives a length-changing operation.
+      // A read union cannot impose a contract on the new ordinary array.
+      const item = receiver.Kind === 'tuple' ? anyTypeRecord : element;
       return make([parameter(anyTypeRecord, { Optional: true }), parameter(anyTypeRecord, { Optional: true }),
-        parameter(element, { Rest: true })], receiver.Kind === 'tuple' ? anyTypeRecord : copy);
+        parameter(item, { Rest: true })], receiver.Kind === 'tuple' ? anyTypeRecord : copy);
     }
     if (name === 'sort' || name === 'toSorted') {
       const callback = make([parameter(element), parameter(element)], anyTypeRecord);
@@ -48949,7 +48963,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (c.Arguments) {
       // The property may be an alias or a getter. No argument context or
       // diagnostic follows from this candidate alone. EvaluateCall guards
-      // the selected function and the receiving array before using it.
+      // the selected function. The intrinsic determines the destination.
       if (c.CallExpression && (n.type === 'CallExpression' || n.type === 'OptionalExpression')
           && patternExpression(c.CallExpression)?.type === 'MemberExpression') {
         for (const argument of c.Arguments) {

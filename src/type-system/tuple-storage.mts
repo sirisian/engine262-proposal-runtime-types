@@ -207,6 +207,42 @@ export function TupleStorageTypeAt(shape: TupleStorageShape, index: number, leng
   return shape.Rest;
 }
 
+// #sec-intrinsic-array-contracts. A relative index into a tuple uses the
+// occupied length. Work with declaration-sized runs, including when a
+// single rest declares billions of positions. Omitted defaults contribute
+// no position. An unknown index can select any occupied run.
+export function TupleReplacementTypes(shape: TupleStorageShape, relative?: number): TypeRecord[] {
+  if (relative === undefined) return TupleSearchTypes(shape);
+  const { min, max } = TupleLengthRange(shape);
+  if (!Number.isFinite(relative) || relative >= max || relative < -max) return [];
+  if (min === max || (relative >= 0 && relative < TuplePrefixLength(shape))) {
+    const index = relative < 0 ? max + relative : relative;
+    return [TupleStorageTypeAt(shape, index, max)!];
+  }
+  const types: TypeRecord[] = [];
+  const collect = (list: readonly TupleStorageRunRecord[], first: number, last: number) => {
+    let start = 0;
+    for (const run of list) {
+      if (start > last) break;
+      if (start + run.Count > first) types.push(run.Type);
+      start += run.Count;
+    }
+  };
+  if (relative >= 0) {
+    // Varying the rest length moves a suffix run across this index.
+    collect(runs(shape, true), 0, relative - TuplePrefixLength(shape));
+    if (shape.Rest) types.push(shape.Rest);
+  } else if (relative >= -TupleSuffixLength(shape)) {
+    types.push(runAt(runs(shape, true), TupleSuffixLength(shape) + relative)!.Type);
+  } else {
+    // With no rest, a negative index slides across the optional tail.
+    // With a rest it can also reach that run at a sufficiently long length.
+    collect(runs(shape), Math.max(0, min + relative), max + relative);
+    if (shape.Rest) types.push(shape.Rest);
+  }
+  return types;
+}
+
 /** Construction before an unobserved spread: offer a context only when all
  * permitted lengths at or above the supplied lower bound give the same type.
  * This consumes declaration-sized runs, including very large finite suffixes. */

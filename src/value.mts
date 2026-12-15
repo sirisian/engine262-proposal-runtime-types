@@ -5,7 +5,7 @@ import { type GCMarker } from './host-defined/engine.mts';
 import { LayoutOf } from './type-system/layout.mts';
 import { PlacementBackingOf, ReadPlacedField, WritePlacedField } from './abstract-ops/placement.mts';
 import { SoAStorageOf, SoAGather, SoAScatter, SoAElementBackingOf, ReadSoAField, WriteSoAField } from './intrinsics/SoA.mts';
-import { ArrayViewBackingOf, ReadonlyElementTargetOf, ReadonlyElementView, ReadonlyMemberView, ReadonlyReasonOf, ArrayViewLength, ReadArrayViewElement, WriteArrayViewElement, ArraySpanBackingOf, ArraySpanLength, ReadArraySpanElement, WriteArraySpanElement, SpanLikeLengthOf } from './abstract-ops/array-view.mts';
+import { RequireArraySpanLive, RequireArrayViewLive, ArrayViewBackingOf, ReadonlyElementTargetOf, ReadonlyElementView, ReadonlyMemberView, ReadonlyReasonOf, ArrayViewLength, ReadArrayViewElement, WriteArrayViewElement, ArraySpanBackingOf, ArraySpanLength, ReadArraySpanElement, WriteArraySpanElement, SpanLikeLengthOf } from './abstract-ops/array-view.mts';
 import type { TypeRecord } from './type-system/records.mts';
 import {
   Q, X, EnsureCompletion, type ValueEvaluator, type PlainCompletion,
@@ -1207,26 +1207,28 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
   }
 
   * HasProperty(P: PropertyKeyValue): ObjectSlotReturn['HasProperty'] {
+    // The presence of a synthetic window index follows from its bounds.
+    // OrdinaryHasProperty would fetch its descriptor and run a borrowed
+    // getter before the actual Get (including in filter, slice and concat).
+    if (surroundingAgent.feature('runtime-types') && P instanceof JSStringValue) {
+      const length = SpanLikeLengthOf(this);
+      if (length !== undefined) {
+        const index = Number(P.stringValue());
+        if (Number.isInteger(index) && index >= 0 && index < length && String(index) === P.stringValue()) {
+          const span = ArraySpanBackingOf(this);
+          if (span) Q(RequireArraySpanLive(span));
+          else Q(RequireArrayViewLive(ArrayViewBackingOf(this)!));
+          return Value.true;
+        }
+      }
+    }
     return yield* OrdinaryHasProperty(this as unknown as OrdinaryObject, P);
   }
 
   * Get(P: PropertyKeyValue, Receiver: Value): ObjectSlotReturn['Get'] {
-    const completion = EnsureCompletion(yield* OrdinaryGet(this as unknown as OrdinaryObject, P, Receiver));
-    if (completion.Type !== 'normal') return completion;
-    const result = completion.Value;
-    // proposal-runtime-types (spec sec-array-defaults-and-stores): "`length` is
-    // the index type (`uint64`) for a typed array or tuple.
-    // The STORED length stays a plain Number, because the array exotic object's
-    // own [[DefineOwnProperty]] asserts that it is one and ArraySetLength
-    // computes with it; what the clause constrains is the value a read yields,
-    // so the typing is applied at the read.
-    if (surroundingAgent.feature('runtime-types')
-        && ((this as { TypedElement?: unknown }).TypedElement !== undefined
-          || (this as { TypedTuple?: unknown }).TypedTuple !== undefined)
-        && P instanceof JSStringValue && P.stringValue() === 'length'
-        && result instanceof NumberValue) {
-      return new TypedNumberValue(R(result) as number, INDEX_TYPE);
-    }
+    // OrdinaryGet asks for a descriptor, which for an in-range window
+    // already reads the backing. Read the synthetic index just once, even
+    // when the underlying array acquired a getter since window creation.
     // proposal-runtime-types #sec-span-type: an element read through a WINDOW
     // over an owned array. There is nothing to decode - the storage is the
     // array's own elements - so this defers to the array after the liveness
@@ -1261,6 +1263,22 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
           return Q(yield* ReadArrayViewElement(viewBacking, index));
         }
       }
+    }
+    const completion = EnsureCompletion(yield* OrdinaryGet(this as unknown as OrdinaryObject, P, Receiver));
+    if (completion.Type !== 'normal') return completion;
+    const result = completion.Value;
+    // proposal-runtime-types (spec sec-array-defaults-and-stores): "`length` is
+    // the index type (`uint64`) for a typed array or tuple.
+    // The STORED length stays a plain Number, because the array exotic object's
+    // own [[DefineOwnProperty]] asserts that it is one and ArraySetLength
+    // computes with it; what the clause constrains is the value a read yields,
+    // so the typing is applied at the read.
+    if (surroundingAgent.feature('runtime-types')
+        && ((this as { TypedElement?: unknown }).TypedElement !== undefined
+          || (this as { TypedTuple?: unknown }).TypedTuple !== undefined)
+        && P instanceof JSStringValue && P.stringValue() === 'length'
+        && result instanceof NumberValue) {
+      return new TypedNumberValue(R(result) as number, INDEX_TYPE);
     }
     // proposal-runtime-types errorhandling.md: "an ARRAY ACCESS OUT OF BOUNDS is
     // a `RangeError`, from the bounds checks the array sections describe", and

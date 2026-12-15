@@ -4,7 +4,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { AddWrittenNames, EffectFreeConstruction, IsDeclaredEnumeratorRead, IsDirectEvalCall, intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 
 const methods = new Set(['with', 'toSpliced', 'sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'splice', 'concat', 'push', 'pop', 'shift', 'unshift', 'reverse', 'copyWithin', 'fill']);
-const storeMethods = new Set(['push', 'unshift', 'splice', 'fill']);
+const storeMethods = new Set(['push', 'unshift', 'splice', 'fill', 'with', 'toSpliced']);
 const stores = new WeakSet<Value>();
 export function IsArrayStoreMethod(name: string): boolean {
   return storeMethods.has(name);
