@@ -4,7 +4,10 @@ import { Throw } from './host-defined/error-messages.mts';
 import { PatternEnvironmentFor } from './runtime-semantics/PatternEnvironment.mts';
 import { InTypeComputation, CurrentTypeComputationSubject, ConsumeEvaluationSteps, IsBudgetExhausted } from './type-system/budget.mts';
 import { CurrentContractReturn } from './abstract-ops/runtime-types.mts';
-import { FoldedConstantOf, FoldedDecimalOf, FoldedRationalOf, FoldedFloat128Of, NamedConstantUseCopy, StoreConstantCopy, ContextualNumericConstantMember } from './type-system/check.mts';
+import {
+  FoldedConstantOf, FoldedDecimalOf, FoldedRationalOf, FoldedFloat128Of, FoldedReadsOf,
+  NamedConstantUseCopy, StoreConstantCopy, ContextualNumericConstantMember, NumericConstantReads,
+} from './type-system/check.mts';
 import { currentStoreType } from './type-system/runtime.mts';
 import { wrapToType } from './type-system/arithmetic.mts';
 import { TransferResultDependency } from './type-system/result-dependencies.mts';
@@ -13,7 +16,7 @@ import { CreateDecimalValue } from './intrinsics/Decimal.mts';
 import { CreateRationalValue } from './intrinsics/Rational.mts';
 import { CreateFloat128Value } from './intrinsics/Float128.mts';
 import {
-  NormalCompletion, type PlainCompletion, type ThrowCompletion, type YieldCompletion,
+  NormalCompletion, Q, type PlainCompletion, type ThrowCompletion, type YieldCompletion,
 } from './completion.mts';
 import { OutOfRange } from './utils/language.mts';
 import type { ParseNode } from './parser/ParseNode.mts';
@@ -107,7 +110,7 @@ import {
 } from './runtime-semantics/all.mts';
 import { Evaluate_PrimitiveOperatorDeclaration } from './runtime-semantics/PrimitiveOperatorDeclaration.mts';
 import { avoid_using_children } from './parser/utils.mts';
-import { ObjectValue, surroundingAgent } from '#self';
+import { GetValue, ObjectValue, surroundingAgent } from '#self';
 import {
   type AbruptCompletion, Assert, type ReferenceRecord, type ReturnCompletion, Value,
   type ValueCompletion,
@@ -125,6 +128,14 @@ export type YieldOrAwaitEvaluator = Evaluator<YieldCompletion | void>;
 export type AsyncBuiltinSteps = () => Evaluator<Value | NormalCompletion<Value> | ThrowCompletion | ReturnCompletion>;
 export type ExpressionThatEvaluatedToReferenceRecord = ParseNode.IdentifierReference;
 
+// The checker supplies a representation, never proof that a binding is
+// initialized. Resolve and read the source once, before using that value.
+function* ReadNumericBinding(node: ParseNode.IdentifierReference | ParseNode.MemberExpression): PlainEvaluator<void> {
+  const reference = Q(yield* (node.type === 'IdentifierReference' ? Evaluate_IdentifierReference(node) : Evaluate_MemberExpression(node)));
+  Q(yield* GetValue(reference));
+  return NormalCompletion(undefined);
+}
+
 export function Evaluate(node: ExpressionThatEvaluatedToReferenceRecord): ReferenceEvaluator
 export function Evaluate(node: ParseNode.Module | ParseNode.ScriptBody): ValueEvaluator
 // proposal-runtime-types (references extension): a `ref` argument or `ref`
@@ -136,6 +147,11 @@ export function* Evaluate(source: ParseNode): Evaluator<unknown> {
   const checked = surroundingAgent.feature('runtime-types');
   const storeType = checked && currentStoreType();
   const node = storeType ? StoreConstantCopy(source, storeType) ?? source : source;
+  if (node !== source) {
+    for (const read of NumericConstantReads(source)) {
+      Q(yield* ReadNumericBinding(read));
+    }
+  }
   const environment = checked ? PatternEnvironmentFor(node, context) : undefined;
   let result: unknown;
   if (environment) {
@@ -182,6 +198,13 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
     } else {
       const resumption = yield { suspend: 'potential-debugger' };
       Assert(resumption.resume === 'debugger');
+    }
+  }
+
+  const reads = FoldedReadsOf(node);
+  if (reads) {
+    for (const read of reads) {
+      Q(yield* ReadNumericBinding(read));
     }
   }
 
@@ -270,17 +293,14 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
       return CurrentContractReturn() ?? Value.undefined;
     case 'ThisExpression':
       return Evaluate_This(node);
-    case 'IdentifierReference': {
-      // A use of a named numeric constant at a numeric position is its
-      // initializer, typed there by the checker: evaluate that copy in place of
-      // the binding, as if the initializer were written here.
+    case 'IdentifierReference':
+    case 'MemberExpression': {
       const useCopy = NamedConstantUseCopy(node);
       if (useCopy !== undefined) {
+        Q(yield* ReadNumericBinding(node));
         return yield* Evaluate(useCopy);
       }
-      // (A use folded per family - FoldedConstantOf, FoldedDecimalOf and
-      // FoldedRationalOf on the reference - is no longer recorded: the use is its
-      // copy above, and the copy's own nodes carry any fold.)
+      if (node.type === 'MemberExpression') return yield* Evaluate_MemberExpression(node);
       return yield* Evaluate_IdentifierReference(node);
     }
     case 'NullLiteral':
@@ -319,7 +339,7 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
     case 'ExponentiationExpression': {
       // proposal-runtime-types: a constant arithmetic expression the checker
       // folded at an integer contextual type evaluates to the recorded value,
-      // as a value of that type, without evaluating its operands. The README's
+      // after the source reads, without repeating the arithmetic. The README's
       // "the initializer may compute": `9007199254740992 + 9007199254740993` at
       // a `uint64` is `18014398509481985`, exactly, where Number arithmetic over
       // the rounded literals gave `...984`. See `FoldedConstantOf`.
@@ -444,8 +464,6 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
       return yield* Evaluate_NewExpression(node);
     case 'TargetTypedNew':
       return yield* Evaluate_TargetTypedNew(node);
-    case 'MemberExpression':
-      return yield* Evaluate_MemberExpression(node);
     case 'OptionalExpression':
       return yield* Evaluate_OptionalExpression(node);
     case 'TaggedTemplateExpression':

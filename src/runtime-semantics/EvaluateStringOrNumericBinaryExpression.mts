@@ -63,7 +63,7 @@ function isNumericConstantOperand(node: ParseNode): boolean {
       case 'IdentifierReference':
         return IsConstLiteralUse(n);
       case 'MemberExpression':
-        return isWellKnownNumericConstant(n);
+        return IsConstLiteralUse(n) || isWellKnownNumericConstant(n);
       case 'ShiftExpression':
         return isNumericConstantOperand(n.AdditiveExpression) && isNumericConstantOperand(n.ShiftExpression);
       case 'BitwiseANDExpression':
@@ -128,7 +128,7 @@ export function isNumericLiteralOperand(node: ParseNode): boolean {
     // A `const` bound to a compile-time numeric constant answers yes: its use
     // behaves as if the initializer were written here, which is what makes
     // `const K = 3.14; K * r` mean what `3.14 * r` means.
-    if (n.type === 'IdentifierReference' && IsConstLiteralUse(n as object)) {
+    if ((n.type === 'IdentifierReference' || n.type === 'MemberExpression') && IsConstLiteralUse(n)) {
       return true;
     }
     // A constant expression over literals is judged as its value

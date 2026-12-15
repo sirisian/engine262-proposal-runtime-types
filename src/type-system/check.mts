@@ -92,7 +92,7 @@ import type { PropertyTypeRecord } from './records.mts';
 import { indexTypeRecord } from './index-type.mts';
 import { CanonicalizeType, isTypeObject, WhereChainOf } from './intern.mts';
 import { elementTypeOfIterable, widenForBinding } from './unify.mts';
-import { CompileTimeEvaluabilityChecker, ResolveBindingDeclaration as ResolveWrittenBindingDeclaration, LexicalFreeReferences } from './compile-time-evaluability.mts';
+import { CompileTimeEvaluabilityChecker, ResolveBindingDeclaration as ResolveWrittenBindingDeclaration, ModuleBindingDeclaration, LexicalFreeReferences } from './compile-time-evaluability.mts';
 import { DiscriminatingChainOf } from './DiscriminatingChain.mts';
 import { ProjectRefinement, RefinementPath, RefinementProjectionSize } from './refinement-narrowing.mts';
 import { SourceWhereOrigin } from './runtime.mts';
@@ -1383,7 +1383,7 @@ export function ContextualNumericConstantMember(node: object): TypeRecord | unde
  * initializer may compute": a constant arithmetic expression at an integer
  * contextual type is folded to its mathematical value by the checker, checked
  * against the type, and recorded here. The evaluator returns the recorded
- * value as a value of the type instead of evaluating the operands - see the
+ * value after performing the source reads, skipping the folded operators. See the
  * arithmetic cases in `evaluator.mts`.
  */
 const foldedConstants = new WeakMap<object, { value: bigint, type: TypeRecord }>();
@@ -1520,8 +1520,8 @@ export function SearchLiteralTypeOf(node: object): (TypeRecord & { Kind: 'primit
  */
 const publishedReturnTypes = new WeakMap<object, TypeRecord>();
 let linkedResults: ModuleResultInference | undefined;
-type PublicationTable = WeakMap<object, TypeRecord>;
-let priorLinkPublications: Map<PublicationTable, Map<object, TypeRecord | undefined>> | undefined;
+type PublicationTable = WeakMap<object, unknown>;
+let priorLinkPublications: Map<PublicationTable, Map<object, unknown>> | undefined;
 function rememberLinkedPublication(table: object, node: object): void {
   const saved = priorLinkPublications?.get(table as PublicationTable);
   if (saved && !saved.has(node)) saved.set(node, (table as PublicationTable).get(node));
@@ -1791,9 +1791,15 @@ export function ExportedCallableEvidenceOf(module: ParseNode.Module, name: strin
   return moduleCallableEvidence.get(module)?.get(name);
 }
 
-// A pending initializer and a completed implicit any can both lack a
-// published type. Keep that distinction out of storage and type aliases.
-export type BindingCompletion = 'pending' | 'gradual';
+// A binding without a storage contract can still supply exact numeric
+// source. A completed gradual value and an unresolved input cannot.
+interface NumericSource {
+  readonly initializer: ParseNode;
+  readonly integer?: bigint;
+  readonly decimal?: Dec;
+  readonly literal?: TypeRecord;
+}
+export type BindingCompletion = 'pending' | 'gradual' | NumericSource;
 const moduleBindingCompletions = new WeakMap<ParseNode.Module, ReadonlyMap<string, BindingCompletion>>();
 
 export function BindingCompletionOf(module: ParseNode.Module, name: string): BindingCompletion | undefined {
@@ -1916,8 +1922,11 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   const outerShells = linkingClassShells;
   const outerResults = linkedResults, outerPublications = priorLinkPublications;
   const results = new ModuleResultInference(members.keys());
-  const saved = new Map([publishedReturnTypes, inferredConstTypes, inferredCounterTypes, immutableCallableTypes]
-    .map((table) => [table, new Map<object, TypeRecord | undefined>()] as const));
+  const saved = new Map<PublicationTable, Map<object, unknown>>();
+  for (const table of [publishedReturnTypes, inferredConstTypes, inferredCounterTypes, immutableCallableTypes,
+    namedConstantUseCopies, foldedReads, foldedConstants, foldedDecimals, foldedRationals, foldedFloat128s,
+    storeConstants, contextualNumericConstantMembers, deferredConversionLiterals,
+    integerContextOperands, exactConstantOperands, bigIntComparisonOperands]) saved.set(table, new Map());
   const invalidate = (module: ParseNode.Module): void => {
     observed.delete(module);
     pending.add(module);
@@ -3044,7 +3053,7 @@ function isIntegerValueType(t: TypeRecord | null | undefined): boolean {
  */
 export type ConstantBits = { readonly width: number, readonly signed: boolean, refusedDistance?: bigint } | 'unbounded';
 
-export function foldIntegerConstant(node: ParseNode, resolveConst?: (name: string) => bigint | null, bits?: ConstantBits): bigint | null {
+export function foldIntegerConstant(node: ParseNode, resolveConst?: (name: ConstantName) => bigint | null, bits?: ConstantBits): bigint | null {
   const fold = (n: ParseNode) => foldIntegerConstant(n, resolveConst, bits);
   const sized = bits !== undefined && bits !== 'unbounded' ? bits : undefined;
   const width = sized ? BigInt(sized.width) : 0n;
@@ -3064,6 +3073,8 @@ export function foldIntegerConstant(node: ParseNode, resolveConst?: (name: strin
     // README: "a `const` of a numeric constant behaves as if inlined ... and so
     // does a chain of such constants". A reference to one folds to the exact
     // value its initializer folded to.
+    case 'MemberExpression':
+      return resolveConst?.(e) ?? null;
     case 'IdentifierReference':
       return resolveConst && e.name ? resolveConst(e.name) : null;
     case 'ParenthesizedExpression':
@@ -3184,7 +3195,7 @@ export function foldIntegerConstant(node: ParseNode, resolveConst?: (name: strin
  * a reader that has no context to give, and wants the value or nothing.
  * _initializerOf_ gives the closed initializer of a named numeric constant.
  */
-function foldExactInteger(node: ParseNode | null | undefined, initializerOf: (name: string) => ParseNode | null, depth = 0): bigint | null {
+function foldExactInteger(node: ParseNode | null | undefined, initializerOf: (name: ConstantName) => ParseNode | null, depth = 0): bigint | null {
   if (!node || depth > 256) return null;
   const fold = (n: ParseNode | undefined) => foldExactInteger(n, initializerOf, depth + 1);
   const e = node as ParseNode & {
@@ -3195,6 +3206,8 @@ function foldExactInteger(node: ParseNode | null | undefined, initializerOf: (na
   switch (e.type) {
     case 'NumericLiteral':
       return exactBigIntOf(e as ParseNode.NumericLiteral);
+    case 'MemberExpression':
+      return fold(initializerOf(e) ?? undefined);
     case 'IdentifierReference':
       return typeof e.name === 'string' ? fold(initializerOf(e.name) ?? undefined) : null;
     case 'ParenthesizedExpression':
@@ -3322,7 +3335,7 @@ function fractionAsDecimal(num: bigint, den: bigint): { significand: bigint, exp
  * closed initializer of a named numeric constant. `/` is the exact quotient,
  * as a reader with no context to give reads it.
  */
-function foldExactRational(node: ParseNode | null | undefined, initializerOf: (name: string) => ParseNode | null, depth = 0, bitwise?: BitwiseConstantValue): Rat | null {
+function foldExactRational(node: ParseNode | null | undefined, initializerOf: (name: ConstantName) => ParseNode | null, depth = 0, bitwise?: BitwiseConstantValue): Rat | null {
   if (!node || depth > 256) return null;
   const fold = (n: ParseNode | undefined) => foldExactRational(n, initializerOf, depth + 1, bitwise);
   const e = node as ParseNode & {
@@ -3334,6 +3347,8 @@ function foldExactRational(node: ParseNode | null | undefined, initializerOf: (n
   switch (e.type) {
     case 'NumericLiteral':
       return typeof (e as { value?: unknown }).value === 'number' ? foldRationalConstant(e) : null;
+    case 'MemberExpression':
+      return fold(initializerOf(e) ?? undefined);
     case 'IdentifierReference':
       return typeof e.name === 'string' ? fold(initializerOf(e.name) ?? undefined) : null;
     case 'ParenthesizedExpression':
@@ -3384,12 +3399,14 @@ function foldExactRational(node: ParseNode | null | undefined, initializerOf: (n
  */
 interface Rat { num: bigint, den: bigint }
 
+type ConstantName = string | ParseNode.MemberExpression;
+
 /**
  * A copy of a numeric constant expression - exactly the shapes
  * `isNumericConstantExpression` accepts - with each reference to another numeric
  * constant replaced by a copy of that constant's closed initializer, found by
- * `resolveName`. Fresh nodes throughout: no mark, fold or cached type set on one
- * copy is shared with the declaration or with another copy. `parent` is left
+ * `resolveName`. Untyped source templates may share already closed inputs.
+ * Each use gets fresh nodes for its marks, folds and types. `parent` is left
  * unset, so a copy is not wired into any tree. Null where a node is not one of
  * those shapes, or a reference cannot be resolved.
  */
@@ -3410,11 +3427,16 @@ const CONSTANT_EXPRESSION_CHILDREN = new Set([
   'Expression', 'UnaryExpression', 'AdditiveExpression', 'MultiplicativeExpression',
   'ExponentiationExpression', 'UpdateExpression', 'ShiftExpression', 'A', 'B',
 ]);
-function copyConstantExpression(node: ParseNode, resolveName?: (name: string) => ParseNode | null, deferOperands = false): ParseNode | null {
-  const e = node as unknown as Record<string, unknown> & { type: string, name?: string };
-  if (e.type === 'IdentifierReference') {
-    const template = resolveName && typeof e.name === 'string' ? resolveName(e.name) : null;
-    return template ? copyConstantExpression(template, undefined, deferOperands) : null;
+function copyConstantExpression(node: ParseNode, resolveName?: (name: ConstantName) => ParseNode | null,
+  deferOperands = false, shareSources = false): ParseNode | null {
+  const e = node as unknown as Record<string, unknown> & { type: string };
+  if (node.type === 'IdentifierReference' || node.type === 'MemberExpression') {
+    const template = resolveName?.(node.type === 'IdentifierReference' ? node.name : node);
+    if (template) {
+      if (shareSources) return template;
+      return mathSources.has(template) ? null : copyConstantExpression(template, undefined, deferOperands);
+    }
+    if (!shareSources || node.type === 'IdentifierReference' || !isWellKnownNumericConstant(node)) return null;
   }
   if (!CONSTANT_EXPRESSION_TYPES.has(e.type)) {
     return null;
@@ -3426,7 +3448,7 @@ function copyConstantExpression(node: ParseNode, resolveName?: (name: string) =>
     }
     const child = e[key];
     if (CONSTANT_EXPRESSION_CHILDREN.has(key) && child && typeof child === 'object') {
-      const copied = copyConstantExpression(child as ParseNode, resolveName, deferOperands);
+      const copied = copyConstantExpression(child as ParseNode, resolveName, deferOperands, shareSources);
       if (!copied) {
         return null;
       }
@@ -3439,18 +3461,65 @@ function copyConstantExpression(node: ParseNode, resolveName?: (name: string) =>
   return out as unknown as ParseNode;
 }
 
+// Link snapshots compare syntax by identity. Intern only the closed source,
+// keyed by the written initializer and the exact sources it captured. Copies
+// typed for individual uses remain private to those uses.
+const closedSources = new WeakMap<ParseNode, { inputs: ParseNode[], template: ParseNode }>();
+// A constant containing Math contributes a Number, with no source digits.
+// Retain its category, but never replay the access in a different scope.
+const mathSources = new WeakSet<ParseNode>();
+function closeNumericSource(node: ParseNode, resolve: (name: ConstantName) => ParseNode | null): ParseNode | null {
+  const inputs: ParseNode[] = [];
+  let dependent = false;
+  const template = copyConstantExpression(node, (name) => {
+    const source = resolve(name);
+    if (source) inputs.push(source);
+    if (!source || mathSources.has(source)) dependent = true;
+    return source;
+  }, false, true);
+  if (!template) return null;
+  const prior = closedSources.get(node);
+  if (prior && prior.inputs.length === inputs.length && inputs.every((input, i) => input === prior.inputs[i])) return prior.template;
+  if (dependent) mathSources.add(template);
+  closedSources.set(node, { inputs, template });
+  return template;
+}
+
 /**
  * A use of a named numeric constant, and the copy of its closed initializer the
  * checker typed at the use's position. #sec-static-type-of-an-expression: such a
  * use "produces the value the initializer would have produced had it been
  * written at that position" - so it is evaluated as exactly that: its
- * initializer, typed there. The evaluator evaluates the copy in place of the
- * binding.
+ * initializer, typed there. The evaluator still performs the binding read.
  */
 const namedConstantUseCopies = new WeakMap<object, ParseNode>();
 
 export function NamedConstantUseCopy(node: object): ParseNode | undefined {
   return namedConstantUseCopies.get(node);
+}
+
+// Replacing arithmetic with a value must still perform every binding read
+// in source order. A namespace selection is one read, including its receiver
+// and key. Stop there so the evaluator never repeats a computed key.
+type NumericRead = ParseNode.IdentifierReference | ParseNode.MemberExpression;
+const foldedReads = new WeakMap<ParseNode, readonly NumericRead[]>();
+export function FoldedReadsOf(node: ParseNode): readonly NumericRead[] | undefined {
+  return foldedReads.get(node);
+}
+export function NumericConstantReads(node: ParseNode, reads: NumericRead[] = []): NumericRead[] {
+  const visit = (child: ParseNode) => NumericConstantReads(child, reads);
+  switch (node.type) {
+    case 'IdentifierReference': case 'MemberExpression': reads.push(node); break;
+    case 'ParenthesizedExpression': visit(node.Expression); break;
+    case 'UnaryExpression': visit(node.UnaryExpression); break;
+    case 'AdditiveExpression': visit(node.AdditiveExpression); visit(node.MultiplicativeExpression); break;
+    case 'MultiplicativeExpression': visit(node.MultiplicativeExpression); visit(node.ExponentiationExpression); break;
+    case 'ExponentiationExpression': visit(node.UpdateExpression); visit(node.ExponentiationExpression); break;
+    case 'ShiftExpression': visit(node.ShiftExpression); visit(node.AdditiveExpression); break;
+    case 'BitwiseANDExpression': case 'BitwiseXORExpression': case 'BitwiseORExpression': visit(node.A); visit(node.B); break;
+    default: break;
+  }
+  return reads;
 }
 
 // The same source can write different locations on successive executions.
@@ -3623,14 +3692,14 @@ function foldRationalConstant(node: ParseNode, bitwise?: BitwiseConstantValue): 
  * of the type's. `12345678 + 1` at a `decimal32` folded to 12345679 and was
  * rounded to 12345680, where the literal 12345678 is no `decimal32`.
  */
-function foldDecimalConstant(node: ParseNode, resolveConst?: (name: string) => Dec | null, bitwise?: BitwiseConstantValue, width?: 32 | 64 | 128): Dec | null {
+function foldDecimalConstant(node: ParseNode, resolveConst?: (name: ConstantName) => Dec | null, bitwise?: BitwiseConstantValue, width?: 32 | 64 | 128): Dec | null {
   const folded = foldDecimalStep(node, resolveConst, bitwise, width);
   if (folded === null || width === undefined) return folded;
   const parts = { significand: folded.sig, exponent: folded.exp };
-  const written = node.type === 'NumericLiteral' || node.type === 'IdentifierReference' || isBitwiseConstantHead(node);
+  const written = node.type === 'NumericLiteral' || node.type === 'IdentifierReference' || node.type === 'MemberExpression' || isBitwiseConstantHead(node);
   return (written ? DecimalPartsRepresentable(parts, width) : DecimalValueRepresentable(parts, width)) ? folded : null;
 }
-function foldDecimalStep(node: ParseNode, resolveConst?: (name: string) => Dec | null, bitwise?: BitwiseConstantValue, width?: 32 | 64 | 128): Dec | null {
+function foldDecimalStep(node: ParseNode, resolveConst?: (name: ConstantName) => Dec | null, bitwise?: BitwiseConstantValue, width?: 32 | 64 | 128): Dec | null {
   const fold = (n: ParseNode) => foldDecimalConstant(n, resolveConst, bitwise, width);
   const e = node as ParseNode & {
     Expression?: ParseNode, UnaryExpression?: ParseNode, operator?: string, name?: string,
@@ -3655,6 +3724,8 @@ function foldDecimalStep(node: ParseNode, resolveConst?: (name: string) => Dec |
       const d = ParseDecimalDigits(e.SourceText.replace(/_/g, ''));
       return d ? { sig: d.significand, exp: d.exponent } : null;
     }
+    case 'MemberExpression':
+      return resolveConst?.(e) ?? null;
     case 'IdentifierReference':
       return resolveConst && e.name ? resolveConst(e.name) : null;
     case 'ParenthesizedExpression':
@@ -4664,6 +4735,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       });
     }
     map.set(key, value);
+  };
+  const recordFold = <V,>(map: WeakMap<object, V>, node: ParseNode, value: V): void => {
+    journalSet(map, node, value);
+    if (!foldedReads.has(node)) {
+      const reads = NumericConstantReads(node);
+      if (reads.length) journalSet(foldedReads, node, reads);
+    }
   };
   const journalDelete = <K extends object, V>(map: Map<K, V> | WeakMap<K, V>, key: K): void => {
     if (priorLinkPublications) rememberLinkedPublication(map, key);
@@ -12174,6 +12252,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   });
   // Namespace identity comes from the resolved import, not an object's shape.
   // Const aliases retain that identity; mutable storage and arbitrary objects do not.
+  // A computed key in a namespace alias belongs to the declaration's
+  // scope. Never re-resolve it against a shadow in the use's frame.
+  const namespaceAliases = new Journaled<AbstractModuleRecord>();
+  const literalNamespacePath = (source: ParseNode): boolean => {
+    let node = source;
+    while (node.type === 'MemberExpression') {
+      const key = patternExpression(node.Expression ?? undefined);
+      if (key && key.type !== 'StringLiteral' && key.type !== 'NumericLiteral') return false;
+      node = patternExpression(node.MemberExpression)!;
+    }
+    return true;
+  };
   const importedNamespace = (expression: ParseNode, seen = new Set<ParseNode>()): AbstractModuleRecord | undefined => {
     const members: ParseNode.MemberExpression[] = [];
     let node = patternExpression(expression)!;
@@ -12194,7 +12284,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       } else if (!binding && source === root) namespace = resolvedNamespaceBinding(checkingEnvironment, node.name);
       else if (binding?.kind === 'const' && binding.initializer && !(binding.node as { TypeAnnotation?: unknown }).TypeAnnotation
         && !(binding.node as { Ref?: boolean }).Ref) {
-        node = patternExpression(binding.initializer)!; continue;
+        namespace = namespaceAliases.get(binding.node);
+        if (namespace) break;
+        node = patternExpression(binding.initializer)!;
+        // Before the initializer walk, only a fixed property spelling can
+        // be followed here without consulting another scope's flow facts.
+        if (!literalNamespacePath(node)) return undefined;
+        continue;
       }
       break;
     }
@@ -12215,6 +12311,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (typeof key !== 'string') return undefined;
     const resolution = namespace.ResolveExport(Value(key));
     return resolution && resolution !== 'ambiguous' ? resolution : undefined;
+  };
+  // Only a module namespace selects a binding here. Do not treat a singleton
+  // property type on an ordinary object as evidence about its initializer.
+  const namespaceNumericSource = (node: ParseNode.MemberExpression): NumericSource | undefined => {
+    if (root.type !== 'Module' || !moduleCheckInputs.get(root)?.namespaces?.size) return undefined;
+    const exported = importedNamespaceMember(node);
+    if (!(exported?.BindingName instanceof JSStringValue) || !('ECMAScriptCode' in exported.Module)) return undefined;
+    const source = namespaceBinding(exported.Module.ECMAScriptCode as ParseNode.Module, exported.BindingName.stringValue(), 'completion');
+    return source && typeof source === 'object' ? source : undefined;
   };
   // A qualified annotation and a namespace expression resolve the same
   // export. Keep the producer for checks of its bounds and defaults.
@@ -18264,7 +18369,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // A use of an alias can be checked in a scope shadowing an outer
       // constant. Resolve each reference at the initializer that wrote it.
       const closed = copyConstantExpression(node, (name) => {
+        if (typeof name !== 'string') return constClosedInitializer(name);
         const binding = ResolveBindingDeclaration(node, name);
+        if (binding?.kind === 'import') {
+          const source = moduleCheckInputs.get(root)?.importCompletions?.get(name);
+          return typeof source === 'object' ? source.initializer : null;
+        }
         return binding?.kind === 'const' && binding.initializer ? constantByInitializer.get(binding.initializer) ?? null : null;
       });
       if (closed) journalSet(defaultConstants, node, closed);
@@ -20174,7 +20284,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (extentName && (typeParameterInScope(extentName) || declaredExtent)) {
             parameterExtent = parameterTypeRecord(extentName, typeParameterConstraintOf(extentName) ?? undefined);
           } else {
-            const exact = foldConstant(node.ArrayExtent);
+            // An extent needs the imported binding during type evaluation.
+            // Knowing its numeric source cannot discharge that availability
+            // obligation or move its diagnostic off the written type.
+            const extent = node.ArrayExtent;
+            const exact = foldIntegerConstant(extent, (name) =>
+              typeof name === 'string' && ResolveBindingDeclaration(extent, name)?.kind !== 'import' ? constExactValue(name) : null);
             if (exact === null) {
               return null;
             }
@@ -23721,7 +23836,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   let rangeIterationContext: { node: ParseNode, element: TypeRecord } | undefined;
   const rangeIterationElements = new WeakMap<ParseNode, TypeRecord>();
 
-  const constExactValue = (name: string): bigint | null => {
+  const constExactValue = (name: ConstantName): bigint | null => {
+    if (typeof name !== 'string') return namespaceNumericSource(name)?.integer ?? null;
     for (let i = frames.length - 1; i >= 0; i -= 1) {
       if (frames[i].declaredNames.has(name) || frames[i].bindingKinds.has(name)
           || frames[i].bindings.has(name) || frames[i].constLiterals.has(name) || frames[i].dynamicBindings) {
@@ -23742,7 +23858,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const foldConstantAt = (node: ParseNode, type: Known, refusal?: { distance?: bigint }): bigint | null => {
     const bits = constantBitsOf(type);
     if (!bits) return foldConstant(node);
-    const named = (name: string): bigint | null => {
+    const named = (name: ConstantName): bigint | null => {
       const initializer = constClosedInitializer(name);
       return initializer ? foldIntegerConstant(initializer, named, bits) : constExactValue(name);
     };
@@ -23822,7 +23938,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   /** The exact decimal of a constant `const`, an integer constant serving as a decimal of exponent 0. */
-  const constDecimalValue = (name: string): Dec | null => {
+  const constDecimalValue = (name: ConstantName): Dec | null => {
+    if (typeof name !== 'string') return namespaceNumericSource(name)?.decimal ?? null;
     for (let i = frames.length - 1; i >= 0; i -= 1) {
       if (frames[i].declaredNames.has(name) || frames[i].bindingKinds.has(name)
           || frames[i].bindings.has(name) || frames[i].constLiterals.has(name) || frames[i].dynamicBindings) {
@@ -23952,7 +24069,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // A named constant's CLOSED initializer, through the same shadowing walk the
   // other lookups use: the first frame that declares the name decides.
-  const constClosedInitializer = (name: string): ParseNode | null => {
+  const constClosedInitializer = (name: ConstantName): ParseNode | null => {
+    if (typeof name !== 'string') return namespaceNumericSource(name)?.initializer ?? null;
     for (let i = frames.length - 1; i >= 0; i -= 1) {
       if (frames[i].declaredNames.has(name) || frames[i].bindingKinds.has(name)
           || frames[i].bindings.has(name) || frames[i].constLiterals.has(name) || frames[i].dynamicBindings) {
@@ -23961,6 +24079,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return null;
   };
+
+  const numericSourceOf = (node: ParseNode): ParseNode | null =>
+    node.type === 'IdentifierReference' ? constClosedInitializer(node.name)
+      : node.type === 'MemberExpression' ? constClosedInitializer(node) : null;
 
   /**
    * Type the ARITHMETIC nodes inside an expression, and nothing else: the
@@ -24060,7 +24182,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // refers to another numeric constant is replaced by that constant's closed
     // initializer, resolved here - so a use elsewhere cannot capture a
     // different binding of the same name.
-    const closed = copyConstantExpression(initializer, constClosedInitializer);
+    const closed = closeNumericSource(initializer, constClosedInitializer);
     if (closed) {
       frame.constClosedInitializers.set(name, closed);
       journalSet(constantByInitializer, initializer, closed);
@@ -24383,7 +24505,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // stood alone beside a typed operand, so `r * Math.PI` took `r`'s type and
       // `const TAU = 2 * Math.PI; r * TAU` was a Number beside it.
       case 'MemberExpression':
-        return isWellKnownNumericConstant(e) && !shadowedByProgram('Math');
+        return !!namespaceNumericSource(e) || isWellKnownNumericConstant(e) && !shadowedByProgram('Math');
       case 'ParenthesizedExpression':
         return isNumericConstantExpression(e.Expression);
       case 'UnaryExpression':
@@ -24611,6 +24733,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (isBitwiseConstantHead(node)) return bitwiseConstantValue(node) !== null;
     switch (e.type) {
       case 'NumericLiteral': return !e.Imaginary;
+      case 'MemberExpression': return of(numericSourceOf(node));
       case 'IdentifierReference': return typeof e.name === 'string' && of(constClosedInitializer(e.name));
       case 'ParenthesizedExpression': return of(e.Expression);
       case 'UnaryExpression': return (e.operator === '-' || e.operator === '+') && of(e.UnaryExpression);
@@ -24637,16 +24760,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           || (rational && !rationalFitsType(value, 1n, type))) {
         reportType('rt-numeric-range', node, '$1 is not in the range of $2', Value(String(value)), Value(displayType(type)));
       } else if (width !== undefined) {
-        journalSet(foldedDecimals, node, { sig: value, exp: 0, width, type });
+        recordFold(foldedDecimals, node, { sig: value, exp: 0, width, type });
       } else if (rational) {
-        journalSet(foldedRationals, node, { num: value, den: 1n, type });
+        recordFold(foldedRationals, node, { num: value, den: 1n, type });
       } else {
-        journalSet(foldedFloat128s, node, { value, type });
+        recordFold(foldedFloat128s, node, { value, type });
       }
       return;
     }
     switch (e.type) {
       case 'NumericLiteral':
+      case 'MemberExpression':
       case 'IdentifierReference':
         staticTypeIn(node, type);
         break;
@@ -24665,7 +24789,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * its `/` is the Number's and it denotes an integer only where that divides.
    */
   const recordIntegerContextOperand = (node: ParseNode): void => {
-    const source = node.type === 'IdentifierReference' ? constClosedInitializer(node.name) : null;
+    const source = numericSourceOf(node);
     const literal = source ? integerLiteral(source) : undefined;
     const value = literal === undefined ? foldExactInteger(node, constClosedInitializer) : literal;
     if ((literal !== undefined || value !== null) && !integerContextOperands.has(node)) journalSet(integerContextOperands, node, value);
@@ -24694,7 +24818,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         core = wrapped.UnaryExpression;
       } else break;
     }
-    const constant = (core.type === 'IdentifierReference' || isConstantArithmeticHead(core)) && isNumericConstantExpression(core);
+    const constant = !!numericSourceOf(core) || isConstantArithmeticHead(core) && isNumericConstantExpression(core);
     return constant ? { core, negative } : null;
   };
   /**
@@ -24708,6 +24832,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const e = node as unknown as Record<string, ParseNode | undefined> & { type: string, name?: string };
     const of = (n: ParseNode | null | undefined) => constantParts(n, visit, depth + 1, prune);
     switch (e.type) {
+      case 'MemberExpression': return of(numericSourceOf(node));
       case 'IdentifierReference': return typeof e.name === 'string' && of(constClosedInitializer(e.name));
       case 'ParenthesizedExpression': return of(e.Expression);
       case 'UnaryExpression': return of(e.UnaryExpression);
@@ -24760,6 +24885,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     switch (e.type) {
       case 'NumericLiteral':
         return typeof e.value === 'number' || typeof e.value === 'bigint' ? Number(e.value) : null;
+      case 'MemberExpression':
+        return of(numericSourceOf(node));
       case 'IdentifierReference':
         return typeof e.name === 'string' ? of(constClosedInitializer(e.name)) : null;
       case 'ParenthesizedExpression':
@@ -24953,8 +25080,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!constant) return null;
     let core: ParseNode = constant.core;
     let negative = constant.negative !== outerNegative;
-    for (let depth = 0; depth < 64 && core.type === 'IdentifierReference'; depth += 1) {
-      const initializer = constClosedInitializer((core as unknown as { name: string }).name);
+    for (let depth = 0; depth < 64; depth += 1) {
+      const initializer = numericSourceOf(core);
       if (!initializer) break;
       if (exactOfLiteralText(initializer)) {
         core = initializer;
@@ -25004,7 +25131,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // `-(c ? 7 / 2 : 1)`, and the value the type must hold is the negated one.
     const negative = constant.negative !== outerNegative;
     const prim = peer as TypeRecord & { Name: string, Arguments: readonly (TypeRecord | number)[] };
-    const source = constant.core.type === 'IdentifierReference' ? constClosedInitializer(constant.core.name) : null;
+    const source = numericSourceOf(constant.core);
     const literal = source ? integerLiteral(source) : undefined;
     if (literal === null && source) return { refused: LiteralOperandText(source, negative) };
     const folded = literal ?? foldConstantAt(constant.core, peer);
@@ -25179,9 +25306,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     };
     switch (e.type) {
       case 'MemberExpression':
-        return isWellKnownNumericConstant(e) && !shadowedByProgram('Math');
-      case 'IdentifierReference':
-        return typeof e.name === 'string' && involvesMathConstant(constClosedInitializer(e.name), depth + 1);
+      case 'IdentifierReference': {
+        const source = numericSourceOf(node);
+        return source ? mathSources.has(source) : isWellKnownNumericConstant(e) && !shadowedByProgram('Math');
+      }
       case 'ParenthesizedExpression':
         return involvesMathConstant(e.Expression, depth + 1);
       case 'UnaryExpression':
@@ -25491,8 +25619,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // initializer shared by other destinations, or re-evaluate a selector.
   const literalSource = (node: ParseNode): ParseNode | undefined => {
     if (literalOperand(node)) return node;
-    if (node.type === 'IdentifierReference') {
-      const source = constClosedInitializer(node.name);
+    if (node.type === 'IdentifierReference' || node.type === 'MemberExpression') {
+      const source = numericSourceOf(node);
       return source && literalOperand(source) ? source : undefined;
     }
     if (node.type !== 'UnaryExpression' || (node.operator !== '+' && node.operator !== '-')) return undefined;
@@ -26158,20 +26286,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
       }
     }
-    if (contextual && node.type === 'IdentifierReference') {
-      const useName = (node as unknown as { name?: string }).name;
-      if (typeof useName === 'string') {
-        const template = constClosedInitializer(useName);
-        if (template) {
-          let copy = namedConstantUseCopies.get(node);
-          if (!copy) {
-            copy = copyConstantExpression(template) ?? undefined;
-            if (copy) namedConstantUseCopies.set(node, copy);
-          }
-          if (copy) {
-            if (conversionOperands.has(node)) markConversionOperand(copy);
-            return staticTypeIn(copy, contextual);
-          }
+    if (contextual && (node.type === 'IdentifierReference' || node.type === 'MemberExpression')) {
+      const template = numericSourceOf(node);
+      if (template) {
+        if (mathSources.has(template)) {
+          // A Math constant already has the required binary64 value. Leave
+          // its ordinary read to the receiving boundary, including in a
+          // scope with a different Math or in a later module.
+          const wanted = contextual.Kind === 'parameterized' ? contextual.Base : contextual;
+          return wanted.Kind === 'primitive' && /^float(16|32|64)$/.test(wanted.Name) ? wanted : makePrimitive('number');
+        }
+        let copy = namedConstantUseCopies.get(node);
+        if (!copy) {
+          copy = copyConstantExpression(template) ?? undefined;
+          if (copy) journalSet(namedConstantUseCopies, node, copy);
+        }
+        if (copy) {
+          if (conversionOperands.has(node)) markConversionOperand(copy);
+          return staticTypeIn(copy, contextual);
         }
       }
     }
@@ -26881,7 +27013,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
         } else if (node.type === 'UnaryExpression') {
           const folded = convert && !foldedBigint ? BigInt(wrapToType(value, contextual)) : value;
-          journalSet(foldedConstants, node, { value: folded, type: contextual });
+          recordFold(foldedConstants, node, { value: folded, type: contextual });
           return contextual;
         } else if (foldedBigint) {
           journalSet(bigintLiterals, node, value);
@@ -26949,7 +27081,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // lets `300 - 299` stand at a `uint8`: the EXPRESSION denotes 1, which
         // fits, and `300` is never a value of anything.
         const type = foldedBigint ? makePrimitive('bigint') : contextual;
-        journalSet(foldedConstants, node, { value: folded, type });
+        recordFold(foldedConstants, node, { value: folded, type });
         return type;
       }
       // An expression that does not fold here - a fraction among its
@@ -26964,7 +27096,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (foldedBigint && !conversionOperands.has(node)) {
         const integer = bigIntConstantValue(node);
         if (integer !== null) {
-          journalSet(foldedConstants, node, { value: integer, type: makePrimitive('bigint') });
+          recordFold(foldedConstants, node, { value: integer, type: makePrimitive('bigint') });
           return makePrimitive('bigint');
         }
         // One that is no integer is refused as `3.5` written there is: it was a
@@ -27033,7 +27165,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         && node.type !== 'NumericLiteral') {
       const rat = foldRationalConstant(node, bitwiseConstantValue);
       if (rat !== null) {
-        journalSet(foldedRationals, node, { ...rat, type: contextual as TypeRecord });
+        recordFold(foldedRationals, node, { ...rat, type: contextual as TypeRecord });
         // A folded constant is a literal of the type as much as a bare one is.
         if (!rationalFitsType(rat.num, rat.den, contextual as TypeRecord)) {
           const completion = CreateTypeDiagnostic('rt-numeric-range', node, diagnosticPhase, '$1 is not in the range of $2', Value(foldedRangeText(rat.den === 1n ? String(rat.num) : `${rat.num}/${rat.den}`, () => LiteralOperandText(node))), Value(displayType(contextual as TypeRecord))) as ThrowCompletion;
@@ -27049,7 +27181,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // rounds (#sec-explicit-conversion), as a literal operand of one is.
       const dec = foldDecimalConstant(node, constDecimalValue, bitwiseConstantValue, conversionOperands.has(node) ? undefined : width);
       if (dec !== null) {
-        journalSet(foldedDecimals, node, { ...dec, width, type: contextual as TypeRecord });
+        recordFold(foldedDecimals, node, { ...dec, width, type: contextual as TypeRecord });
         return contextual;
       }
     }
@@ -31864,7 +31996,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             else if (inner.type === 'UnaryExpression' && (wrapped.operator === '-' || wrapped.operator === '+') && wrapped.UnaryExpression) inner = wrapped.UnaryExpression;
             else break;
           }
-          if (isWellKnownNumericConstant(inner) && !shadowedByProgram('Math')) return n;
+          if (inner.type === 'MemberExpression') return isNumericConstantExpression(inner) ? n : null;
           if (inner.type !== 'IdentifierReference') return null;
           const nm = inner.name;
           // And one neither fold reads, `const K = 6 | 1` or `const K = 2 **
@@ -50878,7 +51010,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (!(name === 'rational' || name === 'complex' || name === 'float128' || (name !== undefined && name.startsWith('decimal')))) continue;
       for (const produced of producedOperands(result)) {
         const lit = literalOperand(produced)
-          ?? (produced.type === 'IdentifierReference' && isNumericConstantExpression(produced) ? produced : null)
+          ?? (numericSourceOf(produced) ? produced : null)
           ?? constantExpressionOperand(produced);
         // Questions BJ and BK: a literal or a constant the type cannot hold is
         // equal to none of its values (#sec-arithmetic-never-promotes), so an
@@ -51685,12 +51817,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     // #sec-check-elision: a computed index into a fixed-length `[N].<T>` whose
     // key is a range counter proven below _N_.
-    if (!Array.isArray(node) && (node as ParseNode).type === 'MemberExpression') {
-      const m = node as unknown as {
-        MemberExpression?: ParseNode, Expression?: ParseNode, IdentifierName?: unknown,
-      };
-      const key = m.Expression as unknown as { type?: string, name?: string } | undefined;
-      if (m.MemberExpression && key && key.type === 'IdentifierReference' && typeof key.name === 'string') {
+    if ('type' in node && node.type === 'MemberExpression') {
+      if (namespaceNumericSource(node)) {
+        journalMembership(constLiteralUses, node, true);
+        recordIntegerContextOperand(node);
+      }
+      const m = node;
+      const key = m.Expression;
+      if (key?.type === 'IdentifierReference') {
         const counter = rangeCounters.findLast((c) => c.name === key.name);
         if (counter && counter.nonNegative) {
           const objType = staticTypeIn(m.MemberExpression, null);
@@ -53155,6 +53289,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // must be fixed or the reassignment has nothing to check against.
           if (isConstDeclaration && n.Initializer) {
             if (!n.TypeAnnotation && !n.Ref) {
+              if (moduleCheckInputs.get(root)?.namespaces?.size) {
+                const namespace = importedNamespace(n.Initializer);
+                if (namespace) namespaceAliases.set(n, namespace);
+              }
               const callable = immutableCallable(n.Initializer);
               if (callable) {
                 bindingFrame.constCallables.set(n.BindingIdentifier.name, callable);
@@ -53174,7 +53312,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               journalSet(literalConstantTypes, n, { type: stringValue, namesLiteral: !!literal });
             } else journalDelete(literalConstantTypes, n);
           }
-          if (!n.TypeAnnotation && !counterType && n.Initializer && isNumericConstantExpression(n.Initializer)) {
+          if (!n.TypeAnnotation && !('Ref' in n && n.Ref) && !counterType && n.Initializer && isNumericConstantExpression(n.Initializer)) {
             const frame = frames[frames.length - 1];
             (isConstDeclaration ? frame.constLiterals : frame.letConstants)
               .add(n.BindingIdentifier.name);
@@ -55125,6 +55263,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
+  // The linker follows renames and re-exports to the declaration. Seed the
+  // same evidence in ordinary checks and after evaluating type expressions.
+  for (const [name, source] of moduleCheckInputs.get(root)?.importCompletions ?? []) {
+    if (typeof source !== 'object') continue;
+    sourceFrame.declaredNames.add(name);
+    sourceFrame.immutableNames.add(name);
+    sourceFrame.constLiterals.add(name);
+    sourceFrame.constClosedInitializers.set(name, source.initializer);
+    if (source.integer !== undefined) sourceFrame.constLiteralValues.set(name, source.integer);
+    if (source.decimal) sourceFrame.constDecimalValues.set(name, source.decimal);
+    if (source.literal) sourceFrame.constLiteralTypes.set(name, source.literal);
+  }
   collectMutations(statementList);
   hoistVarBindings(statementList);
   sweepTypePositions(statementList);
@@ -55171,7 +55321,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   if (session && root.type === 'Module' && !afterTypeEvaluation) {
     const completions = new Map<string, BindingCompletion>();
     for (const name of sourceFrame.declaredNames) {
-      if (importedNames.has(name) || sourceFrame.bindings.has(name) || sourceFrame.constLiterals.has(name)) continue;
+      if (importedNames.has(name) || sourceFrame.bindings.has(name)) continue;
+      if (sourceFrame.constLiterals.has(name)) {
+        const initializer = sourceFrame.constClosedInitializers.get(name);
+        const binding = ModuleBindingDeclaration(root, name);
+        if (initializer && binding?.kind === 'const' && binding.node.type === 'LexicalBinding'
+            && !binding.node.Ref && !binding.node.TypeAnnotation && !binding.node.TypedInitializer) {
+          completions.set(name, { initializer, integer: sourceFrame.constLiteralValues.get(name),
+            decimal: sourceFrame.constDecimalValues.get(name), literal: sourceFrame.constLiteralTypes.get(name) });
+        }
+        continue;
+      }
       const prepared = preparedBindings.get(sourceFrame)?.get(name);
       if (prepared && !bindingReady(prepared)) completions.set(name, 'pending');
       else if (gradualBinding(sourceFrame, name)) completions.set(name, 'gradual');
