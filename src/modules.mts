@@ -12,7 +12,7 @@ import {
   type ImportEntry,
   type ExportEntry,
 } from './static-semantics/all.mts';
-import { type ModuleCheckInputs, CheckCyclicModuleDeclarations, CheckModuleWithImports, ExportedTypesOf, ExportedCallableEvidenceOf, ExportedReferenceBindingsOf, ExportedAliasesOf, ExportedBuilderNodesOf, ExportedClassNodesOf, ExportedConstructorOriginsOf, type ImportedConstructorOrigin, ExportedInterfaceNodesOf, ExportedTypeAliasNodesOf, CheckedInterfaceTypeOf, type ImportedInterface, type ImportedTypeAlias } from './type-system/check.mts';
+import { type ModuleCheckInputs, CheckCyclicModuleDeclarations, CheckModuleWithImports, ExportedTypesOf, type BindingCompletion, BindingCompletionOf, ExportedCallableEvidenceOf, ExportedReferenceBindingsOf, ExportedAliasesOf, ExportedBuilderNodesOf, ExportedClassNodesOf, ExportedConstructorOriginsOf, type ImportedConstructorOrigin, ExportedInterfaceNodesOf, ExportedTypeAliasNodesOf, CheckedInterfaceTypeOf, type ImportedInterface, type ImportedTypeAlias } from './type-system/check.mts';
 import { InstantiateFunctionObject } from './runtime-semantics/all.mts';
 import { collectOverloadGroups, MakeOverloadedFunction } from './abstract-ops/runtime-types.mts';
 import { skipDebugger } from './evaluator.mts';
@@ -427,6 +427,7 @@ function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly Li
   const importedTypes = new Map<string, unknown>();
   const callables = new Map<string, TypeRecord>();
   const importedReferences = new Set<string>();
+  const importCompletions = new Map<string, BindingCompletion>();
   const importedNamespaces = new Map<string, AbstractModuleRecord>();
   const importedBuilders = new Map<string, ParseNode>();
   const importedBuilderModules = new Map<ParseNode, AbstractModuleRecord>();
@@ -454,6 +455,8 @@ function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly Li
     }
     if (!(producer instanceof SourceTextModuleRecord)) continue;
     const bindingName = binding.stringValue();
+    const completion = BindingCompletionOf(producer.ECMAScriptCode, bindingName);
+    if (completion) importCompletions.set(local, completion);
     const callable = ExportedCallableEvidenceOf(producer.ECMAScriptCode, bindingName);
     if (callable) callables.set(local, callable);
     if (ExportedReferenceBindingsOf(producer.ECMAScriptCode)?.has(bindingName)) importedReferences.add(local);
@@ -497,7 +500,7 @@ function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly Li
       importedBuilderModules.set(builder, producer);
     }
   }
-  return { imported: importedTypes, callables, referenceImports: importedReferences, namespaces: importedNamespaces,
+  return { imported: importedTypes, callables, importCompletions, referenceImports: importedReferences, namespaces: importedNamespaces,
     builders: importedBuilders, builderModules: importedBuilderModules, classes: importedClasses, constructors: importedConstructors,
     classModules: importedClassModules, interfaces: importedInterfaces, aliases: importedTypeAliases, sourceModule: module };
 }

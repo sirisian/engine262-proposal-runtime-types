@@ -365,6 +365,7 @@ function cloneFrame(frame: Frame): Frame {
 export interface CheckSession {
   frame: Frame;
   enumNodes: Map<string, ParseNode>;
+  bindingCompletions?: ReadonlyMap<string, BindingCompletion>;
 }
 
 export function CreateCheckSession(): CheckSession {
@@ -1790,6 +1791,15 @@ export function ExportedCallableEvidenceOf(module: ParseNode.Module, name: strin
   return moduleCallableEvidence.get(module)?.get(name);
 }
 
+// A pending initializer and a completed implicit any can both lack a
+// published type. Keep that distinction out of storage and type aliases.
+export type BindingCompletion = 'pending' | 'gradual';
+const moduleBindingCompletions = new WeakMap<ParseNode.Module, ReadonlyMap<string, BindingCompletion>>();
+
+export function BindingCompletionOf(module: ParseNode.Module, name: string): BindingCompletion | undefined {
+  return moduleBindingCompletions.get(module)?.get(name);
+}
+
 const moduleReferenceBindings = new WeakMap<ParseNode.Module, ReadonlySet<string>>();
 
 export function ExportedReferenceBindingsOf(module: ParseNode.Module): ReadonlySet<string> | undefined {
@@ -1809,15 +1819,17 @@ function ImportBindings(module: ParseNode, includeNamespaces = false): ParseNode
 
 // Namespace chains can reach an export outside the namespace's immediate
 // property shape. Record the precise binding consulted during a cyclic check.
-type NamespaceRead = { type?: Known, callable?: Known };
-type NamespaceReads = Map<ParseNode.Module, Map<string, NamespaceRead>>;
+type NamespaceEvidence = { type: Known, callable: Known, completion: BindingCompletion | null };
+type NamespaceReads = Map<ParseNode.Module, Map<string, Partial<NamespaceEvidence>>>;
 
-function namespaceRead(module: ParseNode.Module, name: string, kind: keyof NamespaceRead): Known {
-  return kind === 'type' ? moduleExportedTypes.get(module)?.get(name) ?? null : ExportedCallableEvidenceOf(module, name) ?? null;
+function namespaceRead<K extends keyof NamespaceEvidence>(module: ParseNode.Module, name: string, kind: K): NamespaceEvidence[K] {
+  const result = kind === 'completion' ? BindingCompletionOf(module, name)
+    : kind === 'type' ? moduleExportedTypes.get(module)?.get(name) : ExportedCallableEvidenceOf(module, name);
+  return (result ?? null) as NamespaceEvidence[K];
 }
 let cyclicNamespaceReads: NamespaceReads | undefined;
 
-function namespaceBinding(module: ParseNode.Module, name: string, kind: keyof NamespaceRead): Known {
+function namespaceBinding<K extends keyof NamespaceEvidence>(module: ParseNode.Module, name: string, kind: K): NamespaceEvidence[K] {
   const reading = namespaceRead(module, name, kind);
   if (cyclicNamespaceReads) {
     let bindings = cyclicNamespaceReads.get(module);
@@ -1875,6 +1887,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   const dependencies = new Map<ParseNode.Module, Set<ParseNode.Module>>();
   const previous = entries.map(({ module }) => ({
     module, inputs: moduleCheckInputs.get(module), types: moduleExportedTypes.get(module), aliases: moduleExportedAliases.get(module),
+    completions: moduleBindingCompletions.get(module),
     callables: moduleCallableEvidence.get(module), references: moduleReferenceBindings.get(module), constructors: moduleConstructorOrigins.get(module),
   }));
   const restorePartials = SnapshotModulePartialPublications(members.keys());
@@ -1936,7 +1949,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
         const snapshot = snapshotModuleInput(inputs);
         const prior = observed.get(module);
         if (prior && SameBindingContext(snapshot, prior.inputs) && [...prior.reads].every(([source, bindings]) =>
-          [...bindings].every(([name, read]) => (['type', 'callable'] as const).every((kind) =>
+          [...bindings].every(([name, read]) => (['type', 'callable', 'completion'] as const).every((kind) =>
             !(kind in read) || SameBindingContext(snapshotModuleInput(namespaceRead(source, name, kind)), read[kind]))))) continue;
         let budget = budgets.get(module);
         if (!budget) budgets.set(module, budget = newInferenceResources());
@@ -1989,6 +2002,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
         restoreSourceEntry(moduleCheckInputs, prior.module, prior.inputs);
         restoreSourceEntry(moduleExportedTypes, prior.module, prior.types);
         restoreSourceEntry(moduleCallableEvidence, prior.module, prior.callables);
+        restoreSourceEntry(moduleBindingCompletions, prior.module, prior.completions);
         restoreSourceEntry(moduleExportedAliases, prior.module, prior.aliases);
         restoreSourceEntry(moduleReferenceBindings, prior.module, prior.references);
         restoreSourceEntry(moduleConstructorOrigins, prior.module, prior.constructors);
@@ -4134,6 +4148,7 @@ export interface ModuleCheckInputs {
   namespaces?: ReadonlyMap<string, AbstractModuleRecord>,
   constructors?: ReadonlyMap<string, ImportedConstructorOrigin>,
   referenceImports?: ReadonlySet<string>,
+  importCompletions?: ReadonlyMap<string, BindingCompletion>,
   callables?: ReadonlyMap<string, TypeRecord>,
 }
 
@@ -4500,6 +4515,7 @@ export function CheckModule(module: ParseNode.Module, specifier?: string): Objec
   // a re-export or a renamed export resolves through the same lookup.
   const exported = new Map<string, Known>(session.frame.bindings);
   moduleExportedTypes.set(module as unknown as object, exported);
+  moduleBindingCompletions.set(module, session.bindingCompletions ?? new Map());
   moduleCallableEvidence.set(module, new Map(session.frame.constCallables));
   // A local import may forward an exported reference before linking supplies
   // its producer's binding kind. No referent is read to obtain this evidence.
@@ -4574,7 +4590,8 @@ export function CheckModuleWithImports(module: ParseNode.Module, inputs: ModuleC
   cyclicInference?: InferenceResources): ObjectValue[] {
   const { imported, builders, classes, interfaces, aliases, constructors, namespaces, referenceImports } = inputs;
   moduleCheckInputs.set(module, inputs);
-  if (imported.size === 0 && !aliases?.size && !namespaces?.size && !constructors?.size && !inputs.callables?.size && referenceImports === undefined) {
+  if (imported.size === 0 && !aliases?.size && !namespaces?.size && !constructors?.size && !inputs.callables?.size
+      && !inputs.importCompletions?.size && referenceImports === undefined) {
     return [];
   }
   const session = CreateCheckSession();
@@ -4613,6 +4630,7 @@ export function CheckModuleWithImports(module: ParseNode.Module, inputs: ModuleC
       const locals = new Map(session.frame.bindings);
       for (const name of imported.keys()) locals.delete(name);
       moduleExportedTypes.set(module, locals);
+      moduleBindingCompletions.set(module, session.bindingCompletions ?? new Map());
       const callables = new Map(session.frame.constCallables);
       for (const name of inputs.callables?.keys() ?? []) callables.delete(name);
       moduleCallableEvidence.set(module, callables);
@@ -6844,7 +6862,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const binding = node as ParseNode & { Ref?: boolean, BindingIdentifier?: ParseNode.BindingIdentifier };
     const ref = (borrowed || binding.Ref === true) && binding.type !== 'BindingRestElement';
     const name = binding.BindingIdentifier?.name ?? (binding.type === 'BindingIdentifier' ? binding.name : undefined);
-    if (name && (!preserveExisting || !frame.bindingKinds.has(name))) {
+    // A later checking pass retains the source frame's kinds but starts
+    // with fresh sites. Recover the hoisted var site once in that pass.
+    if (name && (!preserveExisting || !frame.bindingKinds.has(name)
+        || frame === sourceFrame && frame.bindingKinds.get(name) === 'ordinary' && !bindingSites.get(frame)?.has(name))) {
       frame.bindingKinds.set(name, ref ? (mutable ? 'mutable-ref' : 'immutable-ref') : 'ordinary');
       if (!bindingSites.has(frame)) bindingSites.set(frame, new Map());
       bindingSites.get(frame)!.set(name, binding);
@@ -29370,6 +29391,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // something else - a local binding wins, as it does for every other
         // name.
         let bound = lookup(referenced);
+        if (!bound && importedNames.has(referenced) && flowOwner(referenced) === sourceFrame
+            && moduleCheckInputs.get(root)?.importCompletions?.get(referenced) === 'pending') observePendingImport(node);
         // #sec-callable-value-publication: a function value carries its
         // published result even when the contribution never calls it.
         let use: ParseNode = node;
@@ -30523,8 +30546,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // not a new independent annotation for an inferred literal contract.
         const exported = importedNamespaceMember(node);
         if (exported?.BindingName instanceof JSStringValue && 'ECMAScriptCode' in exported.Module) {
-          const type = namespaceBinding(exported.Module.ECMAScriptCode as ParseNode.Module, exported.BindingName.stringValue(), 'type');
+          const source = exported.Module.ECMAScriptCode as ParseNode.Module;
+          const name = exported.BindingName.stringValue();
+          const type = namespaceBinding(source, name, 'type');
           if (type) return type;
+          if (namespaceBinding(source, name, 'completion') === 'pending') observePendingImport(node);
         }
         const capacity = capacityContract(node);
         if (capacity) return capacity;
@@ -41982,6 +42008,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       unlinkedImports = imports;
     }
   }
+  // A link pass may still be waiting for the producer. A new pass with
+  // changed import evidence will revisit these reads. A closed cycle must
+  // not turn its own missing input into a completed gradual contract.
+  let pendingImport: PreparedBinding | undefined;
+  const observePendingImport = (node: ParseNode): void => {
+    pendingImport ??= { node, expression: node, owner: sourceFrame, name: '',
+      constant: false, frames: [sourceFrame], varFrames: [sourceFrame], typeScopes: [] };
+    observeBindingInput(pendingImport);
+  };
   const sourceBindings = new Set<PreparedBinding>();
   // Only completed portable value domains cross passes. Callable inputs
   // distinguish their checking contexts below. Unsupported identities,
@@ -48112,6 +48147,47 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return true;
   };
 
+  // #sec-typed-bindings. An absent record alone does not distinguish an
+  // implicit any from a contract still being computed. Consult the owner
+  // after ordinary lookup, including its flow facts and dependencies.
+  const gradualBinding = (owner: Frame, name: string): boolean => {
+    if (!owner.declaredNames.has(name) || owner.bindingKinds.get(name) !== 'ordinary'
+        || owner.bindings.has(name) || owner.unresolvedAnnotations.has(name) || uninitializedVars.get(owner)?.has(name)) return false;
+    const prepared = preparedBindings.get(owner)?.get(name);
+    if (prepared) return prepared.constant && !!prepared.completed && !prepared.type && bindingReady(prepared);
+    // Mutable bindings and ordinary formals need no initializer inference.
+    // A written annotation on an enclosing pattern governs its leaves too.
+    for (let site = bindingSites.get(owner)?.get(name); site; site = site.parent) {
+      if ('TypeAnnotation' in site && site.TypeAnnotation || 'TypedInitializer' in site && site.TypedInitializer) return false;
+      switch (site.type) {
+        case 'LexicalBinding': return site.parent?.type === 'LexicalDeclaration' && site.parent.LetOrConst === 'let';
+        case 'VariableDeclaration': case 'ForBinding': return true;
+        case 'SingleNameBinding': case 'BindingElement': case 'BindingRestElement': case 'BindingRestProperty':
+          if (site.parent && functionBoundary(site.parent)) return true;
+          break;
+        case 'ObjectBindingPattern': case 'ArrayBindingPattern': case 'BindingProperty': break;
+        default: return false;
+      }
+    }
+    return false;
+  };
+  const gradualOverloadInput = (operand: ParseNode): boolean => {
+    if (operand.type === 'MemberExpression') {
+      const exported = importedNamespaceMember(operand);
+      return !!(exported?.BindingName instanceof JSStringValue && 'ECMAScriptCode' in exported.Module
+        && namespaceBinding(exported.Module.ECMAScriptCode as ParseNode.Module, exported.BindingName.stringValue(), 'completion') === 'gradual');
+    }
+    if (operand.type !== 'IdentifierReference') return false;
+    const name = operand.name;
+    const owner = flowOwner(name);
+    if (owner.dynamicBindings || flowNeedsReplay && !independentFlowFacts.get(owner)?.has(name)) return false;
+    if (owner === sourceFrame && importedNames.has(name)) return moduleCheckInputs.get(root)?.importCompletions?.get(name) === 'gradual';
+    if (gradualBinding(owner, name)) return true;
+    // Catch parameters have no recorded ordinary binding site.
+    const declaration = ResolveBindingDeclaration(operand, name);
+    return declaration?.node.type === 'Catch' && !declaration.node.TypeAnnotation;
+  };
+
   const checkedCallSignatures = new WeakMap<object, SignatureRecord>();
   type CallEvidence = {
     bindings?: ReadonlyMap<string, TypeRecord>;
@@ -48136,7 +48212,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (decoratorCalls.has(c)) return null;
       const context = contextualCallTypes.get(n) ?? (n as unknown as { ContextualType?: TypeRecord }).ContextualType;
       if (spreadCompositeContexts(n, supplied, callee.Signatures, context ?? null, diagnose)) return null;
-      // #sec-erased-overload-arguments. Keep an explicit any in its source
+      // #sec-erased-overload-arguments. Keep each known any in its source
       // position. The shared resolver can check the other arguments and
       // determine whether that occurrence survives name placement.
       // Rank ordinary matches by the value's domain. A numeric constant
@@ -48154,16 +48230,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (!t) {
           if (a.type === 'RefExpression') return { Kind: 'reference' as const, Target: anyTypeRecord };
           const operand = commaFinalOperand(a);
-          // A plain parameter has an implicit any contract. Other missing
-          // inputs (including unfinished inference) supply no type yet.
-          if (operand.type === 'IdentifierReference') {
-            const binding = ResolveBindingDeclaration(operand, operand.name);
-            if (binding?.kind === 'parameter') {
-              const formals = (binding.node as { ArrowParameters?: readonly ParseNode[] }).ArrowParameters ?? ContractFormals(binding.node);
-              if (formals.some((p) => p.type === 'SingleNameBinding' && !p.TypeAnnotation && p.BindingIdentifier?.name === operand.name)) return anyTypeRecord;
-            }
-          }
           if (isNumericConstantExpression(operand) && numberOfConstant(operand) !== null) return makePrimitive('number');
+          if (gradualOverloadInput(operand)) return anyTypeRecord;
         }
         if ((namedItems || checkedAbstractGroup || dependentInputs) && mentionsTypeParameter(t)) return null;
         return t;
@@ -55100,6 +55168,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   }
   if (!invalidTypeGraph) collectCompletedBindings();
+  if (session && root.type === 'Module' && !afterTypeEvaluation) {
+    const completions = new Map<string, BindingCompletion>();
+    for (const name of sourceFrame.declaredNames) {
+      if (importedNames.has(name) || sourceFrame.bindings.has(name) || sourceFrame.constLiterals.has(name)) continue;
+      const prepared = preparedBindings.get(sourceFrame)?.get(name);
+      if (prepared && !bindingReady(prepared)) completions.set(name, 'pending');
+      else if (gradualBinding(sourceFrame, name)) completions.set(name, 'gradual');
+    }
+    session.bindingCompletions = completions;
+  }
   if (invalidTypeGraph) {
     restoreFlow(new Map());
     return errors;
