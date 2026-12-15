@@ -17,7 +17,7 @@ import { NamedCallArguments, NamedCallItemsOf, SetNamedParameterCounts, BuiltinN
 import { assignArguments, resolveOverloadChecked } from '../type-system/overloads.mts';
 import { AssignRuntimeArguments } from '../abstract-ops/argument-distribution.mts';
 import { RuntimeTypeOf, SpecializedFunctionSignatureOf, pushContextualType, popContextualType } from '../type-system/runtime.mts';
-import { EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
+import { ArraySpreadInputs, CaptureArrayInput, EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
 import { anyType, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
 export { ArgumentContexts } from '../type-system/argument-construction.mts';
 import { BeginIteratorConstruction, CompleteIteratorConstruction, EndIteratorConstruction } from '../type-system/iteration-construction.mts';
@@ -154,12 +154,12 @@ type SpreadNumbers = { sources: NumberSources, placed: number[] };
 //   Arguments :
 //     `(` ArgumentList `)`
 //     `(` ArgumentList `,` `)`
-function* ArgumentListEvaluation_Arguments(Arguments: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numbers?: SpreadNumbers): PlainEvaluator<Arguments> {
+function* ArgumentListEvaluation_Arguments(Arguments: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numbers?: SpreadNumbers, arrayStore = false): PlainEvaluator<Arguments> {
   // Runtime spread mode depends on the evaluated value, including variables,
   // calls and properties. Keep the base-language/no-spread path allocation-light.
   if (surroundingAgent.feature('runtime-types')
       && Arguments.some((element) => element.type === 'AssignmentRestElement' || element.type === 'NamedArgument')) {
-    const items = Q(yield* ArgumentListEvaluationItems(Arguments, contexts, undefined, numbers));
+    const items = Q(yield* ArgumentListEvaluationItems(Arguments, contexts, undefined, numbers, arrayStore));
     if (items.some((item) => item.name !== undefined || item.referenceRun) || EmptyReferenceRunsOf(items).length) {
       return NamedCallArguments(items);
     }
@@ -211,6 +211,7 @@ function* ArgumentListEvaluation_Arguments(Arguments: ParseNode.Arguments, conte
       const AssignmentExpression = element as ParseNode.AssignmentExpressionOrHigher;
       const result = EnsureCompletion(yield* EvaluateArgument(AssignmentExpression, contexts));
       if (result.Type !== 'normal') return result;
+      if (arrayStore) CaptureArrayInput(AssignmentExpression, result);
       precedingArgs.push(result.Value);
       RetainArgumentResult(precedingArgs, precedingArgs.length - 1, result);
       // 5. Return precedingArgs.
@@ -224,10 +225,10 @@ function* ArgumentListEvaluation_Arguments(Arguments: ParseNode.Arguments, conte
   return precedingArgs as Arguments;
 }
 
-export function ArgumentListEvaluation(ArgumentsOrTemplateLiteral: ParseNode.TemplateLiteral | ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numbers?: SpreadNumbers) {
+export function ArgumentListEvaluation(ArgumentsOrTemplateLiteral: ParseNode.TemplateLiteral | ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numbers?: SpreadNumbers, arrayStore = false) {
   switch (true) {
     case isArray(ArgumentsOrTemplateLiteral):
-      return ArgumentListEvaluation_Arguments(ArgumentsOrTemplateLiteral, contexts, numbers);
+      return ArgumentListEvaluation_Arguments(ArgumentsOrTemplateLiteral, contexts, numbers, arrayStore);
     case ('type' in ArgumentsOrTemplateLiteral && ArgumentsOrTemplateLiteral.type === 'TemplateLiteral'):
       return ArgumentListEvaluation_TemplateLiteral(ArgumentsOrTemplateLiteral);
     default:
@@ -368,7 +369,7 @@ function* EvaluateArgument(node: ParseNode.AssignmentExpressionOrHigher, context
 
 /** Evaluate source-order argument items once, before an overload binds their names. */
 export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numericInputs?: CallNumericInputs,
-  numbers?: SpreadNumbers): PlainEvaluator<ArgumentItem<Value>[]> {
+  numbers?: SpreadNumbers, arrayStore = false): PlainEvaluator<ArgumentItem<Value>[]> {
   const items: ArgumentItem<Value>[] = [];
   const emptyRuns: number[] = [];
 
@@ -417,9 +418,10 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
         if (method instanceof UndefinedValue) iteratorRecord = Q(yield* GetIterator(spreadObj, 'sync'));
         else iteratorRecord = Q(yield* GetIteratorFromMethod(spreadObj, method));
         const construction = spreadObj instanceof ObjectValue ? SpreadConstructionOf(spreadResult, spreadObj) : undefined;
+        const capture = arrayStore && spreadObj instanceof ObjectValue ? ArraySpreadInputs(spreadResult, spreadObj) : undefined;
         const start = items.length;
         while (true) {
-          const frame = BeginIteratorConstruction(iteratorRecord, spreadObj, construction);
+          const frame = BeginIteratorConstruction(iteratorRecord, spreadObj, construction, capture);
           try {
             const next = EnsureCompletion(yield* IteratorStepValue(iteratorRecord));
             if (next.Type !== 'normal') return next;
@@ -436,6 +438,7 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
     } else {
       const result = EnsureCompletion(yield* EvaluateArgument(element as ParseNode.AssignmentExpressionOrHigher, contexts));
       if (result.Type !== 'normal') return result;
+      if (arrayStore) CaptureArrayInput(element, result);
       items.push(TransferResultDependency(result, { value: result.Value, ...(numericInputs?.has(element) ? { source: element } : {}) }));
     }
   }

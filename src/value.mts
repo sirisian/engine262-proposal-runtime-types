@@ -1,4 +1,4 @@
-import type { StoreAdmission } from './type-system/store-admission.mts';
+import type { NumericStoreInput, StoreAdmission } from './type-system/store-admission.mts';
 import type { ConstructionSelections } from './type-system/result-dependencies.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, type TupleStorageShape } from './type-system/tuple-storage.mts';
 import { type GCMarker } from './host-defined/engine.mts';
@@ -1029,7 +1029,7 @@ export interface ObjectInternalMethods<Self> {
   DefineOwnProperty(this: Self, P: PropertyKeyValue, Desc: Descriptor, choices?: ConstructionSelections, admission?: StoreAdmission): ValueEvaluator<BooleanValue>;
   HasProperty(this: Self, P: PropertyKeyValue): ValueEvaluator<BooleanValue>;
   Get(this: Self, P: PropertyKeyValue, Receiver: Value): ValueEvaluator;
-  Set(this: Self, P: PropertyKeyValue, V: Value, Receiver: Value, choices?: ConstructionSelections, admission?: StoreAdmission): ValueEvaluator<BooleanValue>;
+  Set(this: Self, P: PropertyKeyValue, V: Value, Receiver: Value, choices?: ConstructionSelections, admission?: StoreAdmission, input?: NumericStoreInput): ValueEvaluator<BooleanValue>;
   Delete(this: Self, P: PropertyKeyValue): ValueEvaluator<BooleanValue>;
   OwnPropertyKeys(this: Self): PlainEvaluator<PropertyKeyValue[]>;
   Call?(this: Self, thisArg: Value, args: Arguments): ValueEvaluator;
@@ -1352,7 +1352,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
     return completion;
   }
 
-  * Set(P: PropertyKeyValue, V: Value, Receiver: Value, choices?: ConstructionSelections, admission?: StoreAdmission): ObjectSlotReturn['Set'] {
+  * Set(P: PropertyKeyValue, V: Value, Receiver: Value, choices?: ConstructionSelections, admission?: StoreAdmission, input?: NumericStoreInput): ObjectSlotReturn['Set'] {
     // TODO:
     Q(surroundingAgent.debugger_tryTouchDuringPreview(Receiver as ObjectValue));
     // #sec-readonly-span-type: the one place a store to the element's field
@@ -1426,7 +1426,9 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
       const scalarOwner = ScalarRestOwner(Receiver as ObjectValue);
       if (scalarOwner.ScalarRestGuards?.length && isArrayIndex(P)) {
         admission = undefined;
-        V = Q(yield* PrepareScalarRestStore(Receiver as ObjectValue, P as JSStringValue, V));
+        V = Q(yield* PrepareScalarRestStore(Receiver as ObjectValue, P as JSStringValue, V, input));
+        // The selected candidate has already interpreted this occurrence.
+        input = undefined;
       }
       const tuple = ((scalarOwner.ScalarRestGuards?.length ? scalarOwner : Receiver) as { TypedTuple?: TupleStorageShape }).TypedTuple;
       if (tuple !== undefined && isArrayIndex(P)) {
@@ -1437,11 +1439,19 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
         if (!target || !TupleResizePreserves(tuple, length, nextLength)) {
           return Throw.TypeError('a tuple store cannot change a surviving position contract');
         }
+        if (input) {
+          V = Q(yield* input(target));
+          input = undefined;
+        }
         admission = Q(yield* AdmitStoreValue(Receiver, P, V, target, admission, choices));
         V = admission.value;
       }
       const elementType = (Receiver as { TypedElement?: unknown }).TypedElement;
       if (elementType !== undefined && isArrayIndex(P)) {
+        if (input) {
+          V = Q(yield* input(elementType as TypeRecord));
+          input = undefined;
+        }
         admission = Q(yield* AdmitStoreValue(Receiver, P, V, elementType as TypeRecord, admission, choices));
         V = admission.value;
         const typed = Receiver as { TypedExtent?: number };
@@ -1466,7 +1476,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
       if (spanBacking !== undefined && P instanceof JSStringValue) {
         const index = Number(P.stringValue());
         if (String(index) === P.stringValue()) {
-          Q(yield* WriteArraySpanElement(spanBacking, index, V, choices));
+          Q(yield* WriteArraySpanElement(spanBacking, index, V, choices, input));
           return Value.true;
         }
       }
@@ -1474,7 +1484,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
       if (viewBacking !== undefined && P instanceof JSStringValue) {
         const index = Number(P.stringValue());
         if (String(index) === P.stringValue()) {
-          Q(yield* WriteArrayViewElement(viewBacking, index, V));
+          Q(yield* WriteArrayViewElement(viewBacking, index, V, input));
           return Value.true;
         }
       }

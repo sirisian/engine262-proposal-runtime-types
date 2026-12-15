@@ -1,7 +1,12 @@
+import type { ValueEvaluator } from '../evaluator.mts';
 import { SameType } from './relations.mts';
 import type { TypeRecord } from './records.mts';
 import type { ConstructionSelections } from './result-dependencies.mts';
 import { JSStringValue, RequireType, Q, type Value, type PropertyKeyValue, type PlainEvaluator } from '#self';
+
+/** A closed numeric operand supplied to one intrinsic write. Computing
+ * its representation cannot read a binding, invoke user code or admit it. */
+export type NumericStoreInput = (target: TypeRecord) => ValueEvaluator;
 
 /** Successful evidence belongs to one internal store continuation. It is never
  * attached to a value, descriptor, receiver or ambient execution context. */

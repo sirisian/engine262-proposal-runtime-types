@@ -1,3 +1,4 @@
+import type { NumericStoreInput } from '../type-system/store-admission.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, TupleLengthRange, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import type { ThrowCompletion } from '../completion.mts';
@@ -483,7 +484,7 @@ export function* SetArrayMove(object: ObjectValue, key: JSStringValue, value: Va
   }
 }
 
-export function* PrepareScalarRestStore(object: ObjectValue, key: JSStringValue, value: Value): ValueEvaluator {
+export function* PrepareScalarRestStore(object: ObjectValue, key: JSStringValue, value: Value, input?: NumericStoreInput): ValueEvaluator {
   const owner = ScalarRestOwner(object);
   if (!owner.ScalarRestGuards?.length) return value;
   const index = Number(key.stringValue());
@@ -498,7 +499,7 @@ export function* PrepareScalarRestStore(object: ObjectValue, key: JSStringValue,
   // Other supplied entries belong to the already prepared private tail.
   // Relocation and earlier inserted values cannot be converted again while
   // selecting this one store, even when its new value requires conversion.
-  const values = Q(yield* PrepareScalarRestValues(object, length, supplied, moving ? false : new globalThis.Set([index])));
+  const values = Q(yield* PrepareScalarRestValues(object, length, supplied, moving ? false : new globalThis.Set([index]), input));
   return values![index]!;
 }
 
@@ -525,10 +526,10 @@ function CheckArrayInsertion(plan: ArrayInsertionPlan): ThrowCompletion | undefi
  * in this execution context, can stage its eventual own data definition. A
  * callback's independent writes run in their own context and publish normally. */
 export function* SetArrayInsertion(object: ObjectValue, key: JSStringValue, value: Value,
-  plan: ArrayInsertionPlan | undefined, moving = false): ValueEvaluator<BooleanValue> {
+  plan: ArrayInsertionPlan | undefined, moving = false, input?: NumericStoreInput): ValueEvaluator<BooleanValue> {
   if (!plan) {
     if (moving) return yield* SetArrayMove(object, key, value);
-    return yield* Set(object, key, value, Value.true);
+    return yield* Set(object, key, value, Value.true, undefined, input);
   }
   Q(CheckArrayInsertion(plan));
   const previous = insertionWrites.get(object);
@@ -536,7 +537,7 @@ export function* SetArrayInsertion(object: ObjectValue, key: JSStringValue, valu
   try {
     let result;
     if (moving) result = Q(yield* SetArrayMove(object, key, value));
-    else result = Q(yield* Set(object, key, value, Value.true));
+    else result = Q(yield* Set(object, key, value, Value.true, undefined, input));
     Q(CheckArrayInsertion(plan));
     return result;
   } finally {
@@ -582,10 +583,10 @@ function CheckArrayRemoval(plan: ArrayRemovalPlan): ThrowCompletion | undefined 
 }
 
 export function* SetArrayRemoval(object: ObjectValue, key: JSStringValue, value: Value,
-  plan: ArrayRemovalPlan | undefined, moving = false): ValueEvaluator<BooleanValue> {
+  plan: ArrayRemovalPlan | undefined, moving = false, input?: NumericStoreInput): ValueEvaluator<BooleanValue> {
   if (!plan) {
     if (moving) return yield* SetArrayMove(object, key, value);
-    return yield* Set(object, key, value, Value.true);
+    return yield* Set(object, key, value, Value.true, undefined, input);
   }
   Q(CheckArrayRemoval(plan));
   const previous = removalWrites.get(object);
@@ -593,7 +594,7 @@ export function* SetArrayRemoval(object: ObjectValue, key: JSStringValue, value:
   try {
     let result;
     if (moving) result = Q(yield* SetArrayMove(object, key, value));
-    else result = Q(yield* Set(object, key, value, Value.true));
+    else result = Q(yield* Set(object, key, value, Value.true, undefined, input));
     Q(CheckArrayRemoval(plan));
     return result;
   } finally {

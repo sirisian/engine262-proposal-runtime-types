@@ -4,12 +4,22 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { AddWrittenNames, EffectFreeConstruction, IsDeclaredEnumeratorRead, IsDirectEvalCall, intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 
 const methods = new Set(['with', 'toSpliced', 'sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'splice', 'concat', 'push', 'pop', 'shift', 'unshift', 'reverse', 'copyWithin', 'fill']);
+const storeMethods = new Set(['push', 'unshift', 'splice', 'fill']);
+const stores = new WeakSet<Value>();
+export function IsArrayStoreMethod(name: string): boolean {
+  return storeMethods.has(name);
+}
+export function IsArrayStoreIntrinsic(func: Value): boolean {
+  return stores.has(func);
+}
 const originals = new WeakMap<Realm, Map<string, Value>>();
 const species = new WeakMap<Realm, Descriptor>();
 
 /** Record identities before user code can replace any Array method. */
 export function RememberArrayIntrinsics(realm: Realm, prototype: ObjectValue): void {
-  originals.set(realm, new Map([...methods].map((name) => [name, intrinsicData(prototype, Value(name))!])));
+  const original = new Map([...methods].map((name) => [name, intrinsicData(prototype, Value(name))!]));
+  originals.set(realm, original);
+  for (const name of storeMethods) stores.add(original.get(name)!);
   const constructor = realm.Intrinsics['%Array%'];
   const descriptor = constructor?.properties.get(wellKnownSymbols.species);
   if (descriptor) species.set(realm, descriptor);
@@ -114,7 +124,8 @@ export function ProvenArrayMembers(root: ParseNode, realm: Realm): ReadonlySet<P
       || (typedPrototype as ObjectValue & { Prototype: Value }).Prototype !== prototype || typedPrototype.properties.has(Value('constructor'))) return result;
   const safe = (node: ParseNode): boolean => {
     if (node.type === 'MemberExpression' && fresh(node.MemberExpression)) {
-      const name = node.IdentifierName?.name;
+      const name = node.IdentifierName?.name ?? (node.Expression?.type === 'StringLiteral'
+        && IsArrayStoreMethod(node.Expression.value) ? node.Expression.value : undefined);
       if (name === 'length') return node.parent?.type !== 'AssignmentExpression';
       if (!name || !methods.has(name) || node.parent?.type !== 'CallExpression' || node.parent.CallExpression !== node) return false;
       if (typedPrototype.properties.has(Value(name)) || intrinsicData(prototype, Value(name)) !== originals.get(realm)!.get(name)) return false;

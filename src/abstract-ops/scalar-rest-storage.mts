@@ -1,3 +1,4 @@
+import type { NumericStoreInput } from '../type-system/store-admission.mts';
 import { AssignScalarRests, ScalarRestsAccept, ScalarRestMember, ScalarRestOwner, ScalarRestValues, ScalarRestGuardsAccept, ScalarRestLengthAllowed, type ScalarRestPattern } from '../type-system/scalar-rests.mts';
 import { CarriedTypeRecordOf, DefaultValueOf, RuntimeTypeOf } from '../type-system/runtime.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, type TupleStorageShape } from '../type-system/tuple-storage.mts';
@@ -238,7 +239,7 @@ export function* ConvertScalarRestItems(patterns: readonly ScalarRestPattern[], 
 /** Retain data rather than replaying property Gets. Reentrant changes to any
  * consulted element or acquired guard invalidate this receiving operation. */
 export function* PrepareScalarRestValues(object: ObjectValue, length: number,
-  supplied: ReadonlyMap<number, Descriptor>, converting: boolean | ReadonlySet<number>): PlainEvaluator<Value[] | undefined> {
+  supplied: ReadonlyMap<number, Descriptor>, converting: boolean | ReadonlySet<number>, input?: NumericStoreInput): PlainEvaluator<Value[] | undefined> {
   const owner = ScalarRestOwner(object);
   const guards = owner.ScalarRestGuards;
   if (!guards?.length) return undefined;
@@ -255,7 +256,14 @@ export function* PrepareScalarRestValues(object: ObjectValue, length: number,
   if (!ScalarRestLengthAllowed(owner, length) || (tuple && !TupleResizePreserves(tuple, oldLength, length))) {
     return Throw.TypeError('scalar rest resize would change a surviving position contract or required count');
   }
-  const values = Q(yield* ConvertScalarRestItems(guards, items, (v, t) => RequireType(v, t), (index, type, value) => {
+  // An ordered guard ranks runs before conversion. Treating the position
+  // projection as a union here would force a numeric arm ahead of a String
+  // run and could bypass earlier guards. Keep membership and priority intact.
+  const convert = function* (value: Value, type: TypeRecord, index: number): ValueEvaluator {
+    if (input && items[index]!.convert) value = Q(yield* input(type));
+    return yield* RequireType(value, type);
+  };
+  const values = Q(yield* ConvertScalarRestItems(guards, items, convert, (index, type, value) => {
     const targets = [tuple ? TupleStorageTypeAt(tuple, index, length) : undefined, element,
       backing.TypedProperties?.get(String(index))?.TypeRecord].filter((target): target is TypeRecord => target !== undefined);
     return targets.every((target) => IsSubtype(type, target, []) || (value !== undefined && IsSubtype(RuntimeTypeOf(value), target, [])));

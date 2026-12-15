@@ -6,6 +6,7 @@ import {
   Descriptor,
   INDEX_TYPE,
   JSStringValue,
+  NumberValue,
   ObjectValue,
   TypedNumberValue,
   UndefinedValue,
@@ -19,10 +20,16 @@ import {
 } from '../completion.mts';
 import { MaterializeArrayBytes, StampTypedArray, ArrayViewBufferOf, ArrayViewByteOffsetOf, ArrayViewByteLengthOf, ArraySpanBackingOf, MakeArraySpan, ArrayViewBackingOf, MakeArrayView, RequireArrayViewLive, RequireArraySpanLive } from '../abstract-ops/array-view.mts';
 import { LayoutOf } from '../type-system/layout.mts';
-import type { TypeRecord } from '../type-system/records.mts';
+import { displayType, type TypeRecord } from '../type-system/records.mts';
 import { SameType as SameTypeRecord } from '../type-system/relations.mts';
 import { __ts_cast__ } from '../utils/language.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
+import type { NumericStoreInput } from '../type-system/store-admission.mts';
+import { ArrayInputOf, EvaluateResultValue } from '../type-system/result-dependencies.mts';
+import { LiteralOperandText } from '../type-system/arithmetic.mts';
+import { ArrayStoreTargets, ArrayStoreConstant } from '../type-system/check.mts';
+import { LiteralTextValueAt } from '../static-semantics/NumericValue.mts';
+import { pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { assignProps } from './bootstrap.mts';
 import { bootstrapArrayPrototypeShared, SortIndexedProperties } from './ArrayPrototypeShared.mts';
 import { RequireType, surroundingAgent, ToIndexType } from '#self';
@@ -195,8 +202,36 @@ function ArrayProto_entries(_args: Arguments, { thisValue }: FunctionCallContext
   return CreateArrayIterator(O, 'key+value');
 }
 
+// #sec-intrinsic-array-contracts. Carry the evaluated occurrence to the
+// ordinary store. Only the receiving boundary knows its actual target,
+// especially when several ordered scalar rests can own the position.
+function ArrayStoreArgument(args: Arguments, index: number): NumericStoreInput | undefined {
+  const value = args[index];
+  const source = ArrayInputOf(args, index);
+  if (!source || !(value instanceof NumberValue)) return undefined;
+  return function* (type: TypeRecord): ValueEvaluator {
+    const targets = ArrayStoreTargets(source, type, value.value);
+    if (!targets) return value;
+    for (const target of targets) {
+      const exact = Q(ArrayStoreConstant(source, target));
+      if (exact === null) continue;
+      if (exact === undefined) return LiteralTextValueAt(source, target) ?? value;
+      if (exact instanceof Value) return exact;
+      pushContextualType(target, exact, () => target);
+      try {
+        return yield* EvaluateResultValue(exact);
+      } finally {
+        popContextualType();
+      }
+    }
+    const text = source.type === 'NumericLiteral' || source.type === 'UnaryExpression' ? LiteralOperandText(source) : undefined;
+    return Throw.RangeError('$1 is not in the range of $2', text ? Value(text) : value, Value(displayType(type)));
+  };
+}
+
 /** https://tc39.es/ecma262/#sec-array.prototype.fill */
-function* ArrayProto_fill([value = Value.undefined, start = Value.undefined, end = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+function* ArrayProto_fill(args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  const [value = Value.undefined, start = Value.undefined, end = Value.undefined] = args;
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
   const relativeStart = Q(yield* ToIntegerOrInfinity(start));
@@ -219,9 +254,10 @@ function* ArrayProto_fill([value = Value.undefined, start = Value.undefined, end
     final = Math.min(relativeEnd, len);
   }
   Q(ValidateArrayMutation(O, { length: len, uniform: [{ start: k, count: Math.max(0, final - k) }] }));
+  const input = ArrayStoreArgument(args, 0);
   while (k < final) {
     const Pk: JSStringValue = X(ToString(F(k)));
-    Q(yield* Set(O, Pk, value, Value.true));
+    Q(yield* Set(O, Pk, value, Value.true, undefined, input));
     k += 1;
   }
   return O;
@@ -647,18 +683,17 @@ function* ArrayProto_capacity(_args: Arguments, { thisValue }: FunctionCallConte
 }
 
 /** https://tc39.es/ecma262/#sec-array.prototype.push */
-function* ArrayProto_push(_items: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
-  const items = [..._items];
+function* ArrayProto_push(items: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   const O = Q(ToObject(thisValue));
   let len = Q(yield* LengthOfArrayLike(O));
   const argCount = items.length;
   if (len + argCount > (2 ** 53) - 1) {
     return Throw.TypeError('Cannot make length of array-like object surpass the bounds of an integer index');
   }
-  Q(ValidateArrayMutation(O, { length: len + argCount }));
-  while (items.length > 0) {
-    const E = items.shift()!;
-    Q(yield* Set(O, X(ToString(F(len))), E, Value.true));
+  const finalLength = len + argCount;
+  Q(ValidateArrayMutation(O, { length: finalLength }));
+  for (let i = 0; i < argCount; i += 1) {
+    Q(yield* Set(O, X(ToString(F(len))), items[i]!, Value.true, undefined, ArrayStoreArgument(items, i)));
     len += 1;
   }
   Q(yield* Set(O, Value('length'), F(len), Value.true));
@@ -808,7 +843,7 @@ function* ArrayProto_toSorted([comparator = Value.undefined]: Arguments, { thisV
 
 /** https://tc39.es/ecma262/#sec-array.prototype.splice */
 function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
-  const [start = Value.undefined, deleteCount = Value.undefined, ...items] = args;
+  const [start = Value.undefined, deleteCount = Value.undefined] = args;
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
   const relativeStart = Q(yield* ToIntegerOrInfinity(start));
@@ -851,12 +886,11 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
     k += 1;
   }
   Q(yield* Set(A, Value('length'), F(actualDeleteCount), Value.true));
-  const itemCount = items.length;
-  if (itemCount < actualDeleteCount) {
+  if (insertCount < actualDeleteCount) {
     k = actualStart;
     while (k < len - actualDeleteCount) {
       const from: JSStringValue = X(ToString(F(k + actualDeleteCount)));
-      const to = X(ToString(F(k + itemCount)));
+      const to = X(ToString(F(k + insertCount)));
       const fromPresent = Q(yield* HasProperty(O, from));
       if (fromPresent === Value.true) {
         const fromValue = Q(yield* Get(O, from));
@@ -867,15 +901,15 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
       k += 1;
     }
     k = len;
-    while (k > len - actualDeleteCount + itemCount) {
+    while (k > len - actualDeleteCount + insertCount) {
       Q(yield* DeleteArrayRemoval(O, X(ToString(F(k - 1))), removal));
       k -= 1;
     }
-  } else if (itemCount > actualDeleteCount) {
+  } else if (insertCount > actualDeleteCount) {
     k = len - actualDeleteCount;
     while (k > actualStart) {
       const from: JSStringValue = X(ToString(F(k + actualDeleteCount - 1)));
-      const to = X(ToString(F(k + itemCount - 1)));
+      const to = X(ToString(F(k + insertCount - 1)));
       const fromPresent = Q(yield* HasProperty(O, from));
       if (fromPresent === Value.true) {
         const fromValue = Q(yield* Get(O, from));
@@ -887,14 +921,15 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
     }
   }
   k = actualStart;
-  while (items.length > 0) {
-    const E = items.shift()!;
-    if (removal) Q(yield* SetArrayRemoval(O, X(ToString(F(k))), E, removal));
-    else Q(yield* SetArrayInsertion(O, X(ToString(F(k))), E, insertion));
+  for (let i = 0; i < insertCount; i += 1) {
+    const input = ArrayStoreArgument(args, i + 2);
+    const key = X(ToString(F(k)));
+    if (removal) Q(yield* SetArrayRemoval(O, key, args[i + 2]!, removal, false, input));
+    else Q(yield* SetArrayInsertion(O, key, args[i + 2]!, insertion, false, input));
     k += 1;
   }
-  if (removal) Q(yield* FinishArrayRemoval(O, len - actualDeleteCount + itemCount, removal));
-  else Q(yield* FinishArrayInsertion(O, len - actualDeleteCount + itemCount, insertion));
+  if (removal) Q(yield* FinishArrayRemoval(O, len - actualDeleteCount + insertCount, removal));
+  else Q(yield* FinishArrayInsertion(O, len - actualDeleteCount + insertCount, insertion));
   return A;
 }
 
@@ -1064,11 +1099,9 @@ function* ArrayProto_unshift(args: Arguments, { thisValue }: FunctionCallContext
       k -= 1;
     }
     let j = 0;
-    const items = [...args];
-    while (items.length !== 0) {
-      const E = items.shift()!;
+    while (j < argCount) {
       const jStr = X(ToString(F(j)));
-      Q(yield* SetArrayInsertion(O, jStr, E, insertion));
+      Q(yield* SetArrayInsertion(O, jStr, args[j]!, insertion, false, ArrayStoreArgument(args, j)));
       j += 1;
     }
   }

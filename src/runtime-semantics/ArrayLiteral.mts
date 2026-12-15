@@ -1,3 +1,4 @@
+import { CaptureArrayInput } from '../type-system/result-dependencies.mts';
 import { NumberValue, ObjectValue, Value } from '../value.mts';
 import {
   Evaluate, type PlainEvaluator,
@@ -121,6 +122,7 @@ function* ArrayAccumulation_AssignmentExpression(AssignmentExpression: ParseNode
   const value = member && initResult.Value instanceof NumberValue
     ? Q(CompositeMemberConstant(AssignmentExpression, member) ?? initResult.Value) : initResult.Value;
   X(CreateDataPropertyOrThrow(array, key, value));
+  if (value === initResult.Value) CaptureArrayInput(AssignmentExpression, initResult);
   RetainPropertyResult(array, key, initResult);
   // 5. Return nextIndex + 1.
   return nextIndex + 1;

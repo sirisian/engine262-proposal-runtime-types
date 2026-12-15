@@ -1,13 +1,14 @@
 import { ObjectValue, type Value, type PropertyKeyValue } from '../value.mts';
 import type { IteratorRecord } from '../abstract-ops/iterator-operations.mts';
 import {
-  SpreadConstructionOf, CaptureSpreadDataResult, ConstructionSelectionsOf, TransferResultDependency,
+  type ArraySpreadInputs, SpreadConstructionOf, CaptureSpreadDataResult, ConstructionSelectionsOf, TransferResultDependency,
 } from './result-dependencies.mts';
 
 const intrinsicNextMethods = new WeakSet<ObjectValue>();
 type Capture = {
   iterator: ObjectValue, previous?: Capture,
   source: ReturnType<typeof SpreadConstructionOf>,
+  capture?: ReturnType<typeof ArraySpreadInputs>,
   result?: { Value: Value },
 };
 // A frame belongs only to this iterator's direct intrinsic step. User code and
@@ -17,8 +18,8 @@ export function RegisterArrayIteratorNext(method: ObjectValue): void {
   intrinsicNextMethods.add(method);
 }
 export function BeginIteratorConstruction(record: IteratorRecord, source: Value,
-  selections: ReturnType<typeof SpreadConstructionOf>): Capture | undefined {
-  if (!selections?.size) return undefined;
+  selections: ReturnType<typeof SpreadConstructionOf>, capture?: ReturnType<typeof ArraySpreadInputs>): Capture | undefined {
+  if (!selections?.size && !capture) return undefined;
   let method = record.NextMethod;
   let receiver: Value = record.Iterator;
   // Built-in bound forwarding invokes no user wrapper. Inner bound receivers
@@ -30,7 +31,7 @@ export function BeginIteratorConstruction(record: IteratorRecord, source: Value,
   }
   if (!(method instanceof ObjectValue) || !intrinsicNextMethods.has(method) || !(receiver instanceof ObjectValue)
       || (receiver as ObjectValue & { HostCapturedValues?: readonly Value[] }).HostCapturedValues?.[0] !== source) return undefined;
-  const frame: Capture = { iterator: receiver, source: selections, previous: captures.get(receiver) };
+  const frame: Capture = { iterator: receiver, source: selections, capture, previous: captures.get(receiver) };
   captures.set(receiver, frame);
   return frame;
 }
@@ -39,10 +40,11 @@ export function CaptureArrayIteratorValue(iterator: ObjectValue, key: PropertyKe
   const frame = captures.get(iterator);
   if (!frame || frame.result) return;
   CaptureSpreadDataResult(frame.source, key, result.Value, result);
+  frame.capture?.(key, result);
   frame.result = result;
 }
 export function CompleteIteratorConstruction(frame: Capture | undefined, value: Value, result: object): void {
-  if (frame?.result?.Value === value && ConstructionSelectionsOf(frame.result)?.length) {
+  if (frame?.result?.Value === value && (frame.capture || ConstructionSelectionsOf(frame.result)?.length)) {
     TransferResultDependency(frame.result, result);
   }
 }

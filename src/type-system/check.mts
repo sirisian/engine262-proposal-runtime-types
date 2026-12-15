@@ -1,3 +1,4 @@
+import { CreateRationalValue } from '../intrinsics/Rational.mts';
 import { ConversionSourceGraph, ConversionProvidersIn, InboundConversionDeclaration, ConversionSourceOf } from './class-conversion-evidence.mts';
 import { OrdinaryClassPrototype } from './nominal-prototype.mts';
 import { OrdinaryConstructors, OwnOrdinaryConversions } from './ordinary-conversions.mts';
@@ -48,7 +49,7 @@ import type { TypeDiagnosticRule } from './diagnostic-catalog.mts';
 import { ClassifyDynamicFunction, IsCheckedCode } from './checked-code.mts';
 import { ClassParticipatesInTypes, TypedInvocationSignature } from './class-participation.mts';
 import { LibraryInstanceMembersOf } from './library-members.mts';
-import { ProvenArrayMembers } from './array-intrinsics.mts';
+import { IsArrayStoreMethod, ProvenArrayMembers } from './array-intrinsics.mts';
 import { specializedVectorMethod, vectorSpecialization, SetVectorConstantIndex, vectorIndexOf } from './vector-specialization.mts';
 import { BlockCapturesOf, MatchSpecializationList, SpecializationPatternError, NestedComponentCapturesOf, PrimitiveDeclaresParameters, SpecializationPatternsOf, ValidateSpecializationList } from './specialization-patterns.mts';
 import { AnalyzeCallableGroup, CompareSpecificity, type SelectionResult, SelectApplicableSpecialization, RecordOwnerClauseRejection, RecordDisjointCases } from './specialization-selection.mts';
@@ -1924,7 +1925,7 @@ export function CheckCyclicModuleDeclarations(entries: readonly CyclicCheckEntry
   const results = new ModuleResultInference(members.keys());
   const saved = new Map<PublicationTable, Map<object, unknown>>();
   for (const table of [publishedReturnTypes, inferredConstTypes, inferredCounterTypes, immutableCallableTypes,
-    namedConstantUseCopies, foldedReads, foldedConstants, foldedDecimals, foldedRationals, foldedFloat128s,
+    arrayNumericSources, arrayBitwiseValues, namedConstantUseCopies, foldedReads, foldedConstants, foldedDecimals, foldedRationals, foldedFloat128s,
     storeConstants, contextualNumericConstantMembers, deferredConversionLiterals,
     integerContextOperands, exactConstantOperands, bigIntComparisonOperands]) saved.set(table, new Map());
   const invalidate = (module: ParseNode.Module): void => {
@@ -2479,6 +2480,10 @@ export function IntegerDefaultValue(node: ParseNode | undefined, type: TypeRecor
   if (adapted) return adapted.value === null ? null : undefined;
   const source = defaultConstants.get(node) ?? literalOperand(node);
   if (!source) return undefined;
+  return integerConstantValue(source, type, checked);
+}
+
+function integerConstantValue(source: ParseNode, type: TypeRecord, checked: boolean): Value | null | undefined {
   // Unwrap only for the representation. The original target still checks
   // the predicate, including a named refinement in the static pass.
   let base = type;
@@ -3428,7 +3433,14 @@ const CONSTANT_EXPRESSION_CHILDREN = new Set([
   'ExponentiationExpression', 'UpdateExpression', 'ShiftExpression', 'A', 'B',
 ]);
 function copyConstantExpression(node: ParseNode, resolveName?: (name: ConstantName) => ParseNode | null,
-  deferOperands = false, shareSources = false): ParseNode | null {
+  deferOperands = false, shareSources = false, bitwise?: BitwiseConstantValue): ParseNode | null {
+  if (bitwise && isBitwiseConstantHead(node)) {
+    const value = bitwise(node);
+    if (value === null) return null;
+    const literal = { type: 'NumericLiteral', value: Number(value), SourceText: String(value), location: node.location } as ParseNode.NumericLiteral;
+    if (deferOperands) deferredMemberOperands.add(literal);
+    return literal;
+  }
   const e = node as unknown as Record<string, unknown> & { type: string };
   if (node.type === 'IdentifierReference' || node.type === 'MemberExpression') {
     const template = resolveName?.(node.type === 'IdentifierReference' ? node.name : node);
@@ -3448,7 +3460,7 @@ function copyConstantExpression(node: ParseNode, resolveName?: (name: ConstantNa
     }
     const child = e[key];
     if (CONSTANT_EXPRESSION_CHILDREN.has(key) && child && typeof child === 'object') {
-      const copied = copyConstantExpression(child as ParseNode, resolveName, deferOperands, shareSources);
+      const copied = copyConstantExpression(child as ParseNode, resolveName, deferOperands, shareSources, bitwise);
       if (!copied) {
         return null;
       }
@@ -3496,6 +3508,127 @@ const namedConstantUseCopies = new WeakMap<object, ParseNode>();
 
 export function NamedConstantUseCopy(node: object): ParseNode | undefined {
   return namedConstantUseCopies.get(node);
+}
+
+function fractionOverflowsFloat(fraction: Rat, width: 64 | 128): boolean {
+  return width === 64 ? !Number.isFinite(roundRationalToBinaryFloat(fraction.num, fraction.den, 64))
+    : Float128FromRational(fraction.num, fraction.den).cls === 'infinity';
+}
+
+// The same candidate order governs a statically selected destination and
+// an array position established only when the original operation runs.
+function numericUnionCandidates(node: ParseNode, members: readonly TypeRecord[], evaluated: number | null,
+  value: Rat | null, overflows: (member: TypeRecord) => boolean): readonly TypeRecord[] {
+  const literalDigits = exactOfLiteralText(node);
+  const holds = (m: TypeRecord & { Kind: 'primitive' }): boolean => {
+    if (!value) return false;
+    if (m.Name === 'uint' || m.Name === 'int') return value.den === 1n && fitsNumericType(value.num, m.Name, m.Arguments);
+    if (m.Name === 'bigint') return value.den === 1n;
+    const width = decimalWidthOf(m);
+    if (width !== undefined) {
+      if (literalDigits) return literalDigits.special === undefined && DecimalPartsRepresentable(literalDigits, width);
+      const decimal = fractionAsDecimal(value.num, value.den);
+      return !!decimal && DecimalValueRepresentable(decimal, width);
+    }
+    if (m.Name === 'rational') return rationalFitsType(value.num, value.den, m);
+    const component = m.Name === 'complex' ? ((m.Arguments[0] as TypeRecord | undefined) ?? makePrimitive('number')) : m;
+    const floatWidth = component.Kind === 'primitive' && component.Name === 'number' ? 64 : BinaryFloatWidthOf(component);
+    return floatWidth !== undefined && binaryFloatHoldsExactly(value.num, value.den, floatWidth);
+  };
+  const widthOf = (m: TypeRecord & { Kind: 'primitive' }): number => {
+    const size = m.Arguments[0];
+    if (m.Name === 'uint' || m.Name === 'int') return typeof size === 'number' ? size : 64;
+    if (m.Name === 'bigint') return Number.POSITIVE_INFINITY;
+    const width = decimalWidthOf(m);
+    if (width !== undefined) return width;
+    if (m.Name === 'rational') return typeof size === 'number' ? size : typeof size === 'object' ? Number.POSITIVE_INFINITY : 64;
+    if (m.Name === 'complex') return 2 * (BinaryFloatWidthOf((size as TypeRecord | undefined) ?? makePrimitive('number')) ?? 64);
+    return BinaryFloatWidthOf(m) ?? 64;
+  };
+  const integerMember = (m: TypeRecord & { Kind: 'primitive' }): boolean => m.Name === 'uint' || m.Name === 'int' || m.Name === 'bigint';
+  const order = (x: number, y: number): number => (x === y ? 0 : x < y ? -1 : 1);
+  const integral = value !== null && value.den === 1n;
+  const primitives = members as (TypeRecord & { Kind: 'primitive' })[];
+  const exact = primitives.filter(holds).sort((a, b) => (integral ? order(Number(integerMember(b)), Number(integerMember(a))) : 0)
+    || order(widthOf(a), widthOf(b))
+    || (a.Name === 'uint' && b.Name === 'int' ? -1 : a.Name === 'int' && b.Name === 'uint' ? 1 : 0));
+  // A binary float holding the Number exactly, as SelectUnionMember finds
+  // it at run time: `0.1` at `float32 | float64` is the `float64` one.
+  const asFraction = evaluated === null ? null : numberAsFraction(evaluated);
+  const holdsNumber = (m: TypeRecord & { Kind: 'primitive' }): boolean => {
+    if (!asFraction || integerMember(m) || decimalWidthOf(m) !== undefined || m.Name === 'rational') return false;
+    const component = m.Name === 'complex' ? ((m.Arguments[0] as TypeRecord | undefined) ?? makePrimitive('number')) : m;
+    const floatWidth = component.Kind === 'primitive' && component.Name === 'number' ? 64 : BinaryFloatWidthOf(component);
+    return floatWidth !== undefined && binaryFloatHoldsExactly(asFraction.num, asFraction.den, floatWidth);
+  };
+  exact.push(...primitives.filter((m) => !exact.includes(m) && holdsNumber(m)).sort((a, b) => order(widthOf(a), widthOf(b))));
+  // Past the members that hold the value, an integer holds none of it, and
+  // a binary float holds it rounded where it does not overflow.
+  const rounding = (m: TypeRecord & { Kind: 'primitive' }): boolean => {
+    if (integerMember(m)) return false;
+    const width = m.Name === 'float128' || m.Name === 'complex' || decimalWidthOf(m) !== undefined || m.Name === 'rational' ? undefined : BinaryFloatWidthOf(m);
+    if (width === undefined) return true;
+    return literalDigits ? !LiteralOverflowsBinaryFloat(node, width) : !overflows(m);
+  };
+  return [...exact, ...primitives.filter((m) => !exact.includes(m) && rounding(m))];
+}
+
+// #sec-intrinsic-array-contracts. Keep only closed numeric syntax. The
+// producing operand is selected immediately after its ordinary evaluation,
+// before another argument can execute this same call site recursively.
+const arrayNumericSources = new WeakMap<ParseNode, ParseNode>();
+const arrayBitwiseValues = new WeakMap<ParseNode, bigint>();
+export function ArrayNumericSourceOf(node: ParseNode): ParseNode | undefined {
+  return arrayNumericSources.get(ProducingOperand(node));
+}
+
+const arrayBitwise: BitwiseConstantValue = (node) => arrayBitwiseValues.get(node) ?? null;
+
+// A Number or any arm preserves the ordinary input. A failed candidate
+// does not preclude a later member. The actual Set still checks the union.
+export function ArrayStoreTargets(source: ParseNode, target: TypeRecord, value: number): readonly TypeRecord[] | undefined {
+  const type = refinementBaseOf(target) ?? target;
+  if (type.Kind !== 'union') return type.Kind === 'primitive' && isNumericOperandName(type.Name) && type.Name !== 'number' ? [type] : undefined;
+  const members = type.Members.filter((m) => m.Kind === 'primitive' && isNumericOperandName(m.Name));
+  if (!members.length || type.Members.some((m) => m.Kind === 'any' || (m.Kind === 'primitive' && m.Name === 'number'))) return undefined;
+  const integer = integerLiteral(source, false, members.some((m) => m.Kind === 'primitive' && m.Name === 'bigint'));
+  const exact = typeof integer === 'bigint' ? integerAsRational(integer) : foldExactRational(source, () => null, 0, arrayBitwise);
+  if (type.Members.some((m) => m.Kind === 'literal' && m.Value instanceof NumberValue
+      && Object.is(R(m.Value), value)) && (!Number.isInteger(value) || (exact?.den === 1n && BigInt(value) === exact.num))) return undefined;
+  return numericUnionCandidates(source, members, value, exact, () => false);
+}
+
+// Specialize only closed digits and operators. Never repeat a binding read,
+// selection, getter or other user code. Null means the value cannot fit.
+export function ArrayStoreConstant(source: ParseNode, type: TypeRecord): Value | ThrowCompletion | ParseNode.AssignmentExpressionOrHigher | null | undefined {
+  if (type.Kind !== 'primitive') return undefined;
+  if (isIntegerValueType(type) || type.Name === 'bigint') {
+    const integer = integerConstantValue(source, type, true);
+    if (integer !== undefined || type.Name !== 'bigint') return integer;
+    // A point or exponent rules out the integer-only fold. A BigInt can
+    // still take an integral exact fraction, even beyond Number precision.
+    const fraction = foldRationalConstant(source, arrayBitwise);
+    if (fraction) return fraction.den === 1n ? Value(fraction.num) : null;
+    return undefined;
+  }
+  if (literalOperand(source)) return literalHeldByDigits(source, type) === false ? null : undefined;
+  const binary = BinaryFloatWidthOf(type);
+  if (binary === 64 || binary === 128) {
+    if (source.type === 'ExponentiationExpression' && integerPowerOverflowsFloat(source, binary)) return null;
+    const fraction = foldRationalConstant(source, arrayBitwise);
+    if (fraction && fractionOverflowsFloat(fraction, binary)) return null;
+  }
+  const width = decimalWidthOf(type);
+  if (width === undefined && type.Name !== 'float128' && type.Name !== 'rational') return undefined;
+  if (type.Name === 'rational') {
+    const fraction = foldRationalConstant(source, arrayBitwise);
+    if (fraction) {
+      if (!rationalFitsType(fraction.num, fraction.den, type)) return null;
+      return CreateRationalValue(fraction.num, fraction.den, surroundingAgent.currentRealmRecord, type);
+    }
+  }
+  const copy = copyConstantExpression(source, undefined, true, false, arrayBitwise);
+  return copy as ParseNode.AssignmentExpressionOrHigher | null;
 }
 
 // Replacing arithmetic with a value must still perform every binding read
@@ -24982,59 +25115,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       && Object.is(R(m.Value), evaluated)) && (!Number.isInteger(evaluated) || (value?.den === 1n && BigInt(evaluated) === value.num))) {
       return { Kind: 'literal', Base: makePrimitive('number'), Value: Value(evaluated) };
     }
-    const literalDigits = exactOfLiteralText(node);
-    const holds = (m: TypeRecord & { Kind: 'primitive' }): boolean => {
-      if (!value) return false;
-      if (m.Name === 'uint' || m.Name === 'int') return value.den === 1n && fitsNumericType(value.num, m.Name, m.Arguments);
-      if (m.Name === 'bigint') return value.den === 1n;
-      const width = decimalWidthOf(m);
-      if (width !== undefined) {
-        if (literalDigits) return literalDigits.special === undefined && DecimalPartsRepresentable(literalDigits, width);
-        const decimal = fractionAsDecimal(value.num, value.den);
-        return !!decimal && DecimalValueRepresentable(decimal, width);
-      }
-      if (m.Name === 'rational') return rationalFitsType(value.num, value.den, m);
-      const component = m.Name === 'complex' ? ((m.Arguments[0] as TypeRecord | undefined) ?? makePrimitive('number')) : m;
-      const floatWidth = component.Kind === 'primitive' && component.Name === 'number' ? 64 : BinaryFloatWidthOf(component);
-      return floatWidth !== undefined && binaryFloatHoldsExactly(value.num, value.den, floatWidth);
-    };
-    const widthOf = (m: TypeRecord & { Kind: 'primitive' }): number => {
-      const size = m.Arguments[0];
-      if (m.Name === 'uint' || m.Name === 'int') return typeof size === 'number' ? size : 64;
-      if (m.Name === 'bigint') return Number.POSITIVE_INFINITY;
-      const width = decimalWidthOf(m);
-      if (width !== undefined) return width;
-      if (m.Name === 'rational') return typeof size === 'number' ? size : typeof size === 'object' ? Number.POSITIVE_INFINITY : 64;
-      if (m.Name === 'complex') return 2 * (BinaryFloatWidthOf((size as TypeRecord | undefined) ?? makePrimitive('number')) ?? 64);
-      return BinaryFloatWidthOf(m) ?? 64;
-    };
-    const integerMember = (m: TypeRecord & { Kind: 'primitive' }): boolean => m.Name === 'uint' || m.Name === 'int' || m.Name === 'bigint';
-    const order = (x: number, y: number): number => (x === y ? 0 : x < y ? -1 : 1);
-    const integral = value !== null && value.den === 1n;
-    const primitives = members as (TypeRecord & { Kind: 'primitive' })[];
-    const exact = primitives.filter(holds).sort((a, b) => (integral ? order(Number(integerMember(b)), Number(integerMember(a))) : 0)
-      || order(widthOf(a), widthOf(b))
-      || (a.Name === 'uint' && b.Name === 'int' ? -1 : a.Name === 'int' && b.Name === 'uint' ? 1 : 0));
-    // A binary float holding the Number exactly, as SelectUnionMember finds
-    // it at run time: `0.1` at `float32 | float64` is the `float64` one.
-    const asFraction = evaluated === null ? null : numberAsFraction(evaluated);
-    const holdsNumber = (m: TypeRecord & { Kind: 'primitive' }): boolean => {
-      if (!asFraction || integerMember(m) || decimalWidthOf(m) !== undefined || m.Name === 'rational') return false;
-      const component = m.Name === 'complex' ? ((m.Arguments[0] as TypeRecord | undefined) ?? makePrimitive('number')) : m;
-      const floatWidth = component.Kind === 'primitive' && component.Name === 'number' ? 64 : BinaryFloatWidthOf(component);
-      return floatWidth !== undefined && binaryFloatHoldsExactly(asFraction.num, asFraction.den, floatWidth);
-    };
-    exact.push(...primitives.filter((m) => !exact.includes(m) && holdsNumber(m)).sort((a, b) => order(widthOf(a), widthOf(b))));
-    // Past the members that hold the value, an integer holds none of it, and
-    // a binary float holds it rounded where it does not overflow.
-    const rounding = (m: TypeRecord & { Kind: 'primitive' }): boolean => {
-      if (integerMember(m)) return false;
-      const width = m.Name === 'float128' || m.Name === 'complex' || decimalWidthOf(m) !== undefined || m.Name === 'rational' ? undefined : BinaryFloatWidthOf(m);
-      if (width === undefined) return true;
-      return literalDigits ? !LiteralOverflowsBinaryFloat(node, width) : constantOverflowsFloat(node, m) === null;
-    };
     let range = true;
-    for (const member of [...exact, ...primitives.filter((m) => !exact.includes(m) && rounding(m))]) {
+    for (const member of numericUnionCandidates(node, members, evaluated, value, (m) => constantOverflowsFloat(node, m) !== null)) {
       let adapted: Known = null;
       const admitted = speculate(() => {
         const before = errors.length;
@@ -25107,8 +25189,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // nothing and keeps the infinity the type has.
       const rational = foldRationalConstant(core);
       if (!rational) return null;
-      const overflows = width === 64 ? !Number.isFinite(roundRationalToBinaryFloat(rational.num, rational.den, 64))
-        : Float128FromRational(rational.num, rational.den).cls === 'infinity';
+      const overflows = fractionOverflowsFloat(rational, width);
       const written = ((core as { sourceText?: string }).sourceText ?? '').replace(/\s+/g, ' ');
       return overflows ? (negative ? `-(${written})` : written) : null;
     }
@@ -30730,6 +30811,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           if (key instanceof SymbolValue) return currentMethodRead(node, base, key, memberReadType(base, key));
           if (typeof key === 'string') {
+            if ((base?.Kind === 'array' || base?.Kind === 'tuple') && IsArrayStoreMethod(key)) {
+              return arrayContract(node, base, key);
+            }
             const libraryMember = collectionMemberType(base, key) ?? VectorMaskMethodSignature(base, key);
             if (libraryMember) return libraryMember;
           }
@@ -30840,7 +30924,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // as a `number`, since the checker cannot tell `[1, 'a']` written
           // inline from a declared tuple and the run time answers a Number there.
           if (receiver && (receiver.Kind === 'array' || receiver.Kind === 'tuple') && m.IdentifierName
-              && ['with', 'toSpliced', 'sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'splice', 'concat', 'push', 'unshift'].includes(m.IdentifierName.name)) {
+              && (['with', 'toSpliced', 'sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'concat'].includes(m.IdentifierName.name) || IsArrayStoreMethod(m.IdentifierName.name))) {
             return arrayContract(node, receiver, m.IdentifierName.name);
           }
           if (receiver && receiver.Kind === 'tuple') {
@@ -30982,6 +31066,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 errors.push(completion.Value as ObjectValue);
                 return null;
               }
+              // A writable window's prototype can supply a replacement.
+              if (name === 'fill') return anyTypeRecord;
               const sig = ArrayMethodSignature(name, spanElement, receiver!);
               if (sig) {
                 return sig;
@@ -31146,6 +31232,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // #sec-vector-lanes: a lane read by a computed key has the lane type.
           // The key must be numeric: `v["lane"]` names a method, not a lane.
           const numericKey = literalIndex !== undefined || (computedKeyBase?.Kind === 'primitive' && isNumericValueTypeName((computedKeyBase as { Name?: string }).Name));
+          // A computed name may select a method. Keep the element
+          // judgment for numeric indices and canonical index strings.
+          if (!numericKey && (receiver?.Kind === 'array' || receiver?.Kind === 'tuple')
+              && node.parent?.type === 'CallExpression' && node.parent.CallExpression === node) {
+            const keys = memberKeys(m);
+            if (!keys?.every((key) => typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key))) return anyTypeRecord;
+          }
           if (numericKey && receiver && receiver.Kind === 'primitive' && (receiver as { Name?: string }).Name === 'vector') {
             const lane = (receiver as { Arguments: readonly unknown[] }).Arguments[0];
             if (lane && typeof lane === 'object') return lane as Known;
@@ -48014,7 +48107,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const start = integer(args[1], 0); const end = integer(args[2], length);
       if (start === null || end === null) return;
       for (let index = relative(start) + 1; index < relative(end); index += 1) if (move(relative(start), index)) return;
-      const value = args[0] ? staticType(args[0]) : undefinedType;
+      const slot = slots[relative(start)];
+      const value = args[0] && relative(start) < relative(end) && slot?.Kind === 'primitive' && isNumericOperandName(slot.Name) && isNumericConstantExpression(args[0])
+        ? staticTypeIn(args[0], slot) : args[0] ? staticType(args[0]) : undefinedType;
       for (let index = relative(start); index < relative(end); index += 1) if (store(index, value)) return;
       return;
     }
@@ -48050,7 +48145,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     // Growth encounters storage outside the established tuple before insertion.
     if (inserted > removed) return;
-    for (let index = 0; index < inserted; index += 1) if (store(from + index, staticType(args[index + 2]))) return;
+    for (let index = 0; index < inserted; index += 1) {
+      const slot = slots[from + index];
+      const argument = args[index + 2];
+      const value = slot?.Kind === 'primitive' && isNumericOperandName(slot.Name) && isNumericConstantExpression(argument)
+        ? staticTypeIn(argument, slot) : staticType(argument);
+      if (store(from + index, value)) return;
+    }
   };
 
   const arrayContract = (member: ParseNode, receiver: TypeRecord, name: string): Known => {
@@ -48136,10 +48237,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (['map', 'flatMap', 'forEach'].includes(name)) {
       return ArrayMethodSignature(name === 'flatMap' ? 'map' : name, element, receiver);
     }
-    if (['push', 'pop', 'shift', 'unshift'].includes(name)) return ArrayMethodSignature(name, element, receiver);
+    // checkTupleMutation checks the actual destinations where known. The
+    // union of all positions is not a context for an individual insertion.
+    const input = receiver.Kind === 'tuple' && IsArrayStoreMethod(name) ? anyTypeRecord : element;
+    if (['push', 'pop', 'shift', 'unshift', 'fill'].includes(name)) return ArrayMethodSignature(name, input, receiver);
     // The remaining existing array signatures keep their argument policy;
     // only fresh container storage is changed here.
-    const signature = ArrayMethodSignature(name, element, receiver);
+    const signature = ArrayMethodSignature(name, input, receiver);
     return signature?.Kind === 'function' ? { ...signature, Signatures: signature.Signatures.map((sig) => ({ ...sig, Return: copy })) } : anyTypeRecord;
   };
 
@@ -48822,8 +48926,41 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return { contexts, numericInputs };
   };
 
+  const recordArrayInput = (node: ParseNode): void => {
+    for (const operand of producedOperands(node)) {
+      journalDelete(arrayNumericSources, operand);
+      if (!isNumericConstantExpression(operand)) continue;
+      const source = closeNumericSource(operand, constClosedInitializer);
+      if (!source || mathSources.has(source)) continue;
+      journalSet(arrayNumericSources, operand, source);
+      // A shift in a non-integer context contributes its ordinary Number.
+      // Keep the original operands too, for an integer of a specific width.
+      constantParts(source, (part) => {
+        if (isBitwiseConstantHead(part) && !arrayBitwiseValues.has(part)) {
+          const value = bitwiseConstantValue(part);
+          if (value !== null) journalSet(arrayBitwiseValues, part, value);
+        }
+        return false;
+      }, 0, isBitwiseConstantHead);
+    }
+  };
+
   const checkCallArguments = (c: { CallExpression?: ParseNode, Arguments?: readonly ParseNode[] | null }, callee: Known, n: ParseNode): void => {
     if (c.Arguments) {
+      // The property may be an alias or a getter. No argument context or
+      // diagnostic follows from this candidate alone. EvaluateCall guards
+      // the selected function and the receiving array before using it.
+      if (c.CallExpression && (n.type === 'CallExpression' || n.type === 'OptionalExpression')
+          && patternExpression(c.CallExpression)?.type === 'MemberExpression') {
+        for (const argument of c.Arguments) {
+          if (argument.type === 'AssignmentRestElement') {
+            for (const source of producedOperands(argument.AssignmentExpression)) {
+              if (source.type !== 'ArrayLiteral') continue;
+              for (const item of source.ElementList) if (item.type !== 'SpreadElement') recordArrayInput(item);
+            }
+          } else if (argument.type !== 'NamedArgument') recordArrayInput(argument);
+        }
+      }
       journalDelete(abstractCallSignatures, c.Arguments);
       journalDelete(checkedNumberCallViews, c.Arguments);
     }

@@ -6,7 +6,7 @@ import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBind
   surroundingAgent, EnsureCompletion, Evaluate, GetValue, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
   ClassFamilyOf, NumberValue, isTypedNumber, Value as MakeValue } from '#self';
-import { ConstructOperandView } from './check.mts';
+import { ArrayNumericSourceOf, ConstructOperandView } from './check.mts';
 import { DeclaredPropertyLocationType, DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 
 // These keys are internal completions, immutable bindings or data descriptors, never returned values,
@@ -149,6 +149,32 @@ export function CaptureSpreadDataResult(source: ReturnType<typeof SpreadConstruc
   else constructionSelections.delete(result);
 }
 
+// Numeric evidence belongs to this evaluated argument, never to a shared
+// Number. Only an original array store reads it, at the reached write.
+const arrayInputs = new WeakMap<object, ParseNode>();
+export function CaptureArrayInput(node: ParseNode, result: { Value: Value }): void {
+  if (!(result.Value instanceof NumberValue) || isTypedNumber(result.Value)) return;
+  const source = ArrayNumericSourceOf(node);
+  if (source) arrayInputs.set(result, source);
+}
+export function ArrayInputOf(args: readonly (Value | undefined)[], index: number): ParseNode | undefined {
+  const result = ArgumentResultOf(args, index);
+  return result && arrayInputs.get(result);
+}
+
+// A fresh spread contributes only the element actually read by the intrinsic
+// iterator, and only if the initializer still owns that data property.
+export function ArraySpreadInputs(result: object, owner: ObjectValue) {
+  const literal = literalArguments.get(result);
+  if (literal?.owner !== owner) return undefined;
+  return (key: PropertyKeyValue, read: { Value: Value }): void => {
+    const entry = literal.entries.get(propertyIdentity(key));
+    if (!entry?.argument || entry.value !== read.Value || !IsLiteralPropertySource(owner.properties.get(key), entry.descriptor)) return;
+    const source = arrayInputs.get(entry.argument);
+    if (source) arrayInputs.set(read, source);
+  };
+}
+
 // Argument and parameter receipts belong to a particular invocation. Ordinary
 // reads of the same value never consult these tables.
 const argumentResults = new WeakMap<readonly (Value | undefined)[], Map<number, { value: Value, result: object }>>();
@@ -157,7 +183,7 @@ const parameterResults = new WeakMap<object, { value: Value | undefined, result:
 
 export function RetainArgumentResult(args: readonly (Value | undefined)[], index: number, result: object | undefined): void {
   const value = args[index];
-  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result) && !literalArguments.has(result))) return;
+  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result) && !literalArguments.has(result) && !arrayInputs.has(result))) return;
   let entries = argumentResults.get(args);
   if (!entries) argumentResults.set(args, entries = new Map());
   entries.set(index, { value, result });
@@ -524,6 +550,7 @@ export function RetainCheckedResult(completion: object | undefined, type: TypeRe
   if (!completion) return;
   constructionSelections.delete(completion);
   literalArguments.delete(completion);
+  arrayInputs.delete(completion);
   if (constructGroups(type)) constructViews.set(completion, type);
   else constructViews.delete(completion);
   if (type.Kind === 'object' || type.Kind === 'function' || (sourceNominal(type) && type.Constructor instanceof ObjectValue)) accepted.set(completion, type);
@@ -536,6 +563,9 @@ export function TransferResultDependency<T extends object>(from: object, to: T, 
   const view = constructViews.get(from);
   if (view) constructViews.set(to, view);
   else constructViews.delete(to);
+  const input = construction && arrayInputs.get(from);
+  if (input) arrayInputs.set(to, input);
+  else arrayInputs.delete(to);
   const args = construction && literalArguments.get(from);
   if (args) literalArguments.set(to, args);
   else literalArguments.delete(to);
@@ -558,7 +588,7 @@ export function RetainPropertyResult(object: ObjectValue, key: PropertyKeyValue,
     const selections = constructionSelections.get(completion);
     const pending = aggregateSelections.get(object);
     if (pending) {
-      const argument = constructViews.has(completion) || literalArguments.has(completion) ? completion : undefined;
+      const argument = constructViews.has(completion) || literalArguments.has(completion) || arrayInputs.has(completion) ? completion : undefined;
       if (argument) CaptureLiteralPropertySource(descriptor);
       if (selections?.length || argument) pending.set(propertyIdentity(key), { key, descriptor, value: descriptor.Value!, selections, argument });
       else pending.delete(propertyIdentity(key));

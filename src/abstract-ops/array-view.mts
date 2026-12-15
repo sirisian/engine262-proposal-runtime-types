@@ -1,3 +1,4 @@
+import type { NumericStoreInput } from '../type-system/store-admission.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { Q, X, type ThrowCompletion } from '../completion.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
@@ -402,7 +403,7 @@ function PlacedArrayOverElement(backing: ArrayViewBacking, index: number): Objec
 }
 
 /** An element write: the store check first, then encode at the same position. */
-export function* WriteArrayViewElement(backing: ArrayViewBacking, index: number, value: Value): PlainEvaluator<boolean> {
+export function* WriteArrayViewElement(backing: ArrayViewBacking, index: number, value: Value, input?: NumericStoreInput): PlainEvaluator<boolean> {
   const live = RequireArrayViewLive(backing);
   if (live) {
     return live;
@@ -444,6 +445,7 @@ export function* WriteArrayViewElement(backing: ArrayViewBacking, index: number,
     }
     return true;
   }
+  if (input) value = Q(yield* input(backing.Element));
   const converted = Q(yield* RequireType(value, backing.Element));
   // Admission can execute user conversions. Recheck the view and index before
   // touching bytes; a tracking view may have lost this element in the meantime.
@@ -812,7 +814,7 @@ export function* ReadArraySpanElement(backing: ArraySpanBacking, index: number):
  * element type by the array's own store path, so nothing is re-checked here:
  * a window does not get to choose the type of storage it does not own.
  */
-export function* WriteArraySpanElement(backing: ArraySpanBacking, index: number, value: Value, choices?: ConstructionSelections): PlainEvaluator<boolean> {
+export function* WriteArraySpanElement(backing: ArraySpanBacking, index: number, value: Value, choices?: ConstructionSelections, input?: NumericStoreInput): PlainEvaluator<boolean> {
   // #sec-readonly-span-type: the one place a store through a window lands, so
   // the one place a read-only window refuses it - whoever asks, typed or not.
   if (backing.ReadOnly) {
@@ -825,7 +827,7 @@ export function* WriteArraySpanElement(backing: ArraySpanBacking, index: number,
   if (!Number.isInteger(index) || index < 0 || index >= backing.Length) {
     return Throw.RangeError('$1 is out of range', Value(String(index)));
   }
-  Q(yield* SetValueOnObject(backing.Source, Value(String(backing.Offset + index)), value, Value.true, choices));
+  Q(yield* SetValueOnObject(backing.Source, Value(String(backing.Offset + index)), value, Value.true, choices, input));
   return true;
 }
 

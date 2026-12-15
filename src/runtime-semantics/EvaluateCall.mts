@@ -1,3 +1,4 @@
+import { IsArrayStoreIntrinsic } from '../type-system/array-intrinsics.mts';
 import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
 import { CheckWhereCall } from '../type-system/where-predicates.mts';
 import { OriginalFragmentFunction, ReplacedFragmentReach } from '../type-system/fragment-library.mts';
@@ -222,7 +223,11 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
       argList = NamedCallArguments(items);
     } else {
       const numbers = numberView?.numberSources && { sources: numberView.numberSources, placed: [] as number[] };
-      argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers));
+      // Lookup fixes the callable. A later argument or index coercion can
+      // still give an ordinary array its first backing contract. Only the
+      // reached store can decide whether to use the closed source.
+      const arrayStore = !signature && surroundingAgent.feature('runtime-types') && IsArrayStoreIntrinsic(func);
+      argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers, arrayStore));
       if (numberView && numbers) numberView = { ...numberView, fixedNumberInputs: numbers.placed };
     }
     // proposal-runtime-types #sec-overload-resolution: the checking side
