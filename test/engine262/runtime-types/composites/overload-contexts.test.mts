@@ -273,3 +273,74 @@ test('a generic tag can be bound separately from a closed key parameter', () => 
     function f<T:type>(k:K,t:T){return String(k.x);}
     ${wide} f(${key},uint8(2));`)).toBe('44');
 });
+
+// #sec-independent-composite-arguments. A result binding supplies a type
+// within a declaration. Determining which declaration survives is separate.
+const withBound = 'function f<T:type extends uint8>(k:Composite.<{x:T}>,t:string):T{return k.x;}';
+const competitor = 'function f(k:Composite.<{x:uint16}>,t:boolean):uint8{return 9;}';
+const together = withBound + competitor;
+const intoByte = (args: string) => `const y:uint8=f(${args});String(y);`;
+const freshCall = intoByte(`${key},"ok"`);
+const noMatch = { bodyEntered: false, diagnostic: { code: 'RT_CALL_ARGUMENT' } };
+
+test.each([false, true])('all competing declarations still participate (reverse %s)', (reverse) => {
+  const pair = (other: string) => reverse ? other + withBound : withBound + other;
+  const sameTag = competitor.replace('t:boolean', 't:string');
+  expect(evaluated(pair(competitor) + freshCall)).toBe('44');
+  expect(observeScript(pair(sameTag) + freshCall)).toMatchObject(noMatch);
+  expect(evaluated(pair(sameTag.replace('):uint8', '):uint16')) + freshCall)).toBe('44');
+  const broad = pair('function f(k,t:string):uint8{return 3;}');
+  expect(evaluated(broad + freshCall)).toBe('3');
+  expect(evaluated(broad + intoByte('Composite.<{x:uint8}>({x:300}),"ok"'))).toBe('44');
+});
+
+test('two fresh keys take an independent width together and each getter runs once', () => {
+  // Exclude the rival by its declared result. The first getter could
+  // replace the global Composite before the second lookup.
+  const pair = together.replace('t:string', 't:Composite.<{x:T}>').replace('return k.x;', 'log+="f";return k.x;')
+    .replace('):uint8{return 9;', '):boolean{return false;');
+  const source = (letter: string) => `Composite({get x(){log+="${letter}";return 300;}})`;
+  expect(evaluated('let log="";' + pair + intoByte(`t:${source('t')},k:${source('k')}`) + 'log+"/"+y;')).toBe('tkf/44');
+  expect(evaluated('let log="";' + pair + intoByte(`${source('k')},${source('t')}`) + 'log+"/"+y;')).toBe('ktf/44');
+});
+
+test('a guarded second lookup keeps a competitor that can receive the replacement result', () => {
+  const pair = together.replace('t:string', 't:Composite.<{x:T}>');
+  const first = 'Composite({get x(){log+="k";globalThis.Composite=o=>{log+="r";return true;};return uint16(300);}})';
+  const last = 'Composite({get x(){log+="t";return 300;}})';
+  expect(evaluated('let log="";' + pair + intoByte(`${first},${last}`) + 'log+"/"+y;')).toBe('kr/9');
+  const stable = 'let log="";const C=Composite;';
+  expect(evaluated(stable + pair + intoByte(`${first},${last.replace('Composite', 'C')}`) + 'log+"/"+y;')).toBe('kt/44');
+});
+
+test('the final named contribution can exclude a rival and earlier expressions still run', () => {
+  expect(evaluated('let log="";' + together + intoByte(`t:(log+="a",true),k:Composite({get x(){log+="b";return 300;}}),t:(log+="c","ok")`)
+    + 'log+"/"+y;')).toBe('abc/44');
+  expect(evaluated(together + intoByte(`k:${key},t:true`))).toBe('9');
+});
+
+for (const [kind, source, yielded] of [['Array', '[C]', 'this[0]'], ['Object', '{k:C}', 'this.k']]) {
+  test(`a final tag determines the ${kind} spread source while dispatch consumes its iterator`, () => {
+    for (const [item, value] of [[yielded, '44'], ['Composite.<{x:uint8}>({x:19})', '19']]) {
+      const spread = source.replace('C', 'Composite({get x(){log+="g";return 300;}})');
+      const code = `let log="";${kind}.prototype[Symbol.iterator]=function*(){log+="i";yield ${item};};`;
+      expect(evaluated(together + code + intoByte(`...${spread},t:"ok"`) + 'log+"/"+y;')).toBe('gi/' + value);
+    }
+  });
+}
+
+test('a spread cannot supply the discriminator through its storage or an overwritten name', () => {
+  const use = (args: string) => `let out="";try{${intoByte(args)}out=String(y);}catch(e){out=e.name;}out;`;
+  expect(evaluated(together + use(`...[${key},"ok"]`))).toBe('TypeError');
+  expect(evaluated(together + use(`t:"ok",...{k:${key}}`))).toBe('TypeError');
+  expect(evaluated(together + use(`...{k:${key}},t:"ok"`))).toBe('44');
+  expect(evaluated(together + `const args=Composite.<[string]>(["ok"]);` + intoByte(`${key},...args`))).toBe('44');
+});
+
+test('the declared result alone can exclude an incompatible rival around a spread', () => {
+  const different = together.replace('):uint8{return 9;', '):boolean{return false;');
+  expect(evaluated(different + intoByte(`...[${key},"ok"]`))).toBe('44');
+  expect(evaluated(different + intoByte(`...{k:${key},t:"ok"}`))).toBe('44');
+  expect(evaluated(different.replace('t:string', 't:T') + intoByte(`...[${key}],t:2`))).toBe('44');
+  expect(evaluated(different.replace(' extends uint8', '') + intoByte(`...[${key}],t:"ok"`))).toBe('44');
+});

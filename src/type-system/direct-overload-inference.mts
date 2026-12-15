@@ -88,6 +88,23 @@ export function scalarConstraint(p: TypeParameterRecord): TypeRecord | undefined
   return p.Kind === 'type' && !p.Arity && !p.Variadic && p.Constraint && scalarDomain(p.Constraint) ? p.Constraint : undefined;
 }
 
+/** #sec-computed-constraints. Match this declaration's own result before
+ * inspecting any arguments. An already resolved scalar bound can confirm
+ * the whole expected domain, but cannot supply a missing expectation. */
+export function directResultParameter(binders: readonly TypeParameterRecord[], result: TypeRecord | null | undefined,
+  context: TypeRecord | null | undefined, inputs: readonly TypeRecord[]): TypeParameterRecord | undefined {
+  if (!context || result?.Kind !== 'parameter') return undefined;
+  const owner = binders.find((p) => p.Name === result.Name
+    && (!result.CapturedDeclaration || p.Declaration === result.CapturedDeclaration));
+  if (!owner || owner.Kind !== 'type' || owner.Arity || owner.Variadic || !directInferenceEvidence(context)) return undefined;
+  if (!owner.ConstraintNode && (!owner.Constraint || owner.Constraint.Kind === 'any')) {
+    // Unconstrained direct inputs still use their ordinary argument join.
+    return inputs.some((t) => t.Kind === 'parameter' && t.Name === owner.Name) ? undefined : owner;
+  }
+  const bound = scalarConstraint(owner);
+  return bound && SameType(context, bound) ? owner : undefined;
+}
+
 /** Infer each candidate independently after placement. Each occurrence of a
  * direct formal contributes to the same union as ordinary parameter binding. */
 export function directOverloadBindings(binders: readonly TypeParameterRecord[], written: readonly TypeRecord[],

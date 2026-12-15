@@ -25,7 +25,7 @@ import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord,
 import { CompositeMembership, HasCompositeSingleton, MayMatchComposite, PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
 import { compositeShapeOf, AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
 import { scalarContribution, decimalWidthOf, hasNumberMember } from './literal-fit.mts';
-import { directInferenceEvidence, directOverloadBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
+import { directOverloadBindings, directResultParameter, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { TupleStorageShapeOf } from './tuple-storage.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
@@ -676,16 +676,10 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
   let contributions: Map<number, TypeRecord> | undefined;
   let excluded = false;
   let pending = false;
-  // Only an independent, closed expectation for this declaration's own
-  // result parameter can fix a shape before the fresh arguments are read.
-  const result = sig.ReturnType;
-  const owner = context && result?.Kind === 'parameter' && binders.find((p) =>
-    p.Name === result.Name && (!result.CapturedDeclaration || p.Declaration === result.CapturedDeclaration));
-  if (owner && context && owner.Kind === 'type' && !owner.Arity && !owner.Variadic
-      && !owner.ConstraintNode && (!owner.Constraint || owner.Constraint.Kind === 'any')
-      && !written.some((t) => t.Kind === 'parameter' && t.Name === owner.Name) && directInferenceEvidence(context)) {
-    fixed = new Map([[owner.Name, context]]);
-  }
+  // Fix the expected domain before inspecting nested inputs or comparing
+  // invariant locations. Direct contributions still have to fit below.
+  const owner = directResultParameter(binders, sig.ReturnType, context, written);
+  if (owner && context) fixed = new Map([[owner.Name, context]]);
   // Equality with a known location admits exactly one binding. Substitute
   // that contract into every occurrence, including ordinary value positions,
   // so a conflicting argument can eliminate the candidate before dispatch.
@@ -717,7 +711,7 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
       if (!source) return undefined;
       const index = placed.indices[i];
       const ref = placed.receivers[i].byReference;
-      const seeded = binder === owner && context && SameType(context, constraint);
+      const seeded = binder === owner;
       const singleton = ref ? source : singletonAt(index, constraint);
       if (!singleton && !seeded && IsAssignable(source, constraint)) {
         pending = true;

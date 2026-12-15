@@ -127,7 +127,7 @@ import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadat
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
-import { excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
+import { directResultParameter, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
 import { type CheckedNumberView, dependentCallSignature, independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
@@ -48367,7 +48367,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     if (possible.length !== 1) return true;
     const [sig] = possible;
-    const contexts = ArgumentContexts(args, sig.Parameters);
+    // #sec-independent-composite-arguments. The expected result can close a
+    // nested field even when the spread's values and count are unknown. Use
+    // only the determined source positions, never a guessed argument list.
+    const binders = sig.TypeParameters;
+    const owner = binders?.length && context && directResultParameter(binders, sig.Return, context, sig.Parameters.map((p) => p.Type));
+    let parameters = sig.Parameters;
+    if (binders && owner && context) {
+      const fixed = new Map([[owner.Name, context]]);
+      if (!excludedBySpecialization(binders, fixed)) {
+        parameters = parameters.map((p) => mentionsTypeParameter(p.Type)
+          ? { ...p, Type: substituteFreeTypeParameters(p.Type, fixed, [owner.Declaration])! } : p);
+      }
+    }
+    const contexts = ArgumentContexts(args, parameters);
     for (const source of fresh) {
       const field = fields.get(source);
       const shape = field && contexts.get(field.operand);
@@ -48545,6 +48558,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (possible) {
             const withheld = argTypes.map((t, i) => fresh.includes(i) ? null : t);
             const applied = dependentCallSignature(possible, withheld, namedItems, withheld, singletonAt, context);
+            // A guarded creation can leave the call incomplete. If its
+            // only possible declaration already fails on independent
+            // evidence, no value of that creation can rescue the call.
+            if (diagnose && !complete && applied?.excluded) {
+              reportType('rt-call-argument', n, 'the known arguments and result context exclude the only remaining signature');
+              return null;
+            }
             const contexts = applied?.excluded || applied?.pending ? undefined : ArgumentContexts(supplied, applied?.Parameters ?? possible.Parameters, complete ? namedItems : undefined);
             for (const i of fresh) {
               const destination = establishedComposite(contexts?.get(sources[i]) ?? null, possible.View!);
