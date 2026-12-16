@@ -21,10 +21,10 @@ import { LookupClassType, StampTypedCollection, soleSignatureParameterTypes, Req
 import { NumberValue, ObjectValue, Value } from '../value.mts';
 import { bindLibraryTypeArguments, TakeLibraryApplication } from '../type-system/library-type-arguments.mts';
 import { typeArgumentNameOf } from '../type-system/type-argument-order.mts';
-import { NamedCallItemsOf } from '../abstract-ops/named-call.mts';
+import { NamedCallItemsOf, SetCheckedNumberView } from '../abstract-ops/named-call.mts';
 import { ResolveBinding } from '../execution-context/ExecutionContext.mts';
 import { ArgumentListEvaluation } from './all.mts';
-import { ArgumentListEvaluationItems, BindCallArgumentItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
+import { ArgumentNumbers, ForwardedNumbers, ArgumentListEvaluationItems, BindCallArgumentItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
 import { ClassFamilyOf, ClassTypeContextOf, ConstructArrayOfType, GenericClassDeclarationOf, ResolveConstructorOperand, SpecializationForConstruction } from './RuntimeTypesDeclarations.mts';
 import { isOrdinaryObject, surroundingAgent } from '#self';
 import {
@@ -115,6 +115,8 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
       libraryParameters = libraryConstructParameters(name, appliedLibraryTypes ?? []);
     }
   }
+  const numbers = args && ArgumentNumbers(args);
+  let numberView = numbers?.view;
   let argList;
   let resultContract: ConstructResultContract | undefined;
   // 5. If arguments is empty, let argList be a new empty List.
@@ -122,8 +124,10 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     const sole = view[0][0].Signatures.length === 1 ? view[0][0].Signatures[0] : undefined;
     const checkedCall = args && AbstractCallSignaturesOf(args);
     const contexts = checkedCall?.contexts ?? (args && sole ? ArgumentContexts(args, sole.Parameters) : undefined);
-    const items = args ? Q(yield* ArgumentListEvaluationItems(args, contexts, checkedCall?.numericInputs)) : [];
-    const checked = Q(yield* BindConstructView(view, constructor, items, checkedCall?.numericInputs));
+    const items = args ? Q(yield* ArgumentListEvaluationItems(args, contexts, checkedCall?.numericInputs, numbers?.spread)) : [];
+    const forwarded = ForwardedNumbers(numberView?.numericEvidence);
+    const checked = Q(yield* BindConstructView(view, constructor, items, checkedCall?.numericInputs, forwarded));
+    numberView = forwarded && { numericEvidence: forwarded.placed };
     argList = checked.args;
     resultContract = checked.result;
   } else if (args === undefined) {
@@ -142,7 +146,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
         if (types) contexts = ArgumentContexts(args, info.names.map((Name, i) => ({ Name, Rest: info.rests[i], Ref: info.refs[i], Optional: info.omittable[i], Type: types[i] })));
       }
     }
-    argList = Q(yield* ArgumentListEvaluation(args, contexts));
+    argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers?.spread));
   }
   if (libraryParameters) {
     const items = NamedCallItemsOf(argList);
@@ -254,6 +258,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
         if (selected && IsConstructor(selected)) actualConstructor = selected;
       }
     }
+    if (numberView) SetCheckedNumberView(argList, actualConstructor, numberView);
     completion = EnsureCompletion(yield* Construct(actualConstructor, argList));
     if (completion.Type !== 'normal') return completion;
   } finally {

@@ -1,7 +1,9 @@
 import { ObjectValue } from '../value.mts';
 import { Q, X } from '../completion.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { SetCheckedNumberView } from '../abstract-ops/named-call.mts';
 import { ArgumentListEvaluation } from './all.mts';
+import { ArgumentNumbers } from './ArgumentListEvaluation.mts';
 import {
   Assert,
   Construct,
@@ -25,12 +27,14 @@ export function* Evaluate_SuperCall({ Arguments }: ParseNode.SuperCall) {
   // 3. Let func be ! GetSuperConstructor().
   const func = X(GetSuperConstructor());
   // 4. Let argList be ? ArgumentListEvaluation of Arguments.
-  const argList = Q(yield* ArgumentListEvaluation(Arguments));
+  const numbers = ArgumentNumbers(Arguments);
+  const argList = Q(yield* ArgumentListEvaluation(Arguments, undefined, numbers.spread));
   // 5. If IsConstructor(func) is false, throw a TypeError exception.
   if (!IsConstructor(func)) {
     return Throw.TypeError('super ($1) is not a constructor', func);
   }
   // 6. Let result be ? Construct(func, argList, newTarget).
+  if (numbers.view) SetCheckedNumberView(argList, func, numbers.view);
   const result = Q(yield* Construct(func, argList, newTarget as FunctionObject));
   // 7. Let thisER be GetThisEnvironment().
   const thisER = GetThisEnvironment();

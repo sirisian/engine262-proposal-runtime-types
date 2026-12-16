@@ -10,6 +10,7 @@ type Capture = {
   source: ReturnType<typeof SpreadConstructionOf>,
   capture?: ReturnType<typeof ArraySpreadInputs>,
   result?: { Value: Value },
+  operand?: object,
 };
 // A frame belongs only to this iterator's direct intrinsic step. User code and
 // independent iterators cannot acquire the producing spread's selections.
@@ -40,13 +41,15 @@ export function CaptureArrayIteratorValue(iterator: ObjectValue, key: PropertyKe
   const frame = captures.get(iterator);
   if (!frame || frame.result) return;
   CaptureSpreadDataResult(frame.source, key, result.Value, result);
-  frame.capture?.(key, result);
+  frame.operand = frame.capture?.(key, result);
   frame.result = result;
 }
-export function CompleteIteratorConstruction(frame: Capture | undefined, value: Value, result: object): void {
+export function CompleteIteratorConstruction(frame: Capture | undefined, value: Value, result: object): object | undefined {
   if (frame?.result?.Value === value && (frame.capture || ConstructionSelectionsOf(frame.result)?.length)) {
     TransferResultDependency(frame.result, result);
+    return frame.operand;
   }
+  return undefined;
 }
 export function EndIteratorConstruction(frame: Capture | undefined): void {
   if (!frame) return;

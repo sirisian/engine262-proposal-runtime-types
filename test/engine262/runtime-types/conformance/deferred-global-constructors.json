@@ -906,11 +906,29 @@
       "source": "class C{constructor(n:uint8){}}function f(){new C(...[\"s\"]);}f();",
       "expected": {
         "completion": "throw",
+        "bodyEntries": 1,
+        "errorClass": "TypeError"
+      }
+    },
+    {
+      "name": "new: a known constructor receives the actual yield from a fresh array",
+      "source": "let log=\"\";class C{constructor(n:uint8){log+=String(n);}}function f(){new C(...[\"s\"]);}Array.prototype[Symbol.iterator]=function*(){log+=\"i\";yield uint8(7);};f();log;",
+      "expected": {
+        "completion": "normal",
+        "bodyEntries": 1,
+        "value": "i7"
+      }
+    },
+    {
+      "name": "new: a known call checks a guaranteed tuple contribution before entry",
+      "source": "class C{constructor(n:uint8){}}function f(){new C(...Composite.<[string]>([\"s\"]));}f();",
+      "expected": {
+        "completion": "throw",
         "bodyEntries": 0,
         "errorClass": "StaticTypeError",
         "diagnostic": {
-          "code": "RT_CALL_ARGUMENT",
-          "rule": "rt-call-argument",
+          "code": "RT_ASSIGNABILITY",
+          "rule": "rt-assignability",
           "phase": "static"
         }
       }

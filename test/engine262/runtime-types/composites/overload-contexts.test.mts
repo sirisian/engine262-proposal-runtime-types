@@ -245,8 +245,11 @@ test('a lexical shadow is an ordinary function even at a uniquely determined par
 });
 
 test('deferral preserves known failures of the written inputs and single-signature checks', () => {
+  const array = `function only(v:boolean){return "x";}only(...[${key}]);`;
+  expect(observeScript(array)).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  expect(evaluated('Array.prototype[Symbol.iterator]=function*(){yield true;};' + array)).toBe('x');
   for (const code of [
-    `function only(v:boolean){return "x";}only(...[${key}]);`,
+    'function only(v:boolean){}function g(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){only(...s);}',
     defs + `f(...{k:${key}},unknown:3);`,
     defs + `f(...{k:${key}},t:3);`,
     defs + `f(...[${key}],t:3);`,

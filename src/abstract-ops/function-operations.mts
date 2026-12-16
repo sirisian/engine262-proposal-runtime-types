@@ -84,7 +84,7 @@ import {
   InitializePrivateMethods,
   getActiveScriptId,
 } from './all.mts';
-import { NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
+import { CheckedNumberViewOf, NamedCallItemsOf, SelectedNamedArguments } from './named-call.mts';
 import {
   GetActiveScriptOrModule, TransferResultDependency, SelectionOfValue, ConstructionSelectionsOf, type ConstructionSelections,
   Realm,
@@ -781,7 +781,8 @@ function* FunctionConstructSlot(this: FunctionObject, argumentsList: Arguments, 
   const ctorOverloads = (F as { OverloadFunctions?: readonly Value[] }).OverloadFunctions;
   if (!selectedBody && surroundingAgent.feature('runtime-types') && ctorOverloads && ctorOverloads.length > 1) {
     const signatures = Q(yield* SignaturesOf(F as unknown as Value));
-    const resolution = Q(yield* resolveOverloadChecked(signatures, argumentsList as readonly Value[], undefined, NamedCallItemsOf(argumentsList)));
+    const resolution = Q(yield* resolveOverloadChecked(signatures, argumentsList as readonly Value[], undefined, NamedCallItemsOf(argumentsList),
+      undefined, { checkedView: CheckedNumberViewOf(argumentsList, F) }));
     if (resolution.Kind === 'none') {
       surroundingAgent.executionContextStack.pop(calleeContext);
       return Throw.TypeError('no overload of $1 matches these arguments', F);

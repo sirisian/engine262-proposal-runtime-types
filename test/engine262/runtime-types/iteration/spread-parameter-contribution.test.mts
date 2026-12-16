@@ -1,19 +1,24 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError } from '../harness.mts';
+import { evaluated, expectStaticTypeError, observeScript } from '../harness.mts';
 
-// #sec-static-iteration-contribution: a required parameter that no other
-// argument can fill, and that "rejects both omission and every possible
-// yielded value", is a type error at a single trailing spread; "the rule
-// applies to ordinary calls, constructor calls and super calls". A fresh
-// literal array yields its elements. A mutable array's or collection's storage
-// type "does not by itself constrain its Symbol.iterator method", so it
-// establishes nothing.
-
-test('a literal array spread is judged by its elements', () => {
-  expectStaticTypeError('function f(a: uint8) {} f(...["x"]);');
-  expectStaticTypeError('function f(a: uint8, b: uint8) {} f(...["x", "y"]);');
-  expectStaticTypeError('class C { constructor(a: uint8) {} } new C(...["x"]);');
-  expectStaticTypeError('class B { constructor(a: uint8) {} } class D extends B { constructor() { super(...["x"]); } }');
+// #sec-static-iteration-contribution, #sec-spread-argument-contexts.
+// Even a fresh Array can have a replacement iterator. Its element
+// initializers can receive contexts but cannot prove a negative call.
+test('a fresh array is checked against its actual contributions', () => {
+  for (const source of [
+    'function f(a: uint8) {} f(...["x"]);',
+    'function f(a: uint8, b: uint8) {} f(...["x", "y"]);',
+    'class C { constructor(a: uint8) {} } new C(...["x"]);',
+    'class B { constructor(a: uint8) {} } class D extends B { constructor() { super(...["x"]); } } new D();',
+  ]) {
+    expect(observeScript(source)).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  }
+  const declaration = 'class B { constructor(a:uint8) {} } class D extends B { constructor() { super(...["x"]); } }';
+  expect(evaluated(declaration + '"unused";')).toBe('unused');
+  const hook = 'Array.prototype[Symbol.iterator]=function*(){yield uint8(7);};';
+  expect(evaluated(hook + 'function f(a:uint8){return String(a);}f(...["x"]);')).toBe('7');
+  expectStaticTypeError('function f(a:uint8){} f(...Composite.<[string]>(["x"]));');
+  expectStaticTypeError('function f(a:uint8){}function g(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){f(...s);}');
 });
 
 test('literal elements adopt the parameter type, as direct arguments do', () => {

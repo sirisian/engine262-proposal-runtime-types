@@ -11,11 +11,11 @@ import { ContractPartsOf } from '../type-system/predicate-implication.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { constructAlternatives, constructResult, displayType, makePrimitive, substituteTypeParameters, type ConstructContract, type FunctionRecord, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
 import { IsOfType, RuntimeTypeOf, currentTypeParameterFrame, instantiateTypeInFrame, bindTypeParameter, copyTypeParameterFrame, InCapturedTypeContext, NewTypeParameterEnvironment, PublishedConstructContract, type CapturedTypeContext, type StructuralValueObservations } from '../type-system/runtime.mts';
-import type { ConstructInput } from '../type-system/overloads.mts';
+import type { ConstructInput, NumericInputs } from '../type-system/overloads.mts';
 import { SameArgumentPlacement, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { EvaluateContractPredicate, LookupClassType, PopContractReturn, PushContractReturn } from '../abstract-ops/runtime-types.mts';
 import { SameType } from '../type-system/relations.mts';
-import { BindCallArgumentItems, TrySelectCallView } from './ArgumentListEvaluation.mts';
+import { BindCallArgumentItems, TrySelectCallView, type ForwardedNumbers } from './ArgumentListEvaluation.mts';
 
 /** The expression that supplied the operand owns its contract. Never attach a
  * view to the constructor, which may have other, independent consumers. */
@@ -153,7 +153,7 @@ function sameRoute(first: ConstructArm, next: ConstructArm, compareTypes = false
 /** Find an input route for every possible target before any selected member
  * Get or entry predicate. Independent families retain their own promises. */
 function* selectConstructArms(alternatives: readonly (readonly FunctionRecord[])[], target: Value,
-  items: readonly ArgumentItem<Value>[], numericInputs?: CallNumericInputs): PlainEvaluator<ConstructArm[][]> {
+  items: readonly ArgumentItem<Value>[], numericInputs?: CallNumericInputs, evidence?: NumericInputs): PlainEvaluator<ConstructArm[][]> {
   const plan: ConstructArm[][] = [];
   let firstArm: ConstructArm | undefined;
   for (const families of alternatives) {
@@ -163,7 +163,7 @@ function* selectConstructArms(alternatives: readonly (readonly FunctionRecord[])
     for (const family of families) {
       const closed = family.Signatures.map((s) => closeSignature(s, target, items));
       const signatures = closed.map((arm) => arm.signature);
-      const match = Q(yield* TrySelectCallView(signatures, items, undefined, numericInputs, true));
+      const match = Q(yield* TrySelectCallView(signatures, items, undefined, numericInputs, true, evidence));
       if (match.Kind === 'ambiguous') {
         if (!match.Deferred) return Throw.TypeError('the call to $1 is ambiguous between overloads', target);
         ambiguous = true;
@@ -188,8 +188,9 @@ function* selectConstructArms(alternatives: readonly (readonly FunctionRecord[])
   return plan;
 }
 
-export function* BindConstructView(alternatives: readonly (readonly FunctionRecord[])[], target: Value, items: readonly ArgumentItem<Value>[], numericInputs?: CallNumericInputs): PlainEvaluator<{ args: Arguments, result: ConstructResultContract }> {
-  const plan = Q(yield* selectConstructArms(alternatives, target, items, numericInputs));
+export function* BindConstructView(alternatives: readonly (readonly FunctionRecord[])[], target: Value,
+  items: readonly ArgumentItem<Value>[], numericInputs?: CallNumericInputs, numbers?: ReturnType<typeof ForwardedNumbers>): PlainEvaluator<{ args: Arguments, result: ConstructResultContract }> {
+  const plan = Q(yield* selectConstructArms(alternatives, target, items, numericInputs, numbers?.source));
   const first = plan[0][0];
   const arms = plan.flat();
   // Omission reaches the real constructor, whose default may have effects.
@@ -217,7 +218,7 @@ export function* BindConstructView(alternatives: readonly (readonly FunctionReco
     }
     return byReference ? supplied : value;
   }
-  const args = Q(yield* BindCallArgumentItems(items, target, { Parameters: parameters }, undefined, first.groups, numericInputs, receive));
+  const args = Q(yield* BindCallArgumentItems(items, target, { Parameters: parameters }, undefined, first.groups, numericInputs, receive, numbers));
   const results: ResultAlternative[] = [];
   const bound = new Map<ConstructContract, BoundPredicate>();
   const checkedEntries = new Map<BoundPredicate, ParseNode.WhereClause | undefined>();

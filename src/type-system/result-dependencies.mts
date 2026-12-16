@@ -6,7 +6,7 @@ import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBind
   surroundingAgent, EnsureCompletion, Evaluate, GetValue, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
   ClassFamilyOf, NumberValue, isTypedNumber, Value as MakeValue } from '#self';
-import { type ArrayNumericInput, ArrayNumericSourceOf, ConstructOperandView } from './check.mts';
+import { type ArrayNumericInput, ArrayNumericSourceOf, ConstructOperandView, IsSpreadNumberSource } from './check.mts';
 import { DeclaredPropertyLocationType, DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 
 // These keys are internal completions, immutable bindings or data descriptors, never returned values,
@@ -49,7 +49,7 @@ export type ConstructionSelection = {
 export type ConstructionSelections = readonly ConstructionSelection[];
 const constructionSelections = new WeakMap<object, ConstructionSelections>();
 type AggregateEntry = {
-  key: PropertyKeyValue, descriptor: object, value: Value, selections?: ConstructionSelections, argument?: object,
+  key: PropertyKeyValue, descriptor: object, value: Value, selections?: ConstructionSelections, argument?: object, operand?: ParseNode,
 };
 const aggregateSelections = new WeakMap<ObjectValue, Map<string | SymbolValue, AggregateEntry>>();
 // A literal element is the same contribution across attribute-only changes.
@@ -101,7 +101,7 @@ export function CompleteConstructionSelections<T extends object>(object: ObjectV
     // Ordinary replacement/deletion or a decorator cannot attach a child
     // construction's choice to a different receiving descriptor/value.
     if (!current || !IsDataDescriptor(current) || current.Value !== entry.value) continue;
-    if (entry.argument && IsLiteralPropertySource(current, entry.descriptor)) {
+    if ((entry.argument || entry.operand) && IsLiteralPropertySource(current, entry.descriptor)) {
       (args ??= new Map()).set(propertyIdentity(entry.key), entry);
     }
     if (entry.selections && current === entry.descriptor) {
@@ -162,16 +162,18 @@ export function ArrayInputOf(args: readonly (Value | undefined)[], index: number
   return result && arrayInputs.get(result);
 }
 
-// A fresh spread contributes only the element actually read by the intrinsic
-// iterator, and only if the initializer still owns that data property.
+// A fresh spread contributes only the data initializer actually read by
+// name or by the intrinsic iterator. A new definition breaks identity even
+// if its value is the same. The caller checks the source against this call.
 export function ArraySpreadInputs(result: object, owner: ObjectValue) {
   const literal = literalArguments.get(result);
   if (literal?.owner !== owner) return undefined;
-  return (key: PropertyKeyValue, read: { Value: Value }): void => {
+  return (key: PropertyKeyValue, read: { Value: Value }): ParseNode | undefined => {
     const entry = literal.entries.get(propertyIdentity(key));
-    if (!entry?.argument || entry.value !== read.Value || !IsLiteralPropertySource(owner.properties.get(key), entry.descriptor)) return;
-    const source = arrayInputs.get(entry.argument);
+    if (!entry || entry.value !== read.Value || !IsLiteralPropertySource(owner.properties.get(key), entry.descriptor)) return;
+    const source = entry.argument && arrayInputs.get(entry.argument);
     if (source) arrayInputs.set(read, source);
+    return entry.operand;
   };
 }
 
@@ -581,7 +583,7 @@ export function TransferResultDependency<T extends object>(from: object, to: T, 
 /** A fresh data property's committed descriptor owns its initializer's evidence.
  * Replacing or deleting that descriptor cannot leave evidence on the new slot.
  * Call only after an ordinary literal/copy/iterator-result creation succeeds. */
-export function RetainPropertyResult(object: ObjectValue, key: PropertyKeyValue, completion: object): void {
+export function RetainPropertyResult(object: ObjectValue, key: PropertyKeyValue, completion: object, initializer?: ParseNode): void {
   const descriptor = object.properties.get(key);
   if (descriptor && IsDataDescriptor(descriptor)) {
     TransferResultDependency(completion, descriptor, false);
@@ -589,8 +591,9 @@ export function RetainPropertyResult(object: ObjectValue, key: PropertyKeyValue,
     const pending = aggregateSelections.get(object);
     if (pending) {
       const argument = constructViews.has(completion) || literalArguments.has(completion) || arrayInputs.has(completion) ? completion : undefined;
-      if (argument) CaptureLiteralPropertySource(descriptor);
-      if (selections?.length || argument) pending.set(propertyIdentity(key), { key, descriptor, value: descriptor.Value!, selections, argument });
+      const operand = initializer && IsSpreadNumberSource(initializer) ? initializer : undefined;
+      if (argument || operand) CaptureLiteralPropertySource(descriptor);
+      if (selections?.length || argument || operand) pending.set(propertyIdentity(key), { key, descriptor, value: descriptor.Value!, selections, argument, operand });
       else pending.delete(propertyIdentity(key));
     }
     const construction = constructions.get(object);

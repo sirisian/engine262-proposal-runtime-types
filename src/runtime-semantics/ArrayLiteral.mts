@@ -123,7 +123,7 @@ function* ArrayAccumulation_AssignmentExpression(AssignmentExpression: ParseNode
     ? Q(CompositeMemberConstant(AssignmentExpression, member) ?? initResult.Value) : initResult.Value;
   X(CreateDataPropertyOrThrow(array, key, value));
   if (value === initResult.Value) CaptureArrayInput(AssignmentExpression, initResult);
-  RetainPropertyResult(array, key, initResult);
+  RetainPropertyResult(array, key, initResult, value === initResult.Value ? AssignmentExpression : undefined);
   // 5. Return nextIndex + 1.
   return nextIndex + 1;
 }

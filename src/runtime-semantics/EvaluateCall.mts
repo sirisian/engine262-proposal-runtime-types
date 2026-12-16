@@ -16,8 +16,7 @@ import { AbstractMethodDeclaration, compositeShapeOf, substituteTypeParameters, 
 import { TakeStaticCallResolution, AbstractCallSignaturesOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
-import type { NumericEvidence } from '../type-system/overloads.mts';
-import { CheckedNumberCallView, type CallNumericInputs } from '../type-system/check.mts';
+import type { CallNumericInputs } from '../type-system/check.mts';
 import { CallArgumentItems, NamedCallArguments, CasePlacementOf, SetCasePlacement, NamedCallItemsOf, SetCheckedNumberView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
 import { contextualTypeFor, SetPendingCalleeContext, currentTypeParameterFrame, instantiateTypeInFrame, IsOfType } from '../type-system/runtime.mts';
@@ -25,7 +24,7 @@ import { soleSignatureParameterTypes, LookupClassType, ClassRecordConstructor } 
 import { CopyArgumentResults } from '../type-system/result-dependencies.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
 import { Evaluate } from '../evaluator.mts';
-import { signaturesInView, SelectCallView, BindCallArgumentItems, ArgumentListEvaluationItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
+import { signaturesInView, ArgumentNumbers, ForwardedNumbers, SelectCallView, BindCallArgumentItems, ArgumentListEvaluationItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
 import { AbstractViewWithDefaults } from './ClassDefinitionEvaluation.mts';
 import { ArgumentListEvaluation, GenericClassDeclarationOf } from './all.mts';
 import { isNumericLiteralOperand, isSelectingOperand } from './EvaluateStringOrNumericBinaryExpression.mts';
@@ -181,7 +180,8 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     && func instanceof ObjectValue && isTypeObject(func)
     ? (func as { TypeRecord?: TypeRecord }).TypeRecord
     : undefined;
-  let numberView = surroundingAgent.feature('runtime-types') ? CheckedNumberCallView(args) : undefined;
+  const numbers = ArgumentNumbers(args);
+  let numberView = numbers.view;
   let argList;
   if (evaluatedArguments) {
     const items = NamedCallItemsOf(evaluatedArguments);
@@ -219,16 +219,14 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
       }
     }
     if (checked?.deferred && Array.isArray(args)) {
-      const items = Q(yield* ArgumentListEvaluationItems(args as ParseNode.Arguments, contexts, checked.numericInputs));
+      const items = Q(yield* ArgumentListEvaluationItems(args as ParseNode.Arguments, contexts, checked.numericInputs, numbers.spread));
       argList = NamedCallArguments(items);
     } else {
-      const numbers = numberView?.numberSources && { sources: numberView.numberSources, placed: new Map<number, NumericEvidence>() };
       // Lookup fixes the callable. A later argument or index coercion can
       // still give an ordinary array its first backing contract. Only the
       // receiving operation can decide whether to use the closed source.
       const arrayInput = !signature && surroundingAgent.feature('runtime-types') && IsArrayInputIntrinsic(func);
-      argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers, arrayInput));
-      if (numberView && numbers) numberView = { ...numberView, numericEvidence: numbers.placed };
+      argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers.spread, arrayInput));
     }
     // proposal-runtime-types #sec-overload-resolution: the checking side
     // resolved this call to a numeric value family from its CONTEXT
@@ -269,23 +267,24 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   }
   if (signature && argList) {
     const items = NamedCallItemsOf(argList);
+    const forwarded = ForwardedNumbers(numberView?.numericEvidence);
     if (checked && key !== undefined) {
       let selected;
       let numeric = checked.numericInputs;
       if (checked.deferred) {
         const active = deferredMethodViews(checked.signatures, numeric);
         numeric = active.inputs;
-        selected = Q(yield* SelectCallView(active.signatures, items ?? CallArgumentItems(argList), func, callContext, numeric));
+        selected = Q(yield* SelectCallView(active.signatures, items ?? CallArgumentItems(argList), func, callContext, numeric, forwarded?.source));
       }
       methodView = AbstractViewWithDefaults(selected?.signature ?? checked.signatures[0], thisValue, key);
       if (items || methodView.Parameters.some((p) => p.Initial !== undefined) || selected) {
-        argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, methodView, callContext, selected?.groups, numeric));
+        argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, methodView, callContext, selected?.groups, numeric, undefined, forwarded));
+        if (forwarded) numberView = { ...methodView, numericEvidence: forwarded.placed };
       }
     } else if (items || needsViewDefaults) {
-      const numbers = numberView?.numericEvidence && { source: numberView.numericEvidence, placed: new Map<number, NumericEvidence>() };
       argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, signature, callContext,
-        undefined, undefined, undefined, numbers));
-      if (numberView && numbers) numberView = { ...numberView, numericEvidence: numbers.placed };
+        undefined, undefined, undefined, forwarded));
+      if (numberView && forwarded) numberView = { ...numberView, numericEvidence: forwarded.placed };
     }
   }
   // #sec-this-adoption: enforce a typed call's receiver view even when the

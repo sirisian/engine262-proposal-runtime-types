@@ -339,7 +339,7 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
     isProtoSetter = false;
   }
   let propValue;
-  let propResult: object | undefined;
+  let propResult: { Value: Value } | undefined;
   // 5. If IsAnonymousFunctionDefinition(AssignmentExpression) is true and isProtoSetter is false, then
   if (IsAnonymousFunctionDefinition(AssignmentExpression) && !isProtoSetter) {
     // a. Let propValue be NamedEvaluation of AssignmentExpression with argument propKey.
@@ -443,7 +443,7 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
   // 9. Assert: object is an ordinary, extensible object with no non-configurable properties.
   // 10. Return ! CreateDataPropertyOrThrow(object, propKey, propValue).
   const created = X(CreateDataPropertyOrThrow(object, propKey as PropertyKeyValue, X(propValue)));
-  if (propResult) RetainPropertyResult(object, propKey as PropertyKeyValue, propResult);
+  if (propResult) RetainPropertyResult(object, propKey as PropertyKeyValue, propResult, propResult.Value === propValue ? AssignmentExpression : undefined);
   RetainObjectPropertyKey(object, propKey as PropertyKeyValue, SymbolKeyDependencyOf(PropertyName));
   return created;
 }
@@ -470,6 +470,6 @@ function* PropertyDefinitionEvaluation_PropertyDefinition_IdentifierReference(Id
   // 5. Assert: object is an ordinary, extensible object with no non-configurable properties.
   // 6. Return ! CreateDataPropertyOrThrow(object, propName, propValue).
   const created = X(CreateDataPropertyOrThrow(object, propName, propValue));
-  RetainPropertyResult(object, propName, propResult);
+  RetainPropertyResult(object, propName, propResult, IdentifierReference);
   return created;
 }

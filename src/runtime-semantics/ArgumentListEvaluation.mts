@@ -10,11 +10,11 @@ import { registerTemplateArgument } from '../type-system/template-argument.mts';
 import { TemplateStrings } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { admitsMissingValue } from '../type-system/reference-rest.mts';
-import type { CallNumericInputs, NumberSources } from '../type-system/check.mts';
+import { CheckedNumberCallView, type CallNumericInputs, type NumberSources } from '../type-system/check.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { PrepareNamedArguments, CompleteNamedArguments, PositionalReferenceRuns, ReferenceRunsAdmitted, SetEmptyReferenceRuns, EmptyReferenceRunsOf, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { NamedCallArguments, NamedCallItemsOf, SetNamedParameterCounts, BuiltinNamedParametersOf } from '../abstract-ops/named-call.mts';
-import { assignArguments, resolveOverloadChecked, type NumericEvidence, type NumericInputs } from '../type-system/overloads.mts';
+import { assignArguments, resolveOverloadChecked, type NumericEvidence, type NumericInputs, type CheckedNumberView } from '../type-system/overloads.mts';
 import { AssignRuntimeArguments } from '../abstract-ops/argument-distribution.mts';
 import { RuntimeTypeOf, SpecializedFunctionSignatureOf, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { ArraySpreadInputs, CaptureArrayInput, EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
@@ -141,6 +141,22 @@ function* ArgumentListEvaluation_TemplateLiteral(TemplateLiteral: ParseNode.Temp
 }
 
 type SpreadNumbers = { sources: NumberSources, placed: Map<number, NumericEvidence> };
+
+// #sec-spread-argument-contexts. Allocate indices for this evaluation only.
+// Re-entry and replacement of an earlier name must not change the call site.
+type ArgumentNumberView = { view?: CheckedNumberView, spread?: SpreadNumbers };
+const noNumbers: ArgumentNumberView = {};
+export function ArgumentNumbers(args: object): ArgumentNumberView {
+  const view = surroundingAgent.feature('runtime-types') ? CheckedNumberCallView(args) : undefined;
+  if (!view) return noNumbers;
+  if (!view.numberSources) return { view };
+  const placed = new Map<number, NumericEvidence>();
+  return { view: { ...view, numericEvidence: placed }, spread: { sources: view.numberSources, placed } };
+}
+
+export function ForwardedNumbers(source?: NumericInputs) {
+  return source && { source, placed: new Map<number, NumericEvidence>() };
+}
 
 /** https://tc39.es/ecma262/#sec-argument-lists-runtime-semantics-argumentlistevaluation */
 //   Arguments : `(` `)`
@@ -375,7 +391,7 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
 
   for (const element of args) {
     const input = numbers?.sources.get(element);
-    let spread: ReadonlyMap<string | number, NumericEvidence> | undefined;
+    let spread: ReadonlyMap<object | number, NumericEvidence> | undefined;
     if (input && input !== 'fixed' && 'spread' in input) spread = input.spread;
     else if (input) numbers!.placed.set(items.length, input);
     if ((element as { type?: string }).type === 'NamedArgument') {
@@ -401,6 +417,7 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
       const method = spreadObj instanceof ObjectValue && !tupleComposite
         ? Q(yield* GetMethod(spreadObj, wellKnownSymbols.iterator))
         : Value.undefined;
+      const capture = (arrayInput || spread) && spreadObj instanceof ObjectValue ? ArraySpreadInputs(spreadResult, spreadObj) : undefined;
       if (spreadObj instanceof ObjectValue && !tupleComposite && method === Value.undefined) {
         const construction = SpreadConstructionOf(spreadResult, spreadObj);
         const keys = Q(yield* spreadObj.OwnPropertyKeys());
@@ -412,7 +429,8 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
           if (result.Type !== 'normal') return result;
           CaptureSpreadDataResult(construction, key, result.Value, result);
           const name = key.stringValue();
-          const evidence = spread?.get(name);
+          const operand = capture?.(key, result);
+          const evidence = operand && spread?.get(operand);
           if (evidence && desc.Value === result.Value) numbers!.placed.set(items.length, evidence);
           items.push(TransferResultDependency(result, { name, value: result.Value }));
         }
@@ -421,7 +439,6 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
         if (method instanceof UndefinedValue) iteratorRecord = Q(yield* GetIterator(spreadObj, 'sync'));
         else iteratorRecord = Q(yield* GetIteratorFromMethod(spreadObj, method));
         const construction = spreadObj instanceof ObjectValue ? SpreadConstructionOf(spreadResult, spreadObj) : undefined;
-        const capture = arrayInput && spreadObj instanceof ObjectValue ? ArraySpreadInputs(spreadResult, spreadObj) : undefined;
         const start = items.length;
         while (true) {
           const frame = BeginIteratorConstruction(iteratorRecord, spreadObj, construction, capture);
@@ -429,9 +446,9 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
             const next = EnsureCompletion(yield* IteratorStepValue(iteratorRecord));
             if (next.Type !== 'normal') return next;
             if (next.Value === 'done') break;
-            CompleteIteratorConstruction(frame, next.Value, next);
-            // Replaceable iterators cannot inherit the storage's numeric domain.
-            const evidence = tupleComposite && spread?.get(items.length - start);
+            const operand = CompleteIteratorConstruction(frame, next.Value, next);
+            // Only a tuple Composite guarantees a source by ordinal.
+            const evidence = tupleComposite ? spread?.get(items.length - start) : operand && spread?.get(operand);
             if (evidence) numbers!.placed.set(items.length, evidence);
             items.push(TransferResultDependency(next, { value: next.Value }));
           } finally {
@@ -483,7 +500,7 @@ export function* TrySelectCallView(views: readonly SignatureRecord[], items: rea
 export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], func: Value, signatureOrViews?: SignatureInView | readonly SignatureRecord[], contextualType?: TypeRecord,
   selectedGroups?: readonly number[][], numericInputs?: CallNumericInputs,
   receive?: (index: number, value: Value) => PlainEvaluator<Value>,
-  numbers?: { source: NumericInputs, placed: Map<number, NumericEvidence> }): PlainEvaluator<Arguments> {
+  numbers?: ReturnType<typeof ForwardedNumbers>): PlainEvaluator<Arguments> {
   let signature: SignatureInView | undefined;
   if (Array.isArray(signatureOrViews)) {
     if (signatureOrViews.length === 1) signature = signatureOrViews[0];
