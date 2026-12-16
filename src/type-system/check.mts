@@ -19,7 +19,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { CyclicModuleRecord, SourceTextModuleRecord, type AbstractModuleRecord, type ResolvedBindingRecord } from '../modules.mts';
 import { setNodeParent } from '../parse.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
-import { type PrimitiveOperatorEntry, ContractFactsOf, ExactIntegerMember, NumericArmRank, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription } from '../abstract-ops/runtime-types.mts';
+import { type PrimitiveOperatorEntry, ContractFactsOf, ExactIntegerMember, NumericArmRank, representsExactly, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription } from '../abstract-ops/runtime-types.mts';
 import { SameValue, ToBoolean } from '../abstract-ops/all.mts';
 import { DecimalPartsRepresentable, DecimalValueRepresentable, ParseDecimalDigits, ReduceDecimal } from '../intrinsics/Decimal.mts';
 import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mts';
@@ -130,7 +130,7 @@ import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refin
 import { fixedResultBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
-import { type CheckedNumberView, dependentCallSignature, independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
+import { type CheckedNumberView, type NumericEvidence, type NumericInputs, dependentCallSignature, independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { ambiguousOnOmittedTail, changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
@@ -141,7 +141,7 @@ import { isFloatTypeName, isIntegerTypeName, numericLibraryRows } from './numeri
 import { inferRegExpLiteralType } from './regexp-inference.mts';
 import { Atoms, AtomsOfType } from './Atoms.mts';
 import { PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
-import { admitNumericPattern, scalarContribution, decimalWidthOf, eraseMetadata, hasNumberMember, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
+import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, eraseMetadata, hasPlainNumericMember, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
 import { falsyPartOf, truthyPartOf, joinTypes, logicalResultType, shortCircuitPartOf } from './logical-types.mts';
 import {
   effectiveFunctionType, callableForm, sameConstructParameter, selectConstructSignature,
@@ -1360,10 +1360,10 @@ export function WideIntegerContextLiteral(node: object): { value: bigint | numbe
 const contextualNumericConstantMembers = new WeakMap<object, TypeRecord>();
 
 // A later dynamic overload set may add a sized numeric candidate. Retain the
-// checked view so the dispatcher can identify already admitted Number values.
+// checked view to distinguish established domains from failed adaptations.
 // With spreads, indices are known only as the call evaluates. Record
 // direct occurrences, names of own data properties and fixed tuple offsets.
-export type NumberSources = ReadonlyMap<object, true | ReadonlySet<string | number>>;
+export type NumberSources = ReadonlyMap<object, NumericEvidence | { spread: ReadonlyMap<string | number, NumericEvidence> }>;
 type NumberCallSite = CheckedNumberView & { readonly numberSources?: NumberSources };
 const checkedNumberCallViews = new WeakMap<object, NumberCallSite>();
 export function CheckedNumberCallView(argumentsNode: object): NumberCallSite | undefined {
@@ -10106,22 +10106,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       IsAssignable(member, erasedTarget) || literalFitsNumericType(member, erasedTarget))) return;
     if (literalFitsNumericType(erasedSource, erasedTarget)) {
       return;
-    }
-    // A BigInt literal at a FLOAT family follows the checked rule the runtime
-    // applies: admitted exactly where the width represents it exactly,
-    // an Early Error where it would round. An integer family stays reported:
-    // exactness at the wide widths is the pinned prerequisite.
-    // (Discriminated by the VALUE: staticType currently labels a BigInt
-    // literal's Base as `number`, a mislabel pinned elsewhere, so the Base name is
-    // not the reliable half here.)
-    if (erasedSource && erasedSource.Kind === 'literal'
-        && erasedTarget && erasedTarget.Kind === 'primitive' && isFloatTypeName(erasedTarget.Name)
-        && erasedSource.Value instanceof BigIntValue) {
-      const big = R(erasedSource.Value) as bigint;
-      const rounded = wrapToType(Number(big), erasedTarget);
-      if (Number.isFinite(rounded) && BigInt(rounded) === big) {
-        return;
-      }
     }
     // proposal-runtime-types #sec-vector-lanes: the broadcast. "`vector.<T, N>`
     // declares a cast operator from T", so a value of the lane type is
@@ -25082,13 +25066,27 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * a Number, and so of that member.
    */
   const adaptNumericToUnion = (node: ParseNode, union: Known): Known | undefined => {
-    if (!union || union.Kind !== 'union' || conversionOperands.has(node) || !isNumericConstantExpression(node)) return undefined;
+    if (!union || union.Kind !== 'union' || conversionOperands.has(node)) return undefined;
+    const big = foldBigIntConstant(node);
+    if (big === null && !isNumericConstantExpression(node)) return undefined;
     if ((innermostLiteral(node) as { Imaginary?: boolean }).Imaginary) return undefined;
     // In the canonical order, which the boundary reads, so the member chosen
     // is the type's and not the spelling's (#sec-union-boundary-selection).
     const canonical = CanonicalizeType(union as TypeRecord);
     const arms = canonical.Kind === 'union' ? canonical.Members as readonly TypeRecord[] : [canonical];
     const members = arms.filter((m) => m.Kind === 'primitive' && isNumericOperandName(m.Name));
+    if (big !== null) {
+      // #sec-selectunionmember. Preserve membership first. Within one
+      // union, exact members precede rounding and narrower widths win.
+      const literal = bigIntLiteralType(big);
+      if (IsAssignable(literal, union)) return literal;
+      const fitting = members.filter((m) => bigIntNumericFit(big, m));
+      const exact = fitting.filter((m) => m.Kind === 'primitive' && representsExactly(big, m));
+      const member = exact.sort((a, b) => NumericArmRank(a)! - NumericArmRank(b)!)[0] ?? fitting[0];
+      if (!member) return undefined;
+      journalSet(contextualNumericConstantMembers, node, member);
+      return member;
+    }
     if (members.length === 0 || members.some((m) => m.Kind === 'primitive' && m.Name === 'number')) return undefined;
     const evaluated = numberOfConstant(node);
     // A literal can denote an integer even beyond the rational folder's
@@ -27042,24 +27040,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // "int.<8>") while an explicit conversion, `uint8(300n)`, still wraps it.
     const big = contextual ? foldBigIntConstant(node) : null;
     if (contextual && big !== null) {
-      const prim = contextual as TypeRecord & { Kind: 'primitive', Name: string, Arguments: readonly (TypeRecord | number)[] };
-      if (isIntegerValueType(contextual) && fitsNumericType(big, prim.Name, prim.Arguments)) {
-        return contextual;
-      }
-      // Binary floats are named primitives, `float32` and `float64`; `number`
-      // is a float64. A float takes the value by rounding unless it overflows.
-      const floatName = contextual.Kind === 'primitive' ? contextual.Name : undefined;
-      const floatWidth = floatName === 'number' || floatName === 'float64' ? 64 : (floatName === 'float32' ? 32 : undefined);
-      if (floatWidth !== undefined && Number.isFinite(floatWidth === 32 ? Math.fround(Number(big)) : Number(big))) {
-        return contextual;
-      }
-      // Against a numeric target it does not fit, the constant keeps its own
-      // type, the BigInt literal, so the boundary refuses it statically as it
-      // refuses `1e39` into `float32` - and a folded expression is judged
-      // exactly as a bare literal is.
-      if (isIntegerValueType(contextual) || floatWidth !== undefined) {
-        return { Kind: 'literal', Value: Value(big), Base: makePrimitive('bigint') } as TypeRecord;
-      }
+      // A union that did not admit a constant above still needs its
+      // original type for ordinary checking, even for a folded operand.
+      if (contextual.Kind === 'union' || (contextual.Kind === 'primitive' && contextual.Name === 'bigint')) return bigIntLiteralType(big);
+      const fits = bigIntNumericFit(big, contextual);
+      if (fits !== undefined) return fits ? contextual : bigIntLiteralType(big);
     }
     // #sec-literalvalueintype. Signs are part of the value being checked:
     // the magnitude of the most negative int64 need not fit an int64.
@@ -48249,12 +48234,48 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return signature?.Kind === 'function' ? { ...signature, Signatures: signature.Signatures.map((sig) => ({ ...sig, Return: copy })) } : anyTypeRecord;
   };
 
+  // A selecting expression has a context for each result operand. Preserve
+  // the expression for the trial, including its guarded flow facts. Neither
+  // a joined singleton nor a saved union supplies literal syntax.
+  const numericCallInput = (node: ParseNode) => {
+    if (isNumericConstantExpression(node)) return 'number';
+    if (foldBigIntConstant(node) !== null) return 'bigint';
+    if (isSelectingOperand(node) && producedOperands(node).some((arm) =>
+      isNumericConstantExpression(arm) || foldBigIntConstant(arm) !== null)) return 'selection';
+    return undefined;
+  };
+
+  // Without a destination, arithmetic in an arm can have no Static Type
+  // yet. Recover only the domains of closed numeric alternatives. Exact
+  // magnitudes are checked in the trial, before any join or rounding.
+  const constantSelectionDomain = (operand: ParseNode): Known => {
+    let result: Known = null;
+    for (const arm of producedOperands(operand)) {
+      const domain = isNumericConstantExpression(arm) && numberOfConstant(arm) !== null ? makePrimitive('number')
+        : foldBigIntConstant(arm) !== null ? makePrimitive('bigint') : null;
+      if (!domain) return null;
+      result = result ? joinTypes(result, domain) : domain;
+    }
+    return result;
+  };
+
+  const recordNumericArgument = (operand: ParseNode, target: TypeRecord, actual: Known) => {
+    if (target.Kind !== 'primitive' || !(hasNumberRepresentation(target) || target.Name === 'number' || target.Name === 'float128')) return;
+    const input = numericCallInput(operand);
+    // A dynamic result still needs a range check. Never wrap an unknown
+    // value just because a different operand was a fitting literal.
+    if (input === 'selection' && (!actual || actual.Kind === 'any')) return;
+    if (input && (input !== 'number' || hasNumberRepresentation(target))) {
+      journalSet(contextualNumericConstantMembers, operand, target);
+    }
+  };
+
   // A losing numeric destination must leave no contextual marks or diagnostics.
   const numericCallDestination = (node: ParseNode, target: TypeRecord): Known => {
     const before = errors.length;
     let destination: Known = null;
     speculate(() => {
-      if (target.Kind === 'union') destination = adaptNumericToUnion(node, target) ?? null;
+      if (target.Kind === 'union' && isNumericConstantExpression(node)) destination = adaptNumericToUnion(node, target) ?? null;
       else {
         const typed = staticTypeIn(node, target);
         if (typed && (IsAssignable(typed, target) || literalFitsNumericType(typed, target))) destination = target;
@@ -48295,10 +48316,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (target.Kind === 'union') return target.Members.some((arm) => possibleArgument(source, arm, optional, numeric));
     if (optional && IsAssignable(undefinedType, source)) return true;
     if (IsAssignable(source, target) || !AreDisjoint(source, target)) return true;
-    if (source.Kind === 'primitive' && target.Kind === 'primitive'
-        && isNumericOperandName(source.Name) && isNumericOperandName(target.Name)) {
-      if (source.Name === 'number') return numeric(target) !== false;
-      return source.Name === 'bigint' && isIntegerTypeName(target.Name);
+    const domain = source.Kind === 'literal' ? source.Base : source;
+    if (domain.Kind === 'primitive' && target.Kind === 'primitive'
+        && isNumericOperandName(domain.Name) && isNumericOperandName(target.Name)) {
+      if (domain.Name === 'number') return numeric(target) !== false;
+      return domain.Name === 'bigint' && (numeric(target) ?? (isIntegerTypeName(target.Name)
+        || isFloatTypeName(target.Name) || target.Name === 'number'));
     }
     return !protocolArgumentFails(source, target);
   };
@@ -48442,7 +48465,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   type CallEvidence = {
     bindings?: ReadonlyMap<string, TypeRecord>;
     results?: readonly OperatorSignature[];
-    fixedNumbers?: Set<ParseNode>;
+    numeric?: Map<ParseNode, NumericEvidence>;
   };
   // #sec-published-return-types: selection uses declared signatures alone;
   // result inference and argument checking ask the same resolver in the current context.
@@ -48481,20 +48504,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (a.type === 'RefExpression') return { Kind: 'reference' as const, Target: anyTypeRecord };
           const operand = commaFinalOperand(a);
           if (isNumericConstantExpression(operand) && numberOfConstant(operand) !== null) return makePrimitive('number');
+          const big = foldBigIntConstant(operand);
+          if (big !== null) return bigIntLiteralType(big);
+          if (isSelectingOperand(operand)) return constantSelectionDomain(operand);
           if (gradualOverloadInput(operand)) return anyTypeRecord;
         }
         if ((namedItems || checkedAbstractGroup || dependentInputs) && mentionsTypeParameter(t)) return null;
         return t;
       });
+      const inputs = sources.map((source) => numericCallInput(commaFinalOperand(source)));
       const argTypes = sourceTypes.map((t) => t?.Kind === 'literal' ? t.Base : t);
       const erased = argTypes.some((t) => t?.Kind === 'any' || (t?.Kind === 'reference' && t.Target.Kind === 'any'));
-      // Preserve each established Number independently of the winner. A
-      // fallback can have no numeric formal and a pending call has no view.
+      // A fixed read stays fixed even at a fallback. When a selection
+      // has a checked winner, a single executed arm cannot reopen a
+      // conversion that failed for another possible arm.
       if (diagnose && evidence) {
         for (const [i, type] of argTypes.entries()) {
           const domain = type?.Kind === 'reference' ? type.Target : type;
-          if (domain?.Kind === 'primitive' && domain.Name === 'number' && !isNumericConstantExpression(commaFinalOperand(sources[i]))) {
-            (evidence.fixedNumbers ??= new Set()).add(sources[i]);
+          if (!inputs[i] && domain && hasPlainNumericMember(domain)) {
+            (evidence.numeric ??= new Map()).set(sources[i], 'fixed');
           }
         }
       }
@@ -48517,13 +48545,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // Binding and ranking can ask about the same source/target twice.
         let tried: Map<TypeRecord, boolean>[] | undefined;
         const singletonAt = (i: number, domain: TypeRecord) => sources[i] ? scalarArgument(sources[i], sourceTypes[i], domain) : null;
-        const literalAt = (index: number) => !!sources[index] && isNumericConstantExpression(commaFinalOperand(sources[index]));
+        const literalAt = (i: number) => inputs[i] === 'number' || (inputs[i] === 'selection'
+          && producedOperands(sources[i]).every(isNumericConstantExpression));
         const numericArgumentAdmits = (index: number, target: TypeRecord): boolean | undefined => {
           const original = sourceTypes[index];
-          if (target.Kind === 'union' && original?.Kind === 'literal' && original.Value instanceof NumberValue && IsAssignable(original, target)) return true;
-          if (!literalAt(index)) {
-            const domain = original?.Kind === 'literal' ? original.Base : original;
-            return domain?.Kind === 'primitive' && domain.Name === 'number' ? false : undefined;
+          if (target.Kind === 'union' && original?.Kind === 'literal'
+              && (original.Value instanceof NumberValue || original.Value instanceof BigIntValue) && IsAssignable(original, target)) return true;
+          if (!inputs[index]) {
+            const domain = argTypes[index];
+            return domain?.Kind === 'primitive' && (domain.Name === 'number' || domain.Name === 'bigint') ? false : undefined;
           }
           const node = commaFinalOperand(sources[index]);
           tried ??= [];
@@ -48558,7 +48588,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const type = source?.Kind === 'reference' ? source.Target : source;
             const bare = fresh.includes(i) && commaFinalOperand(sources[i]).type === 'CallExpression';
             return possibleArgument(bare && type ? makePrimitive('Composite', []) : type, target,
-              !!optional, (t) => literalAt(i) ? numericArgumentAdmits(i, t) : undefined);
+              !!optional, (t) => inputs[i] ? numericArgumentAdmits(i, t) : undefined);
           });
           if (possible) {
             const withheld = argTypes.map((t, i) => fresh.includes(i) ? null : t);
@@ -48644,16 +48674,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // A fresh numeral can still have an independent destination.
           // In particular, preserve digits beyond Number precision when
           // the other placements are excluded by arity or a known sibling.
-          if (diagnose && !checkedAbstractGroup && resolution.DeferredPlacements?.length && sources.some((_, i) => literalAt(i))) {
+          if (diagnose && !checkedAbstractGroup && resolution.DeferredPlacements?.length && inputs.some(Boolean)) {
             const mappings = resolution.DeferredPlacements.map((s) => ArgumentContexts(supplied, s.Parameters, namedItems));
             for (const [i, source] of sources.entries()) {
-              if (!literalAt(i)) continue;
+              if (!inputs[i]) continue;
               const type = mappings[0].get(source);
-              if (!type || !mappings.every((m) => m.has(source) && SameType(m.get(source)!, type))) continue;
-              const operand = commaFinalOperand(source);
+              if (!type || !mappings.every((m) => m.has(source) && SameType(m.get(source)!, type))) {
+                // Different viable targets forbid early construction. Retain
+                // only failed whole-expression trials, never a chosen body.
+                if (inputs[i] === 'selection' && evidence && argTypes[i]?.Kind !== 'any') {
+                  const excluded = Array.from(tried?.[i] ?? []).filter(([, ok]) => !ok).map(([t]) => t);
+                  if (excluded.length) (evidence.numeric ??= new Map()).set(source, { excluded });
+                }
+                continue;
+              }
+              if (inputs[i] === 'selection' && type.Kind === 'any' && evidence && argTypes[i]?.Kind !== 'any') {
+                (evidence.numeric ??= new Map()).set(source, 'fixed');
+              }
               if (type.Kind === 'union' || (type.Kind === 'primitive' && isNumericOperandName(type.Name))) {
-                argumentStaticType(source, type);
-                if (hasNumberRepresentation(type)) journalSet(contextualNumericConstantMembers, operand, type);
+                recordNumericArgument(commaFinalOperand(source), type, argumentStaticType(source, type));
               }
             }
           }
@@ -48668,7 +48707,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           reportType('rt-ambiguous-call', n, 'the call is ambiguous between two declared signatures');
         } else if (resolution.Kind === 'resolved') {
           sig = resolution.Signature.View ?? null;
-          if (evidence) evidence.bindings = resolution.Bindings;
+          if (evidence) {
+            evidence.bindings = resolution.Bindings;
+            for (const [i, input] of inputs.entries()) {
+              if (input === 'selection' && argTypes[i]?.Kind !== 'any') (evidence.numeric ??= new Map()).set(sources[i], 'fixed');
+            }
+          }
         }
       }
     }
@@ -49091,27 +49135,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const sig = selectCallSignature(c, supplied, callee, n, true, evidence);
     // Fixed indices suffice without spreads. Otherwise retain the source
     // until evaluation determines the index, including after a dynamic run.
-    let numbers: { fixedNumberInputs: number[], numberSources?: NumberSources } | undefined;
-    const fixed = evidence?.fixedNumbers;
-    if (fixed) {
-      const indices: number[] = [];
-      const sources = spreadPositions && new Map<object, true | Set<string | number>>();
+    let numbers: { numericEvidence: NumericInputs, numberSources?: NumberSources } | undefined;
+    const numeric = evidence?.numeric;
+    if (numeric) {
+      const indices = new Map<number, NumericEvidence>();
+      const sources = spreadPositions && new Map<object, NumericEvidence | { spread: Map<string | number, NumericEvidence> }>();
       for (const [i, arg] of c.Arguments.entries()) {
         if (arg.type === 'AssignmentRestElement') {
-          const keys = new Set<string | number>();
+          const keys = new Map<string | number, NumericEvidence>();
           for (const item of objectSpreadItems(arg) ?? []) {
-            if (fixed.has(item.value)) keys.add(item.name!);
+            const input = numeric.get(item.value);
+            if (input) keys.set(item.name!, input);
           }
           spreadPositions?.get(arg)?.forEach((view, index) => {
-            if (fixed.has(view)) keys.add(index);
+            const input = numeric.get(view);
+            if (input) keys.set(index, input);
           });
-          if (keys.size) sources?.set(arg, keys);
-        } else if (fixed.has(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg)) {
-          if (sources) sources.set(arg, true);
-          else indices.push(i);
+          if (keys.size) sources?.set(arg, { spread: keys });
+        } else {
+          const input = numeric.get(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg);
+          if (!input) continue;
+          if (sources) sources.set(arg, input);
+          else indices.set(i, input);
         }
       }
-      if (indices.length || sources?.size) numbers = { fixedNumberInputs: indices, numberSources: sources };
+      if (indices.size || sources?.size) numbers = { numericEvidence: indices, numberSources: sources };
     }
     if (!sig && callee.Signatures.some(fixedAbstractMethod)) {
       journalSet(abstractCallSignatures, c.Arguments, { signatures: callee.Signatures, deferred: true, ...deferredMethodInputs(c.Arguments, callee.Signatures) });
@@ -49813,9 +49861,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const operand = commaFinalOperand(arg);
         const contextual = scalarTarget && hasNumberRepresentation(scalarTarget) && isNumericConstantExpression(operand) ? scalarTarget : param;
         const argType = argumentStaticType(arg, contextual);
-        if (contextual && hasNumberRepresentation(contextual) && isNumericConstantExpression(operand)) {
-          journalSet(contextualNumericConstantMembers, operand, contextual);
-        }
+        if (contextual) recordNumericArgument(operand, contextual, argType);
         let checkedParam = param;
         // These APIs consume each produced callback value at a runtime boundary.
         // An explicit any result defers that value check, while the callback's
@@ -49861,7 +49907,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         : chosen;
       if (!evidence?.results?.length) checkedCallSignatures.set(c, effective);
       if (numbers || effective.Parameters.some((p) => !p.Ref && (p.Rest
-        ? PlanReferenceArguments([p]).contracts.some((leaf) => !leaf.byReference && hasNumberMember(leaf.type)) : hasNumberMember(p.Type)))) {
+        ? PlanReferenceArguments([p]).contracts.some((leaf) => !leaf.byReference && hasPlainNumericMember(leaf.type)) : hasPlainNumericMember(p.Type)))) {
         journalSet(checkedNumberCallViews, c.Arguments, numbers ? { ...effective, ...numbers } : effective);
       }
       if (fixedAbstractMethod(effective) || effective[ImplementedAbstractMethods]?.length

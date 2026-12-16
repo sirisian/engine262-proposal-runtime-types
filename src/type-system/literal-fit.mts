@@ -1,3 +1,5 @@
+import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mts';
+import { finite as float128Finite } from '../intrinsics/Float128Arithmetic.mts';
 import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { BigIntValue, NumberValue, SymbolValue, TypedNumberValue } from '../value.mts';
 import type { TypeRecord } from './records.mts';
@@ -66,6 +68,21 @@ export function isNumericValueType(t: TypeRecord): boolean {
   return n === 'number' || n === 'bigint' || n === 'int' || n === 'uint' || n === 'rational' || n === 'complex'
     || n === 'float16' || n === 'float32' || n === 'float64' || n === 'float128'
     || n === 'decimal32' || n === 'decimal64' || n === 'decimal128';
+}
+
+// #sec-requiretype. Both source trials and evaluated overloads ask this
+// question. A finite BigInt can round, but cannot become an infinity.
+// Keep the integer exact up to the destination's own rounding step.
+export function bigIntNumericFit(value: bigint, target: TypeRecord): boolean | undefined {
+  if (target.Kind !== 'primitive') return undefined;
+  switch (target.Name) {
+    case 'uint': case 'int': return fitsNumericType(value, target.Name, target.Arguments);
+    case 'number': case 'float64': return Number.isFinite(Number(value));
+    case 'float16': case 'float32':
+      return Number.isFinite(roundRationalToBinaryFloat(value, 1n, target.Name === 'float16' ? 16 : 32));
+    case 'float128': return float128Finite(value, 0).cls === 'finite';
+    default: return undefined;
+  }
 }
 
 // #sec-contextual-types: a numeric literal whose value fits a numeric value
@@ -158,11 +175,16 @@ export function decimalWidthOf(t: TypeRecord): 32 | 64 | 128 | undefined {
   }
 }
 
-/** A checked receiver preserves Number through its primitive domain or a
- * matching singleton. Use SameValue on the already evaluated occurrence. */
-export function hasNumberMember(type: TypeRecord, value?: NumberValue): boolean {
-  const accepts = (member: TypeRecord) => (member.Kind === 'primitive' && member.Name === 'number')
-    || (member.Kind === 'literal' && member.Value instanceof NumberValue && (!value || SameValue(member.Value, value)));
+// Preserve ordinary Number and BigInt membership through a checked call,
+// including an exact singleton or a member selected after name placement.
+export function hasPlainNumericMember(type: TypeRecord, value?: NumberValue | BigIntValue): boolean {
+  const accepts = (member: TypeRecord) => {
+    if (member.Kind === 'literal') {
+      return (member.Value instanceof NumberValue || member.Value instanceof BigIntValue) && (!value || SameValue(member.Value, value));
+    }
+    return member.Kind === 'primitive' && ((member.Name === 'number' && !(value instanceof BigIntValue))
+      || (member.Name === 'bigint' && !(value instanceof NumberValue)));
+  };
   return type.Kind === 'union' ? type.Members.some(accepts) : accepts(type);
 }
 

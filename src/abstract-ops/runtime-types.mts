@@ -44,11 +44,11 @@ import { isBitLaneType, vectorShape } from '../type-system/vector-ops.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, DirectWhereDeclarationsOf, InheritedResultDeclarationsOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
+import { binaryFloatHoldsExactly, IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, DirectWhereDeclarationsOf, InheritedResultDeclarationsOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
 import { CanonicalWidthArgument, AbstractMethodDeclaration, generatorDeclaredType, generatorParameters, anyType, displayType, makePrimitive, builtinTypeRecord, UnderlyingOf, type TypeRecord, type TypeParameterRecord, type SignatureRecord, type ParameterRecord, substituteFreeTypeParameters, type MetadataRecord, propertyKeyValue, mentionsTypeParameter, typeParameterRecordsOf } from '../type-system/records.mts';
 import { IsAssignable, IsSubtype, SameMetadata, SameType, SameTypeStructural, TuplePositionsAre, COLLECTION_LIBRARY_NAMES, InterfaceApplicationsOf } from '../type-system/relations.mts';
 import { IsReferenceClass, IsValueTypeClass, LayoutOf, SubclassAddsStorageOver, IsValueType, ValueFieldsOf } from '../type-system/layout.mts';
-import { wrapToType } from '../type-system/arithmetic.mts';
+import { BinaryFloatWidthOf, wrapToType } from '../type-system/arithmetic.mts';
 import { isFloatTypeName, isIntegerTypeName } from '../type-system/numeric-signatures.mts';
 import { CreateRationalValue, isRationalObject, ToRational } from '../intrinsics/Rational.mts';
 import { fitsNumericType, IsOfType, RuntimeTypeOf, TypeNodeToTypeRecord, TypeNodeToTypeRecordInContext, TypeParameterBindingsFor, InferGenericBindings, pushTypeParameterFrame, popTypeParameterFrame } from '../type-system/runtime.mts';
@@ -1456,14 +1456,11 @@ export function ExactIntegerMember(integer: number | bigint, members: readonly T
  * The two questions are named apart rather than merged: the boundary below
  * still wants "does it convert", and this rung wants "is it already this".
  */
-function representsExactly(v: number | bigint, m: TypeRecord & { Kind: 'primitive', Name: string, Arguments: readonly (TypeRecord | number)[] }): boolean {
-  if (isFloatTypeName(m.Name)) {
-    if (typeof v !== 'number') {
-      // A BigInt is exactly a float's value only where the float holds that
-      // integer, which is the round-trip below asked of its Number form.
-      const asNumber = Number(v);
-      return BigInt(asNumber) === v && representsExactly(asNumber, m);
-    }
+export function representsExactly(v: number | bigint, m: TypeRecord & { Kind: 'primitive', Name: string, Arguments: readonly (TypeRecord | number)[] }): boolean {
+  if (isFloatTypeName(m.Name) || m.Name === 'number') {
+    // Going through Number loses exact binary128 integers and can turn
+    // a finite BigInt into Infinity before the membership test.
+    if (typeof v === 'bigint') return binaryFloatHoldsExactly(v, 1n, BinaryFloatWidthOf(m)!);
     // NaN and the infinities are values of every float width, and a round trip
     // through `wrapToType` compares unequal for NaN, so they are answered
     // first.
@@ -2773,7 +2770,9 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
   // numeric types the boundary converts. A complex has no conversion to a real.
   if (surroundingAgent.feature('runtime-types') && t.Kind === 'primitive' && isBoundaryNumericTarget(t.Name)
       && isBoundaryNumericSource(value)
-      && (isDecimalObject(value) || isRationalObject(value) || isComplexObject(value) || isBoundaryFamilyTarget(t.Name))) {
+      && (isDecimalObject(value) || isRationalObject(value) || isComplexObject(value) || isBoundaryFamilyTarget(t.Name)
+        // ConvertValue rounds the exact integer once, including at float128.
+        || (value instanceof BigIntValue && isFloatTypeName(t.Name)))) {
     return Q(yield* BoundaryNumericConvert(value, t));
   }
   // proposal-runtime-types #sec-threading-shared-modifier: "The modifier is
@@ -3290,23 +3289,6 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
           // width. It truncated and then REFUSED what did not fit, where every
           // sibling row to a fixed-width integer wraps.
           return Q(yield* ConvertValue(Value(rn / rd), t));
-        }
-        if (value instanceof BigIntValue && isFloatTypeName(t.Name)) {
-          // The checked rule: a conversion that would round throws rather than
-          // discarding, so a BigInt is admitted exactly where the float width
-          // represents it exactly.
-          const payload = Number(R(value) as bigint);
-          const rounded = wrapToType(payload, t);
-          // Only an OVERFLOW to infinity is refused. This refused any rounding
-          // - `BigInt(rounded) !== value` - under the comment above, but
-          // #sec-requiretype's exception is a rounding "to an infinity", and
-          // every other source rounds finitely into a float here: `int64`
-          // 2**60+1 into `float64` is 2**60, and the same value as a BigInt was
-          // a RangeError.
-          if (!Number.isFinite(rounded)) {
-            return Throw.RangeError('$1 is not in the range of $2', value, Value(displayType(t)));
-          }
-          return new TypedNumberValue(rounded, t);
         }
         // A BigInt into a SIZED INTEGER converts where it is in range, as every
         // other integer does, and is a RangeError where it would wrap. It was a

@@ -14,7 +14,7 @@ import type { CallNumericInputs, NumberSources } from '../type-system/check.mts'
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { PrepareNamedArguments, CompleteNamedArguments, PositionalReferenceRuns, ReferenceRunsAdmitted, SetEmptyReferenceRuns, EmptyReferenceRunsOf, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { NamedCallArguments, NamedCallItemsOf, SetNamedParameterCounts, BuiltinNamedParametersOf } from '../abstract-ops/named-call.mts';
-import { assignArguments, resolveOverloadChecked } from '../type-system/overloads.mts';
+import { assignArguments, resolveOverloadChecked, type NumericEvidence, type NumericInputs } from '../type-system/overloads.mts';
 import { AssignRuntimeArguments } from '../abstract-ops/argument-distribution.mts';
 import { RuntimeTypeOf, SpecializedFunctionSignatureOf, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { ArraySpreadInputs, CaptureArrayInput, EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
@@ -140,7 +140,7 @@ function* ArgumentListEvaluation_TemplateLiteral(TemplateLiteral: ParseNode.Temp
   }
 }
 
-type SpreadNumbers = { sources: NumberSources, placed: number[] };
+type SpreadNumbers = { sources: NumberSources, placed: Map<number, NumericEvidence> };
 
 /** https://tc39.es/ecma262/#sec-argument-lists-runtime-semantics-argumentlistevaluation */
 //   Arguments : `(` `)`
@@ -374,8 +374,10 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
   const emptyRuns: number[] = [];
 
   for (const element of args) {
-    const fixed = numbers?.sources.get(element);
-    if (fixed === true) numbers!.placed.push(items.length);
+    const input = numbers?.sources.get(element);
+    let spread: ReadonlyMap<string | number, NumericEvidence> | undefined;
+    if (input && input !== 'fixed' && 'spread' in input) spread = input.spread;
+    else if (input) numbers!.placed.set(items.length, input);
     if ((element as { type?: string }).type === 'NamedArgument') {
       const named = element as ParseNode.NamedArgument;
       const result = EnsureCompletion(yield* EvaluateArgument(named.AssignmentExpression, contexts));
@@ -410,7 +412,8 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
           if (result.Type !== 'normal') return result;
           CaptureSpreadDataResult(construction, key, result.Value, result);
           const name = key.stringValue();
-          if (fixed && fixed !== true && fixed.has(name) && desc.Value === result.Value) numbers!.placed.push(items.length);
+          const evidence = spread?.get(name);
+          if (evidence && desc.Value === result.Value) numbers!.placed.set(items.length, evidence);
           items.push(TransferResultDependency(result, { name, value: result.Value }));
         }
       } else {
@@ -428,7 +431,8 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
             if (next.Value === 'done') break;
             CompleteIteratorConstruction(frame, next.Value, next);
             // Replaceable iterators cannot inherit the storage's numeric domain.
-            if (tupleComposite && fixed && fixed !== true && fixed.has(items.length - start)) numbers!.placed.push(items.length);
+            const evidence = tupleComposite && spread?.get(items.length - start);
+            if (evidence) numbers!.placed.set(items.length, evidence);
             items.push(TransferResultDependency(next, { value: next.Value }));
           } finally {
             EndIteratorConstruction(frame);
@@ -449,15 +453,15 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
 
 /** Rank visible declarations with the original names and already evaluated values. */
 export function* SelectCallView(views: readonly SignatureRecord[], items: readonly ArgumentItem<Value>[], func: Value, context?: TypeRecord,
-  numericInputs?: CallNumericInputs, fixedNumberInputs?: readonly number[]) {
-  const match = Q(yield* TrySelectCallView(views, items, context, numericInputs, false, fixedNumberInputs));
+  numericInputs?: CallNumericInputs, numericEvidence?: NumericInputs) {
+  const match = Q(yield* TrySelectCallView(views, items, context, numericInputs, false, numericEvidence));
   if (match.Kind === 'none') return Throw.TypeError('no overload of $1 matches these arguments', func);
   if (match.Kind === 'ambiguous') return Throw.TypeError('the call to $1 is ambiguous between overloads', func);
   return { signature: match.Signature.View!, groups: match.Groups };
 }
 
 export function* TrySelectCallView(views: readonly SignatureRecord[], items: readonly ArgumentItem<Value>[], context?: TypeRecord,
-  numericInputs?: CallNumericInputs, construct = false, fixedNumberInputs?: readonly number[]) {
+  numericInputs?: CallNumericInputs, construct = false, numericEvidence?: NumericInputs) {
   const candidates = views.map((View) => ({ View, Parameters: View.Parameters, ReturnType: View.Return ?? undefined,
     Untyped: (View as SignatureRecord & { Untyped?: boolean }).Untyped, Function: Value.undefined }));
   const source = numericInputs?.size ? {
@@ -471,7 +475,7 @@ export function* TrySelectCallView(views: readonly SignatureRecord[], items: rea
       return destination === undefined ? undefined : destination !== null;
     },
   } : undefined;
-  const checkedView = fixedNumberInputs && { fixedNumberInputs };
+  const checkedView = numericEvidence && { numericEvidence };
   return yield* resolveOverloadChecked(candidates, items.map((item) => item.value), context, items, source, { construct, checkedView });
 }
 
@@ -479,12 +483,12 @@ export function* TrySelectCallView(views: readonly SignatureRecord[], items: rea
 export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], func: Value, signatureOrViews?: SignatureInView | readonly SignatureRecord[], contextualType?: TypeRecord,
   selectedGroups?: readonly number[][], numericInputs?: CallNumericInputs,
   receive?: (index: number, value: Value) => PlainEvaluator<Value>,
-  numbers?: { source: ReadonlySet<number>, placed: number[] }): PlainEvaluator<Arguments> {
+  numbers?: { source: NumericInputs, placed: Map<number, NumericEvidence> }): PlainEvaluator<Arguments> {
   let signature: SignatureInView | undefined;
   if (Array.isArray(signatureOrViews)) {
     if (signatureOrViews.length === 1) signature = signatureOrViews[0];
     else ({ signature, groups: selectedGroups } = Q(yield* SelectCallView(signatureOrViews, items, func, contextualType,
-      numericInputs, numbers && [...numbers.source])));
+      numericInputs, numbers?.source)));
   } else signature = signatureOrViews as SignatureInView | undefined;
   if (!signature && (func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions?.length) {
     return NamedCallArguments(items);
@@ -551,12 +555,11 @@ export function* BindCallArgumentItems(items: readonly ArgumentItem<Value>[], fu
         value = Q(yield* ConvertValue(value, type));
       }
       // A view can reorder, overwrite or fill positions before forwarding
-      // to the implementation. Only a surviving Number keeps its evidence.
-      if (numbers && sourceIndex !== undefined && numbers.source.has(sourceIndex) && items[sourceIndex].value === value) {
-        numbers.placed.push(result.length);
-      }
+      // to the implementation. Only a surviving value keeps its evidence.
       result.push(value);
       if (sourceIndex !== undefined && items[sourceIndex].value === value) {
+        const input = numbers?.source.get(sourceIndex);
+        if (input) numbers!.placed.set(result.length - 1, input);
         RetainArgumentResult(result, result.length - 1, items[sourceIndex]);
       }
     }

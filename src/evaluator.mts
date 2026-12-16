@@ -3,7 +3,7 @@ import { ResumeEvaluator, type EvaluationCall } from './evaluator-trampoline.mts
 import { Throw } from './host-defined/error-messages.mts';
 import { PatternEnvironmentFor } from './runtime-semantics/PatternEnvironment.mts';
 import { InTypeComputation, CurrentTypeComputationSubject, ConsumeEvaluationSteps, IsBudgetExhausted } from './type-system/budget.mts';
-import { CurrentContractReturn } from './abstract-ops/runtime-types.mts';
+import { CurrentContractReturn, RequireType } from './abstract-ops/runtime-types.mts';
 import {
   FoldedConstantOf, FoldedDecimalOf, FoldedRationalOf, FoldedFloat128Of, FoldedReadsOf,
   NamedConstantUseCopy, StoreConstantCopy, ContextualNumericConstantMember, NumericConstantReads,
@@ -11,7 +11,7 @@ import {
 import { currentStoreType } from './type-system/runtime.mts';
 import { wrapToType } from './type-system/arithmetic.mts';
 import { TransferResultDependency } from './type-system/result-dependencies.mts';
-import { NumberValue, TypedNumberValue } from './value.mts';
+import { BigIntValue, NumberValue, TypedNumberValue } from './value.mts';
 import { CreateDecimalValue } from './intrinsics/Decimal.mts';
 import { CreateRationalValue } from './intrinsics/Rational.mts';
 import { CreateFloat128Value } from './intrinsics/Float128.mts';
@@ -167,12 +167,15 @@ export function* Evaluate(source: ParseNode): Evaluator<unknown> {
   }
   if (!checked) return result;
   const value = result instanceof NormalCompletion ? result.Value : result;
-  if (!(value instanceof NumberValue)) return result;
+  if (!(value instanceof NumberValue || value instanceof BigIntValue)) return result;
   const member = ContextualNumericConstantMember(node);
   if (!member) return result;
-  // A floating-point destination preserves the sign of zero. R maps both
-  // zeros to the mathematical zero. Integer destinations normalize in wrapToType.
-  const typed = new TypedNumberValue(wrapToType(value.value, member), member);
+  if (value instanceof NumberValue && member.Kind === 'primitive' && member.Name === 'number') return result;
+  // Use the checked boundary for a BigInt or a binary128 result. The
+  // existing Number path preserves the sign of zero before wrapping.
+  const typed = value instanceof BigIntValue || (member.Kind === 'primitive' && member.Name === 'float128')
+    ? Q(yield* RequireType(value, member))
+    : new TypedNumberValue(wrapToType(value.value, member), member);
   return result instanceof NormalCompletion ? TransferResultDependency(result, NormalCompletion(typed)) : typed;
 }
 

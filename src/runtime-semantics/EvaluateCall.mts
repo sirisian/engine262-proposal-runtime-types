@@ -16,6 +16,7 @@ import { AbstractMethodDeclaration, compositeShapeOf, substituteTypeParameters, 
 import { TakeStaticCallResolution, AbstractCallSignaturesOf, CallReceiverTypeOf, SelfThisTypeRecord, DeferredConversionLiteral } from '../type-system/check.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
+import type { NumericEvidence } from '../type-system/overloads.mts';
 import { CheckedNumberCallView, type CallNumericInputs } from '../type-system/check.mts';
 import { CallArgumentItems, NamedCallArguments, CasePlacementOf, SetCasePlacement, NamedCallItemsOf, SetCheckedNumberView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
@@ -221,13 +222,13 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
       const items = Q(yield* ArgumentListEvaluationItems(args as ParseNode.Arguments, contexts, checked.numericInputs));
       argList = NamedCallArguments(items);
     } else {
-      const numbers = numberView?.numberSources && { sources: numberView.numberSources, placed: [] as number[] };
+      const numbers = numberView?.numberSources && { sources: numberView.numberSources, placed: new Map<number, NumericEvidence>() };
       // Lookup fixes the callable. A later argument or index coercion can
       // still give an ordinary array its first backing contract. Only the
       // receiving operation can decide whether to use the closed source.
       const arrayInput = !signature && surroundingAgent.feature('runtime-types') && IsArrayInputIntrinsic(func);
       argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers, arrayInput));
-      if (numberView && numbers) numberView = { ...numberView, fixedNumberInputs: numbers.placed };
+      if (numberView && numbers) numberView = { ...numberView, numericEvidence: numbers.placed };
     }
     // proposal-runtime-types #sec-overload-resolution: the checking side
     // resolved this call to a numeric value family from its CONTEXT
@@ -281,10 +282,10 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
         argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, methodView, callContext, selected?.groups, numeric));
       }
     } else if (items || needsViewDefaults) {
-      const numbers = numberView?.fixedNumberInputs && { source: new Set(numberView.fixedNumberInputs), placed: [] as number[] };
+      const numbers = numberView?.numericEvidence && { source: numberView.numericEvidence, placed: new Map<number, NumericEvidence>() };
       argList = Q(yield* BindCallArgumentItems(items ?? CallArgumentItems(argList), func, signature, callContext,
         undefined, undefined, undefined, numbers));
-      if (numberView && numbers) numberView = { ...numberView, fixedNumberInputs: numbers.placed };
+      if (numberView && numbers) numberView = { ...numberView, numericEvidence: numbers.placed };
     }
   }
   // #sec-this-adoption: enforce a typed call's receiver view even when the
