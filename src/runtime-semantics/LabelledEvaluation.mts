@@ -1,4 +1,5 @@
-import { RetainBindingResult, TransferResultDependency } from '../type-system/result-dependencies.mts';
+import { CallIteratorNext, RetainIteratorSource } from '../type-system/iteration-construction.mts';
+import { GetResultValue, RetainBindingResult, TransferResultDependency } from '../type-system/result-dependencies.mts';
 import {
   JSStringValue, ObjectValue, Value, ReferenceRecord,
 } from '../value.mts';
@@ -44,7 +45,6 @@ import {
 import { surroundingAgent, DeclarativeEnvironmentRecord, EnvironmentRecord } from '#self';
 import {
   Assert,
-  Call,
   GetIterator,
   GetValue,
   PutValue,
@@ -556,11 +556,14 @@ function* ForInOfHeadEvaluation(uninitializedBoundNames: readonly JSStringValue[
     surroundingAgent.runningExecutionContext.LexicalEnvironment = newEnv;
   }
   // 3. Let exprRef be the result of evaluating expr.
-  const exprRef = Q(yield* Evaluate(expr));
+  const exprRef = EnsureCompletion(yield* Evaluate(expr));
   // 4. Set the running execution context's LexicalEnvironment to oldEnv.
   surroundingAgent.runningExecutionContext.LexicalEnvironment = oldEnv;
+  if (exprRef.Type !== 'normal') return exprRef;
   // 5. Let exprValue be ? GetValue(exprRef).
-  const exprValue = Q(yield* GetValue(exprRef));
+  const source = EnsureCompletion(yield* GetResultValue(exprRef));
+  if (source.Type !== 'normal') return source;
+  const exprValue = source.Value;
   // 6. If iterationKind is enumerate, then
   if (iterationKind === 'enumerate') {
     // a. If exprValue is undefined or null, then
@@ -583,7 +586,9 @@ function* ForInOfHeadEvaluation(uninitializedBoundNames: readonly JSStringValue[
     // c. Else, let iteratorHint be sync.
     const iteratorHint = iterationKind === 'async-iterate' ? 'async' : 'sync';
     // d. Return ? GetIterator(exprValue, iteratorHint).
-    return Q(yield* GetIterator(exprValue, iteratorHint));
+    const record = Q(yield* GetIterator(exprValue, iteratorHint));
+    RetainIteratorSource(record, exprValue, source);
+    return record;
   }
 }
 interface ForInOfHeadEvaluationResult {
@@ -642,7 +647,7 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
     return result;
   };
   while (true) {
-    let nextResult = Q(yield* Call(iteratorRecord.NextMethod, iteratorRecord.Iterator));
+    let nextResult = Q(yield* CallIteratorNext(iteratorRecord));
     if (iteratorKind === 'async') nextResult = Q(yield* Await(nextResult));
     if (!(nextResult instanceof ObjectValue)) {
       return Throw.TypeError('The return value ($1) of the next() on an iterator ($2) must be an object', nextResult, iteratorRecord.Iterator);
@@ -687,7 +692,7 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
       ForDeclarationBindingInstantiation(lhs, iterationEnv);
       surroundingAgent.runningExecutionContext.LexicalEnvironment = iterationEnv;
       if (destructuring) {
-        status = EnsureCompletion(yield* BindingInitialization(lhs, nextValue, iterationEnv));
+        status = EnsureCompletion(yield* BindingInitialization(lhs, nextValue, iterationEnv, step));
       } else {
         // 1. Assert: lhs binds a single name.
         const boundNames = BoundNames(lhs);

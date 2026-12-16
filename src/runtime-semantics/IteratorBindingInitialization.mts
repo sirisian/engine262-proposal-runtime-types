@@ -12,7 +12,7 @@ import {
   NormalCompletion,
   Q, X,
 } from '../completion.mts';
-import { Evaluate, type PlainEvaluator } from '../evaluator.mts';
+import type { PlainEvaluator } from '../evaluator.mts';
 import {
   StringValue,
   IsAnonymousFunctionDefinition,
@@ -478,8 +478,8 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
         // Convert the collected type once, preserving tuple positions and
         // installing the array's storage contract as well as its element type.
         let collected: Value = array;
+        const result = CompleteConstructionSelections(array, NormalCompletion(array));
         if (restDeclared) {
-          const result = CompleteConstructionSelections(array, NormalCompletion(array));
           collected = Q(yield* CheckedConvertValue(array, restDeclared, undefined, ConstructionSelectionsOf(result)));
         }
         RetainContractRest(environment, restNode, collected instanceof ObjectValue ? collected : array, n);
@@ -488,13 +488,16 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
           return yield* BindingInitialization(BindingPattern, collected, environment);
         }
         Assert(lhs !== undefined);
-        const inferred = Q(yield* EnforceInferredBinding(restNode, collected));
+        const inferred = Q(yield* EnforceInferredBinding(restNode, collected, undefined, restDeclared ? undefined : result));
         collected = inferred.value;
         if (environment === Value.undefined) {
           return Q(yield* PutValue(lhs, collected));
         }
         const initialized = Q(yield* InitializeReferencedBinding(lhs, collected));
-        if (inferred.type) recordDeclaredType(lhs, inferred.type);
+        if (inferred.type) {
+          recordDeclaredType(lhs, inferred.type);
+          if (!restDeclared) RetainBindingResult(lhs, result);
+        }
         return initialized;
       }
       // f. Perform ! CreateDataPropertyOrThrow(A, ! ToString(𝔽(n)), next).
@@ -521,10 +524,13 @@ function* IteratorBindingInitialization_BindingRestElement(restNode: ParseNode.B
 function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingElement, iteratorRecord: IteratorRecord, environment: EnvironmentRecord | UndefinedValue, position?: ContractIteratorPosition) {
   const { BindingPattern, Initializer, TypeAnnotation } = node;
   let v: Value = Value.undefined;
+  let source: object | undefined;
   // 1. If iteratorRecord.[[Done]] is false, then
   if (iteratorRecord.Done === Value.false) {
     // a. Let next be ? IteratorStepValue(iteratorRecord).
-    const next = Q(yield* BindingStepValue(iteratorRecord, position));
+    const step = EnsureCompletion(yield* BindingStepValue(iteratorRecord, position));
+    if (step.Type !== 'normal') return step;
+    const next = step.Value;
     if (next !== 'done') {
       // proposal-runtime-types (references extension): a parameter that is a
       // destructuring pattern consumes its argument as a value, so a ref
@@ -534,14 +540,15 @@ function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingEl
       } else {
         v = Q(yield* DecayReferenceValue(next));
       }
+      if (v === next) source = step;
     }
   }
   // 3. If Initializer is present and v is undefined, then
   if (Initializer && v instanceof UndefinedValue) {
-    // a. Let defaultValue be the result of evaluating Initializer.
-    const defaultValue = Q(yield* Evaluate(Initializer));
-    // b. Set v to ? GetValue(defaultValue).
-    v = Q(yield* GetValue(defaultValue));
+    const selected = EnsureCompletion(yield* EvaluateResultValue(Initializer));
+    if (selected.Type !== 'normal') return selected;
+    v = selected.Value;
+    source = selected;
   }
   // 4. Return the result of performing BindingInitialization of BindingPattern with v and environment as the arguments.
   // OUTSTANDING item H. The annotation on a DESTRUCTURED binding types the value
@@ -553,10 +560,10 @@ function* IteratorBindingInitialization_BindingPattern(node: ParseNode.BindingEl
   // met: "parsing the clause without checking it would let it be written and
   // silently ignored, which is worse than the Syntax Error it replaced."
   if (TypeAnnotation) {
-    v = Q(yield* EnforceAnnotation(TypeAnnotation, X(v)));
+    v = Q(yield* EnforceAnnotation(TypeAnnotation, X(v), source));
   }
   RetainContractPattern(environment, node, X(v));
-  return yield* BindingInitialization(BindingPattern, X(v), environment, undefined, position);
+  return yield* BindingInitialization(BindingPattern, X(v), environment, source, position);
 }
 
 function* IteratorDestructuringAssignmentEvaluation(node: ParseNode.Elision, iteratorRecord: IteratorRecord, position?: ContractIteratorPosition): PlainEvaluator {

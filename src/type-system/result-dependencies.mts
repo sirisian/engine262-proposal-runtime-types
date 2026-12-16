@@ -1,12 +1,13 @@
 import type { ECMAScriptFunctionObject } from '../abstract-ops/function-operations.mts';
-import { constructGroups, anyType, makePrimitive, mentionsTypeParameter, type TypeRecord, type FunctionRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
+import { constructGroups, anyType, neverType, makePrimitive, mentionsTypeParameter, type TypeRecord, type FunctionRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
+import { FlattenUnionMembers } from './intern.mts';
 import { SameArgumentList, SameType } from './relations.mts';
 import { ReadTypeResultContext, TransferTypeResultContext } from './type-result-context.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, SignatureTypeOf, TypeParameterBindingsFor } from './runtime.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { ProducingOperand } from './numeric-constants.mts';
 import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBindingHolder,
-  surroundingAgent, EnsureCompletion, Evaluate, GetValue, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
+  surroundingAgent, EnsureCompletion, Evaluate, GetValue, isArrayIndex, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
   ClassFamilyOf, NumberValue, isTypedNumber, Value as MakeValue } from '#self';
 import { type ArrayNumericInput, ArrayNumericSourceOf, ConstructOperandView, IsSpreadNumberSource } from './check.mts';
@@ -55,7 +56,13 @@ const constructionSelections = new WeakMap<object, ConstructionSelections>();
 type AggregateEntry = {
   key: PropertyKeyValue, descriptor: object, value: Value, selections?: ConstructionSelections, argument?: object, operand?: ParseNode,
 };
-const aggregateSelections = new WeakMap<ObjectValue, Map<string | SymbolValue, AggregateEntry>>();
+type AggregateEntries = Map<string | SymbolValue, AggregateEntry> & {
+  elements?: Set<TypeRecord | ObjectValue>,
+};
+const aggregateSelections = new WeakMap<ObjectValue, AggregateEntries>();
+// This private description groups the contributions of a fresh list. Until
+// admission it supplies no homogeneous view for reads of arbitrary indices.
+const freshArrays = new WeakMap<TypeRecord, ReadonlySet<TypeRecord | ObjectValue>>();
 // A literal element is the same contribution across attribute-only changes.
 // A new value definition, even for SameValue, starts another contribution.
 const literalPropertySources = new WeakMap<object, object>();
@@ -100,7 +107,15 @@ export function CompleteConstructionSelections<T extends object>(object: ObjectV
   own?: ConstructionSelection): T {
   const selections: ConstructionSelection[] = own ? [own] : [];
   let args: Map<string | SymbolValue, AggregateEntry> | undefined;
-  for (const entry of aggregateSelections.get(object)?.values() ?? []) {
+  const entries = aggregateSelections.get(object);
+  if (entries?.elements) {
+    // An ordered list of checked inputs and verified creations. Only an
+    // actual receiving boundary can turn this into an element contract.
+    const source: TypeRecord = { Kind: 'array', Element: neverType, Extent: 'dynamic' };
+    freshArrays.set(source, entries.elements);
+    accepted.set(result, source);
+  }
+  for (const entry of entries?.values() ?? []) {
     const current = object.properties.get(entry.key);
     // Ordinary replacement/deletion or a decorator cannot attach a child
     // construction's choice to a different receiving descriptor/value.
@@ -319,6 +334,63 @@ function pendingConstruct(type: TypeRecord, seen = new Set<TypeRecord>()): boole
   }
 }
 
+// One private group per source element alternative. Record substitution
+// preserves it, type identity and reflection ignore it. Never group two
+// independently written union members just because both are arrays.
+const sequenceGroup = Symbol('sequenceGroup');
+// Keep the path through a named wrapper to a completed array, even
+// when its element is a single function with no structural alternatives.
+const containsSequence = Symbol('containsSequence');
+export function CompletionGroup(type: TypeRecord): symbol | undefined {
+  return (type as TypeRecord & { [sequenceGroup]?: symbol })[sequenceGroup];
+}
+export function HasCompletedSequence(type: TypeRecord): boolean {
+  if (containsSequence in type) return true;
+  return type.Kind === 'union' ? type.Members.some(CompletionGroup) : !!CompletionGroup(type);
+}
+
+function effectiveType(type: TypeRecord): TypeRecord {
+  if (type.Kind !== 'function' || !type.Signatures.some((entry) => !entry.Return && entry.InferredReturn)) return type;
+  return { ...type, Signatures: type.Signatures.map((entry) => ({ ...entry, Return: entry.Return ?? entry.InferredReturn ?? null })) };
+}
+
+// A homogeneous array joins whole completed element descriptions. Never
+// distribute this operation into a tuple, a signature parameter or a type
+// argument. Keep every unrelated static arm (including elisions) intact.
+function completeAlternatives(target: TypeRecord, source: TypeRecord,
+  complete: (type: TypeRecord, evidence: TypeRecord) => TypeRecord): TypeRecord {
+  const inputs = source.Kind === 'union' ? new Set(FlattenUnionMembers(source.Members)) : [source];
+  const members = target.Kind === 'union' ? target.Members : [target];
+  const joined: TypeRecord[] = [];
+  let changed = false;
+  for (const member of members) {
+    const matches: TypeRecord[] = [];
+    for (const input of inputs) {
+      if (member.Kind !== input.Kind) continue;
+      const candidate = complete(member, input);
+      if (candidate === member) continue;
+      const effective = effectiveType(candidate);
+      if (SameArgumentList([effective], [effectiveType(member)], [])) continue;
+      if (!matches.some((prior) => SameArgumentList([effective], [effectiveType(prior)], []))) matches.push(candidate);
+    }
+    if (matches.length) {
+      changed = true;
+      if (member.Kind === 'array' || member.Kind === 'object') {
+        const group = Symbol();
+        for (const match of matches) {
+          const grouped = { ...match, [sequenceGroup]: group };
+          joined.push(grouped);
+        }
+      } else {
+        for (const match of matches) joined.push(match);
+      }
+    } else joined.push(member);
+  }
+  if (!changed) return target;
+  if (joined.length === 1) return joined[0];
+  return { Kind: 'union', Members: joined };
+}
+
 /** Complete matching declaration and Symbol-key dependencies in a private view. */
 export function InstantiateReturnDependency(type: TypeRecord, completion?: object): TypeRecord {
   let dependency = completion && forwarded.get(completion);
@@ -334,7 +406,7 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
   const argumentSeen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
   const argumentSignatureSeen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
   const complete = (target: TypeRecord, evidence: TypeRecord | undefined, signature = false, argument = false): TypeRecord => {
-    if (!argument && target.Kind !== 'object' && target.Kind !== 'function' && target.Kind !== 'union' && !sourceNominal(target)) return target;
+    if (!argument && target.Kind !== 'object' && target.Kind !== 'function' && target.Kind !== 'union' && target.Kind !== 'array' && !sourceNominal(target)) return target;
     const memo = argument ? (signature ? argumentSignatureSeen : argumentSeen) : (signature ? signatureSeen : seen);
     let alternatives = memo.get(target);
     if (!alternatives) memo.set(target, alternatives = new Map());
@@ -342,6 +414,30 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
     if (prior) return prior;
     const copy = { ...target };
     alternatives.set(evidence, copy);
+    if (!argument && evidence?.Kind === 'union') {
+      // Projection of a checked element can itself supply alternatives. None
+      // of them can change the receiving contract by inspecting the value.
+      const joined = completeAlternatives(target, evidence, complete);
+      alternatives.set(evidence, joined);
+      return joined;
+    }
+    if (!argument && copy.Kind === 'array' && evidence?.Kind === 'array') {
+      const inputs = freshArrays.get(evidence);
+      let source = evidence.Element;
+      if (inputs) {
+        let resolveCreations: boolean | undefined;
+        const members: TypeRecord[] = [];
+        for (const input of inputs) {
+          if (!(input instanceof ObjectValue)) members.push(input);
+          else if (resolveCreations ??= pendingConstruct(copy.Element)) members.push(SignatureTypeOf(input));
+        }
+        source = { Kind: 'union', Members: members };
+      }
+      const element = completeAlternatives(copy.Element, source, complete);
+      if (element !== copy.Element) Object.assign(copy, { [containsSequence]: true });
+      copy.Element = element;
+      return copy;
+    }
     if (!argument && target.Kind === 'union' && evidence?.Kind === 'function') {
       // Distinct literals may contribute distinct predicate declarations.
       // Only an exact, unique callable contribution identifies an arm.
@@ -609,6 +705,9 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
       return { ...property, key, keyDependency, type: complete(property.type, supplied?.type, signature, argument),
         ...(argument && property.writeType ? { writeType: complete(property.writeType, supplied?.writeType, signature, true) } : {}) };
     });
+    if (!argument && copy.Properties.some((property) => HasCompletedSequence(property.type))) {
+      Object.assign(copy, { [containsSequence]: true });
+    }
     if (argument && evidence?.Kind === 'object') {
       copy.IndexSignatures = copy.IndexSignatures.map((index) => {
         const matches = evidence.IndexSignatures.map((supplied) => ({ supplied,
@@ -640,7 +739,8 @@ export function RetainCheckedResult(completion: object | undefined, type: TypeRe
   arrayInputs.delete(completion);
   if (constructGroups(type)) constructViews.set(completion, type);
   else constructViews.delete(completion);
-  if (type.Kind === 'object' || type.Kind === 'function' || (sourceNominal(type) && type.Constructor instanceof ObjectValue)) accepted.set(completion, type);
+  if (type.Kind === 'object' || type.Kind === 'function' || type.Kind === 'array' || type.Kind === 'union'
+    || (sourceNominal(type) && type.Constructor instanceof ObjectValue)) accepted.set(completion, type);
   else accepted.delete(completion);
 }
 
@@ -683,6 +783,15 @@ export function RetainPropertyResult(object: ObjectValue, key: PropertyKeyValue,
     }
     const construction = constructions.get(object);
     const type = accepted.get(completion);
+    // Fresh objects have their own keyed ledger. Arrays accumulate sources in
+    // definition order, independently of later descriptor replacement.
+    if (pending && !construction) {
+      if (type) (pending.elements ??= new Set()).add(type);
+      // Verify provenance at the producing occurrence. A discarded array
+      // must never cause an unused function signature to be resolved.
+      else if (initializer && descriptor.Value instanceof ObjectValue && surroundingAgent.feature('runtime-types')
+        && createdCallable(initializer, descriptor.Value)) (pending.elements ??= new Set()).add(descriptor.Value);
+    }
     const identity = propertyIdentity(key);
     const keyDependency = construction?.get(identity)?.keyDependency;
     if (type || keyDependency) construction?.set(identity, { type, keyDependency });
@@ -738,13 +847,39 @@ export function CompleteObjectResult(object: ObjectValue, own?: ConstructionSele
   return CompleteConstructionSelections(object, result, own);
 }
 
-function project(type: TypeRecord | undefined, key: PropertyKeyValue, result: object): void {
-  if (type?.Kind !== 'object') return;
+/** Only a checked view supplies a contract independent of the backing. */
+export function CheckedArrayResult(source: object): boolean {
+  const type = accepted.get(source);
+  if (type?.Kind !== 'union') return type?.Kind === 'array' && !freshArrays.has(type);
+  return FlattenUnionMembers(type.Members).every((member) => member.Kind === 'array' && !freshArrays.has(member));
+}
+
+function projectedMember(type: TypeRecord, key: PropertyKeyValue): TypeRecord | undefined {
+  if (type.Kind === 'array') return !freshArrays.has(type) && isArrayIndex(key) ? type.Element : undefined;
+  if (type.Kind !== 'object') return undefined;
   const identity = propertyIdentity(key);
   const property = type.Properties.find((entry) => entry.key === identity);
-  // A checked view is authoritative, including an erased member. A missing
-  // named entry (for example a fresh accessor) supplies no replacement target.
-  if (property && !keyOnly.has(property)) RetainCheckedResult(result, property.type);
+  return property && !keyOnly.has(property) ? property.type : undefined;
+}
+
+function project(type: TypeRecord | undefined, key: PropertyKeyValue, result: object): void {
+  if (!type) return;
+  // A nested read may project a common path through several whole-element
+  // alternatives. Missing paths supply no target. An erased view wins over
+  // stronger evidence, including that of the backing descriptor.
+  if (type.Kind === 'union') {
+    const members: TypeRecord[] = [];
+    for (const alternative of FlattenUnionMembers(type.Members)) {
+      const member = projectedMember(alternative, key);
+      if (!member) return;
+      if (member.Kind === 'any') return RetainCheckedResult(result, member);
+      members.push(member);
+    }
+    if (members.length) RetainCheckedResult(result, { Kind: 'union', Members: members });
+    return;
+  }
+  const member = projectedMember(type, key);
+  if (member) RetainCheckedResult(result, member);
 }
 
 /** Project the established source view, independently of replaceable backing. */
@@ -755,7 +890,7 @@ export function ProjectResultDependency(source: object | undefined, key: Propert
 /** Keep the base view until ordinary key conversion and reference checks finish. */
 export function RetainPropertyReceiver(source: object, reference: ReferenceRecord): ReferenceRecord {
   const type = accepted.get(source);
-  if (type?.Kind === 'object') receivers.set(reference, type);
+  if (type?.Kind === 'object' || type?.Kind === 'array' || type?.Kind === 'union') receivers.set(reference, type);
   return reference;
 }
 

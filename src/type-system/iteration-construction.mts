@@ -1,7 +1,9 @@
 import { ObjectValue, type Value, type PropertyKeyValue } from '../value.mts';
+import { Call } from '../abstract-ops/object-operations.mts';
+import type { ValueEvaluator } from '../evaluator.mts';
 import type { IteratorRecord } from '../abstract-ops/iterator-operations.mts';
 import {
-  type ArraySpreadInputs, SpreadConstructionOf, CaptureSpreadDataResult, ConstructionSelectionsOf, TransferResultDependency,
+  CheckedArrayResult, ProjectResultDependency, type ArraySpreadInputs, SpreadConstructionOf, CaptureSpreadDataResult, ConstructionSelectionsOf, TransferResultDependency,
 } from './result-dependencies.mts';
 
 const intrinsicNextMethods = new WeakSet<ObjectValue>();
@@ -9,18 +11,42 @@ type Capture = {
   iterator: ObjectValue, previous?: Capture,
   source: ReturnType<typeof SpreadConstructionOf>,
   capture?: ReturnType<typeof ArraySpreadInputs>,
+  view?: object,
   result?: { Value: Value },
   operand?: object,
 };
 // A frame belongs only to this iterator's direct intrinsic step. User code and
 // independent iterators cannot acquire the producing spread's selections.
 const captures = new WeakMap<ObjectValue, Capture>();
+// The same iterator can be received through different aliases. Associate the
+// view with this iteration and install it only around a verified intrinsic
+// step on the actual source. Custom next methods supply their own results.
+const arrayReads = new WeakMap<IteratorRecord, { owner: Value, source: object }>();
+export function RetainIteratorSource(record: IteratorRecord, owner: Value, source?: object): void {
+  if (source && CheckedArrayResult(source)) arrayReads.set(record, { owner, source });
+}
+
+export function CallIteratorNext(record: IteratorRecord): ValueEvaluator {
+  const read = arrayReads.get(record);
+  if (!read) return Call(record.NextMethod, record.Iterator);
+  return callArrayNext(record, read.owner, read.source);
+}
+
+function* callArrayNext(record: IteratorRecord, owner: Value, source: object): ValueEvaluator {
+  const frame = BeginIteratorConstruction(record, owner, undefined, undefined, source);
+  try {
+    return yield* Call(record.NextMethod, record.Iterator);
+  } finally {
+    EndIteratorConstruction(frame);
+  }
+}
+
 export function RegisterArrayIteratorNext(method: ObjectValue): void {
   intrinsicNextMethods.add(method);
 }
 export function BeginIteratorConstruction(record: IteratorRecord, source: Value,
-  selections: ReturnType<typeof SpreadConstructionOf>, capture?: ReturnType<typeof ArraySpreadInputs>): Capture | undefined {
-  if (!selections?.size && !capture) return undefined;
+  selections: ReturnType<typeof SpreadConstructionOf>, capture?: ReturnType<typeof ArraySpreadInputs>, view?: object): Capture | undefined {
+  if (!selections?.size && !capture && !view) return undefined;
   let method = record.NextMethod;
   let receiver: Value = record.Iterator;
   // Built-in bound forwarding invokes no user wrapper. Inner bound receivers
@@ -32,7 +58,7 @@ export function BeginIteratorConstruction(record: IteratorRecord, source: Value,
   }
   if (!(method instanceof ObjectValue) || !intrinsicNextMethods.has(method) || !(receiver instanceof ObjectValue)
       || (receiver as ObjectValue & { HostCapturedValues?: readonly Value[] }).HostCapturedValues?.[0] !== source) return undefined;
-  const frame: Capture = { iterator: receiver, source: selections, capture, previous: captures.get(receiver) };
+  const frame: Capture = { iterator: receiver, source: selections, capture, view, previous: captures.get(receiver) };
   captures.set(receiver, frame);
   return frame;
 }
@@ -40,7 +66,8 @@ export function BeginIteratorConstruction(record: IteratorRecord, source: Value,
 export function CaptureArrayIteratorValue(iterator: ObjectValue, key: PropertyKeyValue, result: { Value: Value }): void {
   const frame = captures.get(iterator);
   if (!frame || frame.result) return;
-  CaptureSpreadDataResult(frame.source, key, result.Value, result);
+  if (frame.view) ProjectResultDependency(frame.view, key, result);
+  if (frame.source) CaptureSpreadDataResult(frame.source, key, result.Value, result);
   frame.operand = frame.capture?.(key, result);
   frame.result = result;
 }

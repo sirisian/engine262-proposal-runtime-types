@@ -1,10 +1,11 @@
 import { Q } from '../completion.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
-import { Value } from '../value.mts';
+import { ObjectValue, Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ClassTypeContextOf, InterfaceTypeContextOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { LookupClassType, RequireType } from '../abstract-ops/runtime-types.mts';
-import { IsOfType, BindTypeArgumentRecords, currentTypeParameterFrame, InCapturedTypeContext, instantiateTypeInFrame } from './runtime.mts';
+import { HasCompletedSequence } from './result-dependencies.mts';
+import { type StructuralValueObservations, type SequenceObservation, IsOfType, BindTypeArgumentRecords, currentTypeParameterFrame, InCapturedTypeContext, instantiateTypeInFrame } from './runtime.mts';
 import { InferredConstTypeOf } from './check.mts';
 import { SameArgumentList } from './relations.mts';
 import { makePrimitive, type TypeRecord } from './records.mts';
@@ -89,8 +90,13 @@ export function* EnforceInferredBinding(node: object, value: Value, initializer?
   const admission = WithoutFreshAccessors(target, writtenInitializer);
   // Inference preserves an existing value. Do not promote an already
   // conforming plain aggregate into typed storage merely to check it.
-  if (!Q(yield* IsOfType(value, admission))) {
-    value = Q(yield* RequireType(value, admission));
+  // Membership and its conversion fallback are one receiving operation.
+  // In particular, do not ask an array getter for a second candidate.
+  const sequence: SequenceObservation | undefined = (admission.Kind === 'array' || HasCompletedSequence(admission)) && value instanceof ObjectValue
+    ? { object: value, elements: new Map() } : undefined;
+  const observations: StructuralValueObservations | undefined = sequence ? new Map() : undefined;
+  if (!Q(yield* IsOfType(value, admission, undefined, undefined, sequence, undefined, observations))) {
+    value = Q(yield* RequireType(value, admission, sequence, undefined, observations));
   }
   // The completion certifies only fields admitted here. A later accessor
   // read obtains its own result and its own captured declaration identity.

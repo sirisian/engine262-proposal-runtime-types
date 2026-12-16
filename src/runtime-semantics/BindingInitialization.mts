@@ -1,3 +1,4 @@
+import { RetainIteratorSource } from '../type-system/iteration-construction.mts';
 import { SameContractInput, TakeNestedContractIterator, type ContractIteratorPosition } from '../abstract-ops/contract-iterator.mts';
 import { SelectedContractIterator } from '../abstract-ops/runtime-types.mts';
 import { JSStringValue, Value } from '../value.mts';
@@ -82,6 +83,7 @@ export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.Fo
       // Preserve the captured iterator method across the tuple-conversion
       // fallback; acquiring it twice could repeat a getter or change targets.
       const iteratorRecord = Q(yield* GetIteratorForDestructuring(value));
+      RetainIteratorSource(iteratorRecord, value, sourceResult);
       // 2. Let result be IteratorBindingInitialization of ArrayBindingPattern with arguments iteratorRecord and environment.
       const prefix = TakeNestedContractIterator(position, value) ?? SelectedContractIterator(environment, node);
       const result = EnsureCompletion(yield* IteratorBindingInitialization_ArrayBindingPattern(node, iteratorRecord, environment, prefix));

@@ -18,14 +18,14 @@ import { WithoutFreshAccessors } from '../type-system/inferred-binding.mts';
 import { CallableCaseInputs, InCapturedTypeContext, copyTypeParameterFrame, FunctionTypeParameterDeclarations, bindTypeParameter, markValueParameterBinding, implicitFalseDefaultMatches } from '../type-system/runtime.mts';
 import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumericBinaryOperator.mts';
 import { PrimitiveParameterDefault } from '../type-system/specialization-patterns.mts';
-import { CopyArgumentResults, TakeParameterConstruction, ConstructionSelectionsOf, PreferredConstructionAlternative, type ConstructionSelections } from '../type-system/result-dependencies.mts';
+import { HasCompletedSequence, CopyArgumentResults, TakeParameterConstruction, ConstructionSelectionsOf, PreferredConstructionAlternative, type ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { contextualParameters } from '../type-system/contextual-parameters.mts';
 import { TupleStorageShapeOf, TupleSequenceLengthRange, TupleLengthRange, TupleStorageTypeAt, TuplePrefixLength, TuplePrefixElement, TupleFixedPositions, TupleBackingLength, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { MetadataStorageKey, MetadataKey, MetadataKeys, MetadataEntries } from '../type-system/metadata-keys.mts';
 import { isRegExpObject } from '../intrinsics/RegExp.mts';
 import type { CapturedTypeContext } from '../type-system/runtime.mts';
 import { RawOperatorResultType } from '../type-system/operator-result.mts';
-import { OnStructuralPath, ObserveStructuralValue, AdvanceStructuralValue, type StructuralValueObservations, OrdinaryDataReadSupported, OrdinaryDataObservationValid, type OrdinaryDataObservation, publishedReturnTypeOfFunction, instantiateGenericCapture, SubstituteTypeArguments, MayRequireCallableMaterialization, MayRequireTupleDefaults, ObserveSequenceLength, ObserveSequenceElement, type SequenceObservation, type StructuralStorageAdmission, type TupleDefaultConstruction, type UnionMemberAdmission } from '../type-system/runtime.mts';
+import { ElementSequenceObservation, UnionSequenceObservation, OnStructuralPath, ObserveStructuralValue, AdvanceStructuralValue, type StructuralValueObservations, OrdinaryDataReadSupported, OrdinaryDataObservationValid, type OrdinaryDataObservation, publishedReturnTypeOfFunction, instantiateGenericCapture, SubstituteTypeArguments, MayRequireCallableMaterialization, MayRequireTupleDefaults, ObserveSequenceLength, ObserveSequenceElement, type SequenceObservation, type StructuralStorageAdmission, type TupleDefaultConstruction, type UnionMemberAdmission } from '../type-system/runtime.mts';
 import { primitiveMembership } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, NewTypeParameterEnvironment, instantiateTypeInFrame, SpecializedFunctionSignatureOf, retainAdoptedParameterScope, RetainFunctionTypeParameterEnvironment } from '../type-system/runtime.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
@@ -1473,12 +1473,13 @@ export function representsExactly(v: number | bigint, m: TypeRecord & { Kind: 'p
   return fitsNumericType(v, m.Name, m.Arguments);
 }
 
-export function* ConvertValueToUnion(value: Value, t: TypeRecord & { Members: readonly TypeRecord[] }, convert: (v: Value, m: TypeRecord) => ValueEvaluator, observations?: StructuralValueObservations): ValueEvaluator {
+export function* ConvertValueToUnion(value: Value, t: TypeRecord & { Members: readonly TypeRecord[] }, convert: (v: Value, m: TypeRecord, sequence?: SequenceObservation) => ValueEvaluator,
+  observations?: StructuralValueObservations, sequence?: SequenceObservation): ValueEvaluator {
   const members = t.Members;
   for (const m of members) {
     const selection: UnionMemberAdmission = {};
     const storage: StructuralStorageAdmission[] = [];
-    if (Q(yield* IsOfType(value, m, storage, selection, undefined, undefined, observations))) {
+    if (Q(yield* IsOfType(value, m, storage, selection, UnionSequenceObservation(sequence, m), undefined, observations))) {
       // Selection is complete. A declaration-check failure propagates rather
       // than selecting another body from a later member.
       let converted: Value;
@@ -1508,7 +1509,7 @@ export function* ConvertValueToUnion(value: Value, t: TypeRecord & { Members: re
     }
   }
   for (const m of members) {
-    const attempt = EnsureCompletion(yield* convert(value, m));
+    const attempt = EnsureCompletion(yield* convert(value, m, UnionSequenceObservation(sequence, m)));
     if (attempt.Type === 'normal') {
       return attempt.Value;
     }
@@ -2714,8 +2715,8 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
   // Composite members are receiving boundaries in their own right, including
   // the carried-numeric and value-class guards before checked conversion.
   const requireMember = objectMemberConversion
-    ?? ((member: Value, target: TypeRecord, key?: string | number): ValueEvaluator =>
-      RequireType(member, target, undefined, choices, observations, key === undefined ? undefined : source?.member(key)));
+    ?? ((member: Value, target: TypeRecord, key?: string | number, child?: SequenceObservation): ValueEvaluator =>
+      RequireType(member, target, child, choices, observations, key === undefined ? undefined : source?.member(key)));
   value = Q(yield* MaterializeGenericCallable(value, t));
   // A refined primitive type (an alias with `where` clauses over a primitive)
   // is entered by converting to the primitive and then checking the refinement
@@ -2951,7 +2952,7 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
   // Only HERE, in the converting operation. RequireType checks and never
   // converts, so the same guard there sent a value it should have accepted down
   // a path that rebuilds one - which is what 481 failing tests were saying.
-  sequenceObservation ??= (t.Kind === 'array' || t.Kind === 'tuple') && value instanceof ObjectValue
+  sequenceObservation ??= (t.Kind === 'array' || t.Kind === 'tuple' || HasCompletedSequence(t)) && value instanceof ObjectValue
     ? { object: value, elements: new Map() } : undefined;
   let shortOfADefault = false;
   if (t.Kind === 'tuple' && t.Elements.some((e) => e.Initial !== 'none')
@@ -3065,7 +3066,7 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
       const exact = source.integerMember(t.Members);
       if (exact) return exact;
     }
-    return yield* ConvertValueToUnion(value, t, convertChecked, observations);
+    return yield* ConvertValueToUnion(value, t, convertChecked, observations, HasCompletedSequence(t) ? sequenceObservation : undefined);
   }
   // sec-type-membership: "A value belongs to an intersection if it belongs to
   // EVERY member" - the opposite quantifier to the union above, which is why the
@@ -3390,7 +3391,8 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
       }
       const input = Q(yield* ObserveStructuralValue(value, key, observations));
       const current = input.value;
-      const converted = Q(yield* requireMember(current, prop.type, key instanceof JSStringValue ? key.stringValue() : undefined));
+      const child = ElementSequenceObservation(sequenceObservation, prop.key, current, prop.type);
+      const converted = Q(yield* requireMember(current, prop.type, key instanceof JSStringValue ? key.stringValue() : undefined, child));
       if (input.data && !OrdinaryDataObservationValid(input.data, key)) {
         return Throw.TypeError('structural data changed during member conversion');
       }
@@ -3455,7 +3457,8 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
         }
         const input = Q(yield* ObserveStructuralValue(value, own, observations));
         const current = input.value;
-        const converted = Q(yield* requireMember(current, signature.Value, own instanceof JSStringValue ? own.stringValue() : undefined));
+        const child = ElementSequenceObservation(sequenceObservation, own instanceof JSStringValue ? own.stringValue() : own, current, signature.Value);
+        const converted = Q(yield* requireMember(current, signature.Value, own instanceof JSStringValue ? own.stringValue() : undefined, child));
         if (input.data && !OrdinaryDataObservationValid(input.data, own)) {
           return Throw.TypeError('indexed data changed during member conversion');
         }
@@ -9030,7 +9033,7 @@ function Float128FromTypedNumber(value: TypedNumberValue): Value {
 }
 
 /** A conversion of one element to its element or position type - the implicit or the explicit one. */
-type ElementConversion = (v: Value, t: TypeRecord, key?: string | number) => ValueEvaluator;
+type ElementConversion = (v: Value, t: TypeRecord, key?: string | number, child?: SequenceObservation) => ValueEvaluator;
 
 /**
  * #sec-value-type-copying: "a value of _Sub_ may not be placed in a position
@@ -9075,7 +9078,8 @@ function* ConvertArrayElementwise(value: ObjectValue, t: TypeRecord & { Kind: 'a
   const out = X(ArrayCreate(len));
   for (let i = 0; i < len; i += 1) {
     const el = Q(yield* ObserveSequenceElement(value, i, observation)).value;
-    const converted = Q(yield* convertElement(el, t.Element, i));
+    const child = ElementSequenceObservation(observation, i, el, t.Element);
+    const converted = Q(yield* convertElement(el, t.Element, i, child));
     const refused = RefuseAddedStorage(converted, t.Element);
     if (refused) return refused;
     X(CreateDataPropertyOrThrow(out, Value(String(i)), converted));

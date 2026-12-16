@@ -76,7 +76,7 @@ import {
   anyType, builtinTypeRecord, badKindedArgument, libraryTypeRecord, makePrimitive, voidType, displayType, validateVectorType, namedNumericLiteralRecord, propertyKeyValue, parameter } from './records.mts';
 import { CanonicalizeType, FlattenUnionMembers, GetTypeObject, isTypeObject, isClassTypeObject, TypeObjectOfDenotation } from './intern.mts';
 import { invalidTupleRest } from './tuple-rests.mts';
-import { PreferredConstructionAlternative, type ConstructionSelections } from './result-dependencies.mts';
+import { CompletionGroup, HasCompletedSequence, PreferredConstructionAlternative, type ConstructionSelections } from './result-dependencies.mts';
 import { RegisterSourceWherePredicate, BeginWhereDefaultObservation, EndWhereDefaultObservation, IsAdmittedWherePredicate, AdmitWherePredicate } from './where-predicates.mts';
 import { TupleStorageShapeOf, TupleFixedPositions, TupleSequenceLengthRange, TupleLengthRange, TupleStorageTypeAt, TuplePrefixLength, TupleSuffixLength, TuplePrefixElement, TupleDefaultPlacementError, type TupleStorageShape } from './tuple-storage.mts';
 import { MetadataStorageKey, MetadataKey, MetadataEntries } from './metadata-keys.mts';
@@ -4856,7 +4856,33 @@ export type SequenceObservation = {
   length?: Value,
   conversionLength?: number,
   elements: Map<number, { own: boolean, value: Value }>,
+  children?: Map<number | string | SymbolValue | symbol, SequenceObservation>,
+  completion?: boolean,
 };
+
+// A single inferred element obligation can have several completions.
+// Descend by occurrence (including named fields), never by object identity
+// alone. An independent union arm or a reentrant check gets its own reads.
+function observedChild(parent: SequenceObservation | undefined, key: number | string | SymbolValue | symbol,
+  object: ObjectValue): SequenceObservation {
+  const previous = parent?.children?.get(key);
+  if (previous?.object === object) return previous;
+  const child = { object, elements: new Map(), completion: true };
+  if (parent) (parent.children ??= new Map()).set(key, child);
+  return child;
+}
+
+export function ElementSequenceObservation(parent: SequenceObservation | undefined, key: number | string | SymbolValue,
+  value: Value, type: TypeRecord): SequenceObservation | undefined {
+  if (!(value instanceof ObjectValue)) return undefined;
+  if (!(parent?.completion && (type.Kind === 'array' || type.Kind === 'object')) && !HasCompletedSequence(type)) return undefined;
+  return observedChild(parent, key, value);
+}
+
+export function UnionSequenceObservation(parent: SequenceObservation | undefined, member: TypeRecord): SequenceObservation | undefined {
+  const group = parent && CompletionGroup(member);
+  return parent && group ? observedChild(parent, group, parent.object) : undefined;
+}
 
 export function* ObserveSequenceLength(object: ObjectValue, observation?: SequenceObservation): ValueEvaluator {
   if (observation?.object === object && observation.length !== undefined) return observation.length;
@@ -5152,7 +5178,7 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
       const preferred = (storage || selection) && PreferredConstructionAlternative(value, t, choices);
       for (const m of preferred ? [preferred] : t.Members) {
         const nested: UnionMemberAdmission | undefined = selection ? {} : undefined;
-        if (Q(yield* isMember(value, m, storage, nested))) {
+        if (Q(yield* isMember(value, m, storage, nested, UnionSequenceObservation(sequence, m)))) {
           if (selection) {
             selection.member = nested?.member ?? m;
             selection.construction = nested?.construction;
@@ -5385,7 +5411,8 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
           const el = Q(yield* observe(i));
           const admitted: UnionMemberAdmission | undefined = storage ? {} : undefined;
           const childStart = storage?.length;
-          if (addsStorageAt(el, t.Element) || !Q(yield* isMember(el, t.Element, storage, admitted))) {
+          const child = ElementSequenceObservation(sequence, i, el, t.Element);
+          if (addsStorageAt(el, t.Element) || !Q(yield* isMember(el, t.Element, storage, admitted, child))) {
             return false;
           }
           storage?.push({ kind: 'element', object: value, key: String(i), type: t.Element,
@@ -5952,7 +5979,8 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
         }
         const childStart = storage?.length;
         const admitted = storage ? {} as UnionMemberAdmission : undefined;
-        if (!Q(yield* isMember(pv, p.type, storage, admitted))) {
+        const child = ElementSequenceObservation(sequence, p.key, pv, p.type);
+        if (!Q(yield* isMember(pv, p.type, storage, admitted, child))) {
           return false;
         }
         storage?.push({ kind: 'property', object: value, key: p.key, type: p.type, value: pv, admittedType: admitted?.member ?? p.type, construction: admitted?.construction, optional: p.optional, descendants: storage.slice(childStart), data });
@@ -5984,7 +6012,8 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
               }
               const childStart = storage?.length;
               const admitted = storage ? {} as UnionMemberAdmission : undefined;
-              if (!Q(yield* isMember(kv, ix.Value, storage, admitted))) {
+              const child = ElementSequenceObservation(sequence, k.stringValue(), kv, ix.Value);
+              if (!Q(yield* isMember(kv, ix.Value, storage, admitted, child))) {
                 return false;
               }
               storage?.push({ kind: 'property', object: value, key: k.stringValue(), type: ix.Value, value: kv, admittedType: admitted?.member ?? ix.Value, construction: admitted?.construction, optional: true, descendants: storage.slice(childStart), data });

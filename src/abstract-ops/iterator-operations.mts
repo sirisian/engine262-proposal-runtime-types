@@ -1,3 +1,4 @@
+import { CallIteratorNext } from '../type-system/iteration-construction.mts';
 import { ArgumentResultOf, RetainIteratorArgument, TakeIteratorArgument } from '../type-system/result-dependencies.mts';
 import {
   BooleanValue,
@@ -164,7 +165,7 @@ export function* GetIteratorFlattenable(obj: Value, primitiveHandling: Primitive
 export function* IteratorNext(iteratorRecord: IteratorRecord, value?: Value): ValueEvaluator<ObjectValue> {
   let result;
   if (!value) {
-    result = EnsureCompletion(yield* Call(iteratorRecord.NextMethod, iteratorRecord.Iterator));
+    result = EnsureCompletion(yield* CallIteratorNext(iteratorRecord));
   } else {
     result = EnsureCompletion(yield* Call(iteratorRecord.NextMethod, iteratorRecord.Iterator, [value]));
   }

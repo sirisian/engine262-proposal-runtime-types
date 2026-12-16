@@ -1,9 +1,7 @@
+import { RetainIteratorSource } from '../type-system/iteration-construction.mts';
 import { CaptureArrayInput } from '../type-system/result-dependencies.mts';
 import { NumberValue, ObjectValue, Value } from '../value.mts';
-import {
-  Evaluate, type PlainEvaluator,
-  type ValueEvaluator,
-} from '../evaluator.mts';
+import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import {
   Q, X,
 } from '../completion.mts';
@@ -17,7 +15,6 @@ import { EnsureCompletion, EvaluateResultValue, RetainPropertyResult } from '#se
 import {
   Set,
   ArrayCreate,
-  GetValue,
   GetIterator,
   ToString,
   CreateDataPropertyOrThrow,
@@ -87,12 +84,13 @@ function* ArrayAccumulation(ElementList: ParseNode.ElementList, array: ObjectVal
 
 // SpreadElement : `...` AssignmentExpression
 function* ArrayAccumulation_SpreadElement({ AssignmentExpression }: ParseNode.SpreadElement, array: ObjectValue, nextIndex: number): PlainEvaluator<number> {
-  // 1. Let spreadRef be the result of evaluating AssignmentExpression.
-  const spreadRef = Q(yield* Evaluate(AssignmentExpression));
-  // 2. Let spreadObj be ? GetValue(spreadRef).
-  const spreadObj = Q(yield* GetValue(spreadRef));
+  // 1-2. Evaluate the spread and get its value once.
+  const source = EnsureCompletion(yield* EvaluateResultValue(AssignmentExpression));
+  if (source.Type !== 'normal') return source;
+  const spreadObj = source.Value;
   // 3. Let iteratorRecord be ? GetIterator(spreadObj).
   const iteratorRecord = Q(yield* GetIterator(spreadObj, 'sync'));
+  RetainIteratorSource(iteratorRecord, spreadObj, source);
   // 4. Repeat,
   while (true) {
     // a. Let next be ? IteratorStep(iteratorRecord).
