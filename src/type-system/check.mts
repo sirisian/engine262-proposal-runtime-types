@@ -18901,12 +18901,30 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
+  // An alias argument can occur only in a where clause. Expansion then leaves
+  // no trace of it in the ordinary parameter and result types. Keep the
+  // checked application by binder so a different one cannot supply its scope.
+  const checkedConstructContract = (at: ParseNode.MethodSignature) => {
+    const contract = ConstructContractOf(at);
+    if (!contract) return undefined;
+    let owner = at.parent;
+    while (owner && owner.type !== 'TypeAliasDeclaration' && owner.type !== 'InterfaceDeclaration') owner = owner.parent;
+    if (owner?.type !== 'TypeAliasDeclaration' || !owner.TypeParameters) return contract;
+    const Inputs = owner.TypeParameters.TypeParameterList.flatMap((Declaration) => {
+      for (let i = typeParameterScopes.length - 1; i >= 0; i -= 1) {
+        const Type = typeParameterArguments.get(typeParameterScopes[i])?.get(Declaration);
+        if (Type) return [{ Declaration, Type }];
+      }
+      return [];
+    });
+    return Inputs.length ? { ...contract, Inputs } : contract;
+  };
   const checkedConstructSignature = (fn: FunctionRecord, at: ParseNode, omitted = false): FunctionRecord => {
     const signature = fn.Signatures[0];
     const result = omitted ? makePrimitive('object') : constructResult(signature.Return!);
     if (!result) reportType('rt-type-required', at, '$1', Value('a construct signature requires an object result'));
     return { Kind: 'function', Signatures: [{ ...signature, Return: result ?? neverType,
-      ...(at.type === 'MethodSignature' ? { [MethodContractDeclaration]: at, ConstructContract: ConstructContractOf(at) } : {}) }] };
+      ...(at.type === 'MethodSignature' ? { [MethodContractDeclaration]: at, ConstructContract: checkedConstructContract(at) } : {}) }] };
   };
   const operationSlotsOf = (members: readonly ParseNode[]): OperationSlots => {
     const slots: OperationSlots = {};

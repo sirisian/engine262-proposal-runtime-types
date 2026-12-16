@@ -128,7 +128,9 @@ function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBindi
       }
       pushContextualType(contextual, Initializer);
       try {
-        value = Q(yield* NamedEvaluation(Initializer as FunctionDeclaration, bindingId));
+        valueResult = EnsureCompletion(yield* NamedEvaluation(Initializer as FunctionDeclaration, bindingId));
+        if (valueResult.Type !== 'normal') return valueResult;
+        value = valueResult.Value;
       } finally {
         popContextualType();
       }

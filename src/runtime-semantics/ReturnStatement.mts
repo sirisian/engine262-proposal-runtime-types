@@ -104,5 +104,5 @@ export function* Evaluate_ReturnStatement({ Expression }: ParseNode.ReturnStatem
     exprValue = Q(yield* Await(exprValue));
   }
   // 1. Return Completion { [[Type]]: return, [[Value]]: exprValue, [[Target]]: empty }.
-  return ForwardResultDependency(valueResult, new Completion({ Type: 'return', Value: exprValue, Target: undefined }));
+  return ForwardResultDependency(valueResult, new Completion({ Type: 'return', Value: exprValue, Target: undefined }), Expression);
 }

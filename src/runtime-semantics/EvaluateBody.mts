@@ -165,7 +165,7 @@ export function* Evaluate_ExpressionBody({ AssignmentExpression }: ParseNode.Exp
   // A concise body returns its expression, and copies it as a `return` does.
   const exprValue = Q(yield* CopyReturnedValue(AssignmentExpression, valueResult.Value));
   // 3. Return Completion { [[Type]]: return, [[Value]]: exprValue, [[Target]]: empty }.
-  return ForwardResultDependency(valueResult, new Completion({ Type: 'return', Value: exprValue, Target: undefined }));
+  return ForwardResultDependency(valueResult, new Completion({ Type: 'return', Value: exprValue, Target: undefined }), AssignmentExpression);
 }
 
 /** https://tc39.es/ecma262/#sec-arrow-function-definitions-runtime-semantics-evaluatebody */

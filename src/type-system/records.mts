@@ -380,6 +380,8 @@ export function fixedAbstractMethod(signature: SignatureRecord): ParseNode.Abstr
 }
 export interface ConstructContract {
   readonly Declaration: ParseNode.MethodSignature;
+  /** Applied alias arguments retained by checking, including predicate-only uses. */
+  readonly Inputs?: readonly GenericTypeCapture[];
   /** A static view retains its source until its declaration is evaluated. */
   readonly Context?: CapturedTypeContext;
 }
@@ -2416,6 +2418,7 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
     Signatures?: readonly SignatureRecord[],
   };
   if (withSignatures.Signatures?.some((sig) => (sig.Parameters ?? []).some((prm) => !!prm?.Type && mentionsTypeParameter(prm.Type, seen))
+    || sig.ConstructContract?.Inputs?.some((input) => mentionsTypeParameter(input.Type, seen))
     || (!!sig.Return && mentionsTypeParameter(sig.Return, seen))
     || (!!sig.InferredReturn && mentionsTypeParameter(sig.InferredReturn, seen))
     || (!!sig.RangeIntersectionReceiver && mentionsTypeParameter(sig.RangeIntersectionReceiver, seen))
@@ -2694,6 +2697,8 @@ const substituteTypeParametersUncached = (t: Known, bindings: ReadonlyMap<string
         const apply = scoped ? makeSubstitution(scoped, null, captures) : walk;
         return {
           ...sig,
+          ...(sig.ConstructContract?.Inputs ? { ConstructContract: { ...sig.ConstructContract,
+            Inputs: sig.ConstructContract.Inputs.map((input) => ({ ...input, Type: apply(input.Type)! })) } } : {}),
           ...(sig.TypeParameters ? { TypeParameters: sig.TypeParameters.map((parameter) => ({
             ...parameter,
             ...(parameter.Constraint ? { Constraint: apply(parameter.Constraint)! } : {}),

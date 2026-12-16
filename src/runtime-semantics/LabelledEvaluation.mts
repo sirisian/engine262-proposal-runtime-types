@@ -1,4 +1,4 @@
-import { TransferResultDependency } from '../type-system/result-dependencies.mts';
+import { RetainBindingResult, TransferResultDependency } from '../type-system/result-dependencies.mts';
 import {
   JSStringValue, ObjectValue, Value, ReferenceRecord,
 } from '../value.mts';
@@ -612,7 +612,8 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
   // checks its incoming value and retains its type for later writes.
   const binding = lhs.type === 'ForDeclaration' ? lhs.ForBinding : lhsKind === 'varBinding' ? lhs as ParseNode.ForBinding : null;
   const annotation = surroundingAgent.feature('runtime-types') ? binding?.TypeAnnotation : null;
-  const storeIterationValue = function* (reference: ReferenceRecord | Value, value: Value, initialize: boolean): PlainEvaluator {
+  const storeIterationValue = function* (reference: ReferenceRecord | Value, step: NormalCompletion<Value>, initialize: boolean): PlainEvaluator {
+    const value = step.Value;
     // A binding the checker INFERRED a type for is treated as annotated with it:
     // each element converted, and the type retained for later writes.
     const inferred = !annotation && binding && surroundingAgent.feature('runtime-types')
@@ -624,7 +625,7 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
       // independently of loop-body numeric-context inference. Preserve that
       // entry boundary, including captured generic substitution, before the
       // body can rely on it or elide a later check.
-      const admitted = Q(yield* EnforceInferredBinding(binding, checked));
+      const admitted = Q(yield* EnforceInferredBinding(binding, checked, undefined, step));
       declared = admitted.type ?? null;
       checked = admitted.value;
     }
@@ -634,7 +635,10 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
     } else {
       result = Q(yield* PutValue(reference, checked));
     }
-    if (declared) recordDeclaredType(reference, declared);
+    if (declared) {
+      recordDeclaredType(reference, declared);
+      if (initialize && !annotation && !inferred) RetainBindingResult(reference as ReferenceRecord, step);
+    }
     return result;
   };
   while (true) {
@@ -645,7 +649,11 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
     }
     const done = Q(yield* IteratorComplete(nextResult));
     if (done === Value.true) return iterationResult;
-    const nextValue = Q(yield* IteratorValue(nextResult));
+    // Keep the dependency of this exact value read, including a replacement
+    // iterator's own result. Do not infer one from the original iterable.
+    const step = EnsureCompletion(yield* IteratorValue(nextResult));
+    if (step.Type !== 'normal') return step;
+    const nextValue = step.Value;
     let lhsRef;
     let iterationEnv;
     let status: NormalCompletion<Value | void> | AbruptCompletion;
@@ -668,7 +676,7 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
           if (resolved instanceof AbruptCompletion) {
             status = resolved;
           } else {
-            status = EnsureCompletion(yield* storeIterationValue(resolved as ReferenceRecord | Value, nextValue, false));
+            status = EnsureCompletion(yield* storeIterationValue(resolved as ReferenceRecord | Value, step, false));
           }
         }
       }
@@ -696,7 +704,7 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
         // copied there; this is the plain-identifier head, which is a third path
         // again - the fourth distinct binding evaluation this rule has had to be
         // stated at.
-        status = EnsureCompletion(yield* storeIterationValue(lhsRef, nextValue, true));
+        status = EnsureCompletion(yield* storeIterationValue(lhsRef, step, true));
       }
     }
     Assert(typeof status! !== 'undefined');

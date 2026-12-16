@@ -1,7 +1,10 @@
-import { constructGroups, anyType, makePrimitive, mentionsTypeParameter, type TypeRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
+import type { ECMAScriptFunctionObject } from '../abstract-ops/function-operations.mts';
+import { constructGroups, anyType, makePrimitive, mentionsTypeParameter, type TypeRecord, type FunctionRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
 import { SameArgumentList, SameType } from './relations.mts';
 import { ReadTypeResultContext, TransferTypeResultContext } from './type-result-context.mts';
-import { currentTypeParameterFrame, instantiateTypeInFrame } from './runtime.mts';
+import { currentTypeParameterFrame, instantiateTypeInFrame, SignatureTypeOf, TypeParameterBindingsFor } from './runtime.mts';
+import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { ProducingOperand } from './numeric-constants.mts';
 import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBindingHolder,
   surroundingAgent, EnsureCompletion, Evaluate, GetValue, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
@@ -32,6 +35,7 @@ export function RetainReadConstructView(result: object, declared = ConstructView
 
 const accepted = new WeakMap<object, TypeRecord>();
 const forwarded = new WeakMap<object, TypeRecord>();
+const creations = new WeakMap<object, ObjectValue>();
 const receivers = new WeakMap<ReferenceRecord, TypeRecord>();
 // Construction evidence is a ledger of source contributions, not a snapshot of
 // current member values. A decorator can change backing before admission.
@@ -286,9 +290,45 @@ function sourceNominal(type: TypeRecord | undefined): type is Extract<TypeRecord
     && (type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression');
 }
 
-/** Complete matching nominal and Symbol-key dependencies in a private view. */
+/** Limit creation evidence to signatures with unresolved construct predicates.
+ * A predicate may be nested in another callable or in a recursive type. */
+function pendingConstruct(type: TypeRecord, seen = new Set<TypeRecord>()): boolean {
+  if (seen.has(type)) return false;
+  seen.add(type);
+  const pending = (part: TypeRecord | number | null | undefined): boolean =>
+    !!part && typeof part !== 'number' && pendingConstruct(part, seen);
+  switch (type.Kind) {
+    case 'function':
+      return type.Signatures.some((signature) => (signature.ConstructContract && !signature.ConstructContract.Context)
+        || signature.Parameters.some((p) => pending(p.Type)) || pending(signature.Return) || pending(signature.InferredReturn)
+        || pending(signature.ThisType) || signature.Narrows?.some((rule) => pending(rule.Type))
+        || signature.TypeParameters?.some((p) => pending(p.Constraint)));
+    case 'object':
+      return pending(type.Construct) || pending(type.Call)
+        || type.Properties.some((p) => pending(p.type) || pending(p.writeType))
+        || type.IndexSignatures.some((i) => pending(i.Key) || pending(i.Value));
+    case 'nominal': return pending(type.Structure) || type.Arguments.some(pending);
+    case 'parameter': return pending(type.Constraint);
+    case 'family-pattern': return pending(type.Template);
+    case 'tuple': return type.Elements.some((element) => pending(element.Type));
+    case 'array': return pending(type.Element);
+    case 'reference': case 'shared': return pending(type.Target);
+    case 'parameterized': return pending(type.Base);
+    case 'union': case 'intersection': return type.Members.some(pending);
+    default: return false;
+  }
+}
+
+/** Complete matching declaration and Symbol-key dependencies in a private view. */
 export function InstantiateReturnDependency(type: TypeRecord, completion?: object): TypeRecord {
-  const dependency = completion && forwarded.get(completion);
+  let dependency = completion && forwarded.get(completion);
+  // Inline and applied contracts may have no separately published type binding.
+  // Consult the creating declaration's signature only at ordinary admission,
+  // after finalizers, never for a discarded result or an arbitrary callable.
+  const creation = !dependency && completion && creations.get(completion);
+  if (creation && (type.Kind === 'function' || type.Kind === 'union') && pendingConstruct(type)) {
+    dependency = SignatureTypeOf(creation);
+  }
   const seen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
   const signatureSeen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
   const argumentSeen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
@@ -302,6 +342,16 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
     if (prior) return prior;
     const copy = { ...target };
     alternatives.set(evidence, copy);
+    if (!argument && target.Kind === 'union' && evidence?.Kind === 'function') {
+      // Distinct literals may contribute distinct predicate declarations.
+      // Only an exact, unique callable contribution identifies an arm.
+      const matches = target.Members.filter((member) => member.Kind === 'function' && pendingConstruct(member))
+        .map((member) => complete(member, evidence, signature))
+        .filter((member) => SameArgumentList([member], [evidence], []));
+      const selected = matches.length === 1 ? matches[0] : target;
+      alternatives.set(evidence, selected);
+      return selected;
+    }
     if (!argument && target.Kind === 'union' && sourceNominal(evidence)) {
       // An admitted producer result can complete the selected contribution's
       // local family. Other arms may belong to activations that never ran.
@@ -422,12 +472,20 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
       }
       if (copy.Kind === 'nominal' && evidence?.Kind === 'nominal'
         && copy.Declaration === evidence.Declaration && copy.LibraryName === evidence.LibraryName
-        && copy.DeclarationIdentity === evidence.DeclarationIdentity) {
+        && (copy.DeclarationIdentity === evidence.DeclarationIdentity
+          || (signature && !copy.DeclarationIdentity && copy.Declaration.type === 'InterfaceDeclaration'))) {
         copy.Arguments = copy.Arguments.map((entry, i) => {
           const supplied = evidence.Arguments[i];
           return typeof entry === 'number' ? entry : complete(entry,
             typeof supplied === 'number' ? undefined : supplied, signature, true);
         });
+        // Local interfaces have a distinct identity per declaration evaluation.
+        // Only a corresponding checked signature can supply a missing one.
+        if (copy.Declaration.type === 'InterfaceDeclaration' && !copy.DeclarationIdentity
+          && evidence.DeclarationIdentity && SameArgumentList(copy.Arguments, evidence.Arguments, [])) {
+          copy.DeclarationIdentity = evidence.DeclarationIdentity;
+          if (copy.Structure && evidence.Structure) copy.Structure = complete(copy.Structure, evidence.Structure, true, true);
+        }
         return copy;
       }
       if (copy.Kind === 'array' && evidence?.Kind === 'array') {
@@ -474,7 +532,22 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
           if (parameters.length !== supplied.length
             || !!(to as SignatureRecord & { Untyped?: boolean }).Untyped !== !!(from as SignatureRecord & { Untyped?: boolean }).Untyped
             || parameters.some((parameter, i) => parameter.Declaration !== supplied[i].Declaration)) continue;
+          // A predicate is an unresolved declaration until its activation is
+          // supplied. Keep closed contracts and require the same construct
+          // labels as well as the usual exact signature comparison below.
+          const predicate = to.ConstructContract;
+          if (predicate && to.Parameters.some((parameter, i) => parameter.Name !== from.Parameters[i]?.Name)) continue;
+          const suppliedPredicate = from.ConstructContract;
+          if (predicate?.Inputs && suppliedPredicate?.Context) {
+            const frame = suppliedPredicate.Context.TypeParameterFrame;
+            if (!predicate.Inputs.every(({ Declaration, Type }) => {
+              const bound = TypeParameterBindingsFor([Declaration], frame).get(Declaration.BindingIdentifier.name);
+              return bound && SameArgumentList([Type], [bound], []);
+            })) continue;
+          }
           const candidate: SignatureRecord = { ...to,
+            ...(predicate && !predicate.Context && suppliedPredicate?.Context
+              && predicate.Declaration === suppliedPredicate.Declaration ? { ConstructContract: suppliedPredicate } : {}),
             ...(to.TypeParameters ? { TypeParameters: to.TypeParameters.map((parameter, i) => ({ ...parameter,
               Constraint: parameter.Constraint && complete(parameter.Constraint, supplied[i]?.Constraint, true, true) })) } : {}),
             Parameters: to.Parameters.map((parameter, i) => ({ ...parameter,
@@ -501,6 +574,18 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
     if (target.Kind !== 'object' || copy.Kind !== 'object') {
       alternatives.set(evidence, target);
       return target;
+    }
+    if (evidence?.Kind === 'object') {
+      if (copy.Call && evidence.Call) copy.Call = complete(copy.Call, evidence.Call, true, true) as FunctionRecord;
+      const source = evidence.Construct;
+      if (copy.Construct && source) {
+        // Match against all contributed signatures, retaining the target's
+        // independent families and overload order in both representations.
+        copy.Construct = complete(copy.Construct, source, true, true) as FunctionRecord;
+        if (copy.ConstructFamilies && evidence.ConstructFamilies) {
+          copy.ConstructFamilies = copy.ConstructFamilies.map((family) => complete(family, source, true, true) as FunctionRecord);
+        }
+      }
     }
     const contributed = evidence?.Kind === 'object' ? evidence.Properties : [];
     const properties = new Map(contributed.map((property) => [property.key, property]));
@@ -678,14 +763,38 @@ export function ReadPropertyResult(reference: ReferenceRecord, key: PropertyKeyV
   project(receivers.get(reference), key, result);
 }
 
+/** Identify the selected literal or the function declaration in this activation.
+ * A replacement from another evaluation of the same syntax cannot supply it.
+ * Record the occurrence before a finalizer can evaluate the expression again.
+ */
+function createdCallable(expression: ParseNode, value: ObjectValue): boolean {
+  const fn = value as Partial<ECMAScriptFunctionObject>;
+  const declaration = fn.ECMAScriptCode?.parent;
+  if (!declaration) return false;
+  const source = ProducingOperand(expression);
+  if (source.type === 'ArrowFunction' || source.type === 'FunctionExpression') return source === declaration;
+  if (source.type !== 'IdentifierReference' || declaration.type !== 'FunctionDeclaration'
+    || ResolveBindingDeclaration(source, source.name)?.node !== declaration) return false;
+  for (let env: EnvironmentRecord | null = surroundingAgent.runningExecutionContext.LexicalEnvironment; env; env = env.OuterEnv) {
+    if (env === fn.Environment) return true;
+  }
+  return false;
+}
+
 /** A returned call contributes evidence, not an exemption from admission. */
-export function ForwardResultDependency<T extends object>(from: object, to: T): T {
+export function ForwardResultDependency<T extends object>(from: object, to: T, expression?: ParseNode | null): T {
   TransferTypeResultContext(from, to);
   const selections = constructionSelections.get(from);
   if (selections) constructionSelections.set(to, selections);
   else constructionSelections.delete(to);
   const type = accepted.get(from);
   if (type) forwarded.set(to, type);
+  else if (expression && surroundingAgent.feature('runtime-types')) {
+    const value = (from as { Value?: Value }).Value;
+    if (value instanceof ObjectValue && value === (to as { Value?: Value }).Value && createdCallable(expression, value)) {
+      creations.set(to, value);
+    }
+  }
   return to;
 }
 

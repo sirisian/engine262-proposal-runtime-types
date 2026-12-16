@@ -4,7 +4,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value, ObjectValue, NumberValue, isTypedNumber } from '../value.mts';
 import { TupleStorageShapeOf, TupleLengthRange, TupleStorageSatisfies, TupleFixedPositions } from './tuple-storage.mts';
 import { MetadataKeys } from './metadata-keys.mts';
-import type { ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord, PropertyTypeRecord } from './records.mts';
+import type { ConstructContract, ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord, PropertyTypeRecord } from './records.mts';
 import { IsFamilyRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { IsPlainData, IsValueType, SubclassAddsStorageOver } from './layout.mts';
 import { AssignScalarRests, ScalarRestsOf } from './scalar-rests.mts';
@@ -712,7 +712,7 @@ export function SameTypeWithAssumptions(s: TypeRecord, t: TypeRecord, assumption
             return false;
           }
           const nextG = identified;
-          return g.ConstructContract === tf.Signatures[i].ConstructContract
+          return sameConstructContract(g.ConstructContract, tf.Signatures[i].ConstructContract, nextG)
           && g.Parameters.length === tf.Signatures[i].Parameters.length
           && g.Parameters.every((p, j) => {
             // Rest and Optional are part of a
@@ -2316,18 +2316,29 @@ export function IsCallableContractSubtype(source: Extract<TypeRecord, { Kind: 'f
   return target.Signatures.every((wanted) => source.Signatures.some((actual) => IsSignatureSubtypeGeneric(actual, wanted, [], true)));
 }
 
+/** Closed contracts have canonical identities. Checking can expand the same
+ * symbolic application several times, with separately substituted inputs. */
+function sameConstructContract(a: ConstructContract | undefined, b: ConstructContract | undefined,
+  assumptions: readonly Assumption[] = []): boolean {
+  if (a === b) return true;
+  if (!a?.Inputs || !b?.Inputs || a.Context || b.Context || a.Declaration !== b.Declaration) return false;
+  const other = b.Inputs;
+  return a.Inputs.length === other.length && a.Inputs.every((input, i) =>
+    input.Declaration === other[i].Declaration && SameArgumentList([input.Type], [other[i].Type], assumptions));
+}
+
 /** The view's entry must imply the implementation's entry. A promised result
  * clause needs an actual result clause over the same inputs and captures. */
 function constructEntriesCover(actual: SignatureRecord, wanted: SignatureRecord): boolean {
   const a = actual.ConstructContract, w = wanted.ConstructContract;
-  if (!a || a === w || !ContractPartsOf(a.Declaration).entries.length) return true;
+  if (!a || sameConstructContract(a, w) || !ContractPartsOf(a.Declaration).entries.length) return true;
   const entry = w ? DescribeEntryContract(w.Declaration, wanted, w.Context ?? {}) : UnrestrictedMethodEntry;
   return EntryContractImplied(entry, DescribeEntryContract(a.Declaration, actual, a.Context ?? {}));
 }
 
 function constructResultsCover(actual: SignatureRecord, wanted: SignatureRecord): boolean {
   const w = wanted.ConstructContract, a = actual.ConstructContract;
-  if (!w || a === w || !ContractPartsOf(w.Declaration).results.length) return true;
+  if (!w || sameConstructContract(a, w) || !ContractPartsOf(w.Declaration).results.length) return true;
   if (!a) return false;
   const promised = ResultPredicateBindings(w.Declaration, w.Context ?? {});
   const supplied = ResultPredicateBindings(a.Declaration, a.Context ?? {});
