@@ -2,7 +2,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { ContractReadsCall } from './contract-parameters.mts';
 import { ContractPartsOf } from './predicate-implication.mts';
-import { scalarDomain } from './literal-fit.mts';
+import { isNumericValueType, scalarDomain } from './literal-fit.mts';
 import { SameType, SameTypeStructural } from './relations.mts';
 import { intrinsicArgumentProblem } from './intrinsic-generics.mts';
 import { joinTypes } from './logical-types.mts';
@@ -98,13 +98,27 @@ function acceptsResultBinding(owner: TypeParameterRecord, type: TypeRecord): boo
   return !!bound && SameType(type, bound);
 }
 
-/** #sec-independent-result-bindings. The ordinary structural walk proposes
- * bindings. Substitution must reproduce the ENTIRE expected construction,
- * including every repeated occurrence, companion member and storage mode.
- * A join, a width subtype or a partial match alone cannot establish it. */
-export function dataResultBindings(binders: readonly TypeParameterRecord[], result: TypeRecord | null | undefined,
+function resultOwner(binders: readonly TypeParameterRecord[], result: Extract<TypeRecord, { Kind: 'parameter' }>, context: TypeRecord) {
+  const owner = binders.find((p) => p.Name === result.Name
+    && (!result.CapturedDeclaration || p.Declaration === result.CapturedDeclaration));
+  return owner && acceptsResultBinding(owner, context) ? owner : undefined;
+}
+
+/** #sec-independent-result-bindings. A confirmed destination can be applied
+ * before testing the inputs, including any direct occurrences of T. */
+export function fixedResultBindings(binders: readonly TypeParameterRecord[], result: TypeRecord | null | undefined,
   context: TypeRecord | null | undefined): ReadonlyMap<string, TypeRecord> | undefined {
-  if (!result || !context || result.Kind !== context.Kind
+  if (!result || !context) return undefined;
+  if (result.Kind === 'parameter') {
+    if (!isNumericValueType(context)) return undefined;
+    const owner = resultOwner(binders, result, context);
+    // A constrained parameter retains its own singleton contribution rules.
+    if (!owner || scalarConstraint(owner)) return undefined;
+    return new Map([[owner.Name, context]]);
+  }
+  // For data, substitution must reproduce the whole expected construction,
+  // including every repeated occurrence, companion member and storage mode.
+  if (result.Kind !== context.Kind
       || !(result.Kind === 'object' || result.Kind === 'tuple' || result.Kind === 'array' || compositeShapeOf(result))
       || !mentionsTypeParameter(result)) return undefined;
   const names = new Map(binders.map((p) => [p.Name, p]));
@@ -122,10 +136,9 @@ export function dataResultBindings(binders: readonly TypeParameterRecord[], resu
 export function directResultBindings(binders: readonly TypeParameterRecord[], result: TypeRecord | null | undefined,
   context: TypeRecord | null | undefined, inputs: readonly TypeRecord[]): ReadonlyMap<string, TypeRecord> | undefined {
   if (!context || result?.Kind !== 'parameter') return undefined;
-  const owner = binders.find((p) => p.Name === result.Name
-    && (!result.CapturedDeclaration || p.Declaration === result.CapturedDeclaration));
-  if (!owner || !acceptsResultBinding(owner, context)) return undefined;
-  // An unconstrained direct result with direct inputs uses their ordinary join.
+  const owner = resultOwner(binders, result, context);
+  if (!owner) return undefined;
+  // Outside the fixed cases, unconstrained direct inputs use their ordinary join.
   if (!scalarConstraint(owner) && inputs.some((t) => t.Kind === 'parameter' && t.Name === owner.Name)) return undefined;
   return new Map([[owner.Name, context]]);
 }

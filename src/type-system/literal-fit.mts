@@ -56,6 +56,18 @@ export const eraseMetadata = (t: TypeRecord, seen: Set<TypeRecord> = new Set()):
   return t;
 };
 
+// Scalar destinations for an untyped Number. Identifying the family
+// leaves the actual range and representation check to the receiving slot.
+export function isNumericValueType(t: TypeRecord): boolean {
+  if (t.Kind !== 'primitive') {
+    return false;
+  }
+  const n = t.Name;
+  return n === 'number' || n === 'bigint' || n === 'int' || n === 'uint' || n === 'rational' || n === 'complex'
+    || n === 'float16' || n === 'float32' || n === 'float64' || n === 'float128'
+    || n === 'decimal32' || n === 'decimal64' || n === 'decimal128';
+}
+
 // #sec-contextual-types: a numeric literal whose value fits a numeric value
 // type is assignable to it; the boundary constructs the typed value. This is
 // the permanent contextual-typing rule (not a stopgap): typed numbers are value types

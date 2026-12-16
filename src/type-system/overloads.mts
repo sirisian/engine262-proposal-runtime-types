@@ -24,8 +24,8 @@ import { isTemplateArgumentType, templateArgumentTypeOf, templateMembersType } f
 import type { ParameterRecord, SignatureRecord, TypeParameterRecord, TypeRecord, NarrowingRecord } from './records.mts';
 import { CompositeMembership, HasCompositeSingleton, MayMatchComposite, PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
 import { compositeShapeOf, AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
-import { scalarContribution, decimalWidthOf, hasNumberMember } from './literal-fit.mts';
-import { dataResultBindings, directOverloadBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
+import { scalarContribution, decimalWidthOf, hasNumberMember, isNumericValueType } from './literal-fit.mts';
+import { fixedResultBindings, directOverloadBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { TupleStorageShapeOf } from './tuple-storage.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
@@ -261,27 +261,12 @@ const enum Tier {
   DeferredStructure = 6,
 }
 
-/**
- * Whether a type is one of the numeric value types an untyped number can take:
- * the sized integer and float families, and the general `number`. A plain number
- * argument is not a subtype of `uint8` structurally, but a single typed parameter
- * coerces it, so for resolution it is viable for any of these, taking the
- * parameter's type as an untyped literal does.
- */
-function isNumericValueType(t: TypeRecord): boolean {
-  if (t.Kind !== 'primitive') {
-    return false;
-  }
-  const n = t.Name;
-  return n === 'number' || n === 'int' || n === 'uint' || n === 'rational' || n === 'complex'
-    || n === 'float16' || n === 'float32' || n === 'float64' || n === 'float128'
-    || n === 'decimal32' || n === 'decimal64' || n === 'decimal128';
-}
-
 /** Check an intrinsic scalar boundary against the Number already evaluated.
  * No candidate is called or converted to discover its viability. */
 function evaluatedNumberFits(value: NumberValue, target: TypeRecord & { Kind: 'primitive' }): boolean {
   if (target.Name === 'number') return true;
+  // RequireType receives the evaluated Number here, even above 2**53.
+  if (target.Name === 'bigint') return Number.isInteger(value.value);
   if (target.Name === 'rational') return rationalAdmitsNumber(value, target);
   if (target.Name === 'complex') {
     const component = target.Arguments[0];
@@ -302,7 +287,7 @@ export function IsNumericIndexType(type: TypeRecord): boolean {
   if (type.Kind === 'literal' || type.Kind === 'parameterized') return IsNumericIndexType(type.Base);
   if (type.Kind === 'union') return type.Members.length > 0 && type.Members.every(IsNumericIndexType);
   if (type.Kind === 'nominal' && type.EnumMembers && type.Base) return IsNumericIndexType(type.Base);
-  return isNumericValueType(type) || (type.Kind === 'primitive' && (type.Name === 'bigint' || type.Name === 'vector'));
+  return isNumericValueType(type) || (type.Kind === 'primitive' && type.Name === 'vector');
 }
 
 /**
@@ -653,8 +638,8 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
   if (!binders?.length) return undefined;
   const scalar = singletonAt && binders.some(scalarConstraint);
   const borrowed = sig.Parameters.some((p) => p.Ref && !p.Rest && p.Type.Kind === 'parameter');
-  const projected = dataResultBindings(binders, sig.ReturnType, context);
-  if (!scalar && !borrowed && !projected && !sig.Parameters.some((p) => p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type))) return undefined;
+  const confirmed = fixedResultBindings(binders, sig.ReturnType, context);
+  if (!scalar && !borrowed && !confirmed && !sig.Parameters.some((p) => p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type))) return undefined;
   if (sig.Parameters.some((p, i) => (p.Rest && (i !== sig.Parameters.length - 1 || mentionsTypeParameter(p.Type)))
       || ((p.Ref || p.Type.Kind === 'reference') && p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type)))) return undefined;
   const placed = placeSignature(sig, values.length, items, () => true);
@@ -678,7 +663,7 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
   let pending = false;
   // Fix the expected domain before inspecting nested inputs or comparing
   // invariant locations. Direct contributions still have to fit below.
-  const seeds = projected ?? directResultBindings(binders, sig.ReturnType, context, written);
+  const seeds = confirmed ?? directResultBindings(binders, sig.ReturnType, context, written);
   let fixed = seeds && new Map(seeds);
   // Equality with a known location admits exactly one binding. Substitute
   // that contract into every occurrence, including ordinary value positions,
@@ -736,7 +721,7 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
     // which also handles the ordinary Number default for a source literal.
     if (!mentionsTypeParameter(p.Type)) return p;
     if (!p.Ref && p.Type.Kind === 'parameter' && !invariant?.has(p.Type.Name)
-        && !projected?.has(p.Type.Name)) return p;
+        && !confirmed?.has(p.Type.Name)) return p;
     const applied = { ...p, Type: substituteFreeTypeParameters(p.Type, bindings, declarations)! };
     original.set(applied, p);
     return applied;
@@ -860,21 +845,8 @@ export function independentCallSignature(signatures: readonly OverloadSignature[
  * and so on. Returns a negative number if `a` is better, positive if `b` is, and
  * zero if they are indistinguishable by tier.
  */
-/**
- * The literal-overload rank of a parameter type (#sec-literal-overload-ranking),
- * or *undefined* for a type the clause does not list.
- *
- * The clause states the case this implements: "Given `f(a: `float32`)` and
- * `f(a: `uint32`)`, the call `f(1)` selects the `float32` signature." Both
- * parameters score Tier.Literal - an untyped literal can take either - so the
- * tiers tie and the ranking is the second key that separates them.
- *
- * Answering *undefined* is load-bearing. The clause's own notes record that the
- * table "does not include `number`, and it should" and "omits the rational types
- * and the parameterized widths `int.<N>` and `uint.<N>`". Ranking those would be
- * inventing an order the proposal has not written, so an unranked type declines
- * to break the tie and the call stays ambiguous, as it is today.
- */
+/** #table-literal-ranking and #table-literal-ranking-completion. A rank
+ * orders written numeric targets when both receive the same literal. */
 function literalRank(t: TypeRecord): number | undefined {
   if (t.Kind !== 'primitive') {
     return undefined;
@@ -940,6 +912,18 @@ function literalRank(t: TypeRecord): number | undefined {
   return (t.Name === 'uint' ? 40 : 50) + position;
 }
 
+/** A plain integer can also initialize bigint. Keep existing numeric
+ * destinations ahead of this fallback, even when they have no relative
+ * order among themselves. An actual BigInt has its own exact match. */
+function compareLiteralTargets(a: TypeRecord, b: TypeRecord): number | undefined {
+  if (a.Kind === 'primitive' && a.Name === 'bigint' && isNumericValueType(b)) {
+    return b.Kind === 'primitive' && b.Name === 'bigint' ? 0 : 1;
+  }
+  if (b.Kind === 'primitive' && b.Name === 'bigint' && isNumericValueType(a)) return -1;
+  const left = literalRank(a), right = literalRank(b);
+  return left === undefined || right === undefined ? undefined : Math.sign(left - right);
+}
+
 /**
  * Orders two signatures by the literal ranking, at the positions where an untyped
  * literal is what made them tie.
@@ -965,8 +949,8 @@ function compareByLiteralRank(
     if (a.tiers[i] !== Tier.Literal || b.tiers[i] !== Tier.Literal) {
       continue;
     }
-    // Defaulting a direct binder supplies no written construction target to
-    // compare here. Other arguments can still have two ranked destinations.
+    // An inferred direct binder supplies no written construction target,
+    // including when its type was fixed by the expected result.
     if ((a.inferred && a.receivers[i]?.parameter.Type.Kind === 'parameter')
         || (b.inferred && b.receivers[i]?.parameter.Type.Kind === 'parameter')) continue;
     const aType = a.receivers[i]?.type;
@@ -974,15 +958,9 @@ function compareByLiteralRank(
     if (!aType || !bType) {
       continue;
     }
-    const aRank = literalRank(aType);
-    const bRank = literalRank(bType);
-    if (aRank === undefined || bRank === undefined) {
-      return 0;
-    }
-    if (aRank === bRank) {
-      continue;
-    }
-    const here = aRank < bRank ? -1 : 1;
+    const here = compareLiteralTargets(aType, bType);
+    if (here === undefined) return 0;
+    if (here === 0) continue;
     if (sign !== 0 && sign !== here) {
       // Each is better at a different argument: nothing dominates.
       return 0;
@@ -1273,16 +1251,17 @@ function rankDirectBinding(row: RankedSignature, valueTypes: readonly TypeRecord
   const tiers = [...row.tiers], instantiated = [...receivers];
   for (let i = 0; i < receivers.length; i += 1) {
     const r = receivers[i];
-    if (r.type.Kind !== 'parameter') continue;
-    const type = bindings.get(r.type.Name)!;
+    if (r.parameter.Type.Kind !== 'parameter') continue;
+    const type = r.type.Kind === 'parameter' ? bindings.get(r.type.Name)! : r.type;
     const contribution = row.contributions?.get(indices[i]);
-    const tier = argumentTier(contribution ?? valueTypes[indices[i]], type);
+    // Placement already tested a fixed destination, including its fit.
+    const tier = r.type.Kind === 'parameter' ? argumentTier(contribution ?? valueTypes[indices[i]], type) : tiers[i];
     if (tier === null) return undefined;
-    // An unconstrained position can default a source literal to Number. It
-    // supplies no competing numeric construction target of its own.
+    // A Number fixed by a result has the same literal rank as a Number
+    // inferred by default. Neither was written on the parameter.
     tiers[i] = tier === Tier.Exact && ((type.Kind === 'primitive' && type.Name === 'number' && source?.literalAt?.(indices[i]))
       || (contribution?.Kind === 'literal' && !SameType(contribution.Base, valueTypes[indices[i]]))) ? Tier.Literal : tier;
-    instantiated[i] = { ...r, type };
+    if (r.type.Kind === 'parameter') instantiated[i] = { ...r, type };
   }
   return { ...row, tiers, receivers: instantiated, inferred: true, result: result ?? undefined };
 }

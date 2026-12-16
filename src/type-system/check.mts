@@ -127,7 +127,7 @@ import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadat
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { hasCountedRefinement } from './counted-refinement.mts';
 import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refinement.mts';
-import { dataResultBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
+import { fixedResultBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
 import { type CheckedNumberView, dependentCallSignature, independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
@@ -30554,10 +30554,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               // target through the walk.
               if (!explicit && declaredOrPublished && mentionsTypeParameter(declaredOrPublished)) {
                 const wanted = (node as unknown as { ContextualType?: Known }).ContextualType;
-                // Confirm all positions of a declared data result together.
-                // A fresh key checked without its destination cannot refute
-                // one binding while the other parameters are still open.
-                const exact = dataResultBindings(only.TypeParameters, only.Return, wanted);
+                // Confirm a numeric T or an entire data result before trying
+                // the inputs. A fresh key checked without its destination
+                // cannot refute the very binding needed to construct it.
+                const exact = fixedResultBindings(only.TypeParameters, only.Return, wanted);
                 if (exact) {
                   for (const [name, type] of exact) bindings.set(name, type);
                 } else if (wanted) {
@@ -48377,7 +48377,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // nested field even when the spread's values and count are unknown. Use
     // only the determined source positions, never a guessed argument list.
     const binders = sig.TypeParameters;
-    const fixed = binders?.length && context && (dataResultBindings(binders, sig.Return, context)
+    const fixed = binders?.length && context && (fixedResultBindings(binders, sig.Return, context)
       ?? directResultBindings(binders, sig.Return, context, sig.Parameters.map((p) => p.Type)));
     let parameters = sig.Parameters;
     if (binders && fixed && !excludedBySpecialization(binders, fixed)) {
