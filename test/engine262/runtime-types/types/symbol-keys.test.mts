@@ -46,6 +46,8 @@ test('a NUMERIC key still reads as an element', () => {
   expectThrown(dead('let t: [uint8, string] = [uint8(1), "s"]; let q = t[5];'), 'is not an index of');
   // A computed index of the index type reads the element, as before.
   expect(ok(dead('let a: [].<uint8> = []; let i: uint64 = uint64(0); let q: uint8 = a[i];'))).toBe(true);
-  // A string key on an index-signature type is not affected.
-  expect(ok(dead('let o: { [k: string]: uint8 } = {}; let q: uint8 = o["k"];'))).toBe(true);
+  // An index signature alone cannot establish presence. Array elements
+  // above retain their own bounds and representation contracts.
+  expectThrown(dead('let o: { [k: string]: uint8 } = {}; let q: uint8 = o["k"];'), 'not assignable');
+  expect(ok(dead('let o: { [k: string]: uint8 } = {}; let q: uint8 | undefined = o["k"];'))).toBe(true);
 });

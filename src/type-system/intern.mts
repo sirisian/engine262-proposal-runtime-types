@@ -17,6 +17,7 @@ import type { TypeRecord } from './records.mts';
 import { FunctionStorageDeclaration, mentionsTypeParameter, neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
 import { CountTypeConstructionRequest } from './budget.mts';
 import { AreDisjoint, IsSubtype, SameTypeStructural } from './relations.mts';
+import { keyAdmittedBy } from './literal-fit.mts';
 import { ConversionResult } from './result-dependencies.mts';
 import { OrdinaryObjectCreate, surroundingAgent, ConvertValue, SameValue, Throw, Value, R, X } from '#self';
 import { RequireType } from '#self';
@@ -164,9 +165,16 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
         return canonicalize(met, copies);
       }
     }
-    const subsumes = (keep: TypeRecord, drop: TypeRecord): boolean => (t.Kind === 'union'
-      ? IsSubtype(drop, keep, [])
-      : IsSubtype(keep, drop, []));
+    // Structural assignability of the known fields cannot discharge a
+    // constraint on future keys. Keep distinct indexed operands until the
+    // merge, even for { a: uint8 } & { [k: string]: uint8 }.
+    const indexed = t.Kind === 'intersection' && members.length > 1
+      && members.every(({ canonical }) => canonical.Kind === 'object')
+      && members.some(({ canonical }) => canonical.Kind === 'object' && canonical.IndexSignatures.length > 0);
+    const subsumes = (keep: TypeRecord, drop: TypeRecord): boolean => {
+      if (indexed) return SameTypeStructural(keep, drop);
+      return t.Kind === 'union' ? IsSubtype(drop, keep, []) : IsSubtype(keep, drop, []);
+    };
     members = members.filter((m, i) => !members.some((other, j) => {
       if (i === j) {
         return false;
@@ -201,9 +209,17 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
       && members.some((m, i) => members.some((other, j) => i !== j && AreDisjoint(m.canonical, other.canonical)))) {
       return neverType;
     }
-    // #sec-canonicalizetype: an intersection every member of which is an
-    // ~object~ Type Record is ONE object type, and a member name more than one
-    // of them declares takes the INTERSECTION of the types they give it. An
+    // A name exempts a key only in the arm that declares it. A different
+    // residual contract in another arm applies only to an enumerable own
+    // property. Neither exempting that key everywhere nor imposing the
+    // residual type on inherited and hidden values represents this meet.
+    const separate = indexed && members.some(({ canonical: arm }) => arm.Kind === 'object'
+      && arm.IndexSignatures.some((ix) => members.some(({ canonical: other }) => other.Kind === 'object'
+        && other !== arm && other.Properties.some((p) => keyAdmittedBy(p.key, ix.Key)
+          && !arm.Properties.some((q) => q.key === p.key) && !SameTypeStructural(p.type, ix.Value)))));
+    // #sec-canonicalizetype: merge the other all-object intersections. A
+    // member name more than one arm declares takes the intersection of the
+    // types they give it. An
     // intersection requires every member, so a value's property must satisfy
     // every arm that declares it, and an intersection of those types is what
     // that means.
@@ -217,7 +233,7 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
     // A member REQUIRED by any arm is required, an intersection requiring all
     // of them, and one `readonly` in any arm is readonly for the same reason.
     // Index signatures are carried across and re-sorted by the object arm.
-    if (t.Kind === 'intersection' && members.length > 1
+    if (t.Kind === 'intersection' && members.length > 1 && !separate
       && members.every((m) => m.canonical.Kind === 'object')) {
       type ObjectRecord = Extract<TypeRecord, { Kind: 'object' }> & {
         Properties: readonly { key: string, type: TypeRecord, optional?: boolean, readonly?: boolean }[],

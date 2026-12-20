@@ -129,28 +129,47 @@ export const literalFitsNumericType = (sourceRaw: TypeRecord, targetRaw: TypeRec
   return false;
 };
 
-/**
- * Whether an index signature's KEY type admits this property name. A `string`
- * signature admits every string key; a literal or union key type admits the
- * names it names. Written against the key TYPE rather than testing a value,
- * since this pass has a name and not a value to test.
- */
+/** #sec-indexsignatureacceptskey. Use the already converted property key.
+ * The largest uint32 is outside the Array index range. A decimal string
+ * outside that range, with leading zeroes, or with a sign is still a
+ * perfectly ordinary String key. Never coerce the original operand here. */
 export const keyAdmittedBy = (key: string | SymbolValue, keyType: TypeRecord, seen?: Set<TypeRecord>): boolean => {
-  if (keyType.Kind === 'primitive') return keyType.Name === (typeof key === 'string' ? 'string' : 'symbol');
+  if (keyType.Kind === 'primitive') {
+    if (typeof key !== 'string') return keyType.Name === 'symbol';
+    if (keyType.Name === 'string') return true;
+    return keyType.Name === 'uint' && keyType.Arguments[0] === 32
+      && key.length <= 10 && /^(?:0|[1-9][0-9]*)$/.test(key) && (key.length < 10 || key <= '4294967295');
+  }
   if (keyType.Kind === 'literal') {
     if (typeof key !== 'string') return keyType.Value === key;
     const v = keyType.Value as { stringValue?(): string };
     return typeof v?.stringValue === 'function' && v.stringValue() === key;
   }
-  if (keyType.Kind !== 'union' || seen?.has(keyType)) return false;
+  if (seen?.has(keyType)) return false;
+  if (keyType.Kind === 'parameterized') return keyAdmittedBy(key, keyType.Base, (seen ?? new Set()).add(keyType));
+  if (keyType.Kind !== 'union') return false;
   const visited = seen ?? new Set<TypeRecord>();
   visited.add(keyType);
   return keyType.Members.some((member) => keyAdmittedBy(key, member, visited));
 };
 
+/** Domain formation is separate from matching. Only the source checker
+ * may defer an obligation on an unresolved generic parameter. */
+export function validIndexDomain(type: TypeRecord, open = false, seen = new Set<TypeRecord>()): boolean {
+  if (type.Kind === 'primitive') {
+    return type.Name === 'string' || type.Name === 'symbol' || (type.Name === 'uint' && type.Arguments[0] === 32);
+  }
+  if (type.Kind === 'parameter') return open;
+  if (seen.has(type)) return false;
+  if (type.Kind === 'parameterized') return validIndexDomain(type.Base, open, seen.add(type));
+  if (type.Kind !== 'union') return false;
+  const path = seen.add(type);
+  return type.Members.every((member) => validIndexDomain(member, open, new Set(path)));
+}
+
 /** #sec-object-types: a named member takes precedence. A residual key
  * receives one context satisfying every matching index signature. */
-export function literalPropertyContract(shape: ObjectRecord, key: string | SymbolValue): PropertyTypeRecord | undefined {
+export function propertyContract(shape: ObjectRecord, key: string | SymbolValue): PropertyTypeRecord | undefined {
   const named = shape.Properties.find((property) => property.key === key);
   if (named || !shape.IndexSignatures.length) return named;
   const members = shape.IndexSignatures.filter((signature) => keyAdmittedBy(key, signature.Key)).map((signature) => signature.Value);

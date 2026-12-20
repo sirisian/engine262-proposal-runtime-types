@@ -1,3 +1,5 @@
+import { AcquireIndexDomains } from '../type-system/indexed-storage.mts';
+import { propertyContract } from '../type-system/literal-fit.mts';
 import { CanonicalWidthArgument, propertyKeyValue } from '../type-system/records.mts';
 import {
   BooleanValue,
@@ -439,7 +441,7 @@ function describeType(t: TypeRecord): string {
     case 'object':
       return 'an object';
     case 'union':
-      return t.Members.map(describeType).join(' or ');
+      return t.Members.length === 0 ? 'never' : t.Members.map(describeType).join(' or ');
     case 'reference':
     case 'shared':
       return describeType(t.Target);
@@ -778,26 +780,22 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string, source: JSONPars
       }
       const result = OrdinaryObjectCreate(surroundingAgent.intrinsic('%Object.prototype%'));
       const named = new Set(t.Properties.map((p) => p.key));
-      // Typed objects are sealed: a key with no corresponding field is a
-      // TypeError unless an index signature admits it.
+      // #sec-coercejsonvalue. Retain the types while constructing this
+      // fresh object. Re-admitting the result could rerun a validation hook.
+      const backing = new Map<unknown, { TypeRecord: TypeRecord }>();
       const keys = Q(yield* value.OwnPropertyKeys());
       for (const k of keys) {
         if (!(k instanceof JSStringValue) || named.has(k.stringValue())) {
           continue;
         }
-        let admitted = false;
-        for (const ix of t.IndexSignatures) {
-          if (Q(yield* IsOfType(k, ix.Key))) {
-            const kv = Q(yield* Get(value, k));
-            const coerced = Q(yield* CoerceJSON(kv, ix.Value, `${path}.${k.stringValue()}`, JSONMemberSource(source, k.stringValue())));
-            X(CreateDataPropertyOrThrow(result, k, coerced));
-            admitted = true;
-            break;
-          }
-        }
-        if (!admitted) {
+        const target = propertyContract(t, k.stringValue());
+        if (!target) {
           return Throw.TypeError('$1', Value(`${path === '' ? '' : `at ${path}: `}unknown key "${k.stringValue()}"`));
         }
+        const kv = Q(yield* Get(value, k));
+        const coerced = Q(yield* CoerceJSON(kv, target.type, `${path}.${k.stringValue()}`, JSONMemberSource(source, k.stringValue())));
+        X(CreateDataPropertyOrThrow(result, k, coerced));
+        backing.set(k.stringValue(), { TypeRecord: target.type });
       }
       // Each declared field is filled from its JSON value, or takes its default
       // when it is an absent optional; an absent required field is a TypeError.
@@ -808,6 +806,7 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string, source: JSONPars
           const pv = Q(yield* Get(value, key));
           const coerced = Q(yield* CoerceJSON(pv, p.type, `${path}.${p.key}`, typeof p.key === 'string' ? JSONMemberSource(source, p.key) : undefined));
           X(CreateDataPropertyOrThrow(result, key, coerced));
+          backing.set(p.key, { TypeRecord: p.type });
         } else if (p.optional) {
           // #sec-coercejsonvalue: "If _p_'s [[Initial]] is not ~none~, perform !
           // CreateDataPropertyOrThrow(_result_, _p_'s key, _p_'s [[Initial]])."
@@ -828,11 +827,14 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string, source: JSONPars
           if (initial !== undefined) {
             const converted = Q(yield* ConvertValue(initial, p.type));
             X(CreateDataPropertyOrThrow(result, key, converted));
+            backing.set(p.key, { TypeRecord: p.type });
           }
         } else {
           return Throw.TypeError('$1', Value(`${path === '' ? '' : `at ${path}: `}missing required key "${p.key}"`));
         }
       }
+      if (backing.size) (result as { TypedProperties?: typeof backing }).TypedProperties = backing;
+      if (t.IndexSignatures.length) AcquireIndexDomains(result, t);
       return result;
     }
     case 'parameterized': {

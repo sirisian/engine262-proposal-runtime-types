@@ -134,7 +134,12 @@ test('Object.groupBy\'s result is no longer inert', () => {
   // off it go unchecked.
   const G = 'const a: [].<uint32> = [1]; let o: { [key: string]: [].<uint32> } = Object.groupBy(a, (x) => "k"); ';
   expectStaticTypeError(`${G} let s: string = o.k;`);
-  expect(ok(`${G} let s: [].<uint32> = o.k;`)).toBe(true);
+  // A grouping result gives the type of every group that exists. The
+  // annotation alone cannot establish that the callback produced "k".
+  expectStaticTypeError(`${G} let s: [].<uint32> = o.k;`);
+  const read = 'let s: [].<uint32> | undefined = o.k; String(s?.length);';
+  expect(evaluated(G + read)).toBe('1');
+  expect(evaluated(G.replace('[1]', '[]') + read)).toBe('undefined');
 });
 
 // ---------------------------------------------------------------------------

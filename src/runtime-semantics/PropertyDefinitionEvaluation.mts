@@ -14,7 +14,7 @@ import { AdoptTypeParameters, NumericArmRank } from '../abstract-ops/runtime-typ
 import { SelectedObjectLiteralContext, DisplacedLiteralMember } from '../type-system/check.mts';
 import { RuntimeTypeOf, SubstituteTypeArguments, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { compositeShapeOf, displayPropertyKey, type TypeRecord } from '../type-system/records.mts';
-import { literalPropertyContract } from '../type-system/literal-fit.mts';
+import { propertyContract } from '../type-system/literal-fit.mts';
 import { DeclaresLiteralOverload } from '../type-system/literal-contributions.mts';
 import { CompositeMemberConstant } from '../static-semantics/NumericValue.mts';
 import {
@@ -104,7 +104,7 @@ function propertyContextualType(contextual: TypeRecord | null | undefined, key: 
     return null;
   }
   const name = key instanceof JSStringValue ? key.stringValue() : key;
-  return literalPropertyContract(shape, name)?.type ?? null;
+  return propertyContract(shape, name)?.type ?? null;
 }
 
 // Only a method defined on this literal can join a subsequent declaration.

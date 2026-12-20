@@ -1,3 +1,4 @@
+import { validIndexDomain } from '../type-system/literal-fit.mts';
 import { BuilderOperand, PendingBuilderType, type BuilderEdges } from '../type-system/recursive-builders.mts';
 import { MetadataEntries } from '../type-system/metadata-keys.mts';
 import { registerIntrinsicEffectOrigins } from '../type-system/intrinsic-effect-origin.mts';
@@ -722,6 +723,7 @@ function* nodeToTypeRecord(node: Value, constructSlot = false, edges?: BuilderEd
           }
           const Key = Q(yield* nodeToTypeRecord(Q(yield* Get(ix, Value('key')))));
           const ValueRec = Q(yield* nodeToTypeRecord(Q(yield* Get(ix, Value('value'))), false, edges));
+          if (!validIndexDomain(Key)) return Throw.TypeError('an index signature key must be string, symbol, uint32 or a union of these');
           IndexSignatures.push({ Key, Value: ValueRec });
         }
       }

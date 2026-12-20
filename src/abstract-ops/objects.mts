@@ -1,3 +1,4 @@
+import { HasIndexDomains, IndexDefinitionType } from '../type-system/indexed-storage.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
 import type { StoreAdmission } from '../type-system/store-admission.mts';
 import { DeclaredPropertyLocationType } from './argument-distribution.mts';
@@ -18,7 +19,7 @@ import {
 import type { Mutable } from '../utils/language.mts';
 import type { ValueEvaluator } from '../evaluator.mts';
 import { DefaultValueOf, OrdinaryDataReadSupported } from '../type-system/runtime.mts';
-import { SameType } from '../type-system/relations.mts';
+import { IsSubtype, SameType, SameTypeStructural } from '../type-system/relations.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { RemoveArrayElementIdentity } from '../type-system/array-borrow.mts';
 import {
@@ -149,8 +150,73 @@ export function OrdinaryGetOwnProperty(O: ObjectValue, P: PropertyKeyValue) {
   return TransferResultDependency(x, Descriptor(D));
 }
 
+// #sec-typed-storage. Only a definition entering the own enumerable domain
+// acquires a new contract. The actual receiver is known here, after inherited
+// setters, proxy forwarding and ordinary non-writable refusals.
+type PropertyStorage = ObjectValue & { TypedProperties?: Map<unknown, { TypeRecord: TypeRecord }> };
+
+function* DefineIndexedProperty(object: OrdinaryObject, key: PropertyKeyValue, desc: Descriptor,
+  target: TypeRecord, choices?: ConstructionSelections, admission?: StoreAdmission): ValueEvaluator<BooleanValue> {
+  const name = key instanceof JSStringValue ? key.stringValue() : key;
+  const storage = object as PropertyStorage;
+  const previous = storage.TypedProperties?.get(name);
+  const before = object.properties.get(key);
+  const current = OrdinaryGetOwnProperty(object, key);
+  if (IsCompatiblePropertyDescriptor(object.Extensible, desc, current) === Value.false) return Value.false;
+  if (IsAccessorDescriptor(desc) || (before && IsAccessorDescriptor(before) && IsGenericDescriptor(desc))) {
+    return Throw.TypeError('an indexed definition cannot introduce an unchecked accessor');
+  }
+
+  const declared = (desc.Type as { TypeRecord: TypeRecord } | undefined)?.TypeRecord;
+  if (declared && previous && !SameType(previous.TypeRecord, declared)) {
+    return Throw.TypeError('a definition cannot replace an existing property backing type');
+  }
+  if (declared && object.ConstructedBy?.some((ctor) => (ctor as { SealInstances?: boolean }).SealInstances)) {
+    return Throw.TypeError('a typed own property cannot be added to an instance of a non-dynamic typed class');
+  }
+  const type = previous?.TypeRecord ?? declared ?? target;
+  if (type !== target && !IsSubtype(type, target, [])) {
+    return Throw.TypeError('the declared property storage is incompatible with the admitting index signatures');
+  }
+
+  // Attribute-only exposure uses the data already there. A newly created
+  // ordinary data descriptor with no value supplies undefined. Only an
+  // explicit type requests default construction.
+  let input = desc.Value;
+  if (declared && input === undefined) {
+    input = LookupTypeDefault(desc.Type!);
+    if (input === undefined) {
+      const fallback = Q(yield* DefaultValueOf(declared));
+      input = fallback ?? Value.undefined;
+    }
+  }
+  input ??= before?.Value ?? Value.undefined;
+  const checked = Q(yield* AdmitStoreValue(object, key, input, type, admission, choices));
+  const now = IndexDefinitionType(object, key);
+  if (object.properties.get(key) !== before || storage.TypedProperties?.get(name) !== previous
+      || !now || !SameTypeStructural(target, now)) {
+    return Throw.TypeError('indexed storage changed during a property definition');
+  }
+  const applied = desc.Value === undefined && !declared && before?.Value === checked.value
+    ? desc : Descriptor({ ...desc, Value: checked.value });
+  if (!ScalarRestDefinitionAllowed(object, key, applied)) return Throw.TypeError('a property definition violates an ordered scalar rest guard');
+  const success = Q(ValidateAndApplyPropertyDescriptor(object, key, object.Extensible, applied, current, type));
+  if (success === Value.true && !previous) {
+    const backing = declared ? desc.Type as unknown as { TypeRecord: TypeRecord } : { TypeRecord: type };
+    (storage.TypedProperties ??= new Map()).set(name, backing);
+  }
+  return success;
+}
+
 // 9.1.6.1 OrdinaryDefineOwnProperty
 export function* OrdinaryDefineOwnProperty(O: ObjectValue, P: PropertyKeyValue, Desc: Descriptor, choices?: ConstructionSelections, admission?: StoreAdmission): ValueEvaluator<BooleanValue> {
+  if (surroundingAgent.feature('runtime-types') && HasIndexDomains(O)) {
+    const before = O.properties.get(P);
+    if ((Desc.Enumerable ?? before?.Enumerable) === Value.true && before?.Enumerable !== Value.true) {
+      const target = IndexDefinitionType(O, P);
+      if (target) return yield* DefineIndexedProperty(O as OrdinaryObject, P, Desc, target, choices, admission);
+    }
+  }
   // proposal-runtime-types (spec sec-object-types-semantics): a descriptor with a
   // declared type gives the property a type. A descriptor with a type and no value
   // takes the type's default; a descriptor with a type and a value has the value
@@ -258,6 +324,16 @@ export function ValidateAndApplyPropertyDescriptor(O: ObjectValue | UndefinedVal
   if (watched) {
     const compatible = ValidateAndApplyPropertyDescriptorUnobserved(Value.undefined, P, extensible, Desc, current);
     if (compatible === Value.false) return compatible;
+  }
+  // Even an explicit typed definition that began without a domain can run
+  // a getter which acquires one during conversion. Check the actual backing
+  // at publication, without re-entering conversion or calling a getter.
+  if (admitted && O instanceof ObjectValue && Desc.Enumerable === Value.true
+      && previous?.Enumerable !== Value.true && HasIndexDomains(O)) {
+    const target = IndexDefinitionType(O, P as PropertyKeyValue);
+    if (target && !IsSubtype(admitted, target, [])) {
+      return Throw.TypeError('a definition would invalidate an acquired index signature');
+    }
   }
   const inherited = watched ? PlanInheritedDefinition(O as ObjectValue, P as PropertyKeyValue, Desc, admitted) : [];
   if (inherited === false) return Throw.TypeError('a definition would invalidate an inherited storage contract');

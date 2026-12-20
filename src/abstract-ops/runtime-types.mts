@@ -1,3 +1,5 @@
+import { AcquireIndexDomains } from '../type-system/indexed-storage.mts';
+import { keyAdmittedBy, propertyContract } from '../type-system/literal-fit.mts';
 import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { BindingInitialization } from '../runtime-semantics/BindingInitialization.mts';
@@ -73,6 +75,7 @@ import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mt
 import { rationalPartsFitWidth } from '../intrinsics/Rational.mts';
 import { FillGenericConstraintFrame } from '../type-system/runtime.mts';
 import { IsCheckedCode } from '../type-system/checked-code.mts';
+import { isOrdinaryObject } from './objects.mts';
 import { FunctionCallSlot, isECMAScriptFunctionObject, type FunctionObject } from './function-operations.mts';
 import { Construct, IsCallable, IsConstructor, PrivateFieldAdd, PrivateMethodOrAccessorAdd, RecordClassConstructors, SealTypedInstance, ToLength, SameValue } from './all.mts';
 import { CopyValueClassInstance, DeclaredReadonlyFieldsOf, ValueAggregateOf, exactNumericValue, exactNumericEquals } from './testing-comparison.mts';
@@ -284,7 +287,7 @@ function* CompleteTupleDefaultConstruction(parts: readonly TupleDefaultConstruct
       const key = String(i);
       if (entry.type.Properties.some((property) => property.key === key)) continue;
       for (const index of entry.type.IndexSignatures) {
-        if (Q(yield* IsOfType(Value(key), index.Key))) contracts.push({ key, type: index.Value, optional: true });
+        if (keyAdmittedBy(key, index.Key)) contracts.push({ key, type: index.Value, optional: true });
       }
     }
     for (const contract of contracts) {
@@ -625,6 +628,31 @@ function* CompleteStructuralAdmission(retained: readonly StructuralStorageAdmiss
       Q(CheckInheritedArrayAcquisition(object, sequence.type));
     }
   }
+  // The snapshot for an index signature can become incomplete if a later
+  // getter adds a key. Validate ordinary own slots without repeating Get,
+  // OwnPropertyKeys, or any trap before publishing even the first contract.
+  const domains: Extract<StructuralStorageAdmission, { kind: 'object' }>[] = [];
+  for (const entry of storage) {
+    if (entry.kind === 'property' && entry.indexedAccessor
+        && entry.object.properties.get(propertyKeyValue(entry.key)) !== entry.indexedAccessor) {
+      return Throw.TypeError('an indexed accessor changed during structural admission');
+    }
+    if (entry.kind !== 'object' || !entry.type.IndexSignatures.length
+        || !isOrdinaryObject(entry.object) || !OrdinaryDataReadSupported(entry.object)) continue;
+    domains.push(entry);
+    const { object, type } = entry;
+    const named = new Set(type.Properties.map((member) => member.key));
+    const properties = groups.get(object);
+    for (const key of object.properties.keys()) {
+      const name = key instanceof JSStringValue ? key.stringValue() : key;
+      if (named.has(name) || object.properties.get(key)?.Enumerable !== Value.true) continue;
+      for (const ix of type.IndexSignatures) {
+        if (keyAdmittedBy(name, ix.Key) && !properties?.get(name)?.types.includes(ix.Value)) {
+          return Throw.TypeError('an indexed property was introduced during structural admission');
+        }
+      }
+    }
+  }
   const missingDefinitions = new Map<ObjectValue, { key: JSStringValue, desc: Descriptor }[]>();
   for (const { object, key, value } of missing) {
     const entries = missingDefinitions.get(object) ?? [];
@@ -641,6 +669,7 @@ function* CompleteStructuralAdmission(retained: readonly StructuralStorageAdmiss
   }
   // A failure publishes none of this admission's new contracts. Earlier
   // ordinary effects and independently completed nested boundaries survive.
+  for (const { object, type } of domains) AcquireIndexDomains(object, type);
   for (const [object, properties] of groups) {
     const target = object as ObjectValue & { TypedProperties?: Map<unknown, { TypeRecord: TypeRecord }> };
     for (const [key, group] of properties) {
@@ -703,6 +732,7 @@ export function StructuralStorageEstablished(value: Value, type: TypeRecord): bo
   }
   if (type.Kind !== 'object') return true;
   const carried = (value as { RuntimeType?: TypeRecord }).RuntimeType;
+  if (type.IndexSignatures.length && isOrdinaryObject(value)) return false;
   if (carried && IsSubtype(carried, type, []) && !MayRequireCallableMaterialization(carried, type)) return true;
   const typed = (value as { TypedProperties?: Map<unknown, { TypeRecord: TypeRecord }> }).TypedProperties;
   for (const property of type.Properties) {
@@ -3441,14 +3471,10 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
       for (const own of Q(yield* value.OwnPropertyKeys())) {
         const name = own instanceof JSStringValue ? own.stringValue() : own;
         if (declared.has(name)) continue;
-        const matching = [];
-        for (const ix of objectShape.IndexSignatures) {
-          if (Q(yield* IsOfType(own, ix.Key))) matching.push(ix.Value);
-        }
-        if (!matching.length) continue;
+        const target = propertyContract(objectShape, name)?.type;
+        if (!target) continue;
         const desc = Q(yield* value.GetOwnProperty(own));
         if (!(desc instanceof Descriptor) || desc.Enumerable !== Value.true) continue;
-        const target = matching.length === 1 ? matching[0] : CanonicalizeType({ Kind: 'intersection', Members: matching });
         const input = Q(yield* ObserveStructuralValue(value, own, observations));
         const current = input.value;
         const child = ElementSequenceObservation(sequenceObservation, name, current, target);

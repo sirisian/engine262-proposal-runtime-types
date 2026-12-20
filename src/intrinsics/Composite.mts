@@ -8,7 +8,8 @@ import { Q, X, type ValueCompletion } from '../completion.mts';
 import type { Realm } from '../execution-context/Realm.mts';
 import { anyType, orderKey, makePrimitive, validateCompositeShape, type TypeRecord } from '../type-system/records.mts';
 import { SameTypeStructural } from '../type-system/relations.mts';
-import { IsOfType, RuntimeTypeOf } from '../type-system/runtime.mts';
+import { propertyContract } from '../type-system/literal-fit.mts';
+import { RuntimeTypeOf } from '../type-system/runtime.mts';
 import { TupleLengthRange, TuplePrefixElement, TuplePrefixLength, TupleStorageShapeOf, TupleStorageTypeAt } from '../type-system/tuple-storage.mts';
 import { ConvertValue, RequireType } from '../abstract-ops/runtime-types.mts';
 import { ScalarRestsOf, ScalarRestShape } from '../type-system/scalar-rests.mts';
@@ -517,15 +518,7 @@ function* BuildCompositeFromShape(shape: TypeRecord, source: ObjectValue): Value
       if (!(key instanceof JSStringValue)) {
         return Throw.TypeError('$1 is not a valid composite key', key as Value);
       }
-      let target = properties.find((prop) => prop.key === key.stringValue())?.type;
-      if (!target) {
-        for (const signature of shape.IndexSignatures) {
-          if (Q(yield* IsOfType(key, signature.Key))) {
-            target = signature.Value;
-            break;
-          }
-        }
-      }
+      const target = propertyContract(shape, key.stringValue())?.type;
       if (!target) {
         // "an undeclared property throws" - the shape states the members, and a
         // composite created at a shape has exactly them.

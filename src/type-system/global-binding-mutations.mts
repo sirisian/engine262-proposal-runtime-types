@@ -74,6 +74,7 @@ const propertyKey = (node: Node): string | undefined => node.type === 'Identifie
  */
 export function GlobalBindingMutations(root: ParseNode, environment: EnvironmentRecord, realm: Realm): {
   affects: (expression: ParseNode) => boolean,
+  mayReplaceInitializedLet: (node: ParseNode.IdentifierReference, binding: ParseNode.LexicalBinding) => boolean,
   mayReplaceFunction: (node: ParseNode.IdentifierReference) => boolean,
   globalDataIs: (id: ParseNode.IdentifierReference, name: string, value: Value | undefined) => boolean,
   capturedErrorName: (node: ParseNode) => string | undefined,
@@ -664,6 +665,14 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   const affected = (node: ParseNode.IdentifierReference, observation: ParseNode = node): boolean => !provenDelegationCallees.has(node) && (values.exhausted() && globalName(node, false) || effects.some((effect) =>
     globalName(node, !effect.lexical) && (!effect.names || effect.names.has(node.name)) && effectMayPrecede(effect, observation)));
+  // The checker has proved an unassigned lexical let and a read in the
+  // same activation. Its own admission runs before InitializeBinding, so
+  // even an opaque conversion there cannot replace the initialized value.
+  // Keep intervening effects, including later visits on a shared back edge.
+  const mayReplaceInitializedLet = (node: ParseNode.IdentifierReference, binding: ParseNode.LexicalBinding): boolean =>
+    globalName(node, false) && (values.exhausted() || effects.some((effect) => effect.lexical
+      && (!effect.names || effect.names.has(node.name)) && effect.node !== binding
+      && effectMayPrecede(effect, node)));
   // #sec-overload-resolution. A possible global property store or entry
   // into external source can replace the entire group. A barrier to proving
   // a result (e.g. a coercion or a named argument) alone supplies no such
@@ -902,5 +911,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   const mayRelinkConstructor = (declaration: ParseNode, site?: ParseNode): boolean => values.exhausted()
     || values.constructorRelinks(declaration).some((change) => site && contains(site, change) || mayPrecede(change, site));
-  return { mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, affects, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, affects, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

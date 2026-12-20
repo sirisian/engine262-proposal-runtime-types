@@ -1,3 +1,4 @@
+import { isOrdinaryObject } from '../abstract-ops/objects.mts';
 import { CreateBuiltinFunction, InstallValueClassPrivateMethods, RecordClassConstructors } from '../abstract-ops/function-operations.mts';
 import type { ExecutionContext } from '../execution-context/ExecutionContext.mts';
 import { Assert } from '../abstract-ops/notational-conventions.mts';
@@ -59,7 +60,7 @@ import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-library.mts';
 import type { ParameterRecord, SignatureRecord, TupleElementRecord, TypeRecord } from './records.mts';
 import { joinTypes } from './logical-types.mts';
-import { literalFitsNumericType, scalarContribution, scalarDomain } from './literal-fit.mts';
+import { literalFitsNumericType, scalarContribution, scalarDomain, keyAdmittedBy } from './literal-fit.mts';
 import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setCompositeInterfaceForm, compositeTreeShape, ArgumentWeight, GROWING_APPLICATION_LIMIT, setDeferredOperatorImpl, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
 import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
@@ -4684,6 +4685,8 @@ export type StructuralStorageAdmission = {
   object: ObjectValue, key: string | SymbolValue, type: TypeRecord,
   value: Value, admittedType: TypeRecord, construction?: TupleDefaultConstruction,
   defaultCheck?: boolean, optional?: boolean, descendants?: readonly StructuralStorageAdmission[],
+  /** An indexed own getter can replace or remove itself during Get. */
+  indexedAccessor?: Descriptor,
   /** Present only for a proven ordinary data read, never an accessor/Proxy. */
   data?: OrdinaryDataObservation,
 } | {
@@ -4807,12 +4810,11 @@ export function OnStructuralPath(value: ObjectValue, type: TypeRecord, path?: St
 
 /** Input observations survive failed membership, but establish no admission,
  * backing or reference authority. One receiving operation owns this graph. */
-export type StructuralValueObservations = Map<ObjectValue, Map<string | SymbolValue, {
-  value: Value, data?: OrdinaryDataObservation,
-}>> & { checked?: StructuralPath, explicit?: StructuralPath };
+type StructuralInput = { value: Value, data?: OrdinaryDataObservation, accessor?: Descriptor };
+export type StructuralValueObservations = Map<ObjectValue, Map<string | SymbolValue, StructuralInput>> & { checked?: StructuralPath, explicit?: StructuralPath };
 
 export function* ObserveStructuralValue(object: ObjectValue, key: PropertyKeyValue,
-  observations?: StructuralValueObservations): PlainEvaluator<{ value: Value, data?: OrdinaryDataObservation }> {
+  observations?: StructuralValueObservations): PlainEvaluator<StructuralInput> {
   const name = key instanceof JSStringValue ? key.stringValue() : key;
   const retained = observations?.get(object)?.get(name);
   if (retained) {
@@ -4822,8 +4824,10 @@ export function* ObserveStructuralValue(object: ObjectValue, key: PropertyKeyVal
     return retained;
   }
   const before = ordinaryDataObservation(object, key);
+  const own = !before && isOrdinaryObject(object) ? object.properties.get(key) : undefined;
   const value = Q(yield* Get(object, key));
-  const entry = { value, data: before && SameValue(before.value, value) ? before : undefined };
+  const entry = { value, data: before && SameValue(before.value, value) ? before : undefined,
+    accessor: own && !IsDataDescriptor(own) ? own : undefined };
   if (observations) {
     let entries = observations.get(object);
     if (!entries) observations.set(object, entries = new Map());
@@ -5957,7 +5961,7 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
       // handler answering for one key answered for all of them. The proxy's type
       // is the one it was given, which is what the slot says.
       const carriedRuntime = (value as { RuntimeType?: TypeRecord }).RuntimeType;
-      if (carriedRuntime && IsSubtype(carriedRuntime, t, [])
+      if (carriedRuntime && !(t.IndexSignatures.length && isOrdinaryObject(value)) && IsSubtype(carriedRuntime, t, [])
           && (!storage || (!MayRequireCallableMaterialization(carriedRuntime, t) && !MayRequireTupleDefaults(t)))) {
         return true;
       }
@@ -5998,7 +6002,7 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
           if (named.has(name)) continue;
           const matching = [];
           for (const ix of t.IndexSignatures) {
-            if (Q(yield* isMember(k, ix.Key))) matching.push(ix.Value);
+            if (keyAdmittedBy(name, ix.Key)) matching.push(ix.Value);
           }
           if (!matching.length) continue;
           const desc = Q(yield* value.GetOwnProperty(k));
@@ -6007,21 +6011,21 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
           // a standalone membership test without an admission journal.
           let kv: Value;
           let data: OrdinaryDataObservation | undefined;
-          if (observations) {
+          let accessor: Descriptor | undefined;
+          if (storage || observations) {
             const input = Q(yield* ObserveStructuralValue(value, k, observations));
             kv = input.value;
             data = input.data;
+            accessor = input.accessor;
           } else {
-            const observedData = storage ? ordinaryDataObservation(value, k) : undefined;
             kv = Q(yield* Get(value, k));
-            data = observedData && SameValue(observedData.value, kv) ? observedData : undefined;
           }
           for (const contract of matching) {
             const childStart = storage?.length;
             const admitted = storage ? {} as UnionMemberAdmission : undefined;
             const child = ElementSequenceObservation(sequence, name, kv, contract);
             if (!Q(yield* isMember(kv, contract, storage, admitted, child))) return false;
-            storage?.push({ kind: 'property', object: value, key: name, type: contract, value: kv, admittedType: admitted?.member ?? contract, construction: admitted?.construction, optional: true, descendants: storage.slice(childStart), data });
+            storage?.push({ kind: 'property', object: value, key: name, type: contract, value: kv, admittedType: admitted?.member ?? contract, construction: admitted?.construction, optional: true, descendants: storage.slice(childStart), data, indexedAccessor: accessor });
           }
         }
       }

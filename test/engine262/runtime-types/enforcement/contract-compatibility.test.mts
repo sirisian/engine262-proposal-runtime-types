@@ -95,7 +95,7 @@ test.each([
   ],
   [
     "index read valid",
-    "function f(o:{[key:string]:uint8},k:\"a\"|\"b\"):uint8{return o[k];}String(f({a:1,b:2},\"a\"));"
+    "function f(o:{[key:string]:uint8},k:\"a\"|\"b\"):uint8|undefined{return o[k];}String(f({a:1,b:2},\"a\"));"
   ],
   [
     "index read any",
@@ -302,11 +302,18 @@ test('typed Promise construction captures the actual intrinsic and preserves sha
 });
 
 test('finite key joins preserve named exceptions and unknown alternatives', () => {
+  expectStaticTypeError(`function f(o: { [key: string]: uint8 }, k: 'a' | 'b'): uint8 { return o[k]; }`);
+  expect(evaluated(`function f(o: { [key: string]: uint8 }, k: 'a' | 'b'): uint8 | undefined { return o[k]; }
+    String(f({ a: 1 }, 'a')) + '/' + String(f({ a: 1 }, 'b'));`)).toBe('1/undefined');
+  // The named key contributes string. The other key may be absent.
   expect(ok(`function f(o: { name: string; [key: string]: uint8 }, key: 'name' | 'x') {
-    let value: string | uint8 = o[key];
+    let value: string | uint8 | undefined = o[key];
   }`)).toBe(true);
   expectStaticTypeError(`function f(o: { name: string; [key: string]: uint8 }, key: 'name' | 'x') {
-    let value: uint8 = o[key];
+    let value: string | uint8 = o[key];
+  }`);
+  expectStaticTypeError(`function f(o: { name: string; [key: string]: uint8 }, key: 'name' | 'x') {
+    let value: uint8 | undefined = o[key];
   }`);
   expect(ok(`function f(o: { x: uint8; [key: symbol]: string }, key: 'x' | 'unknown') {
     let value: boolean = o[key];

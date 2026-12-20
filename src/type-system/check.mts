@@ -142,7 +142,7 @@ import { isFloatTypeName, isIntegerTypeName, numericLibraryRows } from './numeri
 import { inferRegExpLiteralType } from './regexp-inference.mts';
 import { Atoms, AtomsOfType } from './Atoms.mts';
 import { PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
-import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, eraseMetadata, hasPlainNumericMember, literalFitsNumericType, keyAdmittedBy, literalPropertyContract } from './literal-fit.mts';
+import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, eraseMetadata, hasPlainNumericMember, literalFitsNumericType, keyAdmittedBy, propertyContract, validIndexDomain } from './literal-fit.mts';
 import { falsyPartOf, truthyPartOf, joinTypes, logicalResultType, shortCircuitPartOf } from './logical-types.mts';
 import {
   effectiveFunctionType, callableForm, sameConstructParameter, selectConstructSignature,
@@ -10383,6 +10383,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!expression) {
       return undefined;
     }
+    if (expression.type === 'UnaryExpression') {
+      const number = numericIndexLiteral(expression);
+      if (number !== null) return String(number);
+    }
     if (expression.type === 'StringLiteral' || expression.type === 'NumericLiteral') {
       return String(expression.value);
     }
@@ -10537,15 +10541,54 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return property.openMethod === 'static' || fromSuper ? openReceiverMethod : anyTypeRecord;
   };
 
+  // #sec-object-types. An index signature constrains a supplied value,
+  // but no matching signature establishes presence. Include the missing
+  // outcome only on reads, never in the backing or write contract.
+  const suppliedIndexKeys = new WeakMap<ParseNode.ObjectLiteral, ReadonlySet<string | SymbolValue>>();
+  const suppliedIndexKey = (base: ParseNode | undefined, key: string | SymbolValue): boolean => {
+    const id = patternExpression(base);
+    if (!id || frames.some((frame) => frame.dynamicBindings)) return false;
+    // The same explicit creation that can establish a Composite singleton
+    // preserves the supplied keys of its immutable data. Do not project a
+    // shape, a replacement callee or a stored source back to a literal.
+    if (typeof key === 'string' && (id.type === 'CallExpression' || id.type === 'IdentifierReference')) {
+      const source = compositeInputSource(id);
+      if (source?.type === 'ObjectLiteral') return compositeFieldMap(source)?.has(key) === true;
+    }
+    if (id.type !== 'IdentifierReference') return false;
+    const binding = ResolveBindingDeclaration(id, id.name);
+    if (!binding || binding.node.type !== 'LexicalBinding' || binding.node.Ref
+        || !binding.node.BindingIdentifier || !binding.node.TypeAnnotation) return false;
+    if (binding.kind === 'let') {
+      // Positive lexical evidence is essential here. A deferred read of
+      // an outer Script binding can see a replacement from a later Script.
+      if (lexicalUnassigned(id, id.name) !== true || globalBindingMutations.mayReplaceInitializedLet(id, binding.node)) return false;
+      const scope = binding.node.parent?.parent;
+      let at = id.parent;
+      while (at && at !== scope) {
+        if (functionBoundary(at) || at.type === 'FieldDefinition') return false;
+        at = at.parent;
+      }
+      if (!scope || at !== scope) return false;
+    } else if (binding.kind !== 'const') return false;
+    const literal = patternExpression(binding.node.Initializer ?? undefined);
+    return literal?.type === 'ObjectLiteral' && suppliedIndexKeys.get(literal)?.has(key) === true;
+  };
+  const indexReadType = (shape: ObjectRecord, key: string | SymbolValue, base?: ParseNode): Known => {
+    const contract = propertyContract(shape, key);
+    if (!contract) return null;
+    return suppliedIndexKey(base, key) ? contract.type : joinTypes(contract.type, undefinedType);
+  };
+
   /** Declared member reads use the same contract for String and Symbol keys. */
-  const memberReadType = (type: Known, key: string | SymbolValue, forDelete = false, useOrigins = true): Known => {
+  const memberReadType = (type: Known, key: string | SymbolValue, forDelete = false, base?: ParseNode, useOrigins = true): Known => {
     const alternatives = useOrigins && type && contributionAlternatives.get(type);
     if (alternatives) {
       // Origins determine evidence, not a narrower Static Type. In particular,
       // selecting one literal-array position keeps its uniform element domain.
-      const read = memberReadType(type, key, forDelete, false);
+      const read = memberReadType(type, key, forDelete, base, false);
       if (!read) return null;
-      const origins = alternatives.map((arm) => memberReadType(arm, key, forDelete));
+      const origins = alternatives.map((arm) => memberReadType(arm, key, forDelete, base));
       const result = retainContributionAlternatives(read, origins.filter((origin): origin is TypeRecord => !!origin));
       return selectedMemberType(result, origins.some((origin) => !!origin
         && (selectedMemberAnchors.get(origin) ?? origin.Kind !== 'any')));
@@ -10573,7 +10616,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return members ? selectedMemberType(result, members.get(key) ?? false)
           : selectedMemberType(retainIndependentResultContract(result), true);
       }
-      return shape.IndexSignatures.find((signature) => keyAdmittedBy(key, signature.Key))?.Value ?? null;
+      return indexReadType(shape, key, base);
     };
     if (receiver?.Kind === 'union') {
       const types = receiver.Members.map((arm) => generatorPropertyType(arm, key) ?? sequencePropertyContribution(arm, key)
@@ -10667,9 +10710,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       if (shape?.Kind !== 'object') return [];
       if (keys) return keys.flatMap((key) => {
-        const prop = shape.Properties.find((p) => p.key === key);
-        return prop ? [prop.writeType ?? prop.type]
-          : shape.IndexSignatures.filter((ix) => keyAdmittedBy(key, ix.Key)).map((ix) => ix.Value);
+        const prop = propertyContract(shape, key);
+        return prop ? [prop.writeType ?? prop.type] : [];
       });
       return shape.IndexSignatures.filter((ix) => keyType !== null && !AreDisjoint(keyType, ix.Key)).map((ix) => ix.Value);
     };
@@ -11436,26 +11478,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * buy.
    */
   const checkIndexSignatures = (signatures: readonly { Key: TypeRecord, Value: TypeRecord }[]): void => {
-    /** Whether _t_ is one of the three key types, or a union of them. */
-    const admissibleKey = (t: TypeRecord): boolean => {
-      const erased = (eraseMetadata(t) ?? t) as TypeRecord;
-      if (erased.Kind === 'union') {
-        return (erased as { Members: readonly TypeRecord[] }).Members.every(admissibleKey);
-      }
-      if (erased.Kind !== 'primitive') {
-        // A ~parameter~ says nothing until it is bound - `{ [k: K]: V }` in a
-        // generic body is checked at its instantiation, as every other judgment
-        // over a parameter is - and the gradual rule applies to it. A WRITTEN
-        // `any` is not that case: it is a resolved type, and it is not one of
-        // the three, so it is refused like `float64`.
-        return erased.Kind === 'parameter';
-      }
-      const { Name, Arguments } = erased as { Name: string, Arguments?: readonly (TypeRecord | number)[] };
-      return Name === 'string' || Name === 'symbol'
-        || (Name === 'uint' && (Arguments ?? [])[0] === 32);
-    };
     for (const signature of signatures) {
-      if (!admissibleKey(signature.Key)) {
+      if (!validIndexDomain(signature.Key, true)) {
         reportType('rt-index-signature', root, 'an index signature key must be string, symbol, or uint32, and $1 is none of them', Value(displayType(signature.Key)));
       }
     }
@@ -24625,8 +24649,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (!shorthand && (def.type !== 'PropertyDefinition' || !def.PropertyName || (composite && def.TypeAnnotation))) continue;
         const key = shorthand ? def.name : memberKeyOf(def.PropertyName);
         const target = structure?.Kind === 'object' && key !== undefined
-          ? structure.Properties.find((prop) => prop.key === key)?.type
-            ?? structure.IndexSignatures.find((sig) => keyAdmittedBy(key, sig.Key))?.Value
+          ? propertyContract(structure, key)?.type
           : undefined;
         if (target || composite) typeCreationMembers(shorthand ? def : def.AssignmentExpression, target ?? null, composite);
       }
@@ -26734,7 +26757,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (key === undefined) continue;
           const admitted = unionFreshArms.some((arm) => {
             const target = arm.Kind === 'nominal' ? arm.Structure : arm;
-            return target?.Kind === 'object' && literalPropertyContract(target, key);
+            return target?.Kind === 'object' && propertyContract(target, key);
           });
           if (!admitted) reportType('rt-undeclared-member', member, '$1 is not declared by $2',
             propertyKeyValue(key), Value(displayType(contextual)));
@@ -30898,7 +30921,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const read = memberReadType(bound, key);
             if (read) return read;
           }
-          if (key instanceof SymbolValue) return currentMethodRead(node, base, key, memberReadType(base, key));
+          if (key instanceof SymbolValue) return currentMethodRead(node, base, key, memberReadType(base, key, false, m.MemberExpression));
           if (typeof key === 'string') {
             if (base && IsArraySearchMethod(key) && (base.Kind === 'array' || base.Kind === 'tuple' || spanElementOfReceiver(base))) {
               return arrayContract(node, base, key);
@@ -30922,7 +30945,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               || (base?.Kind === 'nominal' && isRangeFamilyName(base.LibraryName)))) {
             const keys = memberKeys(m);
             if (keys?.length) {
-              const reads = keys.map((candidate) => memberReadType(base, candidate));
+              const reads = keys.map((candidate) => memberReadType(base, candidate, false, m.MemberExpression));
               return joinMemberReads(reads);
             }
           }
@@ -31231,7 +31254,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
             const parent = (operand as { parent?: { type?: string, operator?: string } }).parent;
             const forDelete = parent?.type === 'UnaryExpression' && parent.operator === 'delete';
-            return memberReadType(receiver, m.IdentifierName.name, forDelete);
+            return memberReadType(receiver, m.IdentifierName.name, forDelete, m.MemberExpression);
           }
           // A VECTOR'S LANE ACCESSORS. #sec-vector-types: `a.x` reads a lane
           // and answers the LANE TYPE, and a multi-component accessor - `a.xy`,
@@ -31250,7 +31273,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return accessed;
             }
           }
-          return currentMethodRead(node, receiver, m.IdentifierName.name, memberReadType(receiver, m.IdentifierName.name));
+          return currentMethodRead(node, receiver, m.IdentifierName.name, memberReadType(receiver, m.IdentifierName.name, false, m.MemberExpression));
         }
         // The index judgments below decide a READ. The operand of a `delete` is
         // not one: the engine's rule there is the opposite way round - deleting a
@@ -33064,6 +33087,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     requiresMembers: boolean = fresh,
   ) => {
     const facts = literalContributions(node);
+    // A supplied own data definition on a fresh typed literal acquires
+    // non-deletable backing. Keep presence on this literal, never on the
+    // shared structural type or an unrelated value with the same shape.
+    if (fresh && target.IndexSignatures.length) {
+      const keys = new Set<string | SymbolValue>();
+      for (const [key, writer] of facts.writers) {
+        // A structural source can supply a property by inheritance. Spread
+        // copies only enumerable own data, so require an exact source.
+        if (writer.last.type === 'PropertyDefinition' && !writer.last.PropertyName
+            && !facts.entries.some((entry) => entry.member === writer.last && entry.exactSpread)) continue;
+        if (!writer.get && !writer.set && !writer.possibleGet && !writer.possibleSet
+            && !target.Properties.some((property) => property.key === key)
+            && target.IndexSignatures.some((index) => keyAdmittedBy(key, index.Key))) keys.add(key);
+      }
+      journalSet(suppliedIndexKeys, node, keys);
+    }
     // A dynamic spread can make the whole shape unavailable while a later
     // method still determines one own slot. Never publish this partial view.
     const methods = new Map<string | SymbolValue, PropertyTypeRecord>();
@@ -33086,7 +33125,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (const { member, key, spread } of facts.entries) {
       if (spread) {
         for (const prop of spread) {
-          const contract = literalPropertyContract(target, prop.key);
+          const contract = propertyContract(target, prop.key);
           if (!contract && fresh) {
             reportType('rt-undeclared-member', member, '$1 is not declared by $2', propertyKeyValue(prop.key), Value(displayType(target)));
             break;
@@ -33098,7 +33137,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         continue;
       }
-      const expected = key === undefined ? undefined : literalPropertyContract(target, key);
+      const expected = key === undefined ? undefined : propertyContract(target, key);
       const writer = key === undefined ? undefined : facts.writers.get(key);
       if (expected && key !== undefined && writer?.last === member) {
         if ('ClassElementName' in member) {
@@ -33328,7 +33367,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // its callable assignment before the writable property's invariant
             // comparison, as the data-property path already does.
             comparable = { ...shape, Properties: shape.Properties.map((property) => {
-              const wanted = literalPropertyContract(expected, property.key)?.type;
+              const wanted = propertyContract(expected, property.key)?.type;
               return property.type.Kind === 'function' && wanted?.Kind === 'function' && IsAssignable(property.type, wanted)
                 ? { ...property, type: wanted } : property;
             }) };
@@ -33340,7 +33379,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // A member the arm declares as a function is tried in two steps:
           // its result first, which costs little, and then its whole body.
           const declares = (key: string | SymbolValue): Known => (expected?.Kind === 'object'
-            ? literalPropertyContract(expected, key)?.type ?? null : null);
+            ? propertyContract(expected, key)?.type ?? null : null);
           const misfit = !shapeFits ? undefined : functionMembers.find(({ key, fn }) => {
             const wantedMember = declares(key);
             if (wantedMember?.Kind !== 'function') return false;
@@ -33514,7 +33553,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const shape = t.Kind === 'nominal' && t.Structure
           ? t.Arguments.length ? SubstituteTypeArguments(t.Structure, t.Declaration, t.Arguments) : t.Structure
           : t;
-        return shape.Kind === 'object' ? literalPropertyContract(shape, key)?.type : undefined;
+        return shape.Kind === 'object' ? propertyContract(shape, key)?.type : undefined;
       };
       // Every arm is consulted, at any DEPTH.
       //
@@ -44907,6 +44946,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       return declared;
     }
+    if (target.type === 'MemberExpression' && !target.PrivateIdentifier) {
+      // A missing read contributes undefined. It does not widen a present
+      // location for an invariant borrow. Actual presence, backing and
+      // liveness are still checked at runtime.
+      const shape = structureOf(staticType(target.MemberExpression));
+      if (shape?.Kind === 'object' && shape.IndexSignatures.length) {
+        const keys = memberKeys(target);
+        if (keys?.length && keys.every((key) => !shape.Properties.some((property) => property.key === key))) {
+          const types = keys.map((key) => propertyContract(shape, key)?.type);
+          if (types.every((t): t is TypeRecord => !!t)) {
+            return types.every((t) => SameType(t, types[0]!)) ? types[0]! : null;
+          }
+        }
+      }
+    }
     let type = target.type === 'CallExpression' ? callReturnType(target) : staticType(target);
     if (target.type !== 'CallExpression') return type;
     if (!type) {
@@ -45781,29 +45835,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const sequence = sequencePropertyContribution(type, key);
       if (sequence) return sequence;
       const shape = structureOf(type);
-      const property = shape?.Kind === 'object' ? shape.Properties.find((p) => p.key === key) : undefined;
-      if (!property) return null;
+      if (shape?.Kind !== 'object') return null;
+      const property = shape.Properties.find((p) => p.key === key);
+      if (!property) return indexReadType(shape, key, expr);
       const read = property.openMethod ? openMethodRead(property) : property.type;
       return property.optional ? joinTypes(read, undefinedType) : read;
     };
-    if (source.type?.Kind === 'union') return { type: declaredContribution(source.type) };
-    const sequence = sequencePropertyContribution(source.type, key);
-    if (sequence) return { type: sequence };
-    const t = structureOf(source.type);
-    if (t?.Kind === 'object') {
-      const property = t.Properties.find((p) => p.key === key);
-      if (property) {
-        const read = property.openMethod ? openMethodRead(property) : property.type;
-        return { type: property.optional ? CanonicalizeType({ Kind: 'union', Members: [read, undefinedType] }) : read };
-      }
-      const index = t.IndexSignatures.find((ix) => keyAdmittedBy(key, ix.Key));
-      if (index) {
-        return { type: index.Value };
-      }
-      // A structural type is open; an undeclared property can still exist.
-      return { type: expr?.type === 'ObjectLiteral' ? undefinedType : null };
-    }
-    return { type: null };
+    const type = declaredContribution(source.type);
+    if (type) return { type };
+    // A structural type is open; an undeclared property can still exist.
+    return { type: expr?.type === 'ObjectLiteral' && structureOf(source.type)?.Kind === 'object' ? undefinedType : null };
   };
 
   const checkIndexStore = (target: ParseNode, value: ParseNode): boolean => {
@@ -47504,7 +47545,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // Inspect only the written data of an explicit construction. A value
   // stored at a known width can refute a tag even before the call runs.
   // Never evaluate a field or use the receiving type to pick that width.
-  const compositeInput = (expression: ParseNode): CompositeInput | undefined => {
+  const compositeInputSource = (expression: ParseNode): ParseNode | undefined => {
     let node = patternExpression(expression.type === 'NamedArgument' ? expression.AssignmentExpression : expression);
     if (node?.type === 'IdentifierReference') {
       const binding = ResolveBindingDeclaration(node, node.name);
@@ -47515,9 +47556,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (node?.type !== 'CallExpression') return undefined;
     const callee = patternExpression(node.CallExpression);
     if (callee?.type !== 'TypeArgumentsExpression' || !compositeCallee(callee.Expression)) return undefined;
-    return compositeFields(patternExpression(node.Arguments[0]));
+    return patternExpression(node.Arguments[0]);
   };
-  const compositeFields = (node?: ParseNode): CompositeInput | undefined => {
+  const compositeInput = (expression: ParseNode): CompositeInput | undefined => compositeFields(compositeInputSource(expression));
+  const compositeFieldMap = (node?: ParseNode): Map<string, ParseNode> | undefined => {
     const fields = new Map<string, ParseNode>();
     if (node?.type === 'ObjectLiteral') {
       for (const p of node.PropertyDefinitionList) {
@@ -47533,6 +47575,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         fields.set(String(fields.size), item);
       }
     } else return undefined;
+    return fields;
+  };
+  const compositeFields = (node?: ParseNode): CompositeInput | undefined => {
+    const fields = compositeFieldMap(node);
+    if (!fields) return undefined;
     return (key, domain) => {
       const field = patternExpression(fields.get(key));
       if (!field) return undefined;
