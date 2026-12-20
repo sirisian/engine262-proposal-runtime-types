@@ -4,14 +4,20 @@ import type { Realm } from '../execution-context/Realm.mts';
 import { intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 
+/** Only a non-computed colon definition can set the literal's prototype. */
+export function LiteralPrototypeSetter(member: ParseNode.PropertyDefinitionLike): boolean {
+  if (member.type !== 'PropertyDefinition') return false;
+  const name = member.PropertyName;
+  return name?.type === 'IdentifierName' && name.name === '__proto__'
+    || name?.type === 'StringLiteral' && name.value === '__proto__';
+}
+
 /** #sec-literal-freshness: only established absence can require an own Symbol member. */
 export function MissingLiteralSymbol(root: ParseNode, literal: ParseNode.ObjectLiteral, key: SymbolValue, realm: Realm): boolean {
   for (let parent = literal.parent; parent; parent = parent.parent) {
     if (/Function|Arrow|Method|Class/.test(parent.type)) return false;
   }
-  if (literal.PropertyDefinitionList.some((entry) => entry.type === 'PropertyDefinition'
-      && (entry.PropertyName?.type === 'IdentifierName' && entry.PropertyName.name === '__proto__'
-        || entry.PropertyName?.type === 'StringLiteral' && entry.PropertyName.value === '__proto__'))) return false;
+  if (literal.PropertyDefinitionList.some(LiteralPrototypeSetter)) return false;
   let unstable = false;
   const screen = (value: unknown): void => {
     if (Array.isArray(value)) {

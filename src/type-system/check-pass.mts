@@ -27,7 +27,7 @@ import { GetTypeObject } from './intern.mts';
 import { propertyKeyValue, displayType, builtinTypeRecord, BoundTypeRecordForName, neverType } from './records.mts';
 import { isIntegerTypeName, isFloatTypeName } from './numeric-signatures.mts';
 import {
-  DeclarationGroup, RecheckAfterTypeEvaluation, HasDeferredGuardChecks, ImportedMemberKeysOf, HasDeferredStructuralKeys, HasPendingAliasContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
+  DeclarationGroup, RecheckAfterTypeEvaluation, HasDeferredGuardChecks, ImportedMemberKeysOf, HasDeferredStructuralKeys, HasPendingLiteralContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
   TakeDeferredMetadataChecks, TakeDeferredCrossingChecks, TakeDeferredMeetChecks, TakeUnclaimedKeyChecks, TakeNarrowingRequests, SetNarrowingResolutions,
   SourceMetaClaimKeysOf,
   DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, TakeDefaultRequirements, GenericWhereChecksOf, DefaultConversionChecksOf, GenericDefaultChecksOf, SetEvaluatedGenericDefault,
@@ -749,9 +749,9 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
     }
   }
   // Refresh obligations after their inputs become available. Besides operator
-  // shapes/hooks, an alias may now supply a literal's contextual binders; its
-  // binder annotations must not be evaluated as stale closed obligations.
-  if (operatorInputsPrepared || computedAliasResolved || HasPendingAliasContexts(root)) {
+  // shapes/hooks, an alias or resolved import key can now supply a literal's
+  // contextual binders. Refresh before treating their uses as closed types.
+  if (operatorInputsPrepared || computedAliasResolved || HasPendingLiteralContexts(root)) {
     const errors = RecheckAfterTypeEvaluation(root);
     if (errors.length > 0) return Throw(errors[0]!);
   }

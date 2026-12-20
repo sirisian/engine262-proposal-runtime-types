@@ -2,7 +2,8 @@ import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mt
 import { finite as float128Finite } from '../intrinsics/Float128Arithmetic.mts';
 import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { BigIntValue, NumberValue, SymbolValue, TypedNumberValue } from '../value.mts';
-import type { TypeRecord } from './records.mts';
+import type { ObjectRecord, PropertyTypeRecord, TypeRecord } from './records.mts';
+import { CanonicalizeType } from './intern.mts';
 import { wrapToType } from './arithmetic.mts';
 import { fitsNumericType } from './runtime.mts';
 import { R } from '#self';
@@ -134,22 +135,29 @@ export const literalFitsNumericType = (sourceRaw: TypeRecord, targetRaw: TypeRec
  * names it names. Written against the key TYPE rather than testing a value,
  * since this pass has a name and not a value to test.
  */
-export const keyAdmittedBy = (key: string | SymbolValue, keyType: TypeRecord): boolean => {
-  if (typeof key !== 'string') {
-    return keyType.Kind === 'primitive' && keyType.Name === 'symbol';
-  }
-  if (keyType.Kind === 'primitive') {
-    return keyType.Name === 'string';
-  }
+export const keyAdmittedBy = (key: string | SymbolValue, keyType: TypeRecord, seen?: Set<TypeRecord>): boolean => {
+  if (keyType.Kind === 'primitive') return keyType.Name === (typeof key === 'string' ? 'string' : 'symbol');
   if (keyType.Kind === 'literal') {
+    if (typeof key !== 'string') return keyType.Value === key;
     const v = keyType.Value as { stringValue?(): string };
     return typeof v?.stringValue === 'function' && v.stringValue() === key;
   }
-  if (keyType.Kind === 'union') {
-    return keyType.Members.some((m) => keyAdmittedBy(key, m));
-  }
-  return false;
+  if (keyType.Kind !== 'union' || seen?.has(keyType)) return false;
+  const visited = seen ?? new Set<TypeRecord>();
+  visited.add(keyType);
+  return keyType.Members.some((member) => keyAdmittedBy(key, member, visited));
 };
+
+/** #sec-object-types: a named member takes precedence. A residual key
+ * receives one context satisfying every matching index signature. */
+export function literalPropertyContract(shape: ObjectRecord, key: string | SymbolValue): PropertyTypeRecord | undefined {
+  const named = shape.Properties.find((property) => property.key === key);
+  if (named || !shape.IndexSignatures.length) return named;
+  const members = shape.IndexSignatures.filter((signature) => keyAdmittedBy(key, signature.Key)).map((signature) => signature.Value);
+  if (!members.length) return undefined;
+  const type = members.length === 1 ? members[0] : CanonicalizeType({ Kind: 'intersection', Members: members });
+  return { key, type, optional: false, readonly: false };
+}
 
 /** The width of a decimal type, or *undefined* where the type is not one. */
 export function decimalWidthOf(t: TypeRecord): 32 | 64 | 128 | undefined {

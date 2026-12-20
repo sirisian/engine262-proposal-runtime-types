@@ -256,7 +256,7 @@
       "name": "written getter key",
       "steps": [
         {
-          "source": "let calls=0;const k=Symbol(\"p\");const h:{[k]:uint8}={get [k]():uint8{calls++;return 2;}};String(h[k]);",
+          "source": "let calls=0;const k=Symbol(\"p\");const h:{readonly [k]:uint8}={get [k]():uint8{calls++;return 2;}};String(h[k]);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

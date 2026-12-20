@@ -56,7 +56,8 @@ import { AnalyzeCallableGroup, CompareSpecificity, type SelectionResult, SelectA
 import { IsUnknownMetadataCapture, MatchComponentListRaw, MatchComponentOperand, SelectorDefaultOf, InstantiateComponentType, BindMetadataCaptures, CallableGroupHostFor, PrimitiveSlotParameters, MatchStandaloneCase, FixedTypeSubtrees } from './component-patterns.mts';
 import { StaticIterationContribution, AsyncIterationContribution, StaticDelegationContribution, StaticFlatteningContribution } from './iteration-contribution.mts';
 import { FirstClassInlineCycle, type InlineField } from './inline-layout.mts';
-import { MissingLiteralSymbol, OrdinaryPrototypeLacks } from './literal-prototype.mts';
+import { LiteralContributions, type LiteralEntry } from './literal-contributions.mts';
+import { MissingLiteralSymbol, OrdinaryPrototypeLacks, LiteralPrototypeSetter } from './literal-prototype.mts';
 import { ProvenLibraryBoundaries } from './library-boundary-origin.mts';
 import { OriginalLibraryFunction, ProvenLibraryOperations } from './library-operation-origin.mts';
 import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-arguments.mts';
@@ -89,7 +90,7 @@ import { displayPropertyKey,
   parameter, parameterFromDeclaration, generatorDeclaredType, generatorParameters, typeParameterRecordsOf,
   setAliasApplicationImpl,
   badKindedArgument, restElementType, parameterTypeRecord, validateCompositeShape, validateVectorType, IsFamilyRecord, InjectedClassOf, CanonicalWidthArgument, numericArgumentValue, UnderlyingOf } from './records.mts';
-import type { PropertyTypeRecord } from './records.mts';
+import type { ObjectRecord, PropertyTypeRecord } from './records.mts';
 import { indexTypeRecord } from './index-type.mts';
 import { CanonicalizeType, isTypeObject, WhereChainOf } from './intern.mts';
 import { elementTypeOfIterable, widenForBinding } from './unify.mts';
@@ -141,7 +142,7 @@ import { isFloatTypeName, isIntegerTypeName, numericLibraryRows } from './numeri
 import { inferRegExpLiteralType } from './regexp-inference.mts';
 import { Atoms, AtomsOfType } from './Atoms.mts';
 import { PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
-import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, eraseMetadata, hasPlainNumericMember, literalFitsNumericType, keyAdmittedBy } from './literal-fit.mts';
+import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, eraseMetadata, hasPlainNumericMember, literalFitsNumericType, keyAdmittedBy, literalPropertyContract } from './literal-fit.mts';
 import { falsyPartOf, truthyPartOf, joinTypes, logicalResultType, shortCircuitPartOf } from './logical-types.mts';
 import {
   effectiveFunctionType, callableForm, sameConstructParameter, selectConstructSignature,
@@ -1084,6 +1085,14 @@ export function CompositeCreationOf(call: object, hasMemberContext: boolean): Ty
  * property - rather than one change per coercion site.
  */
 const selectedObjectLiteralContexts = new WeakMap<object, TypeRecord>();
+
+// Context belongs to a surviving definition. A displaced initializer still
+// executes in source order and retains its own independent declarations.
+const displacedLiteralMembers = new WeakSet<object>();
+export function DisplacedLiteralMember(node: object): boolean {
+  return displacedLiteralMembers.has(node);
+}
+
 export function SelectedObjectLiteralContext(node: object): TypeRecord | undefined {
   return selectedObjectLiteralContexts.get(node);
 }
@@ -4430,10 +4439,10 @@ export function ImmutableCallableTypeOf(binding: object): TypeRecord | undefined
 }
 const literalConstantTypes = new WeakMap<object, StringConstantEvidence>();
 const checkingEnvironments = new WeakMap<object, EnvironmentRecord>();
-const pendingAliasContexts = new WeakSet<object>();
+const pendingLiteralContexts = new WeakSet<object>();
 
-export function HasPendingAliasContexts(root: object): boolean {
-  return pendingAliasContexts.has(root);
+export function HasPendingLiteralContexts(root: object): boolean {
+  return pendingLiteralContexts.has(root);
 }
 
 export function StringConstantEvidenceOf(binding: object): StringConstantEvidence | undefined {
@@ -4861,7 +4870,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   bindingContracts?: BindingContractPass, inferenceResources = new InferenceResources()): ObjectValue[] {
   const moduleResults = root.type === 'Module' ? linkedResults : undefined;
   if (root.type === 'Module') moduleResults?.beginPass(root);
-  pendingAliasContexts.delete(root);
+  pendingLiteralContexts.delete(root);
   const modulePartials: ModulePartialContribution[] = [];
   if (root.type === 'Module') pendingModulePartials.set(root, modulePartials);
   const trialJournal: (() => void)[] = [];
@@ -12099,9 +12108,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (imported) {
       // Keep the producer's checked contract and declaration identity. A foreign
       // member walk in this checker would resolve names in the consumer's scope.
-      const evaluated = afterTypeEvaluation
-        ? resolvedAlias(imported.module.Environment, imported.name, node) : undefined;
-      return evaluated ?? imported.type;
+      // Complete only its key dependencies. Substituting the evaluated
+      // interface here would also replace its symbolic recursive bounds.
+      const environment = afterTypeEvaluation && imported.module.Environment;
+      const type = imported.type;
+      if (!environment || type.Kind !== 'nominal' || type.Structure?.Kind !== 'object') return type;
+      const cached = interfaceTypeMemo.get(node);
+      if (cached) return cached;
+      const completed = { ...type, Structure: InstantiateLexicalSymbolKeys(type.Structure, environment) };
+      interfaceTypeMemo.set(node, completed);
+      return completed;
     }
     if (foreignDeclaration(node)) return CheckedInterfaceTypeOf(node) ?? null;
     const memo = interfaceTypeMemo.get(node);
@@ -17049,7 +17065,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (evaluated) {
             return evaluated;
           }
-          journalMembership(pendingAliasContexts, root, true);
+          journalMembership(pendingLiteralContexts, root, true);
         }
         const resolved = resolveType(declared);
         // An alias carrying WHERE CLAUSES is a nominal type wrapping its
@@ -26714,43 +26730,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // takes the literal - needs an arm CHOSEN, which the union rule left open where the
       // arms disagree. Every property refused here is refused under either.
       if (unionFreshArms.length > 0) {
-        for (const member of (inner as ParseNode.ObjectLiteral).PropertyDefinitionList ?? []) {
-          // A METHOD is an own property too. #sec-literal-freshness makes "an own
-          // PROPERTY the expected type neither declares nor admits" an error, and
-          // a method shorthand parses as a |MethodDefinition| rather than a
-          // |PropertyDefinition| - so skipping on the node type let
-          // `{ zz(q) { return 1; } }` through where `{ zz: 1 }` was refused, for
-          // one object literal against one expected type.
-          //
-          // That is the typo case a declaration-site type exists to catch: a
-          // handler written against `ProxyHandler.<T>` with a trap named `gett`
-          // was accepted, which is the mistake the annotation was added to find.
-          const memberType = member ? (member as ParseNode).type : undefined;
-          if (memberType !== 'PropertyDefinition' && memberType !== 'MethodDefinition') {
-            continue;
-          }
-          const def = member as unknown as {
-            PropertyName?: { name?: string, value?: string } | null,
-            ClassElementName?: { name?: string, value?: string } | null,
-          };
-          const named = def.PropertyName ?? def.ClassElementName;
-          const key = named?.name ?? named?.value;
-          if (typeof key !== 'string') {
-            continue;
-          }
-          const declaredByAnyArm = unionFreshArms.some((arm) => {
-            const armObject = (arm.Kind === 'nominal'
-              ? (arm as unknown as { Structure?: unknown }).Structure
-              : arm) as {
-                Properties?: readonly { key: string }[],
-                IndexSignatures?: readonly { Key: TypeRecord }[],
-              } | undefined;
-            return (armObject?.Properties ?? []).some((q) => q.key === key)
-              || (armObject?.IndexSignatures ?? []).some((ix) => keyAdmittedBy(key, ix.Key));
+        for (const { member, key } of literalContributions(inner).entries) {
+          if (key === undefined) continue;
+          const admitted = unionFreshArms.some((arm) => {
+            const target = arm.Kind === 'nominal' ? arm.Structure : arm;
+            return target?.Kind === 'object' && literalPropertyContract(target, key);
           });
-          if (!declaredByAnyArm) {
-            reportType('rt-undeclared-member', node, '$1 is not declared by $2', Value(key), Value(displayType(contextual as TypeRecord)));
-          }
+          if (!admitted) reportType('rt-undeclared-member', member, '$1 is not declared by $2',
+            propertyKeyValue(key), Value(displayType(contextual)));
         }
       }
       if (contextual.Kind === 'union') {
@@ -33023,53 +33010,69 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  /**
-   * Each member of an object literal against the property the target declares.
-   * A member the target does not declare is left alone here: the freshness rule
-   * of #sec-literal-freshness makes it an error, and that judgment is a
-   * different one from this - it belongs with the rule that states it, not
-   * bolted onto the member check.
-   */
+  // #sec-literal-freshness: establish the contributions in evaluation order.
+  // A key query sees effects of preceding expressions, never the effects of
+  // executing a getter, coercion hook, initializer or method during checking.
+  const literalContributions = (node: ParseNode.ObjectLiteral): LiteralContributions => withValueQueryFlow(() => {
+    const entries: LiteralEntry[] = [];
+    for (const member of node.PropertyDefinitionList) {
+      if (member.type === 'PropertyDefinition' && !member.PropertyName) {
+        const source = member.AssignmentExpression;
+        const type = staticType(source);
+        const primitive = primitiveSpreadShape(type);
+        const shape = primitive ?? type;
+        const exactSpread = !!primitive || (shape?.Kind === 'object' && patternExpression(source)?.type === 'ObjectLiteral');
+        entries.push({ member, spread: shape?.Kind === 'object' ? shape.Properties : undefined, exactSpread });
+        previewFlowEffects(source);
+        if (!primitive) {
+          invalidateCapturedReads();
+          invalidateCapturedAliases();
+        }
+        continue;
+      }
+      const name = member.type === 'PropertyDefinition' ? member.PropertyName
+        : 'ClassElementName' in member ? member.ClassElementName : undefined;
+      if (LiteralPrototypeSetter(member)) {
+        entries.push({ member, prototypeSetter: true });
+      } else {
+        const key = member.type === 'IdentifierReference' ? member.name : classElementKey(name);
+        if (key === undefined && !afterTypeEvaluation && name?.type === 'PropertyName'
+            && importedMemberKey(name.ComputedPropertyName)) journalMembership(pendingLiteralContexts, root, true);
+        entries.push({ member, key });
+      }
+      if (name?.type === 'PropertyName') transferPropertyKey(name.ComputedPropertyName);
+      if (member.type === 'PropertyDefinition') {
+        previewFlowEffects(member.AssignmentExpression);
+        if (member.TypeAnnotation && conversionHasEffect(resolveType(member.TypeAnnotation.Type))) {
+          invalidateCapturedReads();
+          invalidateCapturedAliases();
+        }
+      }
+    }
+    const result = LiteralContributions(entries);
+    for (const { member } of entries) {
+      const displaced = result.displaced.has(member);
+      if (displacedLiteralMembers.has(member) !== displaced) journalMembership(displacedLiteralMembers, member, displaced);
+    }
+    return result;
+  });
+
   const checkObjectLiteralAgainst = (
     node: ParseNode.ObjectLiteral,
-    target: TypeRecord & { Kind: 'object' },
+    target: ObjectRecord,
     fresh: boolean,
     requiresMembers: boolean = fresh,
   ) => {
-    const propertyContract = (key: string | SymbolValue): typeof target.Properties[number] | undefined => {
-      const named = target.Properties.find((property) => property.key === key);
-      if (named) return named;
-      const matching = target.IndexSignatures.filter((signature) => keyAdmittedBy(key, signature.Key));
-      return matching.length ? { key, type: CanonicalizeType({ Kind: 'intersection', Members: matching.map((signature) => signature.Value) }),
-        optional: false, readonly: false } : undefined;
-    };
-
-    // A member the TARGET requires and the literal does not supply.
-    // #sec-interfaces-semantics: "an object that HAS THE MEMBERS satisfies an interface-typed
-    // position", and `IsOfType` "walks the members" - which the RUN TIME does,
-    // throwing on every row this admitted. The loop below walks the LITERAL's
-    // members, so one that is absent was never visited and nothing reported it.
-    //
-    // Asked of the literal's TYPE rather than its syntax, because a GETTER
-    // supplies a member with no data property and a computed key supplies one
-    // whose name is not known here. `objectLiteralShape` answers NULL for both,
-    // which is exactly the "cannot enumerate" signal this needs, and it
-    // captures a SPREAD's contribution where the source's type is known.
-    //
-    // Only for a FRESH literal: "freshness is a property of the literal and not
-    // of its type", so a binding that merely HAS an object type is not this
-    // check's business.
-    // `requiresMembers`, not `fresh`. `fresh` gates the EXCESS-member rule and is
-    // false for an INTERFACE target, because that rule needs a shape known to be
-    // complete and an interface arrives as a ~nominal~. The MISSING-member rule
-    // asks a different question - does the literal supply what the target
-    // requires - and an interface's members are exactly as knowable as an object
-    // type's.
+    const facts = literalContributions(node);
+    // A dynamic spread can make the whole shape unavailable while a later
+    // method still determines one own slot. Never publish this partial view.
+    const methods = new Map<string | SymbolValue, PropertyTypeRecord>();
+    const shape = objectLiteralShape(node, facts, methods);
     if (requiresMembers) {
-      const literalShape = objectLiteralMembers(node as unknown as ParseNode);
-      if (literalShape) {
-        const supplied = new Set(literalShape.Kind === 'object' ? literalShape.Properties.map((q) => q.key) : []);
-        for (const wanted of target.Properties ?? []) {
+      const literalShape = objectLiteralMembers(node, shape);
+      if (literalShape?.Kind === 'object') {
+        const supplied = new Set(literalShape.Properties.map((q) => q.key));
+        for (const wanted of target.Properties) {
           if (wanted.optional || supplied.has(wanted.key)) continue;
           if (typeof wanted.key !== 'string' && !MissingLiteralSymbol(root, node, wanted.key, surroundingAgent.currentRealmRecord)) continue;
           const shown = typeof wanted.key === 'string' ? wanted.key
@@ -33079,242 +33082,61 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
       }
     }
-    // The LAST member writing a key decides its type. Testing each member
-    // against the target as it is met would accept `{ a: (1 := uint8), ...t }`
-    // by checking the NAMED `a` and never learning that `t`'s String `a`
-    // overwrites it, and `{ ...u, ...t }` for the same reason one spread
-    // later; the mirror case, `{ ...t, a: (1 := uint8) }`, is well-typed,
-    // because there the named member IS the last writer.
-    //
-    // This is JavaScript's own evaluation order, not a type rule; the walk just
-    // has to ask who wrote last before deciding whom to check.
-    const lastWriterOf = new Map<string, object>();
-    for (const member of node.PropertyDefinitionList ?? []) {
-      const asAny = member as unknown as { type?: string, PropertyName?: never, AssignmentExpression?: ParseNode };
-      if (asAny.type !== 'PropertyDefinition') {
-        continue;
-      }
-      if (asAny.PropertyName) {
-        const namedKey = memberKeyOf(asAny.PropertyName);
-        if (typeof namedKey === 'string') {
-          lastWriterOf.set(namedKey, member as unknown as object);
-        }
-        continue;
-      }
-      const spreadShape = (asAny.AssignmentExpression ? primitiveSpreadShape(asAny.AssignmentExpression) : null)
-        ?? objectLiteralMembers(member as ParseNode)
-        ?? (asAny.AssignmentExpression ? staticType(asAny.AssignmentExpression) : null);
-      const spreadProps = (spreadShape as unknown as {
-        Kind?: string, Properties?: readonly { key: string }[],
-      } | null);
-      if (spreadProps?.Kind === 'object' && spreadProps.Properties) {
-        for (const sp of spreadProps.Properties) {
-          lastWriterOf.set(sp.key, member as unknown as object);
-        }
-      }
-    }
-    for (const member of node.PropertyDefinitionList ?? []) {
-      // A METHOD in shorthand is walked for its body and its KEY is checked
-      // against the target, so a key the target cannot supply a type for is
-      // reported.
-      //
-      // The walk below skipped every non-`PropertyDefinition` outright, so a
-      // method's key was never compared: an intersection of CONFLICTING method
-      // arms accepted a literal where the DATA equivalent refused and the ARROW
-      // spelling refused. Such a key takes `never` in the merged shape -
-      // nothing satisfies it, a method included.
-      //
-      // #sec-annotations-on-the-remaining-function-forms: check the method's
-      // signature against its destination, then its body against that signature.
-      if (member && (member.type === 'MethodDefinition' || member.type === 'GeneratorMethod'
-        || member.type === 'AsyncMethod' || member.type === 'AsyncGeneratorMethod')) {
-        const methodName = (member as unknown as {
-          ClassElementName?: { name?: string, value?: string } | null,
-        }).ClassElementName;
-        const methodKey = methodName?.name ?? methodName?.value;
-        if (typeof methodKey === 'string') {
-          const wantedForMethod = propertyContract(methodKey);
-          const sourceShape = objectLiteralShape(node);
-          const sourceMethod = sourceShape?.Kind === 'object' ? sourceShape.Properties.find((prop) => prop.key === methodKey)?.type : null;
-          if (wantedForMethod && sourceMethod) requireAssignable(sourceMethod, wantedForMethod.type, node as ParseNode);
-          // FRESHNESS, which this branch compared signatures without ever
-          // applying. #sec-literal-freshness makes "an own PROPERTY the expected
-          // type neither declares nor admits through an index signature" an
-          // error, and a method is an own property - so `{ zz: 1 }` was refused
-          // against `{ a?: uint8 }` and `{ zz(q) { return 1; } }` was not, one
-          // literal against one type answering two ways by how a member was
-          // spelled.
-          //
-          // The same two tests the data case below makes, in the same order.
-          if (fresh && wantedForMethod === undefined
-              && !target.IndexSignatures.some((ix) => keyAdmittedBy(methodKey, ix.Key))) {
-            reportType('rt-undeclared-member', node, '$1 is not declared by $2', Value(methodKey), Value(displayType(target)));
+
+    for (const { member, key, spread } of facts.entries) {
+      if (spread) {
+        for (const prop of spread) {
+          const contract = literalPropertyContract(target, prop.key);
+          if (!contract && fresh) {
+            reportType('rt-undeclared-member', member, '$1 is not declared by $2', propertyKeyValue(prop.key), Value(displayType(target)));
+            break;
           }
-          const wantedKind = (wantedForMethod?.type as { Kind?: string, Members?: readonly unknown[] } | undefined);
-          const wantedIsNever = wantedKind?.Kind === 'union' && (wantedKind.Members ?? []).length === 0;
-          // An INTERSECTION is refused for the same reason `never` is. Method
-          // shorthand writes ONE signature, and an intersection requires every
-          // member; canonicalization has already deduplicated identical members
-          // and subsumed a subtype pair, so a surviving multi-member
-          // intersection means the members genuinely differ and no single
-          // written signature is a subtype of them all.
-          //
-          // This replaces a test for `never`, which held while an intersection
-          // target collapsed a disagreeing member to the empty type. It now
-          // takes the intersection of what the arms give the member
-          // (#sec-canonicalizetype), so the member of
-          // `{ m(): int32 } & { m(): string }` is `() => int32 & () => string` -
-          // which the DATA and ARROW spellings already refuse by ordinary
-          // assignability, and which the method spelling must refuse too.
-          const wantedIsIntersection = wantedKind?.Kind === 'intersection'
-            && (wantedKind.Members ?? []).length > 1;
-          if (wantedForMethod && (wantedIsNever || wantedIsIntersection)) {
-            reportType('rt-assignability', node, '$1 is not assignable to $2', Value('a method'), Value(displayType(wantedForMethod.type)));
+          if (contract && facts.writers.get(prop.key)?.last === member && !IsAssignable(prop.type, contract.type)) {
+            reportType('rt-assignability', member, '$1 is not assignable to $2', Value(displayType(prop.type)), Value(displayType(contract.type)));
+            break;
           }
         }
-        walk(member as ParseNode);
         continue;
       }
-      if (member.type === 'IdentifierReference') {
-        const wanted = propertyContract(member.name);
-        if (wanted) requireValueAssignable(staticType(member), wanted.type, node as ParseNode);
-      }
-      if (!member || (member as ParseNode).type !== 'PropertyDefinition') {
-        walk(member as ParseNode);
-        continue;
-      }
-      const def = member as unknown as {
-        PropertyName?: { name?: string, value?: string } | null,
-        AssignmentExpression?: ParseNode,
-      };
-      // A SPREAD carries its operand's members, and each is judged as though it
-      // had been written here: `{ ...u }` at `{ a: uint8 }` reports `u`'s
-      // excess `zz` as the same members written plainly would. A spread is a
-      // PropertyDefinition with NO PropertyName, so it contributes no key of
-      // its own and needs its operand enumerated.
-      //
-      // `objectLiteralMembers` is the enumeration to use, and it keeps
-      // the NULL where the keys are unknowable - an `any`-typed operand, a
-      // getter - so an unknowable spread reports nothing rather than everything.
-      if (!def.PropertyName && def.AssignmentExpression) {
-        const spreadShape = primitiveSpreadShape(def.AssignmentExpression)
-          ?? objectLiteralMembers(member as ParseNode) ?? staticType(def.AssignmentExpression);
-        const spreadProps = (spreadShape as unknown as {
-          Kind?: string, Properties?: readonly { key: string }[],
-        } | null);
-        // A spread member the target DECLARES must also have the right type
-        //, and only where this spread is the key's LAST writer.
-        const spreadTyped = (spreadShape as unknown as {
-          Kind?: string, Properties?: readonly { key: string, type: TypeRecord }[],
-        } | null);
-        if (spreadTyped?.Kind === 'object' && spreadTyped.Properties) {
-          for (const sp of spreadTyped.Properties) {
-            if (lastWriterOf.get(sp.key) !== (member as unknown as object)) {
-              continue;
-            }
-            const declaredHere = propertyContract(sp.key);
-            if (declaredHere?.type && !IsAssignable(sp.type, declaredHere.type)) {
-              reportType('rt-assignability', node, '$1 is not assignable to $2', Value(displayType(sp.type)), Value(displayType(declaredHere.type)));
-              break;
+      const expected = key === undefined ? undefined : literalPropertyContract(target, key);
+      const writer = key === undefined ? undefined : facts.writers.get(key);
+      if (expected && key !== undefined && writer?.last === member) {
+        if ('ClassElementName' in member) {
+          const source = methods.get(key);
+          if (source) {
+            if (writer.get || !writer.possibleGet) requireAssignable(source.type, expected.type, member);
+            // A residual index signature constrains values, not presence or a
+            // descriptor's write capability. A named writable slot needs both.
+            if (!expected.readonly && target.Properties.includes(expected)) {
+              if (source.readonly && !writer.possibleSet) reportType('rt-assignability', member, '$1 is not assignable to $2',
+                Value('a getter without a setter'), Value(displayType(target)));
+              if (source.writeType) requireAssignable(expected.writeType ?? expected.type, source.writeType, member);
             }
           }
-        }
-        if (fresh && spreadProps?.Kind === 'object' && spreadProps.Properties) {
-          for (const sp of spreadProps.Properties) {
-            const declaredForSpread = (target.Properties ?? []).find(
-              (q) => (q as unknown as { key?: unknown }).key === sp.key,
-            );
-            if (declaredForSpread === undefined
-              && !target.IndexSignatures.some((ix) => keyAdmittedBy(sp.key, ix.Key))) {
-              reportType('rt-undeclared-member', node, '$1 is not declared by $2', Value(sp.key), Value(displayType(target as TypeRecord)));
-              break;
-            }
+          const required = expected.type;
+          if (memberKind(member) === 'method' && (required.Kind === 'union' && !required.Members.length
+              || required.Kind === 'intersection' && required.Members.length > 1)) {
+            reportType('rt-assignability', member, '$1 is not assignable to $2', Value('a method'), Value(displayType(required)));
           }
+        } else if (member.type === 'IdentifierReference') {
+          requireValueAssignable(staticType(member), expected.type, member);
+        } else if (member.type === 'PropertyDefinition') {
+          contextualThisOwners.set(member.AssignmentExpression, target);
+          requireValueAssignable(receivedTypeIn(member.AssignmentExpression, expected.type), expected.type, node);
         }
-        continue;
       }
-      const key = memberKeyOf(def.PropertyName);
-      // A member's wanted type: its NAMED declaration, or failing that the INDEX
-      // SIGNATURE that admits its key.
-      //
-      // A key reached only through a signature has no `declared` in
-      // `Properties`; without the signature as its wanted type the block below
-      // is skipped and its value checked against NOTHING, accepting `let c: {
-      // [k: string]: int32 } = { x: "s" }` and `{ [k: string]: uint8 } = { x:
-      // 999 }` - which at a RETURN type and at an INTERFACE the run time misses
-      // too.
-      //
-      // `keyAdmittedBy` is the same predicate the freshness rule below already
-      // uses to decide whether a key is EXCESS: the machinery answered the KEY
-      // question and was never asked the VALUE question.
-      //
-      // NAMED first, as it already was - a named member beside a signature keeps
-      // its own type and is enforced with it - and the RAW key is passed, since
-      // `keyAdmittedBy` tests `typeof key !== 'string'` for a symbol signature
-      // and a stringified key would match the wrong one.
-      // #sec-object-types: contextualize once at the simultaneous constraints.
-      const declared = key === undefined ? undefined : propertyContract(key);
-      if (declared && def.AssignmentExpression && (typeof key !== 'string' || lastWriterOf.get(key) === member)) {
-        // A method's [[ThisType]]
-        // is the SELF MARKER - "the receiver this method expects" - which has
-        // no members, so a literal adopting it got a `this` that was typed and
-        // unusable. The OWNER is what the marker stands for, and this is the
-        // one place that knows it: the loop is walking `target`'s properties.
-        //
-        // Recorded rather than resolved into the signature, since [[ThisType]]
-        // is contravariant and a real owner in the signature would refuse a
-        // richer class where a
-        // narrower interface is wanted - the ordinary use of `implements`. The
-        // marker stays the marker for every comparison; only the reading site
-        // sees a structure.
-        contextualThisOwners.set(def.AssignmentExpression, target as Known);
-        requireValueAssignable(receivedTypeIn(def.AssignmentExpression, declared.type), declared.type, node as ParseNode);
+      if (fresh && !expected && key !== undefined) {
+        reportType('rt-undeclared-member', member, '$1 is not declared by $2', propertyKeyValue(key), Value(displayType(target)));
       }
-      // #sec-literal-freshness: "an own property the expected type neither
-      // declares nor admits through an index signature is a type error,
-      // reported against the property". Checked HERE and not at the boundary,
-      // because "freshness is a property of the literal and not of its type, so
-      // it is lost the moment the value is bound to a name and read back" - the
-      // literal is a fact about the syntax, and this is the only pass that sees
-      // it. `f({ a: 1, b: 2 })` is checked freshly and `f(o)` is not.
-      //
-      // Without it "an all-optional shape is a supertype of nearly everything,
-      // and width subtyping admits any literal against it, which is correct for
-      // a value that reached the position through a binding and useless for one
-      // written at the position".
-      if (fresh && declared === undefined && key !== undefined
-          && !target.IndexSignatures.some((ix) => keyAdmittedBy(key, ix.Key))) {
-        const shown = typeof key === 'string' ? Value(key) : key;
-        const completion = CreateTypeDiagnostic('rt-undeclared-member', node, diagnosticPhase, '$1 is not declared by $2', shown, Value(displayType(target))) as ThrowCompletion;
-        errors.push(completion.Value as ObjectValue);
-      }
-      if (def.AssignmentExpression) {
-        walk(def.AssignmentExpression);
-      }
+      // Displaced definitions keep their own body and initializer obligations.
+      if (member.type === 'PropertyDefinition') {
+        if (member.PropertyName) walk(member.AssignmentExpression);
+      } else walk(member);
     }
   };
 
-  /**
-   * The literal's members for a MEMBERSHIP question.
-   *
-   * `objectLiteralShape` answers what TYPE a literal has, and is deliberately
-   * conservative: "a spread, a computed key, and a method each yield NOTHING
-   * rather than an object type that omits what could not be read - such a type
-   * would describe a value with fewer members than it has, and the contribution
-   * would state it".
-   *
-   * That is right for a type and wrong for MEMBERSHIP. The missing-member rule
-   * and the excess rule are not publishing a type; they ask whether a required
-   * key is present, and a spread whose operand's type is KNOWN answers that, so
-   * `{ ...s }` at `{ a: uint8, b: uint8 }` is refused with `b` never supplied,
-   * exactly as the literal written plainly is.
-   *
-   * The NULL is kept where the keys are genuinely unknowable: an `any`-typed
-   * operand, a getter, a computed key. Enumerating those would report
-   * every declared member as missing.
-   */
-  const primitiveSpreadShape = (node: ParseNode): Extract<TypeRecord, { Kind: 'object' }> | null => {
-    const type = staticType(node);
+  // An established String spread contributes its enumerable UTF-16 indices.
+  const primitiveSpreadShape = (type: Known): ObjectRecord | null => {
     if (!type || !knownNonObject(type)) return null;
     const base = type.Kind === 'literal' ? type.Base : type;
     if (base.Kind !== 'primitive') return null;
@@ -33329,8 +33151,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return { Kind: 'object', Properties: [], IndexSignatures: [] };
   };
 
-  const objectLiteralMembers = (node: ParseNode): Known => {
-    const plain = objectLiteralShape(node);
+  // A spread may establish the presence of named members even when the
+  // checker cannot publish a complete type for the object.
+  const objectLiteralMembers = (node: ParseNode, plain = objectLiteralShape(node)): Known => {
     if (plain) {
       return plain;
     }
@@ -33391,17 +33214,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return !inferred || inferred.Kind === 'any' || IsAssignable(inferred as TypeRecord, declared as TypeRecord);
   };
 
-  /** The methods and function-valued members an object literal writes, by key. */
-  const literalFunctionMembers = (node: ParseNode): { key: string | SymbolValue, fn: ParseNode }[] => {
+  /** Only the surviving callable definitions participate in an arm trial. */
+  const literalFunctionMembers = (facts: LiteralContributions): { key: string | SymbolValue, fn: ParseNode }[] => {
     const found: { key: string | SymbolValue, fn: ParseNode }[] = [];
-    for (const member of ((node as { PropertyDefinitionList?: readonly ParseNode[] }).PropertyDefinitionList ?? [])) {
-      const named = member as { type: string, PropertyName?: ParseNode.PropertyName, ClassElementName?: ParseNode.PropertyName, AssignmentExpression?: ParseNode };
-      const name = named.PropertyName ?? named.ClassElementName;
-      const key = name ? memberKeyOf(name) : undefined;
-      if (key === undefined) continue;
-      if (named.type === 'MethodDefinition') found.push({ key, fn: member });
-      else if (named.type === 'PropertyDefinition' && named.AssignmentExpression && /^(?:ArrowFunction|FunctionExpression)$/.test(named.AssignmentExpression.type)) {
-        found.push({ key, fn: named.AssignmentExpression });
+    for (const { member, key } of facts.entries) {
+      if (key === undefined || !facts.active.has(member)) continue;
+      if (member.type === 'MethodDefinition' && member.UniqueFormalParameters) found.push({ key, fn: member });
+      else if (member.type === 'PropertyDefinition' && isFunctionLiteral(member.AssignmentExpression)) {
+        found.push({ key, fn: member.AssignmentExpression });
       }
     }
     return found;
@@ -33479,7 +33299,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     };
     collect(target);
     const viable: TypeRecord[] = [];
-    const functionMembers = literalFunctionMembers(node);
+    const facts = literalContributions(node);
+    const functionMembers = literalFunctionMembers(facts);
     // A member whose result an arm refuses, where that was the arm's only objection.
     let refusedResult: string | SymbolValue | undefined;
     for (const alternative of alternatives) {
@@ -33487,7 +33308,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       try {
         speculate(() => {
           contextualObjectTypes.set(node, alternative);
-          const shape = objectLiteralShape(node);
+          const shape = objectLiteralShape(node, facts);
           // An unresolved annotation is an obligation, not proof of a
           // compatible signature (notably an own binder absent in this arm).
           const pending = [...unresolvedTypes.keys()].some((key) => {
@@ -33507,7 +33328,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // its callable assignment before the writable property's invariant
             // comparison, as the data-property path already does.
             comparable = { ...shape, Properties: shape.Properties.map((property) => {
-              const wanted = expected.Properties.find((entry) => entry.key === property.key)?.type;
+              const wanted = literalPropertyContract(expected, property.key)?.type;
               return property.type.Kind === 'function' && wanted?.Kind === 'function' && IsAssignable(property.type, wanted)
                 ? { ...property, type: wanted } : property;
             }) };
@@ -33519,7 +33340,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // A member the arm declares as a function is tried in two steps:
           // its result first, which costs little, and then its whole body.
           const declares = (key: string | SymbolValue): Known => (expected?.Kind === 'object'
-            ? (expected.Properties.find((entry) => entry.key === key)?.type ?? null) as Known : null);
+            ? literalPropertyContract(expected, key)?.type ?? null : null);
           const misfit = !shapeFits ? undefined : functionMembers.find(({ key, fn }) => {
             const wantedMember = declares(key);
             if (wantedMember?.Kind !== 'function') return false;
@@ -33576,20 +33397,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // Read every surviving descriptor in its contextual environment. An unknown
   // member or spread leaves the shape unknown instead of omitting that member.
-  const objectLiteralShape = (node: ParseNode | null | undefined): Known =>
-    withValueQueryFlow(() => constructionResult(buildObjectLiteralShape(node)));
-  const buildObjectLiteralShape = (node: ParseNode | null | undefined): Known => {
-    if (!node || node.type !== 'ObjectLiteral') {
-      return null;
-    }
-    const members = (node as unknown as { PropertyDefinitionList?: readonly ParseNode[] }).PropertyDefinitionList ?? [];
+  const objectLiteralShape = (node: ParseNode | null | undefined, facts?: LiteralContributions,
+    methods?: Map<string | SymbolValue, PropertyTypeRecord>): Known =>
+    node?.type === 'ObjectLiteral'
+      ? withValueQueryFlow(() => constructionResult(buildObjectLiteralShape(node, facts ?? literalContributions(node), methods))) : null;
+  const buildObjectLiteralShape = (node: ParseNode.ObjectLiteral, facts: LiteralContributions,
+    methods?: Map<string | SymbolValue, PropertyTypeRecord>): Known => {
+    const members = node.PropertyDefinitionList;
+    let complete = true;
     // An EMPTY object literal has a type too: `{ }` with no properties, so that
     // `let n: uint8 = {}` is refused as `let n: uint8 = { a: 1 }` is - the
     // same literal, one property apart, must not answer differently.
     if (members.length === 0) {
       return { Kind: 'object', Properties: [], IndexSignatures: [] } as unknown as Known;
     }
-    const Properties: { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly?: boolean, writeType?: TypeRecord }[] = [];
+    const Properties: PropertyTypeRecord[] = [];
     const ownMethods = new Map<string | SymbolValue, DeclaredOverload[]>();
     // Provenance belongs to this shape query and its surviving descriptors,
     // not to an equal structural type or an overwritten source member.
@@ -33628,7 +33450,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
      * hears "recurse no further". Collecting inside it would change the last
      * three.
      */
-    const wantedArmsFor = (key: string): readonly TypeRecord[] => {
+    const wantedArmsFor = (key: string | SymbolValue): readonly TypeRecord[] => {
       const target = wanted as { Kind?: string, Members?: readonly TypeRecord[] } | null | undefined;
       if (target?.Kind !== 'union' || !target.Members) {
         return [];
@@ -33688,31 +33510,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       //
       // That left every member of a literal at an interface target unadapted and
       // every METHOD there without the return type its position wants.
-      const propertiesOf = (t: unknown): readonly { key: string, type: TypeRecord }[] | undefined => {
-        const own = (t as { Properties?: readonly { key: string, type: TypeRecord }[] } | undefined)?.Properties;
-        if (own) {
-          return own;
-        }
-        const structure = (t as { Structure?: { Properties?: readonly { key: string, type: TypeRecord }[] } } | undefined)?.Structure;
-        if (!structure?.Properties) {
-          return undefined;
-        }
-        // A PARAMETERISED nominal's [[Structure]] holds its members
-        // UNSUBSTITUTED - `interface Box<T> { get(): T; }` carries `T`, not the
-        // argument - so the members must be substituted before they can be
-        // compared, as happens everywhere else this structure is read, or a
-        // correct `Box.<uint8>` literal is refused for returning `uint8` where
-        // `T` is wanted.
-        const nominalArguments = (t as { Arguments?: readonly (TypeRecord | number)[] } | undefined)?.Arguments ?? [];
-        if (nominalArguments.length === 0) {
-          return structure.Properties;
-        }
-        const substituted = SubstituteTypeArguments(
-          structure as unknown as TypeRecord,
-          (t as { Declaration?: unknown }).Declaration,
-          nominalArguments,
-        ) as unknown as { Properties?: readonly { key: string, type: TypeRecord }[] };
-        return substituted?.Properties ?? structure.Properties;
+      const propertyOf = (t: TypeRecord): TypeRecord | undefined => {
+        const shape = t.Kind === 'nominal' && t.Structure
+          ? t.Arguments.length ? SubstituteTypeArguments(t.Structure, t.Declaration, t.Arguments) : t.Structure
+          : t;
+        return shape.Kind === 'object' ? literalPropertyContract(shape, key)?.type : undefined;
       };
       // Every arm is consulted, at any DEPTH.
       //
@@ -33739,7 +33541,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return { found: false, type: null };
         }
         seen.add(t);
-        const own = propertiesOf(t)?.find((q) => q.key === key)?.type;
+        const own = propertyOf(t as TypeRecord);
         if (own) {
           return { found: true, type: own };
         }
@@ -33767,13 +33569,29 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       };
       return collectWanted(wanted, new Set()).type;
     };
-    for (const member of members) {
-      if (member && (member.type === 'MethodDefinition' || member.type === 'GeneratorMethod'
-        || member.type === 'AsyncMethod' || member.type === 'AsyncGeneratorMethod')) {
-        const methodKey = classElementKey(member.ClassElementName);
+    for (const { member, key, spread, exactSpread, prototypeSetter } of facts.entries) {
+      if (prototypeSetter && member.type === 'PropertyDefinition') {
+        // This expression runs but contributes no own key. The resulting
+        // prototype can supply members missing from the own descriptor map.
+        if (patternExpression(member.AssignmentExpression)?.type !== 'NullLiteral') {
+          if (!methods) return null;
+          complete = false;
+        }
+        previewFlowEffects(member.AssignmentExpression);
+        continue;
+      }
+      if ('ClassElementName' in member) {
+        const methodKey = key;
         const computed = member.ClassElementName?.type === 'PropertyName' ? member.ClassElementName.ComputedPropertyName : undefined;
         if (computed) transferPropertyKey(computed);
-        if (methodKey === undefined) return null;
+        if (methodKey === undefined) {
+          if (!methods) return null;
+          complete = false;
+          Properties.length = 0;
+          memberAnchors.clear();
+          continue;
+        }
+        if (!facts.continuesGroup.has(member)) ownMethods.delete(methodKey);
         if (member.type === 'MethodDefinition' && !member.UniqueFormalParameters) {
           const getter = !member.PropertySetParameterList;
           const annotation = getter ? member.TypeAnnotation : member.PropertySetParameterList?.[0]?.TypeAnnotation;
@@ -33792,30 +33610,34 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               journalSet(publishedReturnTypes, member, inferred);
             }
           }
-          if (!valueType) return null;
+          if (!valueType) {
+            if (!methods) return null;
+            complete = false;
+            continue;
+          }
           const entry = memberAnchors.get(methodKey);
           const previousAnchor = entry?.accessor ? entry : undefined;
           memberAnchors.set(methodKey, getter
             ? { read: declaredAnchor(valueType), write: previousAnchor?.write, accessor: true }
             : { read: previousAnchor?.read ?? false, write: declaredAnchor(valueType), accessor: true });
-          const prior = Properties.find((p) => p.key === methodKey);
-          if (!prior) Properties.push({ key: methodKey, type: getter ? valueType : undefinedType,
-            optional: false, readonly: getter, ...(getter ? {} : { writeType: valueType }) });
-          else if (getter) {
-            prior.type = valueType;
-            prior.readonly = prior.writeType === undefined;
-          } else {
-            prior.writeType = valueType;
-            prior.readonly = false;
-          }
+          const previous = Properties.findIndex((p) => p.key === methodKey);
+          const prior = previousAnchor ? Properties[previous] : undefined;
+          const writeType = getter ? prior?.writeType : valueType;
+          if (previous !== -1) Properties.splice(previous, 1);
+          Properties.push({ key: methodKey, type: getter ? valueType : prior?.type ?? undefinedType,
+            optional: false, readonly: !writeType, ...(writeType ? { writeType } : {}) });
           continue;
         }
         // #sec-annotations-on-the-remaining-function-forms: a method keeps its
         // declarations; context supplies only positions without annotations.
-        const wantedMethod = wantedOf(methodKey);
-        const expected = wantedMethod?.Kind === 'function' && wantedMethod.Signatures.length === 1
-          ? adoptContextualSignature(member, wantedMethod.Signatures[0]) : null;
-        if (!expected) contextualGenericParameters.set(member, []);
+        const wantedMethod = facts.displaced.has(member) ? null : wantedOf(methodKey);
+        const offered = wantedMethod?.Kind === 'function' && wantedMethod.Signatures.length === 1
+          ? wantedMethod.Signatures[0] : null;
+        // A later dynamic definition can replace the closure. Its own binder
+        // scope is still needed at creation, even if its value is never used.
+        const adopted = offered ? adoptContextualSignature(member, offered) : null;
+        if (!adopted) contextualGenericParameters.set(member, []);
+        const expected = facts.active.has(member) ? adopted : null;
         setContextualParameters(member, expected?.Parameters ?? []);
         const contextual = contextualParameterTypes.get(member) ?? [];
         if (expected?.Return) contextualMethodReturns.set(member, expected.Return);
@@ -33880,7 +33702,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           })), Untyped: !member.TypeAnnotation && annotations.every((type) => !type) };
           recordOverloadDeclaration(declaredSignature, member, annotations.map((type, i) => params[i].TypeAnnotation ? type : anyTypeRecord));
           const priorMethods = ownMethods.get(methodKey) ?? [];
-          validateOverloadDeclaration(String(methodKey), priorMethods, declaredSignature);
+          validateOverloadDeclaration(displayPropertyKey(methodKey), priorMethods, declaredSignature);
           priorMethods.push(declaredSignature);
           ownMethods.set(methodKey, priorMethods);
           rememberSignatureDeclaration(signature, member);
@@ -33918,11 +33740,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // applicable signature; an entirely untyped duplicate keeps the last.
           const previous = Properties.findIndex((property) => property.key === methodKey);
           const previousType = previous === -1 ? null : Properties[previous].type;
-          const priorSignatures = previousType?.Kind === 'function' ? previousType.Signatures : [];
-          const Signatures = signature.Untyped && priorSignatures.every((entry) => (entry as SignatureRecord & { Untyped?: boolean }).Untyped)
-            ? [signature] : [...priorSignatures, signature];
-          const retainsPrevious = priorSignatures.some((entry) => Signatures.includes(entry));
-          memberAnchors.set(methodKey, { read: anchored || retainsPrevious && !!memberAnchors.get(methodKey)?.read });
+          const previousArms = previousType?.Kind === 'function' && facts.continuesGroup.has(member) ? previousType.Signatures : [];
+          const Signatures = [...previousArms, signature];
+          memberAnchors.set(methodKey, { read: anchored || previousArms.length > 0 && !!memberAnchors.get(methodKey)?.read });
           if (previous !== -1) Properties.splice(previous, 1);
           Properties.push({ key: methodKey, type: { Kind: 'function', Signatures }, optional: false, readonly: false });
         } finally {
@@ -33943,27 +33763,37 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         TypeAnnotation?: ParseNode.TypeAnnotation | null,
       };
       if (!prop.PropertyName && prop.AssignmentExpression) {
-        const spread = primitiveSpreadShape(prop.AssignmentExpression);
-        const spreadType = staticType(prop.AssignmentExpression);
         previewFlowEffects(prop.AssignmentExpression);
-        if (!spreadType || !knownNonObject(spreadType)) {
+        if (!exactSpread || patternExpression(prop.AssignmentExpression)?.type === 'ObjectLiteral') {
           invalidateCapturedReads();
           invalidateCapturedAliases();
         }
-        if (spread?.Kind !== 'object') return null;
-        for (const property of spread.Properties) {
+        if (!spread || !exactSpread) {
+          if (!methods) return null;
+          complete = false;
+          Properties.length = 0;
+          memberAnchors.clear();
+          continue;
+        }
+        // CopyDataProperties installs data even when the source is an
+        // accessor. It cannot transfer a setter, readonly view or method group.
+        for (const property of spread) {
           const prior = Properties.findIndex((p) => p.key === property.key);
           if (prior !== -1) Properties.splice(prior, 1);
-          Properties.push({ ...property });
+          Properties.push({ key: property.key, type: property.type, optional: false, readonly: false });
           memberAnchors.set(property.key, { read: false });
         }
         continue;
       }
-      const key = prop.PropertyName ? memberKeyOf(prop.PropertyName as ParseNode.PropertyName) : undefined;
       const computed = (prop.PropertyName as ParseNode.PropertyName | undefined)?.ComputedPropertyName;
       if (computed) transferPropertyKey(computed);
       if (key === undefined || !prop.AssignmentExpression) {
-        return null;
+        if (!methods) return null;
+        complete = false;
+        Properties.length = 0;
+        memberAnchors.clear();
+        if (prop.AssignmentExpression) previewFlowEffects(prop.AssignmentExpression);
+        continue;
       }
       const declaredMember = prop.TypeAnnotation ? resolveType(prop.TypeAnnotation.Type) : null;
       // What the TARGET wants of this member, computed BEFORE the recursive
@@ -33978,7 +33808,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // Only a COMPOSITE target lost it: at a single target the member walk
       // checks the inner literal separately, where at a composite only the shape
       // is compared. That is the asymmetry the nested-member rule turned on, one level in.
-      const wantedForMember = wantedOf(key);
+      const wantedForMember = facts.active.has(member) ? wantedOf(key) : null;
       // Where a UNION's arms DISAGREE about this key, `wantedOf` has no single
       // answer and the nested literal was handed NO contextual - so the arms
       // were invisible one level down and nothing adapted.
@@ -33994,7 +33824,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // errors are discarded with them.
       const armForMember = wantedForMember ?? ((): Known | null => {
         const memberNode = prop.AssignmentExpression as ParseNode | undefined;
-        if (!memberNode || typeof key !== 'string') {
+        if (!memberNode || !facts.active.has(member)) {
           return null;
         }
         for (const arm of wantedArmsFor(key)) {
@@ -34022,8 +33852,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         return null;
       })();
-      if (armForMember && prop.AssignmentExpression && isFunctionLiteral(prop.AssignmentExpression)) {
-        staticTypeIn(prop.AssignmentExpression, armForMember);
+      if (isFunctionLiteral(prop.AssignmentExpression)) {
+        if (armForMember) staticTypeIn(prop.AssignmentExpression, armForMember);
+        else if (!facts.active.has(member) && !facts.displaced.has(member)) {
+          const offered = wantedOf(key);
+          if (offered?.Kind === 'function' && offered.Signatures.length === 1) {
+            adoptContextualSignature(prop.AssignmentExpression, offered.Signatures[0]);
+          }
+        }
       }
       const memberLiteral = (prop.AssignmentExpression as ParseNode | undefined)?.type;
       if (armForMember && prop.AssignmentExpression
@@ -34068,7 +33904,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         ?? staticType(prop.AssignmentExpression)
         ?? objectLiteralShape(prop.AssignmentExpression);
       if (!memberType) {
-        return null;
+        if (!methods) return null;
+        complete = false;
+        previewFlowEffects(prop.AssignmentExpression);
+        memberAnchors.delete(key);
+        continue;
       }
       // A member ADAPTS to what the target wants of it, and is widened only
       // where there is no target to adapt to. Widening unconditionally
@@ -34093,9 +33933,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // `IteratorResult` is that shape, so a hand-written `{ next: () => ({
       // value: 1, done: false }) }` depends on it.
       const wantedMember = wantedForMember ?? (() => {
-        if (typeof key !== 'string') {
-          return null;
-        }
+        if (!facts.active.has(member)) return null;
         const fits = wantedArmsFor(key).filter(
           (c) => literalFitsNumericType(memberType as TypeRecord, c)
             // Restricted to a LITERAL arm on purpose. Testing assignability
@@ -34181,7 +34019,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         invalidateCapturedAliases();
       }
     }
-    const result = { Kind: 'object', Properties, IndexSignatures: [] } as unknown as TypeRecord;
+    if (methods) {
+      for (const property of Properties) {
+        const last = facts.writers.get(property.key)?.last;
+        if (last && 'ClassElementName' in last) methods.set(property.key, property);
+      }
+    }
+    if (!complete) return null;
+    const result: ObjectRecord = { Kind: 'object', Properties, IndexSignatures: [] };
     literalMemberReadAnchors.set(result, new Map([...memberAnchors].map(([key, member]) => [key, member.read])));
     aggregateDataKeys.set(result, new Set([...memberAnchors].filter(([, member]) => !member.accessor).map(([key]) => key)));
     if ([...memberAnchors.values()].some((member) => member.read || member.write)) literalContractAnchors.add(result);
@@ -34190,27 +34035,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   /** #sec-typed-classes: check the effective object-literal accessor pair. */
   const checkObjectAccessorPairs = (node: ParseNode.ObjectLiteral): void => {
-    const descriptors = new Map<string | SymbolValue, { get?: ParseNode.MethodDefinition, set?: ParseNode.MethodDefinition }>();
-    for (const member of node.PropertyDefinitionList) {
-      const method = member.type === 'MethodDefinition' ? member : undefined;
-      const key = method ? classElementKey(method.ClassElementName)
-        : member.type === 'PropertyDefinition' ? classElementKey(member.PropertyName)
-          : member.type === 'IdentifierReference' ? member.name : undefined;
-      // A spread or unknown computed name can replace any preceding descriptor.
-      if (key === undefined) {
-        descriptors.clear();
-        continue;
-      }
-      if (!method || method.UniqueFormalParameters) {
-        descriptors.delete(key);
-        continue;
-      }
-      const pair = descriptors.get(key) ?? {};
-      if (method.PropertySetParameterList) pair.set = method;
-      else pair.get = method;
-      descriptors.set(key, pair);
-    }
-    for (const { get, set } of descriptors.values()) {
+    if (!node.PropertyDefinitionList.some((member) => member.type === 'MethodDefinition' && member.PropertySetParameterList)) return;
+    for (const { get, set } of literalContributions(node).writers.values()) {
       if (!get || !set) continue;
       const setterAnnotation = set.PropertySetParameterList?.[0]?.TypeAnnotation;
       if (!setterAnnotation) continue;

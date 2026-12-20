@@ -228,12 +228,10 @@ test('a method-bearing interface is satisfiable through reflection', () => {
   expect(evaluated(`${iface} class Impl implements IM { m(): uint8 { return (0 := uint8); } } `
     + 'String(Reflect.isAssignable(type Impl, type IM));')).toBe('true');
   expect(evaluated(`${iface} String(Reflect.isAssignable(type { m(): uint8 }, type IM));`)).toBe('true');
-  // A member written `m: () => uint8` declares a function-valued PROPERTY, not
-  // a method, so it does not satisfy one: method syntax means "expects a
-  // receiver", said through [[ThisType]], and absence is not a wildcard. The
-  // checker refuses the same pair, which is what makes this the right answer
-  // rather than a convenient one.
-  expect(evaluated(`${iface} String(Reflect.isAssignable(type { m: () => uint8 }, type IM));`)).toBe('false');
+  // #sec-issignaturesubtype admits an independent callable at the self
+  // receiver. Extracting a receiver-dependent method is the reverse crossing.
+  expect(evaluated(`${iface} String(Reflect.isAssignable(type { m: () => uint8 }, type IM));`)).toBe('true');
+  expect(evaluated(`${iface} String(Reflect.isAssignable(type IM, type { readonly m: () => uint8 }));`)).toBe('false');
   // And the signature is really resolved now, not merely present: a wrong
   // return type is refused.
   expect(evaluated(`${iface} String(Reflect.isAssignable(type { m(): string }, type IM));`)).toBe('false');

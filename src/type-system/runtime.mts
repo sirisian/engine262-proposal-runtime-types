@@ -20,7 +20,7 @@ import {
   BigIntValue, BooleanValue, JSStringValue, NumberValue, ObjectValue, SymbolValue, Value,
   TypedNumberValue, TypedStringValue, TypedBigIntValue, TypedSymbolValue, TypedBooleanValue, ReferenceValue, isTypedNumber, unwrapToNumber,
   TypedString, TypedBigInt,
-  type Descriptor, type PropertyKeyValue, type PrivateName } from '../value.mts';
+  Descriptor, type PropertyKeyValue, type PrivateName } from '../value.mts';
 import { VectorValue } from '../value.mts';
 import { CreateDecimalValue, isDecimalObject } from '../intrinsics/Decimal.mts';
 import { CreateComplexValue, isComplexObject } from '../intrinsics/Complex.mts';
@@ -88,6 +88,7 @@ import { ClassBodySelfOwner, MergePartialStructures, RuntimePartialContributions
 import { wrapToType } from './arithmetic.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { unifyTypeParameters, mentionsParameterNamed, substituteParametersNamed } from './unify.mts';
+import { InstantiateLexicalSymbolKeys } from './checked-bindings.mts';
 import { beginResolvingAlias, endResolvingAlias, resolvingAlias, tieAliasKnot, resolvedAliasContext, resolvedNamespaceAliasContext, resolvedDeclaration, declarationModuleEnvironment } from './resolving-aliases.mts';
 import { PublishedClassDenotation, NamespaceClassDenotation } from './class-denotation.mts';
 import { TypeResultContextOf } from './type-result-context.mts';
@@ -180,7 +181,10 @@ function selectedLiteralContext(node: object | undefined, context: TypeRecord | 
   const selected = node && SelectedObjectLiteralContext(node);
   if (!selected || context?.Kind !== 'union') return context ?? undefined;
   const frame = currentTypeParameterFrame() ?? new Map<string, TypeRecord>();
-  const closed = substituteFreeTypeParameters(selected, frame, undefined, declarationBindings.get(frame) ?? new Map())!;
+  const substituted = substituteFreeTypeParameters(selected, frame, undefined, declarationBindings.get(frame) ?? new Map())!;
+  // The selected syntax owns checking identities. Match the actual alternative
+  // with the keys of this activation, without rewriting the shared template.
+  const closed = InstantiateLexicalSymbolKeys(substituted, surroundingAgent.runningExecutionContext.LexicalEnvironment);
   const matches = new Set<TypeRecord>();
   const seen = new Set<TypeRecord>();
   const find = (type: TypeRecord): void => {
@@ -5990,34 +5994,34 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
         const named = new Set(t.Properties.map((p) => p.key));
         const keys = Q(yield* value.OwnPropertyKeys());
         for (const k of keys) {
-          if (!(k instanceof JSStringValue) || named.has(k.stringValue())) {
-            continue;
-          }
-          const desc = Q(yield* value.GetOwnProperty(k));
-          if (desc === Value.undefined || (desc as { Enumerable?: Value }).Enumerable !== Value.true) {
-            continue;
-          }
+          const name = k instanceof JSStringValue ? k.stringValue() : k;
+          if (named.has(name)) continue;
+          const matching = [];
           for (const ix of t.IndexSignatures) {
-            if (Q(yield* isMember(k, ix.Key))) {
-              let kv: Value;
-              let data: OrdinaryDataObservation | undefined;
-              if (observations) {
-                const input = Q(yield* ObserveStructuralValue(value, k, observations));
-                kv = input.value;
-                data = input.data;
-              } else {
-                const observedData = storage ? ordinaryDataObservation(value, k) : undefined;
-                kv = Q(yield* Get(value, k));
-                data = observedData && SameValue(observedData.value, kv) ? observedData : undefined;
-              }
-              const childStart = storage?.length;
-              const admitted = storage ? {} as UnionMemberAdmission : undefined;
-              const child = ElementSequenceObservation(sequence, k.stringValue(), kv, ix.Value);
-              if (!Q(yield* isMember(kv, ix.Value, storage, admitted, child))) {
-                return false;
-              }
-              storage?.push({ kind: 'property', object: value, key: k.stringValue(), type: ix.Value, value: kv, admittedType: admitted?.member ?? ix.Value, construction: admitted?.construction, optional: true, descendants: storage.slice(childStart), data });
-            }
+            if (Q(yield* isMember(k, ix.Key))) matching.push(ix.Value);
+          }
+          if (!matching.length) continue;
+          const desc = Q(yield* value.GetOwnProperty(k));
+          if (!(desc instanceof Descriptor) || desc.Enumerable !== Value.true) continue;
+          // Overlapping signatures constrain the same observation, even for
+          // a standalone membership test without an admission journal.
+          let kv: Value;
+          let data: OrdinaryDataObservation | undefined;
+          if (observations) {
+            const input = Q(yield* ObserveStructuralValue(value, k, observations));
+            kv = input.value;
+            data = input.data;
+          } else {
+            const observedData = storage ? ordinaryDataObservation(value, k) : undefined;
+            kv = Q(yield* Get(value, k));
+            data = observedData && SameValue(observedData.value, kv) ? observedData : undefined;
+          }
+          for (const contract of matching) {
+            const childStart = storage?.length;
+            const admitted = storage ? {} as UnionMemberAdmission : undefined;
+            const child = ElementSequenceObservation(sequence, name, kv, contract);
+            if (!Q(yield* isMember(kv, contract, storage, admitted, child))) return false;
+            storage?.push({ kind: 'property', object: value, key: name, type: contract, value: kv, admittedType: admitted?.member ?? contract, construction: admitted?.construction, optional: true, descendants: storage.slice(childStart), data });
           }
         }
       }
@@ -7843,7 +7847,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           initial = Q(yield* evaluateTypeInitializer(memberInitializer, type, 'an object member default'));
         }
         const keyDependency = member.PropertyName ? SymbolKeyDependencyOf(member.PropertyName) : undefined;
-        Properties.push({ key, keyDependency, type, optional: member.Optional, readonly: member.Readonly, initial,
+        Properties.push({ key, keyDependency, type, optional: member.Optional, readonly: !!member.MethodSignature || member.Readonly, initial,
           ...(memberInitializer && mentionsTypeParameter(type) ? { InitializerNode: memberInitializer } : {}) });
       }
       return operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots });

@@ -614,8 +614,8 @@ function constructMemberEvidence(value: Value, source: TypeRecord, target: TypeR
     if (target.IndexSignatures.length) {
       if (!OrdinaryDataReadSupported(value)) return 'pending';
       for (const [key, descriptor] of value.properties) {
-        if (!(key instanceof JSStringValue) || descriptor.Enumerable !== Value.true
-            || target.Properties.some((m) => m.key === key.stringValue())) continue;
+        const name = key instanceof JSStringValue ? key.stringValue() : key;
+        if (descriptor.Enumerable !== Value.true || target.Properties.some((m) => m.key === name)) continue;
         for (const index of target.IndexSignatures) {
           if (constructMemberEvidence(key, runtimeArgumentType(key), index.Key, visiting) === 'refuted') continue;
           const input = OrdinaryMemberEvidence(value, key);

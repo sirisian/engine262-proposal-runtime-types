@@ -998,11 +998,12 @@ test('a spread supplies members for a MEMBERSHIP question', () => {
   expect(accepts(`${P}const s: P = { a: (1 := uint8), b: (2 := uint8) }; let p: P = { ...s };`)).toBe(true);
   expect(accepts(`${P}const s: { a: uint8 } = { a: (1 := uint8) }; let p: P = { ...s, b: (2 := uint8) };`)).toBe(true);
 
-  // The NULL is KEPT where the keys are genuinely unknowable: an UNANNOTATED
-  // operand explicitly typed ~any~, and a getter that cannot be read. Enumerating either
-  // would report every declared member as missing.
+  // A spread from any cannot prove absence. A later getter establishes a
+  // readable member even though the checker never executes its body.
   expect(accepts(`${P}const s: any = { a: (1 := uint8) }; let p: P = { ...s };`)).toBe(true);
-  expect(accepts(`${P}const s: { a: uint8 } = { a: (1 := uint8) }; let p: P = { ...s, get b() { return (2 := uint8); } };`)).toBe(true);
+  const getter = 'const s: { a: uint8 } = { a: (1 := uint8) }; let p: P = { ...s, get b() { return (2 := uint8); } };';
+  expect(accepts('type P = { a: uint8, readonly b: uint8 }; ' + getter)).toBe(true);
+  expect(accepts(P + getter)).toBe(false);
 
   // An OPTIONAL member the spread does not supply is still fine.
   expect(accepts('type Q = { a: uint8, b?: uint8 }; const s: { a: uint8 } = { a: (1 := uint8) }; let q: Q = { ...s };')).toBe(true);

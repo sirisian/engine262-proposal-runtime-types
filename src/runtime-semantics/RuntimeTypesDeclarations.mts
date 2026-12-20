@@ -783,7 +783,7 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
         // thing, so an excluded built-in is refused in both.
         initial = Q(yield* evaluateTypeInitializer(memberInitializer, resolved, 'an interface member default'));
       }
-      Properties.push({ key, type: resolved, optional: !!m.Optional, readonly: !!m.Readonly, initial,
+      Properties.push({ key, type: resolved, optional: !!m.Optional, readonly: !!m.MethodSignature || !!m.Readonly, initial,
         ...(memberInitializer && mentionsTypeParameter(resolved) ? { InitializerNode: memberInitializer } : {}) });
     }
     // proposal-runtime-types decorators.md, #sec-partial-classes: a `partial

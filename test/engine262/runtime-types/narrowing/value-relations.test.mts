@@ -552,7 +552,7 @@ test("runtime: NaN self comparison: notnan-self", () => {
 });
 
 test("runtime: NaN self comparison: getter-not-identity", () => {
-  expect(evaluated("let n=0;const o:{x:number}={get x(){return n++;}};function f(o:{x:number}){return String(o.x!==o.x);}f(o);")).toBe("true");
+  expect(evaluated("let n=0;const o:{readonly x:number}={get x(){return n++;}};function f(o:{readonly x:number}){return String(o.x!==o.x);}f(o);")).toBe("true");
 });
 
 test("runtime: numeric categories: integer-finite", () => {

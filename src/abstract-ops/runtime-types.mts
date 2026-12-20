@@ -3437,28 +3437,22 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
     // plain Number and then failed the membership test that follows, refusing a
     // literal the clause admits.
     if (objectShape.IndexSignatures.length > 0) {
-      const declared = new Set(objectShape.Properties.map((prop) => {
-        const k = propertyKeyValue(prop.key);
-        return k instanceof JSStringValue ? k.stringValue() : k;
-      }));
+      const declared = new Set(objectShape.Properties.map((prop) => prop.key));
       for (const own of Q(yield* value.OwnPropertyKeys())) {
-        if (!(own instanceof JSStringValue) || declared.has(own.stringValue())) {
-          continue;
-        }
-        let signature;
+        const name = own instanceof JSStringValue ? own.stringValue() : own;
+        if (declared.has(name)) continue;
+        const matching = [];
         for (const ix of objectShape.IndexSignatures) {
-          if (Q(yield* IsOfType(own, ix.Key))) {
-            signature = ix;
-            break;
-          }
+          if (Q(yield* IsOfType(own, ix.Key))) matching.push(ix.Value);
         }
-        if (signature === undefined) {
-          continue;
-        }
+        if (!matching.length) continue;
+        const desc = Q(yield* value.GetOwnProperty(own));
+        if (!(desc instanceof Descriptor) || desc.Enumerable !== Value.true) continue;
+        const target = matching.length === 1 ? matching[0] : CanonicalizeType({ Kind: 'intersection', Members: matching });
         const input = Q(yield* ObserveStructuralValue(value, own, observations));
         const current = input.value;
-        const child = ElementSequenceObservation(sequenceObservation, own instanceof JSStringValue ? own.stringValue() : own, current, signature.Value);
-        const converted = Q(yield* requireMember(current, signature.Value, own instanceof JSStringValue ? own.stringValue() : undefined, child));
+        const child = ElementSequenceObservation(sequenceObservation, name, current, target);
+        const converted = Q(yield* requireMember(current, target, typeof name === 'string' ? name : undefined, child));
         if (input.data && !OrdinaryDataObservationValid(input.data, own)) {
           return Throw.TypeError('indexed data changed during member conversion');
         }
@@ -3477,7 +3471,7 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
             return Throw.TypeError(
               '$1 cannot be converted to $2 in place, because it is not writable',
               own,
-              Value(displayType(signature.Value)),
+              Value(displayType(target)),
             );
           }
           Q(AdvanceStructuralValue(value, own, converted, observations));

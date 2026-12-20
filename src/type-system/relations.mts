@@ -3,6 +3,7 @@ import { NormalizeMetadataRecord } from '../abstract-ops/runtime-types.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value, ObjectValue, NumberValue, isTypedNumber } from '../value.mts';
 import { TupleStorageShapeOf, TupleLengthRange, TupleStorageSatisfies, TupleFixedPositions } from './tuple-storage.mts';
+import { keyAdmittedBy } from './literal-fit.mts';
 import { MetadataKeys } from './metadata-keys.mts';
 import type { ConstructContract, ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord, PropertyTypeRecord } from './records.mts';
 import { IsFamilyRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
@@ -1871,21 +1872,6 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
   }
 }
 
-/**
- * Whether an index signature's KEY type admits ordinary string keys.
- *
- * A signature may be keyed by a union, so `string` inside one counts.
- */
-function keyTypeAdmitsStringKey(keyType: TypeRecord): boolean {
-  if (keyType.Kind === 'primitive') {
-    return keyType.Name === 'string';
-  }
-  if (keyType.Kind === 'union') {
-    return keyType.Members.some((m) => keyTypeAdmitsStringKey(m));
-  }
-  return false;
-}
-
 /** Width subtyping: s has every property t requires, at a subtype. */
 export function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: Extract<TypeRecord, { Kind: 'object' }>, assumptions: readonly Assumption[],
   frozenMember?: (key: string | undefined, source: TypeRecord, target: TypeRecord) => boolean): boolean {
@@ -1969,8 +1955,7 @@ export function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: E
    */
   const indexOk = t.IndexSignatures.every((tx) => s.IndexSignatures.some((sx) => SameType(sx.Key, tx.Key) && read(undefined, sx.Value, tx.Value))
     || (s.IndexSignatures.length === 0
-      && s.Properties.every((sp) => typeof sp.key !== 'string'
-        || !keyTypeAdmitsStringKey(tx.Key)
+      && s.Properties.every((sp) => !keyAdmittedBy(sp.key, tx.Key)
         || t.Properties.some((tp) => tp.key === sp.key)
         || read(sp.key, sp.type, tx.Value))));
   return propsOk && indexOk;

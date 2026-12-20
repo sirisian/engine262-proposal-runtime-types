@@ -11,10 +11,11 @@ import { Evaluate, type PlainEvaluator, type ValueEvaluator } from '../evaluator
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
 import { CreateArrayFromList, Get } from '../abstract-ops/all.mts';
 import { AdoptTypeParameters, NumericArmRank } from '../abstract-ops/runtime-types.mts';
-import { SelectedObjectLiteralContext } from '../type-system/check.mts';
+import { SelectedObjectLiteralContext, DisplacedLiteralMember } from '../type-system/check.mts';
 import { RuntimeTypeOf, SubstituteTypeArguments, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
-import { compositeShapeOf, type TypeRecord } from '../type-system/records.mts';
-import { keyAdmittedBy } from '../type-system/literal-fit.mts';
+import { compositeShapeOf, displayPropertyKey, type TypeRecord } from '../type-system/records.mts';
+import { literalPropertyContract } from '../type-system/literal-fit.mts';
+import { DeclaresLiteralOverload } from '../type-system/literal-contributions.mts';
 import { CompositeMemberConstant } from '../static-semantics/NumericValue.mts';
 import {
   Q, X,
@@ -27,12 +28,13 @@ import { TypeNodeToTypeRecord } from '../type-system/runtime.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
 import { isNumericLiteralOperand } from './EvaluateStringOrNumericBinaryExpression.mts';
 import { MemberFunctionTypeRecord, FunctionSignatureReflectionOf } from './ClassDefinitionEvaluation.mts';
-import { NamedEvaluation, MethodDefinitionEvaluation, Evaluate_PropertyName } from './all.mts';
+import { NamedEvaluation, MethodDefinitionEvaluation, Evaluate_PropertyName, type ClassElementDefinitionRecord } from './all.mts';
 import { ApplyDecorators, ApplySubTargetDecorators } from './ClassDefinitionEvaluation.mts';
 import { MetadataObjectFor } from './ClassDefinitionEvaluation.mts';
-import { EnsureCompletion, EvaluateResultValue, GetResultValue, RetainPropertyResult, RetainCheckedResult, RetainObjectPropertyKey, SymbolKeyDependencyOf, TakeEvaluatedMethodKey } from '#self';
+import { EnsureCompletion, EvaluateResultValue, GetResultValue, RetainPropertyResult, RetainCheckedResult, RetainObjectPropertyKey, SymbolKeyDependencyOf, TakeEvaluatedMethodKey, ForgetObjectPropertyContribution } from '#self';
 import {
   surroundingAgent,
+  MakeOverloadedFunction,
   Assert,
   CheckedConvertValue,
   DefinePropertyOrThrow,
@@ -73,38 +75,14 @@ function objectLiteralContext(definition: object, literal: object | undefined): 
  * Parse Node each was read from, so the adopted list is what
  * SpecializeGenericFunction binds by exactly as a declared one is.
  */
-/** A method's key where it is written as a plain name or string, else *undefined*. */
-function staticMethodKey(PropertyDefinition: ParseNode): string | undefined {
-  // A method's key is its |ClassElementName| (a |PropertyName| node), the same
-  // production in an object literal as in a class body.
-  const key = (PropertyDefinition as { ClassElementName?: { type?: string, name?: string, value?: unknown } }).ClassElementName;
-  if (key?.type === 'IdentifierName' && typeof key.name === 'string') {
-    return key.name;
-  }
-  if (key?.type === 'StringLiteral' && typeof key.value === 'string') {
-    return key.value;
-  }
-  return undefined;
-}
-
-function adoptContextualTypeParameters(PropertyDefinition: ParseNode, closure: ObjectValue): void {
-  if (!surroundingAgent.feature('runtime-types')) {
-    return;
-  }
+function adoptContextualTypeParameters(PropertyDefinition: ParseNode, closure: ObjectValue, key: PropertyKeyValue): void {
+  if (DisplacedLiteralMember(PropertyDefinition)) return;
   const own = (PropertyDefinition as { TypeParameters?: { TypeParameterList?: readonly unknown[] } | null }).TypeParameters?.TypeParameterList;
   if (own && own.length > 0) {
     return;
   }
-  const literal = (PropertyDefinition as { parent?: ParseNode }).parent;
-  const keyName = staticMethodKey(PropertyDefinition);
-  if (!literal || keyName === undefined) {
-    return;
-  }
-  const ctx = contextualTypeFor(literal as object) as TypeRecord | null | undefined;
-  const member = propertyContextualType(ctx, Value(keyName));
-  if (!member || member.Kind !== 'function') {
-    return;
-  }
+  const member = propertyContextualType(contextualTypeFor(PropertyDefinition.parent), key);
+  if (member?.Kind !== 'function' || member.Signatures.length !== 1) return;
   const parameters = member.Signatures[0]?.TypeParameters;
   if (parameters?.length) {
     AdoptTypeParameters(closure, member.Signatures[0]);
@@ -112,7 +90,7 @@ function adoptContextualTypeParameters(PropertyDefinition: ParseNode, closure: O
 }
 
 function propertyContextualType(contextual: TypeRecord | null | undefined, key: unknown): TypeRecord | null {
-  if (!contextual || !(key instanceof JSStringValue)) {
+  if (!contextual || !(key instanceof JSStringValue || key instanceof SymbolValue)) {
     return null;
   }
   const composite = compositeShapeOf(contextual);
@@ -125,9 +103,34 @@ function propertyContextualType(contextual: TypeRecord | null | undefined, key: 
   if (!shape || shape.Kind !== 'object') {
     return null;
   }
-  const name = key.stringValue();
-  const property = (shape as { Properties?: readonly { key: string, type: TypeRecord }[] }).Properties?.find((p) => p.key === name);
-  return property?.type ?? (composite ? shape.IndexSignatures.find((sig) => keyAdmittedBy(name, sig.Key))?.Value : undefined) ?? null;
+  const name = key instanceof JSStringValue ? key.stringValue() : key;
+  return literalPropertyContract(shape, name)?.type ?? null;
+}
+
+// Only a method defined on this literal can join a subsequent declaration.
+// Replacing the descriptor (including by copying a callable) ends the group.
+const literalMethods = new WeakMap<Descriptor, boolean>();
+
+function* defineLiteralMethod(node: ParseNode.MethodDefinitionLike, object: ObjectValue, definition: ClassElementDefinitionRecord): PlainEvaluator {
+  const key = definition.Key;
+  Assert(key instanceof JSStringValue || key instanceof SymbolValue);
+  if (definition.Kind === 'method') {
+    adoptContextualTypeParameters(node, definition.Value, key);
+    const prior = object.properties.get(key);
+    const previous = prior && literalMethods.get(prior);
+    const typed = DeclaresLiteralOverload(node);
+    if (prior?.Value && previous !== undefined && (previous || typed)) {
+      const arms = (prior.Value as { OverloadFunctions?: readonly Value[] }).OverloadFunctions ?? [prior.Value];
+      const name = key instanceof JSStringValue ? key : Value(displayPropertyKey(key));
+      definition.Value = Q(yield* MakeOverloadedFunction(name, [...arms, definition.Value])) as typeof definition.Value;
+    }
+    Q(yield* DefineMethodProperty(object, definition, true));
+    literalMethods.set(object.properties.get(key)!, typed || !!previous);
+  } else {
+    Q(yield* DefineMethodProperty(object, definition, true));
+  }
+  ForgetObjectPropertyContribution(object, key);
+  if (key instanceof SymbolValue) RetainObjectPropertyKey(object, key, SymbolKeyDependencyOf(node.ClassElementName));
 }
 
 export function* PropertyDefinitionEvaluation_PropertyDefinitionList(PropertyDefinitionList: ParseNode.PropertyDefinitionList, object: ObjectValue, enumerable: BooleanValue<true>): PlainEvaluator {
@@ -148,11 +151,6 @@ function* PropertyDefinitionEvaluation_PropertyDefinition(PropertyDefinition: Pa
   const decorators = (PropertyDefinition as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators;
   if (surroundingAgent.feature('runtime-types')) {
     const result = Q(yield* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinition, object, enumerable));
-    if (PropertyDefinition.type === 'MethodDefinition' || PropertyDefinition.type === 'GeneratorMethod'
-        || PropertyDefinition.type === 'AsyncMethod' || PropertyDefinition.type === 'AsyncGeneratorMethod') {
-      const key = TakeEvaluatedMethodKey(PropertyDefinition);
-      if (key instanceof SymbolValue) RetainObjectPropertyKey(object, key, SymbolKeyDependencyOf(PropertyDefinition.ClassElementName));
-    }
     const kind = objectMemberContextKind(PropertyDefinition);
     const name = objectMemberName(PropertyDefinition);
     // The SUB-TARGETS run whether or not the member itself is decorated: a
@@ -287,26 +285,17 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
     case 'GeneratorMethod':
     case 'AsyncMethod':
     case 'AsyncGeneratorMethod': {
-      if (surroundingAgent.feature('decorators')) {
-        const methodDefinition = Q(yield* MethodDefinitionEvaluation(PropertyDefinition, object));
-        if (methodDefinition.Kind === 'method') {
-          adoptContextualTypeParameters(PropertyDefinition, methodDefinition.Value);
+      if (surroundingAgent.feature('runtime-types') || surroundingAgent.feature('decorators')) {
+        // Use the key and closure from this evaluation, including computed
+        // names. Never evaluate a name twice or look the property up again.
+        const definition = Q(yield* MethodDefinitionEvaluation(PropertyDefinition, object));
+        TakeEvaluatedMethodKey(PropertyDefinition);
+        if (surroundingAgent.feature('runtime-types')) {
+          return yield* defineLiteralMethod(PropertyDefinition, object, definition);
         }
-        Q(yield* DefineMethodProperty(object, methodDefinition, true));
-        return undefined;
-      } else {
-        const result = yield* MethodDefinitionEvaluation(PropertyDefinition, object, enumerable);
-        // The evaluation defines the property and returns nothing, so the
-        // closure is read back off the object by its (static) key.
-        const keyName = staticMethodKey(PropertyDefinition);
-        if (keyName !== undefined) {
-          const desc = X(object.GetOwnProperty(Value(keyName)));
-          if (desc !== Value.undefined && (desc as { Value?: unknown }).Value instanceof ObjectValue) {
-            adoptContextualTypeParameters(PropertyDefinition, (desc as { Value: ObjectValue }).Value);
-          }
-        }
-        return result;
+        return yield* DefineMethodProperty(object, definition, true);
       }
+      return yield* MethodDefinitionEvaluation(PropertyDefinition, object, enumerable);
     }
     default:
       throw OutOfRange.nonExhaustive(PropertyDefinition);
@@ -341,11 +330,12 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
   let propValue;
   let propResult: { Value: Value } | undefined;
   // 5. If IsAnonymousFunctionDefinition(AssignmentExpression) is true and isProtoSetter is false, then
+  const displaced = DisplacedLiteralMember(PropertyDefinition);
   if (IsAnonymousFunctionDefinition(AssignmentExpression) && !isProtoSetter) {
     // a. Let propValue be NamedEvaluation of AssignmentExpression with argument propKey.
     const typed = surroundingAgent.feature('runtime-types');
     if (typed) {
-      pushContextualType(propertyContextualType(objectLiteralContext(PropertyDefinition, PropertyDefinition.parent), propKey), AssignmentExpression);
+      pushContextualType(displaced ? null : propertyContextualType(objectLiteralContext(PropertyDefinition, PropertyDefinition.parent), propKey), AssignmentExpression);
     }
     try {
       propValue = yield* NamedEvaluation(AssignmentExpression as FunctionDeclaration, propKey);
@@ -369,7 +359,7 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
       const definition = PropertyDefinition as unknown as { parent?: { parent?: object } };
       const literal = definition.parent?.parent ?? (definition as { parent?: object }).parent;
       const context = objectLiteralContext(PropertyDefinition, literal);
-      const member = propertyContextualType(context, propKey);
+      const member = displaced || isProtoSetter ? null : propertyContextualType(context, propKey);
       if (compositeShapeOf(context) && !PropertyDefinition.TypeAnnotation) compositeMember = member;
       pushContextualType(member, AssignmentExpression, compositeMember ? () => member : undefined);
       try {
@@ -394,7 +384,7 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
   // Otherwise the later union boundary can convert the untyped Number into
   // an earlier, wider arm even though checking selected the narrow one.
   if (surroundingAgent.feature('runtime-types') && PropertyDefinition.parent
-    && SelectedObjectLiteralContext(PropertyDefinition.parent) && isNumericLiteralOperand(AssignmentExpression)) {
+    && !displaced && !isProtoSetter && SelectedObjectLiteralContext(PropertyDefinition.parent) && isNumericLiteralOperand(AssignmentExpression)) {
     const memberContext = propertyContextualType(objectLiteralContext(PropertyDefinition, PropertyDefinition.parent), propKey);
     if (memberContext && NumericArmRank(memberContext) !== null) {
       propValue = Q(yield* CheckedConvertValue(X(propValue), memberContext));
@@ -456,7 +446,7 @@ function* PropertyDefinitionEvaluation_PropertyDefinition_IdentifierReference(Id
   const propName = StringValue(IdentifierReference);
   // 2. Let exprValue be the result of evaluating IdentifierReference.
   const context = surroundingAgent.feature('runtime-types') ? objectLiteralContext(IdentifierReference, IdentifierReference.parent) : undefined;
-  const member = compositeShapeOf(context) ? propertyContextualType(context, propName) : null;
+  const member = compositeShapeOf(context) && !DisplacedLiteralMember(IdentifierReference) ? propertyContextualType(context, propName) : null;
   if (member) pushContextualType(member, IdentifierReference, () => member);
   let propResult;
   try {

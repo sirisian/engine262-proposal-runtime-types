@@ -45,7 +45,9 @@ test('the interface binding and its arguments can affect the constructor read', 
 });
 
 test('admission to the applied interface precedes the next constructor read', () => {
-  expect(evaluated(implemented + `
+  expect(evaluated(`
+    interface I<T: type> { readonly x: T; }
+    class C implements I.<uint8> { x: uint8 = 1; }
     let i: I.<string> = { get x() { C = class { x: string = "changed"; }; return "first"; } };
     const next: string = new C().x; next;`)).toBe('changed');
 });
