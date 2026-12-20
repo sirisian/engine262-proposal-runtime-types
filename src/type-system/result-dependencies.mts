@@ -1,5 +1,5 @@
 import type { ECMAScriptFunctionObject } from '../abstract-ops/function-operations.mts';
-import { constructGroups, anyType, neverType, makePrimitive, mentionsTypeParameter, type TypeRecord, type FunctionRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
+import { constructGroups, FunctionStorageDeclaration, anyType, neverType, makePrimitive, mentionsTypeParameter, type TypeRecord, type FunctionRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
 import { FlattenUnionMembers } from './intern.mts';
 import { SameArgumentList, SameType } from './relations.mts';
 import { ReadTypeResultContext, TransferTypeResultContext } from './type-result-context.mts';
@@ -10,7 +10,7 @@ import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBind
   surroundingAgent, EnsureCompletion, Evaluate, GetValue, isArrayIndex, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
   ClassFamilyOf, NumberValue, isTypedNumber, Value as MakeValue } from '#self';
-import { type ArrayNumericInput, ArrayNumericSourceOf, ConstructOperandView, IsSpreadNumberSource } from './check.mts';
+import { type ArrayNumericInput, ArrayNumericSourceOf, ConstructOperandView, IsSpreadNumberSource, PublishedReturnTypeOf } from './check.mts';
 import { DeclaredPropertyLocationType, DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 
 // These keys are internal completions, immutable bindings or data descriptors, never returned values,
@@ -36,7 +36,7 @@ export function RetainReadConstructView(result: object, declared = ConstructView
 
 const accepted = new WeakMap<object, TypeRecord>();
 const forwarded = new WeakMap<object, TypeRecord>();
-const creations = new WeakMap<object, ObjectValue>();
+const creations = new WeakMap<TypeRecord, ObjectValue>();
 const receivers = new WeakMap<ReferenceRecord, TypeRecord>();
 // Construction evidence is a ledger of source contributions, not a snapshot of
 // current member values. A decorator can change backing before admission.
@@ -57,12 +57,12 @@ type AggregateEntry = {
   key: PropertyKeyValue, descriptor: object, value: Value, selections?: ConstructionSelections, argument?: object, operand?: ParseNode,
 };
 type AggregateEntries = Map<string | SymbolValue, AggregateEntry> & {
-  elements?: Set<TypeRecord | ObjectValue>,
+  elements?: Set<TypeRecord>,
 };
 const aggregateSelections = new WeakMap<ObjectValue, AggregateEntries>();
 // This private description groups the contributions of a fresh list. Until
 // admission it supplies no homogeneous view for reads of arbitrary indices.
-const freshArrays = new WeakMap<TypeRecord, ReadonlySet<TypeRecord | ObjectValue>>();
+const freshArrays = new WeakMap<TypeRecord, ReadonlySet<TypeRecord>>();
 // A literal element is the same contribution across attribute-only changes.
 // A new value definition, even for SameValue, starts another contribution.
 const literalPropertySources = new WeakMap<object, object>();
@@ -391,16 +391,44 @@ function completeAlternatives(target: TypeRecord, source: TypeRecord,
   return { Kind: 'union', Members: joined };
 }
 
+// Verify the producing occurrence before finalizers. Delay resolving any
+// signature until a matching target needs it. Discarded results do no work.
+function creationSource(value: ObjectValue): FunctionRecord {
+  const source: FunctionRecord = { Kind: 'function', Signatures: [] };
+  creations.set(source, value);
+  return source;
+}
+
+// An immutable copy can carry a verified creator through an intervening
+// admission. This fact belongs to the completed description alone.
+const verifiedCreator = Symbol('verifiedCreator');
+type VerifiedFunction = FunctionRecord & { [verifiedCreator]?: ParseNode.FunctionDeclaration };
+
+function publishedDeclaration(fn: ObjectValue): ParseNode.FunctionDeclaration | undefined {
+  const declaration = (fn as Partial<ECMAScriptFunctionObject>).ECMAScriptCode?.parent;
+  return declaration?.type === 'FunctionDeclaration' && !declaration.TypeAnnotation
+    && PublishedReturnTypeOf(declaration) ? declaration : undefined;
+}
+
+function creationContract(target: TypeRecord, source: VerifiedFunction): FunctionRecord {
+  const fn = creations.get(source);
+  if ((!fn && !source[verifiedCreator]) || !pendingConstruct(target)) return source;
+  const actual = fn ? SignatureTypeOf(fn) : source;
+  if (actual.Kind !== 'function') return source;
+  // #sec-effectivesignaturereturn. Compare only the omitted publication of
+  // this particular declaration in its storage view. Keep the ordinary
+  // result for every other comparison and for reflection.
+  if (target.Kind !== 'function' || target.Signatures.length !== 1 || actual.Signatures.length !== 1) return actual;
+  const [to] = target.Signatures;
+  const declaration = to[FunctionStorageDeclaration];
+  if (!declaration || to.Return || to.InferredReturn
+    || declaration !== (fn ? publishedDeclaration(fn) : source[verifiedCreator])) return actual;
+  return { ...actual, Signatures: [{ ...actual.Signatures[0], Return: null, InferredReturn: undefined }] };
+}
+
 /** Complete matching declaration and Symbol-key dependencies in a private view. */
 export function InstantiateReturnDependency(type: TypeRecord, completion?: object): TypeRecord {
-  let dependency = completion && forwarded.get(completion);
-  // Inline and applied contracts may have no separately published type binding.
-  // Consult the creating declaration's signature only at ordinary admission,
-  // after finalizers, never for a discarded result or an arbitrary callable.
-  const creation = !dependency && completion && creations.get(completion);
-  if (creation && (type.Kind === 'function' || type.Kind === 'union') && pendingConstruct(type)) {
-    dependency = SignatureTypeOf(creation);
-  }
+  const dependency = completion && forwarded.get(completion);
   const seen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
   const signatureSeen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
   const argumentSeen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
@@ -423,16 +451,7 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
     }
     if (!argument && copy.Kind === 'array' && evidence?.Kind === 'array') {
       const inputs = freshArrays.get(evidence);
-      let source = evidence.Element;
-      if (inputs) {
-        let resolveCreations: boolean | undefined;
-        const members: TypeRecord[] = [];
-        for (const input of inputs) {
-          if (!(input instanceof ObjectValue)) members.push(input);
-          else if (resolveCreations ??= pendingConstruct(copy.Element)) members.push(SignatureTypeOf(input));
-        }
-        source = { Kind: 'union', Members: members };
-      }
+      const source: TypeRecord = inputs ? { Kind: 'union', Members: [...inputs] } : evidence.Element;
       const element = completeAlternatives(copy.Element, source, complete);
       if (element !== copy.Element) Object.assign(copy, { [containsSequence]: true });
       copy.Element = element;
@@ -442,8 +461,11 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
       // Distinct literals may contribute distinct predicate declarations.
       // Only an exact, unique callable contribution identifies an arm.
       const matches = target.Members.filter((member) => member.Kind === 'function' && pendingConstruct(member))
-        .map((member) => complete(member, evidence, signature))
-        .filter((member) => SameArgumentList([member], [evidence], []));
+        .flatMap((member) => {
+          const supplied = creationContract(member, evidence);
+          const match = complete(member, evidence, signature);
+          return SameArgumentList([effectiveType(match)], [effectiveType(supplied)], []) ? [match] : [];
+        });
       const selected = matches.length === 1 ? matches[0] : target;
       alternatives.set(evidence, selected);
       return selected;
@@ -617,13 +639,14 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
     }
     if (target.Kind === 'function' && copy.Kind === 'function') {
       if (evidence?.Kind !== 'function') return target;
+      const suppliedContract = creationContract(target, evidence);
       // Match descriptions, never the candidate callable's observed value.
       // Inferred results participate even though they are not written returns.
       const contract = (entry: SignatureRecord): TypeRecord => ({ Kind: 'function',
         Signatures: [{ ...entry, Return: entry.Return ?? entry.InferredReturn ?? null }] });
       copy.Signatures = target.Signatures.map((to) => {
         const matches: SignatureRecord[] = [];
-        for (const from of evidence.Signatures) {
+        for (const from of suppliedContract.Signatures) {
           const parameters = to.TypeParameters ?? [], supplied = from.TypeParameters ?? [];
           if (parameters.length !== supplied.length
             || !!(to as SignatureRecord & { Untyped?: boolean }).Untyped !== !!(from as SignatureRecord & { Untyped?: boolean }).Untyped
@@ -665,6 +688,13 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
         return matches.length && matches.every((match) => SameArgumentList([contract(match)], [contract(matches[0])], []))
           ? matches[0] : to;
       });
+      // Only an exact match that retained the inferred result can pass
+      // this fact through a further checked copy or forwarding result.
+      if (copy.Signatures.length === 1 && copy.Signatures[0].InferredReturn && copy.Signatures[0] !== target.Signatures[0]) {
+        const creator = creations.get(evidence);
+        const declaration = creator ? publishedDeclaration(creator) : (evidence as VerifiedFunction)[verifiedCreator];
+        if (declaration) Object.assign(copy, { [verifiedCreator]: declaration });
+      }
       return copy;
     }
     if (target.Kind !== 'object' || copy.Kind !== 'object') {
@@ -782,16 +812,15 @@ export function RetainPropertyResult(object: ObjectValue, key: PropertyKeyValue,
       else pending.delete(propertyIdentity(key));
     }
     const construction = constructions.get(object);
-    const type = accepted.get(completion);
-    // Fresh objects have their own keyed ledger. Arrays accumulate sources in
-    // definition order, independently of later descriptor replacement.
-    if (pending && !construction) {
-      if (type) (pending.elements ??= new Set()).add(type);
-      // Verify provenance at the producing occurrence. A discarded array
-      // must never cause an unused function signature to be resolved.
-      else if (initializer && descriptor.Value instanceof ObjectValue && surroundingAgent.feature('runtime-types')
-        && createdCallable(initializer, descriptor.Value)) (pending.elements ??= new Set()).add(descriptor.Value);
+    let type = accepted.get(completion);
+    // Retain the verified occurrence on the original data contribution, so
+    // direct reads, object paths and array elements use the same rule.
+    if (pending && !type && initializer && descriptor.Value instanceof ObjectValue
+      && surroundingAgent.feature('runtime-types') && createdCallable(initializer, descriptor.Value)) {
+      type = creationSource(descriptor.Value);
+      accepted.set(descriptor, type);
     }
+    if (pending && !construction && type) (pending.elements ??= new Set()).add(type);
     const identity = propertyIdentity(key);
     const keyDependency = construction?.get(identity)?.keyDependency;
     if (type || keyDependency) construction?.set(identity, { type, keyDependency });
@@ -927,7 +956,7 @@ export function ForwardResultDependency<T extends object>(from: object, to: T, e
   else if (expression && surroundingAgent.feature('runtime-types')) {
     const value = (from as { Value?: Value }).Value;
     if (value instanceof ObjectValue && value === (to as { Value?: Value }).Value && createdCallable(expression, value)) {
-      creations.set(to, value);
+      forwarded.set(to, creationSource(value));
     }
   }
   return to;

@@ -37,7 +37,7 @@ import { isRangeObject, endpointOf, type RangeObject } from '../intrinsics/Range
 import { DeclarativeEnvironmentRecord, RefBindingHolder, ResolveInitializedBinding, type EnvironmentRecord } from '../execution-context/Environment.mts';
 import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ContractFormals, ContractFormalName, ContractReadsCall, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
-import { instantiateClassBodySelf, MethodContractDeclaration } from './records.mts';
+import { instantiateClassBodySelf, MethodContractDeclaration, FunctionStorageDeclaration } from './records.mts';
 import { exactOfLiteralText, integerFromDigits, largeIntegerCount } from './exact-real.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
@@ -7893,9 +7893,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // value. Neither public nor provisional evidence constrains replacements.
   const replaceableCallable = (type: Extract<TypeRecord, { Kind: 'function' }>): TypeRecord => ({
     ...type,
-    Signatures: type.Signatures.map((signature) => ({
-      ...signature, InferredReturn: undefined, ProvisionalReturn: undefined,
-    })),
+    Signatures: type.Signatures.map((signature) => {
+      const declaration = signatureDeclarations.get(signature);
+      return {
+        ...signature, InferredReturn: undefined, ProvisionalReturn: undefined,
+        ...(!signature.Return && declaration?.type === 'FunctionDeclaration' && !declaration.TypeAnnotation
+          ? { [FunctionStorageDeclaration]: declaration } : {}),
+      };
+    }),
   });
 
   const establishedCallable = (expression: ParseNode | undefined, seen = new Set<ParseNode>()): ParseNode | undefined => {
@@ -29630,14 +29635,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         // A branch join or captured write can restore the declaration's
         // storage type without proving that it still holds the original value.
-        // Keep the global-effect screen in immutablyBound. Losing an
-        // optimization proof there does not itself identify a lexical store.
-        if (!called && bound?.Kind === 'function' && lexicalMutations.mayHaveWritten(node, referenced)
-          && ResolveBindingDeclaration(node, referenced)?.kind === 'function') {
-          return replaceableCallable(bound);
+        // A later straight-line write leaves the value at this read intact.
+        // Complete only this declaration's publication, without claiming
+        // stability at later reads or through an arbitrary immutable alias.
+        let original: ParseNode | undefined;
+        if (!called && bound?.Kind === 'function') {
+          const replaced = lexicalMutations.mayHaveWritten(node, referenced);
+          if (replaced || lexicalMutations.hasLocalWrite(node, referenced)) {
+            const binding = ResolveBindingDeclaration(node, referenced);
+            if (binding?.kind === 'function') {
+              if (replaced) return replaceableCallable(bound);
+              if (!hasDirectEval && !globalBindingMutations.affects(node)) original = binding.node;
+            }
+          }
         }
         // Direct calls complete their selected signature after overload selection.
-        if (!called && bound?.Kind === 'function' && immutablyBound(referenced, node)) {
+        if (!called && bound?.Kind === 'function' && (original || immutablyBound(referenced, node))) {
           for (const signature of bound.Signatures) {
             observeInferenceInputs(signature);
             const task = pendingBySignature.get(signature);
@@ -29648,7 +29661,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               // A stable alias does not prove that its initializer still
               // denoted the original declaration after a captured write.
               const origin = nameOfDeclaration(task.fn);
-              if (hasDirectEval || !task.storedName && (!origin
+              if (hasDirectEval || !task.storedName && task.fn !== original && (!origin
                 || !(lexicalUnassigned(task.fn.parent ?? task.fn, origin) ?? !assignedNames.has(origin)))) continue;
               // A contribution can be the first consumer of a mutually
               // recursive local group. Settle that group's back edges before

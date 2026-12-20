@@ -45,6 +45,7 @@ function bindingNames(value: unknown, result: string[] = []): string[] {
  */
 export function LexicalMutationAnalysis(root: ParseNode): {
   unassigned: (node: ParseNode, name: string) => boolean | undefined,
+  hasLocalWrite: (node: ParseNode, name: string) => boolean,
   mayHaveWritten: (node: ParseNode, name: string) => boolean,
   capturedWrite: (node: ParseNode, name: string) => boolean | undefined,
   exposedParameters: ReadonlySet<string>,
@@ -54,6 +55,7 @@ export function LexicalMutationAnalysis(root: ParseNode): {
   const uncertain = new Set<string>();
   const globalObjectNames = new Set<string>();
   let dynamic = false;
+  let references = false;
   const argumentsExposed = new Set<Scope>();
   const makeScope = (outer?: Scope, variable = false): Scope => {
     const scope = { outer, names: new Set<string>(), firstWrites: new Map<string, number>(), capturedWrites: new Set<string>() } as Scope;
@@ -95,7 +97,8 @@ export function LexicalMutationAnalysis(root: ParseNode): {
       argumentsExposed.add(enclosing.argumentsOwner);
     }
     let scope = enclosing;
-    if (node.type === 'WithStatement' || node.type === 'RefExpression' || node.type === 'RefRebindingStatement' || node.Ref) dynamic = true;
+    if (node.type === 'WithStatement') dynamic = true;
+    if (node.type === 'RefExpression' || node.type === 'RefRebindingStatement' || node.Ref) references = true;
     if (node.type === 'CallExpression') {
       let callee: unknown = node.CallExpression;
       while (isNode(callee) && callee.type === 'ParenthesizedExpression') callee = callee.Expression;
@@ -201,8 +204,8 @@ export function LexicalMutationAnalysis(root: ParseNode): {
     owner.firstWrites.set(write.name, Math.min(first, write.node.location.startIndex));
     if (scopes.get(write.node)?.callable !== owner.callable) owner.capturedWrites.add(write.name);
   }
-  const knownBinding = (node: ParseNode, name: string): Scope | undefined => {
-    if (dynamic || uncertain.has(name)) return undefined;
+  const knownBinding = (node: ParseNode, name: string, allowReferences = false): Scope | undefined => {
+    if (dynamic || (references && !allowReferences) || uncertain.has(name)) return undefined;
     const scope = binding(node, name);
     // Script var/function bindings can also be replaced through the global
     // object. A lexical-write inventory alone is not a proof for those cells.
@@ -213,6 +216,13 @@ export function LexicalMutationAnalysis(root: ParseNode): {
     unassigned: (node, name) => {
       const scope = knownBinding(node, name);
       return scope ? !scope.firstWrites.has(name) : undefined;
+    },
+    // Only for completing a function declaration at a value read before a
+    // later write. Reference exposure of this name counts as a write above.
+    // The stronger unassigned and capture proofs retain their full screens.
+    hasLocalWrite: (node, name) => {
+      const scope = knownBinding(node, name, true);
+      return !!scope?.firstWrites.has(name) && !scope.mappedParameters?.has(name);
     },
     // Negative evidence only. A syntactic write can invalidate the original
     // callable even where a separate dynamic operation prevents a stability

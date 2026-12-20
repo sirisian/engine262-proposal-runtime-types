@@ -14,7 +14,7 @@ import { NumberValue, BigIntValue, isTypedNumber } from '../value.mts';
 import { InstallTypeLayoutProperties } from './layout-properties.mts';
 import { tieAliasKnot } from './resolving-aliases.mts';
 import type { TypeRecord } from './records.mts';
-import { mentionsTypeParameter, neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
+import { FunctionStorageDeclaration, mentionsTypeParameter, neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
 import { CountTypeConstructionRequest } from './budget.mts';
 import { AreDisjoint, IsSubtype, SameTypeStructural } from './relations.mts';
 import { ConversionResult } from './result-dependencies.mts';
@@ -95,7 +95,7 @@ export function FlattenUnionMembers(members: readonly TypeRecord[]): TypeRecord[
 // #sec-canonicalizetype. A call-only object is a function record. No object
 // record need occur anywhere in a recursive type. Track the source records
 // for this walk, independently of alias names and the public intern table.
-type CanonicalCopies = Map<TypeRecord, TypeRecord | null>;
+type CanonicalCopies = Map<TypeRecord, TypeRecord | null> & { forInterning?: boolean };
 
 export function CanonicalizeType(t: TypeRecord): TypeRecord {
   return canonicalize(t, new Map());
@@ -456,6 +456,9 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
       Signatures: t.Signatures.map((g) => ({
         Parameters: g.Parameters.map((p) => ({ ...p, Type: canonicalize(p.Type, copies) })),
         ...(g.ConstructContract && { ConstructContract: g.ConstructContract }),
+        // A conditional expression canonicalizes its arms before admission.
+        // Keep the reason for the omitted result out of the identity key.
+        ...(!copies.forInterning && g[FunctionStorageDeclaration] && { [FunctionStorageDeclaration]: g[FunctionStorageDeclaration] }),
         ...(g.RangeIntersectionReceiver ? { RangeIntersectionReceiver: canonicalize(g.RangeIntersectionReceiver, copies) } : {}),
         Return: g.Return === null ? null : canonicalize(g.Return, copies),
         ThisType: g.ThisType === undefined || g.ThisType === null ? g.ThisType : canonicalize(g.ThisType, copies),
@@ -614,7 +617,10 @@ function completeNominalRecord(known: TypeRecord, supplied: TypeRecord): void {
 
 export function GetTypeObject(t: TypeRecord, realm?: { readonly Intrinsics: { readonly '%Type.prototype%': ObjectValue } }): TypeObject {
   CountTypeConstructionRequest();
-  const canonical = CanonicalizeType(t);
+  // A shared type object must never retain one contributor's storage origin.
+  const copies: CanonicalCopies = new Map();
+  copies.forInterning = true;
+  const canonical = canonicalize(t, copies);
   // A bare NON-GENERIC class type IS its constructor.
   //
   // Not an application: `G.<8>` and `G.<2>` share a constructor and are

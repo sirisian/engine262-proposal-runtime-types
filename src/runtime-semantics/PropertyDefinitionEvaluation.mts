@@ -349,6 +349,8 @@ function* PropertyDefinitionEvaluation_PropertyDefinitionInner(PropertyDefinitio
     }
     try {
       propValue = yield* NamedEvaluation(AssignmentExpression as FunctionDeclaration, propKey);
+      // Named evaluation also replaces any earlier contribution for this key.
+      if (typed) propResult = { Value: X(propValue) };
     } finally {
       if (typed) popContextualType();
     }

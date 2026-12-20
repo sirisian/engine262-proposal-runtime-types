@@ -373,6 +373,9 @@ export function typeParameterRecordsOf(list: readonly ParseNode.TypeParameter[] 
 // subtyping read the signature's contracts, independently of this origin.
 export const AbstractMethodDeclaration = Symbol('AbstractMethodDeclaration');
 export const MethodContractDeclaration = Symbol('MethodContractDeclaration');
+// Private provenance of a replaceable binding's view. This is neither a
+// result type nor a part of signature identity, subtyping or reflection.
+export const FunctionStorageDeclaration = Symbol('FunctionStorageDeclaration');
 export const ImplementedAbstractMethods = Symbol('ImplementedAbstractMethods');
 export function fixedAbstractMethod(signature: SignatureRecord): ParseNode.AbstractMethodDefinition | undefined {
   const declaration = signature[AbstractMethodDeclaration];
@@ -390,6 +393,7 @@ export interface SignatureRecord {
   /** An ordinary JavaScript invocation admits extra or omitted positional arguments. */
   readonly Untyped?: boolean;
   readonly [MethodContractDeclaration]?: ParseNode;
+  readonly [FunctionStorageDeclaration]?: ParseNode.FunctionDeclaration;
   readonly [ImplementedAbstractMethods]?: readonly ParseNode.AbstractMethodDefinition[];
   readonly [AbstractMethodDeclaration]?: ParseNode.AbstractMethodDefinition;
   /** Engine-side normal-result contribution for the built-in intersection
