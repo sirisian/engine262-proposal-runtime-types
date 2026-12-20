@@ -75,7 +75,7 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
   const bindings = new Map<ParseNode, Map<string, Binding>>();
   const written = new Set<Binding>();
   const captured = new Set<Binding>();
-  const globalWrites = new Map<Binding, ParseNode[]>();
+  const bindingWrites = new Map<Binding, ParseNode[]>();
   const directEvals: Node[] = [];
   const deferred: { node: Node, state: State }[] = [];
   const ownerOf = (node: ParseNode): ParseNode => {
@@ -144,11 +144,9 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
       const binding = bindingAt(place, name);
       if (binding) {
         written.add(binding);
-        if (binding.global) {
-          const sites = globalWrites.get(binding);
-          if (sites) sites.push(node);
-          else globalWrites.set(binding, [node]);
-        }
+        const sites = bindingWrites.get(binding);
+        if (sites) sites.push(node);
+        else bindingWrites.set(binding, [node]);
         if (ownerOf(place) !== binding.owner) captured.add(binding);
         for (let at = place.parent; at && at !== binding.owner; at = at.parent) {
           if ((at.type === 'ClassDeclaration' || at.type === 'ClassExpression') && (at.TypeParameters || at.ClassModifiers?.includes('partial'))) captured.add(binding);
@@ -492,7 +490,7 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
     }
     if (!value?.deferredGlobal) return value;
     if (!globalBindingIsStable(node as ParseNode.IdentifierReference)
-      || (globalWrites.get(binding) ?? []).some((write) => mayPrecede(write, node))) return undefined;
+      || (bindingWrites.get(binding) ?? []).some((write) => mayPrecede(write, node))) return undefined;
     // This expression has now captured the value. A later alias is not a
     // promise to reread the original global cell.
     return { ...value, deferredGlobal: undefined, invocationOnly: true };
@@ -513,13 +511,56 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
     if (node?.type === 'StringLiteral') return !!node.value;
     return undefined;
   };
+  // The statement walk checks both branches for source errors. A store
+  // on a skipped edge cannot change the value seen by a later application.
+  const skipped = (site: ParseNode): boolean => {
+    for (let child = site, at = site.parent; at; child = at, at = at.parent) {
+      if (at.type === 'IfStatement' || at.type === 'ConditionalExpression') {
+        const test = literalTruth(at.type === 'IfStatement' ? at.Expression : at.ShortCircuitExpression);
+        if (test === undefined) continue;
+        if (at.type === 'IfStatement' ? child === (test ? at.Statement_b : at.Statement_a)
+          : child === (test ? at.AssignmentExpression_b : at.AssignmentExpression_a)) return true;
+      }
+    }
+    return false;
+  };
+  // A generic primary publishes a contract now, but reads its heritage
+  // independently for each selected constructor. Preserve a prior assignment
+  // and a later copy of the same stable value. An exposed cell can change
+  // independently of those stores.
+  const primaryEntry = (state: State, node: Node): State => {
+    const entry = copy(state);
+    const owner = ownerOf(node);
+    const after = (site: ParseNode) => mayPrecede(node, site) && !skipped(site);
+    const dynamicGlobal = root.type === 'Script' && mutations.dynamicSourceCalls.some(after);
+    for (const [binding, value] of entry.values) {
+      if (binding.immutable) continue;
+      const changes = (site: ParseNode): boolean => {
+        if (!after(site)) return false;
+        if (site.type !== 'AssignmentExpression' || site.AssignmentOperator !== '='
+          || unwrap(site.LeftHandSideExpression)?.type !== 'IdentifierReference') return true;
+        const rhs = unwrap(site.AssignmentExpression);
+        if (rhs?.type !== 'IdentifierReference') return true;
+        const source = bindingAt(rhs, rhs.name);
+        if (source === binding) return false;
+        return !source || written.has(source) || source.global && !source.immutable && dynamicGlobal
+          || !same(value, state.values.get(source));
+      };
+      if (binding.global && dynamicGlobal || captured.has(binding) || written.has(binding) && (owner !== binding.owner
+        || bindingWrites.get(binding)?.some(changes)
+        || directEvals.some((call) => bindingAt(call, binding.name) === binding && after(call)))) {
+        entry.values.delete(binding);
+      }
+    }
+    return entry;
+  };
   const deferredEntry = (state: State, classInitialization = false): State => {
     const entry = copy(state);
     entry.live = true;
     for (const binding of entry.values.keys()) {
       // A direct Script write after every known call cannot change an earlier
       // read. Escaped writes and direct eval still withdraw the entry candidate.
-      const orderedGlobalWrites = binding.global && globalWrites.has(binding) && !captured.has(binding) && !directEvals.length;
+      const orderedGlobalWrites = binding.global && bindingWrites.has(binding) && !captured.has(binding) && !directEvals.length;
       if (!binding.immutable && (written.has(binding) && !orderedGlobalWrites || classInitialization && binding.global)) entry.values.delete(binding);
       else if (!binding.immutable && binding.global) {
         entry.values.set(binding, { ...entry.values.get(binding)!, deferredGlobal: true });
@@ -650,7 +691,7 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
       // Its possible writes cannot be installed as one unconditional write.
       if (partial && !dormant && !applications.inertRegistration(node as ParseNode.ClassDeclaration, (name) => read(name as Node, state))) effect(state, node);
       const publication = dormant || partial ? deferredEntry(state, true) : state;
-      const initialization = generic ? copy(state) : publication;
+      const initialization = generic ? primaryEntry(state, node) : publication;
       visit(node.ClassTail.ClassHeritage, initialization);
       for (const member of node.ClassTail.ClassBody ?? []) {
         keyEffects(member as Node, publication);

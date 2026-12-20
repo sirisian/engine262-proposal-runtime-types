@@ -3008,11 +3008,11 @@ function replacementConstructors(body: ParseNode.ClassDeclaration, ctor: Value):
   return [];
 }
 
-/** A missing superclass origin is not a missing member. Complete these
- * checks once per selected body before publishing the specialization. */
-function* verifyReplacementBase(primary: ParseNode.ClassDeclaration, body: ParseNode.ClassDeclaration,
+/** #sec-class-replacement-contracts. An erased operand or a later Script
+ * can select a case without ever passing through a closed source check.
+ * Discharge its obligations once, before publishing this specialization. */
+function* verifyReplacementContract(primary: ParseNode.ClassDeclaration, body: ParseNode.ClassDeclaration,
   ctor: Value, frame: ReadonlyMap<string, TypeRecord>, application: TypeRecord): PlainEvaluator<void> {
-  if (!DeclaredClassContractOf(body)?.UnresolvedReplacementBase) return;
   const fail = (reason: string) => Throw.TypeError('the selected body of $1 does not keep its public contract: $2',
     Value(primary.BindingIdentifier?.name ?? 'the class'), Value(reason));
   const published = PublishedClassTypeOf(primary);
@@ -3030,7 +3030,7 @@ function* verifyReplacementBase(primary: ParseNode.ClassDeclaration, body: Parse
     }
   }
   const required = PublishedConstructSignaturesOf(primary);
-  if (required.length && !ConstructorMethod(body.ClassTail.ClassBody ?? [])) {
+  if (required.length) {
     const actual = replacementConstructors(body, ctor);
     for (const signature of required) {
       const mismatch = ReplacementConstructorMismatch({
@@ -3509,11 +3509,23 @@ function* SpecializeFromFrame(
   // case's captures join the frame. Identity stays the family's.
   let body = declaration;
   let bodyFrame = frame;
+  let primaryFrame = frame;
   const cases = ClassCasesOf(declaration);
   if (cases.length > 0) {
     const selected = Q(yield* SelectClassCase(declaration as never, cases as never, argRecords));
     if (selected) {
       body = selected.Declaration as unknown as ParseNode.ClassDeclaration;
+      // The primary can inherit an enclosing parameter. Preserve the
+      // declaring activation before a same-named case capture shadows it.
+      const outer = currentTypeParameterFrame();
+      if (outer) {
+        primaryFrame = outer;
+        for (const param of declaration.TypeParameters!.TypeParameterList) {
+          const name = param.BindingIdentifier.name;
+          const bound = frame.get(name);
+          if (bound) bindTypeParameter(primaryFrame, name, bound, param);
+        }
+      }
       bodyFrame = copyTypeParameterFrame(frame);
       for (const [name, bound] of selected.Frame) {
         const capture = body.TypeParameters?.Captures?.find((entry) => entry.BindingIdentifier.name === name);
@@ -3577,7 +3589,7 @@ function* SpecializeFromFrame(
       Implements: Q(yield* ResolveImplementedInterfaces(body, ctor, argRecords)),
       Base: RuntimeClassBaseOf(ctor) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
     }, body, RuntimePartialContributions(ClassFamilyIdentityOf(family))));
-    if (body !== declaration) Q(yield* verifyReplacementBase(declaration, body, ctor, frame, record));
+    if (body !== declaration) Q(yield* verifyReplacementContract(declaration, body, ctor, primaryFrame, record));
     Q(ValidatePartialClassConversions(conversions));
     Q(yield* InstallTypeLayoutProperties(ctor as ObjectValue, record));
     Q(AssociateClassType(ctor, GetTypeObject(record)));

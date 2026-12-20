@@ -74,6 +74,7 @@ const propertyKey = (node: Node): string | undefined => node.type === 'Identifie
  */
 export function GlobalBindingMutations(root: ParseNode, environment: EnvironmentRecord, realm: Realm): {
   affects: (expression: ParseNode) => boolean,
+  dynamicSourceCalls: readonly ParseNode[],
   mayReplaceInitializedLet: (node: ParseNode.IdentifierReference, binding: ParseNode.LexicalBinding) => boolean,
   mayReplaceFunction: (node: ParseNode.IdentifierReference) => boolean,
   globalDataIs: (id: ParseNode.IdentifierReference, name: string, value: Value | undefined) => boolean,
@@ -95,6 +96,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   const bindings = new Map<ParseNode, Map<string, Binding>>();
   const inputs = new Map<Binding, Node[]>();
   const effects: Effect[] = [];
+  const dynamicSourceCalls: ParseNode[] = [];
   const replacements: Effect[] = [];
   const bindingAt = (node: ParseNode, name: string): Binding => {
     const declaration = ResolveBindingDeclaration(node, name);
@@ -537,6 +539,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     const summarizedBound = !kinds.size && values.boundInvocation(callee);
     if (!kinds.size && !summarizedBound && callee?.type === 'MemberExpression' && values.contained(callee.MemberExpression).has('global')) record(node);
     if (kinds.has('eval') || kinds.has('dynamic-function')) {
+      dynamicSourceCalls.push(node);
       record(node, undefined, 'ambient');
       continue;
     }
@@ -927,5 +930,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       if (contains(read, site) && owner === activationOwner(site)) return true;
       return (values.executionSites(site, owner) ?? []).some((point) => contains(read, point));
     });
-  return { mayReplaceMethod, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { dynamicSourceCalls, mayReplaceMethod, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }
