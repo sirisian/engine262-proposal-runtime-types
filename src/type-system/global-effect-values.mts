@@ -4,7 +4,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { JSStringValue, NumberValue, ObjectValue, Value } from '../value.mts';
 import { intrinsicData } from './intrinsic-origin.mts';
 import { isIntrinsicPrototypeGetter } from './intrinsic-effect-origin.mts';
-import { OrdinaryDataReadSupported } from './runtime.mts';
+import { OrdinaryDataReadSupported, OrdinaryMemberEvidence } from './runtime.mts';
 import { ScalarRestOwner } from './scalar-rests.mts';
 import { CompletionPaths } from './completion-values.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
@@ -16,9 +16,19 @@ type Flow = { admittedType?: ParseNode.Type, absent?: boolean, primitiveContract
 type Hook = { key: string | undefined, get: Flow, set: Flow, site: ParseNode, enumerable?: boolean };
 type IndexHook = { arity: number, get?: Flow, set?: Flow, site: ParseNode };
 type ClassNode = ParseNode.ClassDeclaration | ParseNode.ClassExpression;
+
+/** The concrete member being checked and the classes searched up to its home. */
+export interface MethodLookup {
+  receiver: ParseNode;
+  path: ReadonlySet<ParseNode>;
+  declaring: ClassNode;
+  declaration: ParseNode;
+  isStatic: boolean;
+  key?: string;
+}
 type PropertyWrite = { key: string | undefined, source: Flow, site?: ParseNode };
 type PrototypeChange = { source: Flow, site: ParseNode };
-type Aggregate = { kind: 'aggregate', sourceClass?: ClassNode, classPrototype?: ClassNode, classOperators?: boolean, indexHooks?: IndexHook[], typedKeys: Set<string | undefined>, writes: PropertyWrite[], writeUsers: Set<() => void>, ordinaryPrototypeMutation: boolean, initialPrototypeEffects?: boolean, ownKeys: Set<string>, prototypes: PrototypeChange[], prototypeUsers: Set<() => void>, deletions: { key?: string, site: ParseNode }[], deletionUsers: Set<() => void>, hooks: Hook[], hookUsers: Set<() => void>, enumerability: { key: string | undefined, site: ParseNode, value?: boolean }[], slots: Map<string | undefined, Flow>, all: Flow, native?: ObjectValue, prototype?: ObjectValue, prototypeFlow?: Flow, mutations: Set<string | undefined>, array?: boolean,
+type Aggregate = { kind: 'aggregate', sourceClass?: ClassNode, classPrototype?: ClassNode, instanceClass?: ClassNode, classOperators?: boolean, indexHooks?: IndexHook[], typedKeys: Set<string | undefined>, writes: PropertyWrite[], writeUsers: Set<() => void>, ordinaryPrototypeMutation: boolean, initialPrototypeEffects?: boolean, ownKeys: Set<string>, prototypes: PrototypeChange[], prototypeUsers: Set<() => void>, deletions: { key?: string, site: ParseNode }[], deletionUsers: Set<() => void>, hooks: Hook[], hookUsers: Set<() => void>, enumerability: { key: string | undefined, site: ParseNode, value?: boolean }[], slots: Map<string | undefined, Flow>, all: Flow, native?: ObjectValue, prototype?: ObjectValue, prototypeFlow?: Flow, mutations: Set<string | undefined>, array?: boolean,
   slotUsers: Set<(key: string | undefined, flow: Flow) => void> };
 type Callable = { kind: 'callable', definition: ParseNode, sites: Set<ParseNode>, parameters: readonly Node[], result: Flow, receiver: Flow, properties: Aggregate };
 type Bound = { kind: 'bound', callee: Flow, arguments: readonly Flow[], packed?: Flow, receiver: Flow, properties: Aggregate };
@@ -133,6 +143,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   exhausted: () => boolean,
   opaqueEffects: () => ReadonlySet<ParseNode>,
   externalCalls: () => ReadonlySet<ParseNode>,
+  mayReplaceMethod: (lookup: MethodLookup, earlier: (site: ParseNode) => boolean) => boolean,
   constructorRelinks: (declaration: ParseNode) => readonly ParseNode[],
   admissionEffects: () => readonly AdmissionEffect[],
   executionSites: (site: ParseNode, within?: ParseNode, canProject?: (site: ParseNode, callable: ParseNode) => boolean) => readonly ParseNode[] | undefined,
@@ -155,7 +166,35 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   };
   const admissionEffects: AdmissionEffect[] = [];
   const directSources = new Set<Flow>();
+  // Keep the actual receiving flow, including Reflect.set's fourth argument.
+  // Resolve aliases only after the source graph has settled. Unknown keys
+  // overlap every lookup, but a write to a different name cannot hide it.
+  const methodWrites = new Map<string | undefined, { target: Flow, site: ParseNode }[]>();
+  const noteWrite = (target: Flow, key: string | undefined, site: ParseNode): void => {
+    let writes = methodWrites.get(key);
+    if (!writes) {
+      writes = []; methodWrites.set(key, writes);
+    }
+    writes.push({ target, site });
+  };
   const globalWrites: { site: ParseNode, key?: string }[] = [];
+  // An instance field or constructor in any base can run here. Keep this
+  // relation separate from ordinary calls and their argument flows.
+  let constructionBudget = Math.min(1048576, Math.max(16384, nodes.length * 4));
+  const constructions = new Map<ClassNode, Set<ParseNode>>();
+  const noteConstruction = (node: ClassNode, site: ParseNode): void => {
+    if (transparentClass(node)) return;
+    let cls: ClassNode | undefined = node;
+    while (cls && !constructions.get(cls)?.has(site)) {
+      if (--constructionBudget < 0) return;
+      let sites = constructions.get(cls);
+      if (!sites) {
+        sites = new Set(); constructions.set(cls, sites);
+      }
+      sites.add(site);
+      cls = cls.ClassTail.ClassHeritage ? options.parentClass?.(cls.ClassTail.ClassHeritage) : undefined;
+    }
+  };
   // The transparency judgment of each class, the prototype of each
   // transparently constructed one, and its instances by construction site.
   const transparentClasses = new Map<ClassNode, boolean>();
@@ -622,6 +661,8 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     }, key, true);
   });
   const store = (base: Flow, key: string | undefined, from: Flow, site?: ParseNode, receiver = base, writeSite = site): void => {
+    // The reflective mutators in unknown import flows are not constructors.
+    if (writeSite && writeSite.type !== 'NewExpression') noteWrite(receiver, key, writeSite);
     if (site) {
       storeEffects(base, key, from, receiver, site);
       pendingReceivers.push({ source: base, site, store: true });
@@ -641,6 +682,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     });
   };
   const remove = (base: Flow, key: string | undefined, site: ParseNode): void => {
+    if (site.type !== 'NewExpression') noteWrite(base, key, site);
     pendingReceivers.push({ source: base, site, store: false });
     watch(base, (value) => {
       if (value === 'global') globalWrites.push({ site, key });
@@ -1374,6 +1416,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     const existing = created.get(node);
     if (existing) return existing;
     const instance = aggregate();
+    instance.instanceClass = node;
     instance.prototypeFlow = newFlow(); instance.initialPrototypeEffects = true;
     add(instance.prototypeFlow, prototype);
     created.set(node, instance);
@@ -1604,6 +1647,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       if (typeof value !== 'string' && value.kind === 'aggregate' && value.sourceClass && site) {
         const cls = value.sourceClass;
         if (site.type === 'NewExpression') {
+          noteConstruction(cls, site);
           for (const element of cls.ClassTail.ClassBody ?? []) {
             if (element.type === 'MethodDefinition' && !element.static && element.ClassElementName.type !== 'PrivateIdentifier'
               && options.propertyKey(element.ClassElementName) === 'constructor') callable(element as Node).sites.add(site);
@@ -1963,6 +2007,11 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     const admissionEnd = pendingAdmissions.length;
     for (; admissionIndex < admissionEnd; admissionIndex += 1) {
       const request = pendingAdmissions[admissionIndex];
+      // A conversion can invoke a constructor without an explicit new.
+      if (request.type.type === 'TypeReference' && !request.type.TypeName.MemberNames.length) {
+        const cls = options.parentClass?.(request.type.TypeName.IdentifierReference);
+        if (cls) noteConstruction(cls, request.site);
+      }
       if (request.target ? !literalAdmission(request.source) && !transparentPrototypeOperation(request.source, request.site, true)
         : !literalAggregateAdmission(request.source, request.type) || !transparentPrototypeOperation(request.source, request.site, true)) {
         admissionEffects.push({ site: request.site, transparent: (proof) => admissionSourceProven(request.source, request.type, proof) });
@@ -2121,6 +2170,31 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     }
     return [...result];
   };
+  // A parameter or an arbitrary conversion can supply another object. An
+  // exact admission of a fresh ordinary instance preserves its identity.
+  // Inspect only the opaque contributions from such admissions, leaving
+  // the may-flow used by other proofs intact.
+  const exactAdmissions = (flow: Flow, seen = new Set<Flow>(), limit = { remaining: 256 }): boolean => {
+    if (!flow.values.has('opaque-value')) return true;
+    if (--limit.remaining < 0 || seen.has(flow)) return false;
+    const sources = inputs.get(flow);
+    if (!sources?.size) return false;
+    if (directSources.has(flow)) {
+      const type = flow.admittedType;
+      if (type?.type !== 'TypeReference' || type.TypeName.MemberNames.length || type.TypeArguments) return false;
+      const cls = options.parentClass?.(type.TypeName.IdentifierReference);
+      if (!cls || !transparentClasses.get(cls)) return false;
+      for (const source of sources) {
+        if (source.expression?.type !== 'NewExpression' || source.values.size !== 1
+          || propertiesOf([...source.values][0])?.instanceClass !== cls) return false;
+      }
+      return true;
+    }
+    seen.add(flow);
+    const exact = [...sources].every((source) => exactAdmissions(source, seen, limit));
+    seen.delete(flow);
+    return exact;
+  };
   return {
     executionSites,
     // This proves only that invocation flow already accounts for the bound
@@ -2142,6 +2216,101 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     exhausted: () => exhausted,
     opaqueEffects: () => opaqueEffects,
     externalCalls: () => externalCalls,
+    mayReplaceMethod: ({ receiver, path, declaring, declaration, isStatic, key }, earlier) => {
+      if (exhausted || constructionBudget < 0) return true;
+      // Inspect settled flows and ordinary descriptors only. Re-entering
+      // expression analysis here could change later origin proofs.
+      let budget = 4096;
+      const actual = expressions.get(receiver)?.values;
+      const classes = new Set(path);
+      const live = new Set<ObjectValue>();
+      let known = false;
+      for (const value of actual ?? []) {
+        if (--budget < 0) return true;
+        const object = propertiesOf(value);
+        if (object?.native) {
+          // A previous Script may already have installed another function or
+          // a getter. Retain the traversed objects for writes in this Script.
+          if (key === undefined) return true;
+          const chain: ObjectValue[] = [];
+          const method = OrdinaryMemberEvidence(object.native, Value(key), chain);
+          if (!(method instanceof ObjectValue) || (method as { ECMAScriptCode?: ParseNode }).ECMAScriptCode?.parent !== declaration) return true;
+          for (const link of chain) live.add(link);
+          known = true;
+        }
+        let cls = isStatic ? object?.sourceClass : object?.instanceClass;
+        if (cls) known = true;
+        while (cls && !classes.has(cls)) {
+          if (--budget < 0) return true;
+          classes.add(cls);
+          cls = cls.ClassTail.ClassHeritage ? options.parentClass?.(cls.ClassTail.ClassHeritage) : undefined;
+        }
+      }
+      // Constructors with bodies have no transparent instance summary. A
+      // base constructor still receives a fresh object, including through
+      // an alias of this. Never assume this of a derived super() result.
+      const otherConstruction = (flow: Flow, seen = new Set<Flow>()): boolean => {
+        if (--budget < 0 || seen.has(flow) || seen.size >= 256 || directSources.has(flow)) return false;
+        if (flow.expression?.type === 'ThisExpression') {
+          const fn = owner(flow.expression);
+          const method = fn && fn.definition;
+          const cls = method && method.parent?.parent;
+          return !!method && method.type === 'MethodDefinition' && !method.static
+            && options.propertyKey(method.ClassElementName) === 'constructor'
+            && !!cls && (cls.type === 'ClassDeclaration' || cls.type === 'ClassExpression')
+            && !cls.ClassTail.ClassHeritage && !classes.has(cls);
+        }
+        const sources = inputs.get(flow);
+        if (!sources?.size) return false;
+        seen.add(flow);
+        const separate = [...sources].every((source) => otherConstruction(source, seen));
+        seen.delete(flow);
+        return separate;
+      };
+      const intersects = (target: Flow, relink: boolean): boolean => {
+        if (!target.values.size) return !known || !otherConstruction(target);
+        for (const value of target.values) {
+          if (--budget < 0 || value === 'external-proxy' || (value === 'opaque-value' && !exactAdmissions(target))) return true;
+          const object = propertiesOf(value);
+          if (!object) continue;
+          if (object.native && live.has(object.native)) return true;
+          const cls = isStatic ? object.sourceClass : object.classPrototype;
+          // A relink changes lookup *above* that object. A method already
+          // found on the declaring object keeps its captured contract.
+          if (cls && classes.has(cls) && (!relink || cls !== declaring)) return true;
+          if (!isStatic && (actual?.has(value) || (!known && object.instanceClass && classes.has(object.instanceClass)))) return true;
+        }
+        return false;
+      };
+      // Field initializers and implicit constructor calls run at construction,
+      // even though they have no ordinary call site in the source.
+      const precedesLookup = (site: ParseNode): boolean => {
+        let child = site;
+        for (let at = site.parent; at; child = at, at = at.parent) {
+          if (at.type === 'FieldDefinition' && !at.static && child === at.Initializer
+            || at.type === 'MethodDefinition' && !at.static && options.propertyKey(at.ClassElementName) === 'constructor') {
+            const cls = at.parent?.parent;
+            if (cls?.type === 'ClassDeclaration' || cls?.type === 'ClassExpression') {
+              for (const construction of constructions.get(cls) ?? []) {
+                if (--budget < 0 || earlier(construction)) return true;
+              }
+            }
+            break;
+          }
+          if (parameterKeys.some((name) => name in at)) break;
+        }
+        return earlier(site);
+      };
+      for (const site of externalCalls) if (--budget < 0 || precedesLookup(site)) return true;
+      for (const { source, site } of pendingPrototypeTargets) {
+        if (--budget < 0 || (site.type !== 'NewExpression' && intersects(source, true) && precedesLookup(site))) return true;
+      }
+      const writes = key === undefined ? methodWrites.values() : [methodWrites.get(key), methodWrites.get(undefined)];
+      for (const group of writes) for (const { target, site } of group ?? []) {
+        if (--budget < 0 || (intersects(target, false) && precedesLookup(site))) return true;
+      }
+      return exhausted;
+    },
     // Neither setPrototypeOf intrinsic nor the legacy setter is constructible.
     // A source constructor's own relink has a distinct call or assignment site.
     constructorRelinks: (declaration) => pendingPrototypeTargets.flatMap(({ source, site }) =>

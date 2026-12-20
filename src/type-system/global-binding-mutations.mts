@@ -5,7 +5,7 @@ import { ObjectValue, Value, wellKnownSymbols } from '../value.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { AddWrittenNames, intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 import { intrinsicEffectOrigin } from './intrinsic-effect-origin.mts';
-import { GlobalEffectValues, TransparentInstanceElements, TransparentlyConstructedClass } from './global-effect-values.mts';
+import { GlobalEffectValues, type MethodLookup, TransparentInstanceElements, TransparentlyConstructedClass } from './global-effect-values.mts';
 import { OrdinaryPrototypeLacks } from './literal-prototype.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { ForPatternPositions } from './pattern-scopes.mts';
@@ -85,6 +85,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   intrinsicAdmission: (type: ParseNode.Type) => string | undefined,
   primitiveConversion: (node: ParseNode.TypedConversionExpression) => boolean,
   bindingIsStableAtKnownInvocations: (read: ParseNode.IdentifierReference) => boolean,
+  mayReplaceMethod: (lookup: MethodLookup, read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean) => boolean,
   mayPrecede: (operation: ParseNode, observation?: ParseNode) => boolean,
   mayInvokeExternalCode: (observation: ParseNode | undefined, transparent: (operation: ParseNode) => boolean) => boolean,
   admissionsAreTransparent: (observation: ParseNode | undefined, proof: (source: ParseNode | undefined, type: ParseNode.Type, admitted?: ParseNode.Type) => boolean) => boolean,
@@ -915,5 +916,16 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   const mayRelinkConstructor = (declaration: ParseNode, site?: ParseNode): boolean => values.exhausted()
     || values.constructorRelinks(declaration).some((change) => site && contains(site, change) || mayPrecede(change, site));
-  return { mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  // Lookup follows the evaluation of the base and key and precedes
+  // argument evaluation. A source helper can run inside either expression.
+  const mayReplaceMethod = (lookup: MethodLookup, read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean): boolean =>
+    values.mayReplaceMethod(lookup, (site) => {
+      if (site.type === 'NewExpression' && inertNew(site)) return false;
+      if (mayPrecede(site, read)) return true;
+      if (!read) return false;
+      const owner = activationOwner(read);
+      if (contains(read, site) && owner === activationOwner(site)) return true;
+      return (values.executionSites(site, owner) ?? []).some((point) => contains(read, point));
+    });
+  return { mayReplaceMethod, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

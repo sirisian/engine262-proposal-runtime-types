@@ -5683,6 +5683,48 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   /** A plain call of a method whose clause reads only its class's parameters (round 5, Q7). */
+  // The parameter domains of a member view survive an ordinary property
+  // write. A concrete method's entry predicate (including an inherited one)
+  // also needs the lookup to reach that method. Written abstract, interface
+  // and structural signatures carry their own obligations.
+  const displacedMethod = (member: ParseNode.MemberExpression, declaration: ParseNode): boolean => {
+    if (member.PrivateIdentifier) return false;
+    const tail = declaration.parent;
+    const owner = tail?.type === 'ClassTail' ? tail.parent : undefined;
+    if (!owner || (owner.type !== 'ClassDeclaration' && owner.type !== 'ClassExpression')
+      || (declaration.type !== 'MethodDefinition' && declaration.type !== 'AsyncMethod'
+        && declaration.type !== 'GeneratorMethod' && declaration.type !== 'AsyncGeneratorMethod')) return false;
+    const receiver = member.MemberExpression as ParseNode;
+    const isStatic = !!declaration.static;
+    const type = isStatic ? null : staticType(receiver);
+    let cls = isStatic ? stableClassOrigin(receiver)?.declaration
+      : type?.Kind === 'nominal' ? type.Declaration as ParseNode : undefined;
+    const path = new Set<ParseNode>();
+    while (cls && cls !== owner && !path.has(cls)) {
+      if (path.size >= 256) return true;
+      path.add(cls);
+      cls = heritageClassOf(cls);
+    }
+    path.add(owner);
+    const key = memberKey(member);
+    const graph = conversionGraph();
+    if (!graph) return true;
+    const source = ConversionSourceOf(member);
+    const lookup = { receiver, path, declaring: owner, declaration, isStatic, key: typeof key === 'string' ? key : undefined };
+    // Import flows include external calls. A known default constructor can
+    // be cleared in its declaring source. Its arguments have separate sites.
+    const inertNew = (site: ParseNode.NewExpression): boolean => {
+      const origin = stableClassOrigin(site.MemberExpression);
+      if (!origin || origin.arguments) return false;
+      const home = ConversionSourceOf(origin.declaration);
+      return graph.has(home) && sourceMutations(home, graph.get(home)).transparentlyConstructed(origin.declaration);
+    };
+    for (const [unit, module] of graph) {
+      if (sourceMutations(unit, module).mayReplaceMethod(lookup, unit === source ? member : undefined, inertNew)) return true;
+      if (unit === source) break;
+    }
+    return false;
+  };
   const recordClassParameterWhereCheck = (call: ParseNode.CallExpression): void => {
     const callee = call.CallExpression;
     if (callee.type !== 'MemberExpression') return;
@@ -5719,15 +5761,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     if (!declaration || (declaration as { TypeParameters?: unknown }).TypeParameters) return;
+    const displaced = () => !fixedAbstractMethod(selected ?? first)
+      && displacedMethod(callee as ParseNode.MemberExpression, declaration);
     if (!ContractPartsOf(declaration as ParseNode).entries.length) {
       // A member without a written entry keeps the entry it inherits. One
       // that inherits several is admitted by any of them, which the call decides.
       if (InheritedWhereDeclarationsOf(declaration).length <= 1
-        && (InheritedWhereDeclarationOf(declaration) as { WhereClauses?: readonly unknown[] | null } | undefined)?.WhereClauses?.length) {
+        && (InheritedWhereDeclarationOf(declaration) as { WhereClauses?: readonly unknown[] | null } | undefined)?.WhereClauses?.length && !displaced()) {
         recordMethodArgumentWhereCheck(call, declaration, selected);
       }
       return;
     }
+    if (displaced()) return;
     const outer = receiverClassBindings((callee as ParseNode.MemberExpression).MemberExpression as ParseNode);
     if (outer) recordWhereCheck(call, declaration, new Map(), outer);
     recordMethodArgumentWhereCheck(call, declaration, selected);
@@ -30049,12 +30094,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             || declaration?.type === 'AbstractMethodDefinition' || declaration?.type === 'MethodSignature'
             || declaration?.type === 'AsyncMethod' || declaration?.type === 'GeneratorMethod' || declaration?.type === 'AsyncGeneratorMethod';
           if (declaration) appliedGenericDeclarations.add(declaration as object);
-          if (base.Signatures.length === 1 && whereDeclaration
-            && clauses?.length && [...bindings.values()].every((type) => !mentionsTypeParameter(type))) {
-            const member = declaration?.type !== 'FunctionDeclaration' ? patternExpression(specialization.Expression) : null;
+          const member = whereDeclaration && declaration.type !== 'FunctionDeclaration' ? patternExpression(specialization.Expression) : null;
+          const singleEntry = base.Signatures.length === 1 && whereDeclaration && clauses?.length
+            && !(member?.type === 'MemberExpression' && displacedMethod(member as ParseNode.MemberExpression, declaration));
+          if (singleEntry && [...bindings.values()].every((type) => !mentionsTypeParameter(type))) {
             const outer = member?.type === 'MemberExpression' ? receiverClassBindings((member as ParseNode.MemberExpression).MemberExpression as ParseNode) : null;
             recordWhereCheck(node, declaration as ParseNode.FunctionDeclaration, bindings, outer);
-          } else if (base.Signatures.length === 1 && whereDeclaration && clauses?.length) {
+          } else if (singleEntry) {
             // Arguments that still name enclosing parameters retain the
             // callee's clauses as obligations on them (#sec-generic-where).
             judgeRetainedObligations(node, declaration as ParseNode.FunctionDeclaration, clauses, bindings);
