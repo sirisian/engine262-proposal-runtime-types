@@ -13,6 +13,7 @@ import {
 import { Evaluate_PrimitiveOperatorDeclaration } from '../runtime-semantics/PrimitiveOperatorDeclaration.mts';
 import { classConstructorOfNode } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { JSStringValue, ObjectValue, Value, type SymbolValue } from '../value.mts';
+import { ImportedSymbolKey } from './published-constants.mts';
 import { CreateTypeDiagnostic, TypeDiagnosticApplies, TypeDiagnosticOf } from './diagnostics.mts';
 import type { TypeRecord } from './records.mts';
 import {
@@ -26,7 +27,7 @@ import { GetTypeObject } from './intern.mts';
 import { propertyKeyValue, displayType, builtinTypeRecord, BoundTypeRecordForName, neverType } from './records.mts';
 import { isIntegerTypeName, isFloatTypeName } from './numeric-signatures.mts';
 import {
-  DeclarationGroup, RecheckAfterTypeEvaluation, HasDeferredGuardChecks, HasPendingAliasContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
+  DeclarationGroup, RecheckAfterTypeEvaluation, HasDeferredGuardChecks, ImportedMemberKeysOf, HasDeferredStructuralKeys, HasPendingAliasContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
   TakeDeferredMetadataChecks, TakeDeferredCrossingChecks, TakeDeferredMeetChecks, TakeUnclaimedKeyChecks, TakeNarrowingRequests, SetNarrowingResolutions,
   SourceMetaClaimKeysOf,
   DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, TakeDefaultRequirements, GenericWhereChecksOf, DefaultConversionChecksOf, GenericDefaultChecksOf, SetEvaluatedGenericDefault,
@@ -291,9 +292,23 @@ export function* RunPreEvaluationTypeCheck(root: ParseNode.Script | ParseNode.Mo
       item.type === 'TypeAliasDeclaration' || item.type === 'InterfaceDeclaration'
         ? [item.BindingIdentifier.name] : []
     ));
-    const endPreparation = BeginTypeDeclarationPreparation(surroundingAgent.runningExecutionContext.LexicalEnvironment, names);
+    const environment = surroundingAgent.runningExecutionContext.LexicalEnvironment;
+    const keys = ImportedMemberKeysOf(root);
+    const validateKey = function* validateKey(member: ParseNode): PlainEvaluator {
+      const name = keys?.get(member);
+      if (name === undefined) return;
+      const key = ImportedSymbolKey(environment, name);
+      if (key === 'uninitialized') {
+        // Only a confirmed TDZ enters the ordinary required-input path.
+        Q(yield* environment.GetBindingValue(Value(name), Value.true));
+      } else if (!key) {
+        return CreateTypeDiagnostic('rt-computed-member-name', member, 'pre-evaluation',
+          'a computed member name must be a literal or a `const` bound to a Symbol');
+      }
+    };
+    const endPreparation = BeginTypeDeclarationPreparation(environment, names, keys?.size ? validateKey : undefined);
     try {
-      return yield* runPreEvaluationTypeCheckWithDiagnostics(root);
+      return yield* runPreEvaluationTypeCheckWithDiagnostics(root, validateKey);
     } finally {
       endPreparation();
     }
@@ -303,8 +318,9 @@ export function* RunPreEvaluationTypeCheck(root: ParseNode.Script | ParseNode.Mo
   }
 }
 
-function* runPreEvaluationTypeCheckWithDiagnostics(root: ParseNode.Script | ParseNode.Module): PlainEvaluator {
-  const completed = EnsureCompletion(yield* runPreEvaluationTypeCheckMetered(root));
+function* runPreEvaluationTypeCheckWithDiagnostics(root: ParseNode.Script | ParseNode.Module,
+  validateKey: (member: ParseNode) => PlainEvaluator): PlainEvaluator {
+  const completed = EnsureCompletion(yield* runPreEvaluationTypeCheckMetered(root, validateKey));
   const result = completed.Type === 'throw' && TypeDiagnosticOf(completed.Value)
     ? completed : RequiredModuleInputFailure() ?? completed;
   // Exhaustion takes precedence over incidental completions from an abandoned hook.
@@ -661,8 +677,14 @@ function* prepareDeferredTypeEnvironment(obligation: DeferredTypeCheck): PlainEv
   }
 }
 
-function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Module): PlainEvaluator {
+function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Module,
+  validateKey: (member: ParseNode) => PlainEvaluator): PlainEvaluator {
   const items = sourcePreparationItems(root);
+  // Forward formation validates on demand. Also check unused, nested and
+  // still-unformed declarations at their own place in the preparation order.
+  const keys = ImportedMemberKeysOf(root);
+  const pendingKeys = [...(keys?.keys() ?? [])].sort((a, b) => a.location.startIndex - b.location.startIndex);
+  let nextKey = 0;
   const metaClaims: MetaDeclarationClaims = { owners: new Map(), keys: new Map() };
   const pendingMetaDeclarations = new Set<ParseNode.MetaDeclaration>();
   // A |ComputedType| alias -
@@ -675,8 +697,12 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
   let computedAliasResolved = false;
   let operatorInputsPrepared = false;
   for (const item of items ?? []) {
+    while (nextKey < pendingKeys.length && pendingKeys[nextKey].location.startIndex < item.location.endIndex) {
+      Q(yield* validateKey(pendingKeys[nextKey++]));
+    }
     if (item.type === 'TypeAliasDeclaration' || item.type === 'InterfaceDeclaration') {
       const attempt = EnsureCompletion(yield* Evaluate_RuntimeTypesBindingDeclaration(item));
+      if (attempt.Type === 'throw' && TypeDiagnosticOf(attempt.Value)?.rule === 'rt-computed-member-name') return attempt;
       if (attempt.Type === 'normal') {
         preEvaluatedTypeDeclarations.add(item);
         if (item.type === 'TypeAliasDeclaration'
@@ -1367,7 +1393,8 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
         context.LexicalEnvironment = outer;
       }
     }
-    if (requests.length > 0 || computedAliasResolved || HasDeferredGuardChecks(root) || obligations.length > 0) {
+    if (requests.length > 0 || computedAliasResolved || HasDeferredGuardChecks(root) || obligations.length > 0
+        || keys?.size || HasDeferredStructuralKeys(root)) {
       const errors = RecheckAfterTypeEvaluation(root);
       if (errors.length > 0) return Throw(errors[0]!);
     }

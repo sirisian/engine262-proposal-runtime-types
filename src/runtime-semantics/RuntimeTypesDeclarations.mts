@@ -115,10 +115,15 @@ import { operationBody, appendOperations } from '../type-system/records.mts';
 export const preEvaluatedTypeDeclarations = new WeakSet<ParseNode>();
 
 // #sec-declaration-preparation-state: nested checking suspends the outer group.
-const declarationPreparationFrames = new WeakMap<object, Set<object>[]>();
+interface DeclarationPreparation {
+  identities: Set<object>;
+  validateKey?: (member: ParseNode) => PlainEvaluator;
+}
+const declarationPreparationFrames = new WeakMap<object, DeclarationPreparation[]>();
 
 /** Open an activation-local group and return its exception-safe cleanup. */
-export function BeginTypeDeclarationPreparation(environment: EnvironmentRecord, names: readonly string[]): () => void {
+export function BeginTypeDeclarationPreparation(environment: EnvironmentRecord, names: readonly string[],
+  validateKey?: (member: ParseNode) => PlainEvaluator): () => void {
   let frames = declarationPreparationFrames.get(surroundingAgent);
   if (!frames) {
     frames = [];
@@ -129,9 +134,9 @@ export function BeginTypeDeclarationPreparation(environment: EnvironmentRecord, 
     const identity = DeclarativeBindingIdentity(environment, Value(name));
     if (identity) identities.add(identity);
   }
-  frames.push(identities);
+  frames.push({ identities, validateKey });
   return () => {
-    Assert(frames[frames.length - 1] === identities);
+    Assert(frames[frames.length - 1].identities === identities);
     frames.pop();
   };
 }
@@ -140,7 +145,7 @@ export function BeginTypeDeclarationPreparation(environment: EnvironmentRecord, 
 export function IsPendingTypeDeclarationReference(error: unknown): boolean {
   const identity = UninitializedBindingIdentity(error);
   const frames = declarationPreparationFrames.get(surroundingAgent);
-  return identity !== undefined && (frames?.[frames.length - 1]?.has(identity) ?? false);
+  return identity !== undefined && (frames?.[frames.length - 1]?.identities.has(identity) ?? false);
 }
 
 // Records under construction belong to actual bindings in the current agent.
@@ -679,6 +684,10 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       // vanished, so nothing was ever enforced against it.
       let key: string | SymbolValue | undefined = m.PropertyName?.name ?? m.PropertyName?.value;
       if (typeof key !== 'string' && m.PropertyName) {
+        // An earlier alias, member or base can form this interface before
+        // its own turn. Validate required imports before any conversion.
+        const validate = declarationPreparationFrames.get(surroundingAgent)?.at(-1)?.validateKey;
+        if (validate) Q(yield* validate(member));
         const evaluated = EnsureCompletion(yield* Evaluate_PropertyName(m.PropertyName as never));
         if (evaluated.Type !== 'normal') {
           return evaluated;

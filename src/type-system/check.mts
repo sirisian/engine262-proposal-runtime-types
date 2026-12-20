@@ -75,7 +75,7 @@ import { resolvedAlias, resolvedAliasContext, resolvedAliasDeclaration, resolved
 import { PublishedClassDenotation } from './class-denotation.mts';
 import { LexicalTypeParameterArgument, currentTypeParameterFrame, TypeParameterBindingsFor } from './runtime.mts';
 import { IsCallableStorage, PublishedConstantBindings, type StringConstantEvidence } from './published-constants.mts';
-import { InstantiateCheckedBindings } from './checked-bindings.mts';
+import { InstantiateCheckedBindings, InstantiateLexicalSymbolKeys } from './checked-bindings.mts';
 import { InferenceResources, type InferenceLimits, type InferenceComponent } from './inference-limits.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, ConsumeEvaluationSteps, IsBudgetExhausted, BudgetExhaustionKind } from './budget.mts';
 import { FindConstructorGrowth, LiteralConstructorEquation, type ConstructorDependency } from './constructor-growth.mts';
@@ -163,7 +163,7 @@ import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } f
 import { declaredConstraintOf, rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
 import { ArgumentContexts, CompositeSourceArgument, FreshArraySpreadSource, SpreadArgumentReceivers } from './argument-construction.mts';
 import {
-  R, Throw, wellKnownSymbols, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, ClassTypeContextOf, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
+  R, Throw, wellKnownSymbols, IsSymbolicPropertyKey, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, ClassTypeContextOf, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
 } from '#self';
 import { constructAlternatives, constructGroups, operationBody, appendOperations, constructResult, type OperationSlots, type FunctionRecord } from './records.mts';
 
@@ -4284,6 +4284,17 @@ export function AdoptedReceiverTypeOf(node: object): TypeRecord | undefined {
 }
 
 const deferredGuardChecks = new WeakSet<object>();
+// #sec-module-type-checking-order. Keep the use and its resolved local
+// import name. No checking Symbol stands in for an uninitialized import.
+const importedMemberKeys = new WeakMap<object, ReadonlyMap<ParseNode, string>>();
+export function ImportedMemberKeysOf(root: object): ReadonlyMap<ParseNode, string> | undefined {
+  return importedMemberKeys.get(root);
+}
+const deferredStructuralKeys = new WeakSet<object>();
+export function HasDeferredStructuralKeys(root: object): boolean {
+  return deferredStructuralKeys.has(root);
+}
+
 export interface DeferredTypeCheck {
   node: ParseNode.Type;
   argumentParameter?: ParseNode.TypeParameter | 'unassigned';
@@ -4378,6 +4389,9 @@ export function RecheckAfterTypeEvaluation(root: ParseNode.Script | ParseNode.Mo
     session.frame.aliases.set(name, type as TypeRecord);
     session.frame.declaredNames.add(name);
     session.frame.immutableNames.add(name);
+  }
+  // A default export or a gradual binding may have no exported type.
+  for (const { name } of ImportBindings(root)) {
     const symbolKey = constants.get(name)?.symbolKey;
     if (symbolKey) session.frame.constPropertyKeys.set(name, symbolKey);
   }
@@ -4942,6 +4956,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const unresolvedTypes = new Journaled<DeferredTypeCheck, object>();
   const deferredConstants = new Map<ParseNode, Value>();
   deferredTypeChecks.set(root, unresolvedTypes);
+  const pendingMemberKeys = new Journaled<string>();
+  if (!afterTypeEvaluation && root.type === 'Module') importedMemberKeys.set(root, pendingMemberKeys);
 
   // ---- outputs and the pre-scan -------------------------------------
 
@@ -7493,7 +7509,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return (referenceOrigins.get(target.owner)?.get(target.name) ?? ['unknown'])
       .flatMap((next) => referenceLeaves(next, through, [...seen, target]));
   };
-  const importedNames = new Set(ImportBindings(root).map((binding) => binding.name));
+  const importedBindings = new Map(ImportBindings(root).map((binding) => [binding.name, binding]));
+  const importedNames = new Set(importedBindings.keys());
   const importedReferenceMayInvoke = (owner: Frame, name: string): boolean => owner === sourceFrame && importedNames.has(name)
     && (moduleCheckInputs.get(root)?.referenceImports?.has(name) ?? true);
   const referenceNameMayInvoke = (name: string): boolean => {
@@ -10214,10 +10231,57 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const receivesInterface = (target: TypeRecord): boolean => target.Kind === 'nominal'
     ? target.Declaration.type === 'InterfaceDeclaration'
     : (target.Kind === 'union' || target.Kind === 'intersection') && target.Members.some(receivesInterface);
+  // An unresolved computed instance member may supply an otherwise missing
+  // Symbol requirement. Check all independent requirements now. The complete
+  // judgment, including the actual key and method modes, runs before entry.
+  const awaitsSymbolMember = (source: TypeRecord, target: TypeRecord): boolean => {
+    if (afterTypeEvaluation || root.type !== 'Module' || !nominalClass(source) || !receivesInterface(target)) return false;
+    // Count distinct unresolved public keys only for this side and application.
+    // The full comparison still has to succeed with actual identities.
+    const pending = new Set<ParseNode.ImportedBinding>();
+    const collect = (node: ParseNode, external = false): void => {
+      if (node.type !== 'ClassDeclaration' && node.type !== 'ClassExpression') return;
+      for (const m of node.ClassTail.ClassBody ?? []) {
+        if (!('ClassElementName' in m) || m.static || ('protected' in m && m.protected)
+            || m.ClassElementName?.type !== 'PropertyName') continue;
+        const expression = m.ClassElementName.ComputedPropertyName;
+        const imported = importedMemberKey(expression, external);
+        if (imported) pending.add(imported);
+      }
+    };
+    const seen = new Set<ParseNode>();
+    for (let owner: Known = source; owner && nominalClass(owner) && !seen.has(owner.Declaration);
+      owner = owner.Base ? SubstituteTypeArguments(owner.Base, owner.Declaration, owner.Arguments) : null) {
+      seen.add(owner.Declaration);
+      collect(owner.Declaration, foreignDeclaration(owner.Declaration));
+      for (const part of classPartialContributions(owner.Declaration)) {
+        const external = foreignDeclaration(part.Declaration);
+        if ((!external || externalMethodPart(part)) && PartialBindings(owner, part)) collect(part.Declaration, external);
+      }
+    }
+    if (!pending.size) return false;
+    const shape = structureOf(source);
+    if (shape?.Kind !== 'object') return false;
+    const present = new Set(shape.Properties.filter((p) => !p.lookupOnly && !p.protected).map((p) => p.key));
+    let deferred = false;
+    if (!ClassValueFitsInterface(source, target, (t) => {
+      if (t === source) return shape;
+      const contract = structureOf(t);
+      if (contract?.Kind !== 'object') return contract;
+      const remaining = contract.Properties.filter((p) => typeof p.key === 'string' || p.optional || present.has(p.key));
+      const missing = contract.Properties.length - remaining.length;
+      if (!missing || missing > pending.size) return contract;
+      deferred = true;
+      return { ...contract, Properties: remaining };
+    }) || !deferred) return false;
+    journalMembership(deferredStructuralKeys, root, true);
+    return true;
+  };
   // A cached class description can predate this receiving judgment. Observe
   // its heritage again before treating an inherited member as absent. Only
   // an actual import dependency postpones the judgment until linking.
   const awaitsImportedMembers = (source: TypeRecord, target: TypeRecord): boolean => {
+    if (awaitsSymbolMember(source, target)) return true;
     if (!unlinkedImports || !nominalClass(source) || !receivesInterface(target)) return false;
     const inputs = new Set<PreparedBinding>();
     inferenceInputCollectors.push(inputs);
@@ -10267,6 +10331,41 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * through a value whose static type is not known here - an `any` - is not
    * refused, and cannot be without per-reference tracking.
    */
+  // Follow only simple, immutable copies. Binding resolution, including
+  // shadowing, is lexical. An expression, a namespace property or a reference
+  // could run code or select another value and supplies no such proof.
+  const importedMemberKey = (expression: ParseNode, external = false): ParseNode.ImportedBinding | undefined => {
+    if (root.type !== 'Module' || (!importedNames.size && !external)) return undefined;
+    let node = expression;
+    const seen = new Set<ParseNode>();
+    while (!seen.has(node)) {
+      seen.add(node);
+      if (node.type === 'ParenthesizedExpression') {
+        node = node.Expression;
+        continue;
+      }
+      if (node.type !== 'IdentifierReference') return undefined;
+      const binding = ResolveBindingDeclaration(node, node.name);
+      if (binding?.kind === 'import') {
+        let owner: ParseNode = node;
+        while (owner.parent) owner = owner.parent;
+        const { name } = node;
+        if (owner !== root && !external) return undefined;
+        return owner === root ? importedBindings.get(name) : ImportBindings(owner).find((entry) => entry.name === name);
+      }
+      if (binding?.kind !== 'const' || !binding.initializer || binding.node.type !== 'LexicalBinding'
+          || !binding.node.BindingIdentifier || binding.node.Ref || binding.node.TypedInitializer) return undefined;
+      const annotation = binding.node.TypeAnnotation?.Type;
+      if (annotation) {
+        if (annotation.type !== 'TypeReference' || annotation.TypeArguments || annotation.TypeName.MemberNames.length) return undefined;
+        const id = annotation.TypeName.IdentifierReference;
+        if ((id.name !== 'any' && id.name !== 'symbol') || ResolveBindingDeclaration(id, id.name)) return undefined;
+      }
+      node = binding.initializer;
+    }
+    return undefined;
+  };
+
   const memberKey = (m: { IdentifierName?: { name: string } | null, Expression?: ParseNode | null }): string | SymbolValue | undefined => {
     if (m.IdentifierName) {
       return m.IdentifierName.name;
@@ -10298,6 +10397,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (key !== undefined) return key;
         if (frames[i].declaredNames.has(expression.name)) break;
         if (frames[i].bindingKinds.has(expression.name) || frames[i].dynamicBindings) return undefined;
+      }
+      // A nested declaration's interface may also be queried after its
+      // frame was popped. Keep that declaration's own checking identity.
+      const binding = ResolveBindingDeclaration(expression, expression.name);
+      if (binding?.kind === 'const') {
+        const local = symbolKeys.get(binding.node);
+        if (local) return local;
+        if (afterTypeEvaluation) {
+          const imported = importedMemberKey(expression);
+          if (imported) return sourceFrame.constPropertyKeys.get(imported.name);
+        }
       }
     }
     const type = staticType(expression);
@@ -10612,6 +10722,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!key) return undefined;
     if (key.type === 'PropertyName') {
       const value = memberKey({ Expression: key.ComputedPropertyName });
+      // Publish the completed shape even if the only receiving judgment is
+      // in another module. Ordinary class definition still evaluates the key.
+      if (value === undefined && !afterTypeEvaluation && importedMemberKey(key.ComputedPropertyName)) {
+        journalMembership(deferredStructuralKeys, root, true);
+      }
       RememberCheckedPropertyKey(key, value);
       return value;
     }
@@ -11126,9 +11241,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     },
   });
+  // A published partial closes over its producer's checking frame. Complete
+  // the retained keys in that producer, keeping the shared shape symbolic.
+  const completedParts = new Map<PartialStructureContribution, PartialStructureContribution>();
+  const completedPart = (part: PartialStructureContribution): PartialStructureContribution => {
+    if (!afterTypeEvaluation) return part;
+    const cached = completedParts.get(part);
+    if (cached) return cached;
+    let owner: ParseNode = part.Declaration;
+    while (owner.parent) owner = owner.parent;
+    const environment = (importedDeclarationSourceModule(part.Declaration) ?? moduleCheckInputs.get(owner)?.sourceModule)?.Environment;
+    if (!environment) return part;
+    let resolved: TypeRecord | undefined;
+    const completed: PartialStructureContribution = { ...part, Structure: () => {
+      if (resolved) return resolved;
+      const shape = part.Structure();
+      if (shape?.Kind !== 'object' || !shape.Properties.some((property) => IsSymbolicPropertyKey(property.key))) return shape;
+      resolved = InstantiateLexicalSymbolKeys(shape, environment);
+      return resolved;
+    } };
+    completedParts.set(part, completed);
+    return completed;
+  };
   const classPartialContributions = (primary: ParseNode, staticMembers = false): PartialStructureContribution[] => {
     const local = [...partialDeclarations].filter((part) => partialPrimaryOf(part) === primary);
-    return [...PublishedPartialContributions(primary, staticMembers).filter((part) => !local.includes(part.Declaration)),
+    return [...PublishedPartialContributions(primary, staticMembers).filter((part) => !local.includes(part.Declaration)).map(completedPart),
       ...local.map((part) => partialContribution(part, staticMembers))];
   };
   const withPartialStructure = (type: Known, staticMembers = false): Known => {
@@ -11814,7 +11951,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * every base; the interface refines each base that is an interface. A base
    * is an interface, or a type with a structural form.
    */
-  type InterfaceProperty = { key: unknown, type: TypeRecord, optional: boolean, readonly: boolean, initial?: unknown, InitializerNode?: ParseNode };
+  type InterfaceProperty = { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean, initial?: unknown, InitializerNode?: ParseNode };
   const formingHeritage = new Set<ParseNode>();
   const formedInterfaces = new WeakSet<ParseNode>();
   const pendingHeirs = new Map<ParseNode, (() => void)[]>();
@@ -11890,7 +12027,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (structure) appendOperations(operations, structure as TypeRecord, true);
             if (!structure || structure.Kind !== 'object') return;
             for (const member of structure.Properties ?? []) {
-              if (ownKeys.has(member.key) && typeof member.key === 'string' && isInterface) {
+              if (ownKeys.has(member.key) && isInterface) {
                 const own = Properties.find((property) => property.key === member.key);
                 if (own?.type?.Kind === 'function' && member.type?.Kind === 'function') {
                   for (const view of member.type.Signatures) for (const body of own.type.Signatures) {
@@ -11904,7 +12041,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                     signatureOwners.set(replacing, node);
                     inheritWhereClauses(base, replacing);
                     if (!clausesImplied(base, replacing, statedConstants(base, part))) {
-                      report(replacing, `\`${member.key}\` of \`${name}\` strengthens the inherited entry condition from ${label}`);
+                      report(replacing, `\`${shown(member.key)}\` of \`${name}\` strengthens the inherited entry condition from ${label}`);
                     }
                   }
                 }
@@ -12025,39 +12162,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       typeParameterScopes.push(scopeOfNames(ifaceParamNames));
     }
     try {
-    // EVERY declaration of the name contributes, base and `partial` alike,
-    // as `RuntimeTypesDeclarations.mts:600` already does for the run time.
-    //
-    // A member ALREADY DECLARED is left to the run time, which reports
-    // "`n` is already declared on this interface" - #sec-partial-classes
-    // makes a redeclaration "a *TypeError* rather than an override, so the
-    // meaning of an interface does not depend on the order its declarations
-    // load". Taking the first and not overwriting keeps this pass order-
-    // independent for the programs that are legal.
     const declarations = declared?.filter((part) => part.parent === node.parent) ?? [];
     // An outer namesake may already be registered while this lexical
     // declaration is first resolved. Its own members belong to the contract
     // even when the name pre-pass has only seen the outer declaration.
     if (!declarations.includes(node)) declarations.unshift(node);
-    // Each member paired with the INDEX of the declaration it came from, so a
-    // redeclaration ACROSS declarations can be told from two members written in
-    // one.
-    //
-    // #sec-partial-classes: "A member already declared on the interface is
-    // a *TypeError* rather than an override, so the meaning of an interface does
-    // not depend on the order its declarations load." The RUN TIME reports it -
-    // "`n` is already declared on this interface" - and the checker accepted it
-    // in silence.
-    //
-    // Two members of the SAME declaration are left alone: the run time accepts
-    // `interface P { n: int32, n: string }` as well, so whether that is legal is
-    // a separate question this does not settle.
-    const memberSources = declarations.flatMap((d, declarationIndex) => ((d as unknown as {
-      InterfaceMemberList?: readonly ParseNode[],
-    }).InterfaceMemberList ?? []).map((m) => ({ member: m, declarationIndex })));
-    const operations = operationSlotsOf(memberSources.map(({ member }) => member));
-    const declaredIn = new Map<string, number>();
-    for (const { member, declarationIndex } of memberSources) {
+    // Named interface members are unique within and across declarations.
+    // Anonymous operations have their own signature grouping rules.
+    const memberSources = declarations.flatMap((d) => (d as ParseNode.InterfaceDeclaration).InterfaceMemberList);
+    const operations = operationSlotsOf(memberSources);
+    const declaredKeys = new Set<string | SymbolValue>();
+    for (const member of memberSources) {
       if (member.type === 'TypeMember' && !member.PropertyName) continue;
       if (member.type === 'IndexSignature') {
         // Built as the OBJECT TYPE arm builds one (`check.mts:5027`): the key
@@ -12085,36 +12200,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         Readonly?: boolean,
       };
       checkMemberDefault(member as ParseNode.TypeMember);
+      const computed = member.PropertyName?.type === 'PropertyName' ? member.PropertyName.ComputedPropertyName : undefined;
+      // A linked readable contract (even a singleton) does not prove that
+      // its target is immutable. Require the binding itself before use.
+      const imported = !afterTypeEvaluation && computed && importedMemberKey(computed);
+      if (imported) {
+        pendingMemberKeys.set(member, imported.name);
+        continue;
+      }
       const key = memberKeyOf(tm.PropertyName);
-      // A member ALREADY DECLARED by an EARLIER declaration is a TypeError, as
-      // the run time makes it. Keyed on the declaration INDEX so two
-      // members of the same declaration are not reported, and the FIRST is kept
-      // so the structure does not depend on load order.
-      if (typeof key === 'string') {
-        // A duplicate is reported WITHIN one declaration as well as across two.
-        // This walk was added for the ACROSS case and excluded the
-        // within-declaration one with `declaredAt !== declarationIndex`; the
-        // index comparison is what is dropped here.
-        //
-        // Both members survived into the Type Record - `(type G)` displayed
-        // `{ n: int.<32>, n: string }` - and the two halves then read it
-        // differently: the RUN TIME requires a value to satisfy EVERY member
-        // with the key, the checker only the FIRST. So
-        // `{ n: int32, n: string }` was statically ordinary and dynamically
-        // UNINHABITABLE, and `let g: G = { n: (1 := int32) }` type-checked and
-        // threw.
-        //
-        // A SAME-type duplicate is harmless today - inhabitable, both halves
-        // agreeing - and is refused here too. That is a deliberate tightening
-        // rather than a fix: `sec-partial-classes` already makes a
-        // redeclaration ACROSS declarations "a *TypeError* rather than an
-        // override", and a duplicate is a mistake wherever it is written.
-        const declaredAt = declaredIn.get(key);
-        if (declaredAt !== undefined) {
-          reportType('rt-duplicate-member', node, '$1 is already declared on this interface', Value(key));
+      if (key !== undefined) {
+        if (declaredKeys.has(key)) {
+          reportType('rt-duplicate-member', node, '$1 is already declared on this interface', propertyKeyValue(key));
           continue;
         }
-        declaredIn.set(key, declarationIndex);
+        declaredKeys.add(key);
       }
       if (key !== undefined && typeof key !== 'string' && !tm.MethodSignature) {
         // A SYMBOL-keyed member, keyed by the minted Symbol of the `const` its
@@ -12138,22 +12238,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         continue;
       }
       if (key === undefined) {
-        // A COMPUTED key. One whose expression is a symbol literal - a `const`
-        // bound to `Symbol(...)` - is typed, and nothing else can be typed at
-        // all: a `let`, a parameter, or any other expression has no identity a
-        // checker can compare. TypeScript refuses exactly this case ("A
-        // computed property name in an interface must refer to an expression
-        // whose type is a literal type or a 'unique symbol' type"), and
-        // refusing is what makes the rule TOTAL - every member that is declared
-        // is one the checker can judge, rather than some being declared and
-        // unjudgeable, which reads as support.
-        const computed = (tm.PropertyName as { ComputedPropertyName?: { type?: string, name?: string } } | null | undefined)?.ComputedPropertyName;
-        // "a literal type OR a unique symbol type": a written string or number
-        // is a literal type as much as a `const` symbol is, so `["s"]` and `[1]`
-        // are as judgeable as `s` and `1` - they are the same member spelled
-        // through brackets.
-        const isWrittenLiteral = computed?.type === 'StringLiteral' || computed?.type === 'NumericLiteral';
-        if (computed && !isWrittenLiteral) {
+        if (computed && computed.type !== 'StringLiteral' && computed.type !== 'NumericLiteral') {
           const completion = CreateTypeDiagnostic('rt-computed-member-name', node, diagnosticPhase, 'a computed member name must be a literal or a `const` bound to a Symbol') as ThrowCompletion;
           errors.push(completion.Value as ObjectValue);
         }
@@ -12231,7 +12316,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         Properties.push({ key, type: t, optional: tm.Optional === true, readonly: !!(tm as { Readonly?: boolean }).Readonly, initial: tmInitial, InitializerNode: tmInit ?? undefined });
       }
     }
-      extendInterface(node, inProgress, Properties as unknown as InterfaceProperty[], IndexSignatures, new Set(declaredIn.keys()), operations);
+      extendInterface(node, inProgress, Properties as unknown as InterfaceProperty[], IndexSignatures, declaredKeys, operations);
       const structure = (inProgress as { Structure: TypeRecord }).Structure;
       const own = structure.Kind === 'intersection' ? structure.Members[structure.Members.length - 1] : structure;
       Object.assign(own, operations);
@@ -20507,7 +20592,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const Properties = [];
         const IndexSignatures = [];
         // Keys already seen in THIS object type, for the duplicate check below.
-        // The interface path has its own, `declaredIn`.
+        // The interface path has its own, `declaredKeys`.
         const objectTypeKeys = new Set<string | SymbolValue>();
         for (const member of node.TypeMemberList) {
           if (member.type === 'TypeMember' && !member.PropertyName) continue;
@@ -53645,7 +53730,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 journalDelete(immutableCallableTypes, n);
               }
             }
-            const key = memberKey({ Expression: n.Initializer });
+            const key = !n.Ref ? memberKey({ Expression: n.Initializer }) : undefined;
             if (key !== undefined) bindingFrame.constPropertyKeys.set(n.BindingIdentifier.name, key);
             const literal = n.TypeAnnotation || n.Ref ? null : literalExpressionType(n.Initializer);
             if (literal) bindingFrame.constOperandLiterals.set(n.BindingIdentifier.name, literal);

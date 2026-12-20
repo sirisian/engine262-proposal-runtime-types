@@ -34,6 +34,7 @@ export function PublishConstantEvidence(environment: EnvironmentRecord, name: JS
 }
 
 interface ConstantEvidence {
+  uninitialized?: boolean;
   callable?: TypeRecord;
   contract?: TypeRecord;
   literal?: TypeRecord;
@@ -47,7 +48,8 @@ function evidence(environment: EnvironmentRecord, name: JSStringValue): Constant
   const seen = new Set<object>();
   while (at) {
     const binding: ReturnType<DeclarativeEnvironmentRecord['bindings']['get']> = RefBindingHolder(at, key)?.bindings.get(key);
-    if (!binding || !binding.initialized || binding.refLocation || seen.has(binding)) return {};
+    if (!binding || binding.refLocation || seen.has(binding)) return {};
+    if (!binding.initialized) return { uninitialized: true };
     seen.add(binding);
     if (binding.indirect) {
       const [module, target]: [AbstractModuleRecord, JSStringValue] = (binding as unknown as { target: [AbstractModuleRecord, JSStringValue] }).target;
@@ -64,6 +66,14 @@ function evidence(environment: EnvironmentRecord, name: JSStringValue): Constant
       symbolKey: binding.value instanceof SymbolValue ? binding.value : undefined };
   }
   return {};
+}
+
+/** A computed interface name needs an immutable identity, even for an
+ * otherwise gradual import. Inspect only binding metadata and a data slot.
+ */
+export function ImportedSymbolKey(environment: EnvironmentRecord, name: string): SymbolValue | 'uninitialized' | undefined {
+  const target = evidence(environment, Value(name));
+  return target.uninitialized ? 'uninitialized' : target.symbolKey;
 }
 
 /** Nearest bindings block fallback, including unknown and uninitialized ones. */
