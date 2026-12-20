@@ -1092,9 +1092,8 @@ export function ClassValueFitsInterface(source: TypeRecord, target: TypeRecord,
   const shape = describe ? describe(source) : source.Structure && SubstituteTypeArguments(source.Structure, source.Declaration, source.Arguments);
   const contract = describe ? describe(target) : SubstituteTypeArguments(required, target.Declaration, target.Arguments);
   if (shape?.Kind !== 'object' || contract?.Kind !== 'object') return false;
-  const lookupOnly = source.LookupOnlyMemberKeys;
-  const members = lookupOnly?.length || shape.Properties.some((property) => property.protected)
-    ? { ...shape, Properties: shape.Properties.filter((property) => !property.protected && !lookupOnly?.includes(property.key)) } : shape;
+  const members = shape.Properties.some((property) => property.protected || property.lookupOnly)
+    ? { ...shape, Properties: shape.Properties.filter((property) => !property.protected && !property.lookupOnly) } : shape;
   return IsSubtype(members, contract, []);
 }
 

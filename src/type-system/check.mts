@@ -37,7 +37,7 @@ import { isRangeObject, endpointOf, type RangeObject } from '../intrinsics/Range
 import { DeclarativeEnvironmentRecord, RefBindingHolder, ResolveInitializedBinding, type EnvironmentRecord } from '../execution-context/Environment.mts';
 import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector } from './method-selectors.mts';
 import { ContractFormals, ContractFormalName, ContractReadsCall, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
-import { instantiateClassBodySelf, MethodContractDeclaration, FunctionStorageDeclaration } from './records.mts';
+import { instantiateClassBodySelf, MethodContractDeclaration, FunctionStorageDeclaration, propertyKeyValue } from './records.mts';
 import { exactOfLiteralText, integerFromDigits, largeIntegerCount } from './exact-real.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
@@ -11137,14 +11137,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!parts.length) return type;
     partialStructuresInProgress.add(type.Declaration);
     try {
-      const collision = (key: string, unproved?: PartialStructureContribution): void => {
-        if (unproved) reportType('rt-inherited-contract', unproved.Declaration, 'cannot establish the inherited overload obligations of $1', Value(key));
-        else reportType('rt-duplicate-member', root, '$1 is already declared on this type', Value(key));
+      const collision = (key: PropertyTypeRecord['key'], unproved?: PartialStructureContribution): void => {
+        const name = propertyKeyValue(key);
+        if (unproved) reportType('rt-inherited-contract', unproved.Declaration, 'cannot establish the inherited overload obligations of $1', name);
+        else reportType('rt-duplicate-member', root, '$1 is already declared on this type', name);
       };
       if (!staticMembers) checkPartialConversionTargets(type, parts, collision);
       return MergePartialStructures(type, parts, collision, staticMembers, (key, inherited, replacement, part) => {
         if (!replacement || (MethodSelector(inherited[MethodContractDeclaration]) && !coversPublishedSelector(replacement, inherited))) {
-          reportType('rt-inherited-contract', part.Declaration, '$1 would remove an inherited method specialization', typeof key === 'string' ? Value(key) : key);
+          reportType('rt-inherited-contract', part.Declaration, '$1 would remove an inherited method specialization', propertyKeyValue(key));
           return;
         }
         if (sameParameterTypes(replacement, inherited)) {
@@ -15247,7 +15248,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const parts = precedingClassParts(n);
     const baseWithPartials = withPartialStructure(base);
     const baseStructure = baseWithPartials?.Kind === 'nominal' ? structureOf(baseWithPartials) : null;
-    const inheritedLookupOnlyKeys = baseWithPartials?.Kind === 'nominal' ? baseWithPartials.LookupOnlyMemberKeys ?? [] : [];
     // #sec-typed-classes, #sec-replacement-values: a decorated base is a bounded
     // origin. Override and accessor checks hold for every subclass of it, so
     // they read its declared members; merged members, constructor signatures,
@@ -15379,7 +15379,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const signature = contribution.Operator?.(key);
       if (signature) operators.set(key, signature);
     }
-    const lookupOnlyKeys = inheritedLookupOnlyKeys.filter((key) => !effectiveDeclaredProperties.some((property) => property.key === key));
     const unresolvedInterfaceBase = implemented.length > 0 && hasUnresolvedHeritage(n);
     declaredClassContracts.set(n, {
       UnresolvedInterfaceBase: unresolvedInterfaceBase || undefined,
@@ -15520,7 +15519,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // it; an inherited member satisfies the interface as an own one does.
           const own = effectiveDeclaredProperties.find((o) => o.key === p.key)
             ?? (baseStructure && baseStructure.Kind === 'object'
-              ? baseStructure.Properties.find((o) => o.key === p.key && !inheritedLookupOnlyKeys.includes(o.key))
+              ? baseStructure.Properties.find((o) => o.key === p.key && !o.lookupOnly)
               : undefined);
           if (!own) {
             if (!p.optional && !pendingApplication && !interfaceMemberKeyMayVary(n, p.key, unresolvedInterfaceBase)) {
@@ -15582,11 +15581,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (inherited && inherited.classMethod) continue;
             // A promised method contributes a callable view through the interface.
             // On the class, the actual inherited family can admit further calls.
-            const openView = unresolvedInterfaceBase && (!inherited || inheritedLookupOnlyKeys.includes(p.key))
+            const lookupOnly = !inherited || inherited.lookupOnly;
+            const openView = unresolvedInterfaceBase && lookupOnly
               && p.type.Kind === 'function' && p.type.Signatures.some((arm) => arm[MethodContractDeclaration]?.type === 'MethodSignature');
-            const property = openView ? { ...p, openMethod: 'instance' as const } : p;
-            Properties.push(property);
-            if (!inherited) lookupOnlyKeys.push(p.key);
+            const property = lookupOnly ? { ...p, lookupOnly: true as const } : p;
+            Properties.push(openView ? { ...property, openMethod: 'instance' as const } : property);
           }
         }
       }
@@ -15869,7 +15868,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       UnresolvedHeritage: heritage && !base && bareHeritage?.type !== 'NullLiteral' ? true : undefined,
       PendingHeritageArguments: pendingHeritageArguments || undefined,
       Implements: resolvedInterfaces,
-      LookupOnlyMemberKeys: lookupOnlyKeys,
       InstanceFieldKeys: instanceFieldKeys,
       // The WRITE type of each setter, which a derived class needs to check
       // its own setters against and which the Structure cannot carry: a

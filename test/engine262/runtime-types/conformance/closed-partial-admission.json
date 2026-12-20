@@ -748,18 +748,15 @@
       }
     },
     {
-      "name": "inherited-real-member-still-collides",
+      "name": "compatible-first-own-method-replaces-inherited",
       "modules": {
-        "main": "interface Has{get():string;}class B{get():string{return \"base\";}}class E<T:type> extends B implements Has{}partial class E{get():string{return \"partial\";}}E.<uint8>;"
+        "main": "interface Has{get():string;}class B{get():string{return \"base\";}}class E<T:type> extends B implements Has{}const e:Has=new E.<uint8>();const before=e.get;partial class E{get():string{return \"partial\";}}if(before.call(e)!==\"base\"||e.get()!==\"partial\")throw new Error(\"lost\");"
       },
       "expected": {
-        "status": "rejected",
-        "bodyEntries": [],
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_DUPLICATE_MEMBER",
-          "phase": "static"
-        }
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
       }
     },
     {

@@ -1,6 +1,6 @@
 import { DescribeEntryContract } from './entry-predicate-contracts.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { Value, type SymbolValue } from '../value.mts';
+import { Value } from '../value.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
 import { CallableGroupHostFor, SelectorDefaultOf } from './component-patterns.mts';
 import { assignTypeArguments } from './type-argument-order.mts';
@@ -200,7 +200,7 @@ function projectsClassResults(own: readonly SignatureRecord[], inherited: readon
 export function MergePartialStructures(
   type: TypeRecord,
   contributions: readonly PartialStructureContribution[],
-  collision: (key: string, unproved?: PartialStructureContribution) => void,
+  collision: (key: PropertyTypeRecord['key'], unproved?: PartialStructureContribution) => void,
   staticMembers = false,
   checkInheritedMethod?: (key: PropertyTypeRecord['key'], inherited: SignatureRecord, replacement: SignatureRecord | undefined, part: PartialStructureContribution) => void,
 ): TypeRecord {
@@ -215,19 +215,16 @@ export function MergePartialStructures(
       ? { Kind: 'literal', Value: Value(argument), Base: makePrimitive('number') } : argument);
   });
   let structure = base ? substituteTypeParameters(base, frame) : null;
-  // Interface-only entries describe the promised lookup surface, not an
-  // existing declaration. A real partial can supply them without colliding.
-  const baseLookupOnly = 'PartialBaseLookupOnlyMemberKeys' in type
-    ? (type as typeof type & { PartialBaseLookupOnlyMemberKeys?: readonly (string | SymbolValue)[] }).PartialBaseLookupOnlyMemberKeys
-    : type.LookupOnlyMemberKeys;
-  const lookupOnly = new Set(staticMembers ? [] : baseLookupOnly ?? []);
   const keys = new Set<PropertyTypeRecord['key']>();
   const inheritedMethods = new Map<PropertyTypeRecord['key'], readonly SignatureRecord[]>();
   const isClass = type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression';
   if (structure?.Kind === 'object') for (const property of structure.Properties) {
+    // The first matching declaration supplies a promised lookup. Its
+    // replacement then participates in collisions like any other member.
+    if (property.lookupOnly) continue;
     const inherited = isClass && property.classMethod === 'inherited' && concreteMethodArms(property);
     if (inherited) inheritedMethods.set(property.key, inherited);
-    else if (!lookupOnly.has(property.key)) keys.add(property.key);
+    else keys.add(property.key);
   }
   const operatorKeys = (declaration: object): Set<string> => new Set(
     ((declaration as ParseNode.ClassDeclaration).ClassTail?.ClassBody ?? [])
@@ -244,7 +241,6 @@ export function MergePartialStructures(
     }
     let added = BoundPartialStructure(type, part, bindings);
     if (!added) continue;
-    if (added.Kind === 'object') for (const property of added.Properties) lookupOnly.delete(property.key);
     if (!structure) {
       structure = added;
       if (added.Kind === 'object') for (const property of added.Properties) keys.add(property.key);
@@ -260,7 +256,7 @@ export function MergePartialStructures(
     } else if (structure.Kind === 'object' && added.Kind === 'object') {
       const properties = added.Properties.map((property) => {
         if (keys.has(property.key)) {
-          collision(String(property.key));
+          collision(property.key);
           return property;
         }
         keys.add(property.key);
@@ -273,7 +269,7 @@ export function MergePartialStructures(
           const singleOverride = own.length === 1 && inherited.length === 1 && sameParameterTypes(own[0], inherited[0]);
           if (!singleOverride && !(own.every(hasPlainOverloadContract) && inherited.every(hasPlainOverloadContract))
               && !projectsClassResults(own, inherited)) {
-            collision(String(property.key), part);
+            collision(property.key, part);
             return property;
           }
           if (checkInheritedMethod) for (const mine of own) for (const parent of inherited) {
@@ -288,8 +284,8 @@ export function MergePartialStructures(
         } else if (!staticMembers && !property.classMethod && !own) {
           // A partial getter supplies its returned callable; a setter-only
           // descriptor supplies undefined. Neither installs a method arm.
-          if (replacementMethodMismatch(property.type, { Kind: 'function', Signatures: inherited }, type)) collision(String(property.key), part);
-        } else collision(String(property.key));
+          if (replacementMethodMismatch(property.type, { Kind: 'function', Signatures: inherited }, type)) collision(property.key, part);
+        } else collision(property.key);
         return property;
       });
       const addedKeys = new Set(properties.map((property) => property.key));
@@ -300,8 +296,7 @@ export function MergePartialStructures(
         IndexSignatures: [...structure.IndexSignatures, ...added.IndexSignatures] };
     } else collision('call signatures and named members');
   }
-  return { ...type, PartialBaseStructure: base, PartialBaseLookupOnlyMemberKeys: baseLookupOnly,
-    Structure: structure ?? undefined, LookupOnlyMemberKeys: [...lookupOnly] } as TypeRecord;
+  return { ...type, PartialBaseStructure: base, Structure: structure ?? undefined } as TypeRecord;
 }
 
 const runtimeContributions = new WeakMap<object, Map<object, PartialStructureContribution[]>>();

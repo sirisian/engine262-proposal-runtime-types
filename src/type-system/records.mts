@@ -34,6 +34,9 @@ export interface PropertyTypeRecord {
   readonly openMethod?: 'instance' | 'static';
   /** A real class method's placement within this effective class shape. */
   readonly classMethod?: 'own' | 'inherited';
+  /** An implements clause supplied this lookup without a declaration. Keep
+   * that fact with the property when its computed key resolves. */
+  readonly lookupOnly?: true;
   /** Effective setter contract, when distinct from the readable type. */
   readonly writeType?: TypeRecord;
   readonly optional: boolean;
@@ -744,8 +747,6 @@ export type TypeRecord =
     readonly Implements?: readonly TypeRecord[],
     readonly SpecializationBindings?: ReadonlyMap<string, TypeRecord>,
     readonly InstanceFieldKeys?: readonly (string | SymbolValue)[],
-    // Lookup entries introduced only by interface claims are not declarations.
-    readonly LookupOnlyMemberKeys?: readonly (string | SymbolValue)[],
     // A class case or partial's self template is closed by its receiving application before
     // a member's own generic binders are applied. This is not type identity.
     readonly ClassBodySelf?: ParseNode.ClassDeclaration,

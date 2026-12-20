@@ -6487,7 +6487,7 @@ function* TypeNodeToTypeRecordBody(node: ParseNode.Type, asDeclaration?: boolean
   if (type.Kind === 'nominal') {
     let conflict: ReturnType<typeof Throw.TypeError> | undefined;
     type = MergePartialStructures(type, RuntimePartialContributions(type.DeclarationIdentity ?? type.Declaration), (key, unproved) => {
-      conflict ??= Throw.TypeError(unproved ? 'cannot establish the inherited overload obligations of $1' : '$1 is already declared on this type', Value(key));
+      conflict ??= Throw.TypeError(unproved ? 'cannot establish the inherited overload obligations of $1' : '$1 is already declared on this type', propertyKeyValue(key));
     });
     if (conflict) return conflict;
   }

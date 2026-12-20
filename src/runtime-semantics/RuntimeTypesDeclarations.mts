@@ -2213,7 +2213,7 @@ function* RegisterPartialInterface(node: ParseNode.InterfaceDeclaration): PlainE
   partialTypeContexts.set(contribution, currentPartialTypeContext());
   parts.push(contribution);
   const updates: { record: TypeRecord, merged: TypeRecord }[] = [];
-  let conflict: string | undefined;
+  let conflict: string | SymbolValue | undefined;
   for (const record of NominalRecordsOf(primary)) {
     if (record.Kind !== 'nominal' || record.DeclarationIdentity !== existing.TypeRecord.DeclarationIdentity) continue;
     const merged = MergePartialStructures(record, parts, (key) => {
@@ -2223,7 +2223,7 @@ function* RegisterPartialInterface(node: ParseNode.InterfaceDeclaration): PlainE
   }
   if (conflict !== undefined) {
     parts.pop();
-    return Throw.TypeError('$1 is already declared on this interface', Value(conflict));
+    return Throw.TypeError('$1 is already declared on this interface', propertyKeyValue(conflict));
   }
   for (const { record, merged } of updates) Object.assign(record, merged);
   return undefined;
@@ -2307,8 +2307,8 @@ function* ApplyPartialClass(extension: PartialClassExtension, primary: ParseNode
 function mergePartialClassStructure(record: Extract<TypeRecord, { Kind: 'nominal' }>, declaration: ParseNode,
   parts: readonly PartialStructureContribution[]): PlainCompletion<TypeRecord> {
   let conflict: ReturnType<typeof Throw.TypeError> | undefined;
-  const collision = (key: string, unproved?: PartialStructureContribution): void => {
-    conflict ??= Throw.TypeError(unproved ? 'cannot establish the inherited overload obligations of $1' : '$1 is already declared on this class', Value(key));
+  const collision = (key: string | SymbolValue, unproved?: PartialStructureContribution): void => {
+    conflict ??= Throw.TypeError(unproved ? 'cannot establish the inherited overload obligations of $1' : '$1 is already declared on this class', propertyKeyValue(key));
   };
   const merged = MergePartialStructures(record, parts, collision);
   // Rebuild the constructor namespace from its own base. The instance record
@@ -4010,11 +4010,11 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
       && record.Declaration.TypeParameters?.TypeParameterList.length) {
       const bound = Q(yield* ApplyGenericTypeDeclaration(record, node.TypeArguments.TypeArgumentList));
       if (record.Declaration.type === 'TypeAliasDeclaration') return GetTypeObject(bound);
-      let conflict: string | undefined;
+      let conflict: string | SymbolValue | undefined;
       const applied = MergePartialStructures(bound, RuntimePartialContributions(record.DeclarationIdentity ?? record.Declaration), (key) => {
         conflict ??= key;
       });
-      if (conflict) return Throw.TypeError('$1 is already declared on this interface', Value(conflict));
+      if (conflict !== undefined) return Throw.TypeError('$1 is already declared on this interface', propertyKeyValue(conflict));
       return GetTypeObject(CanonicalizeType(applied));
     }
     // proposal-runtime-types: everything that is NOT a generic alias fell
@@ -4095,11 +4095,11 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
       if (!nominalParams || nominalParams.length === 0) {
         return Throw.TypeError('$1 is not generic and takes no type arguments', displayType(record));
       }
-      let conflict: string | undefined;
+      let conflict: string | SymbolValue | undefined;
       const applied = MergePartialStructures({ ...record, Arguments: argRecords }, RuntimePartialContributions(record.DeclarationIdentity ?? record.Declaration), (key) => {
         conflict ??= key;
       });
-      if (conflict) return Throw.TypeError('$1 is already declared on this interface', Value(conflict));
+      if (conflict !== undefined) return Throw.TypeError('$1 is already declared on this interface', propertyKeyValue(conflict));
       return GetTypeObject(CanonicalizeType(applied));
     }
     // A Type Object of any other kind - a primitive that consumed no argument
