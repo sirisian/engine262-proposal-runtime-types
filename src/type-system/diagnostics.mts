@@ -40,21 +40,24 @@ export function TypeDiagnosticApplies(rule: TypeDiagnosticRule, node: ParseNode)
   return entry.applicability === 'always' || IsCheckedCode(node);
 }
 
-export function CreateTypeDiagnostic(rule: TypeDiagnosticRule, node: ParseNode, phase: TypeDiagnosticPhase,
+/** A more precise source span retains the owner's checked unit and declaration. */
+export function CreateTypeDiagnostic(rule: TypeDiagnosticRule, source: ParseNode | { owner: ParseNode, site: ParseNode }, phase: TypeDiagnosticPhase,
   message: string, ...args: readonly Formattable[]): ThrowCompletion {
   const entry = byRule.get(rule);
   if (!entry) throw new Error(`Unregistered type diagnostic rule: ${rule}`);
   if (!(entry.phases as readonly string[]).includes(phase)) throw new Error(`Invalid diagnostic phase for ${rule}: ${phase}`);
   const completion = (Throw.StaticTypeError as (message: string, ...args: readonly Formattable[]) => ThrowCompletion)(message, ...args);
-  const locate = (source: ParseNode | undefined): TypeDiagnosticLocation | undefined => source?.location
-    ? Object.freeze({ start: source.location.startIndex, end: source.location.endIndex, nodeType: source.type }) : undefined;
+  const locate = (part: ParseNode | undefined): TypeDiagnosticLocation | undefined => part?.location
+    ? Object.freeze({ start: part.location.startIndex, end: part.location.endIndex, nodeType: part.type }) : undefined;
+  const node = 'type' in source ? source : source.owner;
+  const site = 'type' in source ? source : source.site;
   const subject = node.type === 'CallExpression' ? node.CallExpression
     : node.type === 'NewExpression' ? node.MemberExpression : node;
   const declaration = subject?.type === 'IdentifierReference'
     ? locate(ResolveBindingDeclaration(subject, subject.name)?.node) : undefined;
   records.set(completion.Value, Object.freeze({
     code: entry.code, rule, phase, errorClass: 'StaticTypeError', checked: IsCheckedCode(node),
-    applicability: entry.applicability, unit: locate(CheckedCodeOwner(node)), location: locate(node),
+    applicability: entry.applicability, unit: locate(CheckedCodeOwner(node)), location: locate(site) ?? locate(node),
     arguments: Object.freeze(args.map((arg) => format(arg))),
     related: Object.freeze(declaration ? [Object.freeze({ ...declaration, role: 'declaration' as const })] : []),
   }));

@@ -83,6 +83,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   inertErrorConstruction: (site: ParseNode.NewExpression, selected: ParseNode,
     sourceOf: (node: ParseNode) => ParseNode | undefined) => boolean,
   intrinsicAdmission: (type: ParseNode.Type) => string | undefined,
+  primitiveConversion: (node: ParseNode.TypedConversionExpression) => boolean,
   bindingIsStableAtKnownInvocations: (read: ParseNode.IdentifierReference) => boolean,
   mayPrecede: (operation: ParseNode, observation?: ParseNode) => boolean,
   mayInvokeExternalCode: (observation: ParseNode | undefined, transparent: (operation: ParseNode) => boolean) => boolean,
@@ -366,6 +367,11 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     const declaration = ResolveBindingDeclaration(reference, reference.name);
     return declaration?.kind === 'class' && declaration.node.type === 'ClassDeclaration' ? declaration.node : undefined;
   };
+  // Share this proof with the Array origin screen. A type name alone
+  // cannot exclude a shadowing binding or an effectful conversion.
+  const primitiveConversion = (node: ParseNode.TypedConversionExpression): boolean =>
+    unwrap(node.Expression)?.type === 'NumericLiteral'
+      && /^(?:number|bigint|uint|int|float)/.test(intrinsicAdmission(node.Type) ?? '');
   const collectValues = () => GlobalEffectValues(nodes, {
     objectPrototype: realm.Intrinsics['%Object.prototype%'],
     arrayPrototype: realm.Intrinsics['%Array.prototype%'],
@@ -377,9 +383,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       return !declaration || declaration.kind === 'import' ? externalValue(node.name) : undefined;
     },
     globalBinding: (node) => globalName(node, true),
-    intrinsicAdmission,
-    primitiveConversion: (node) => unwrap(node.Expression)?.type === 'NumericLiteral'
-      && /^(?:number|bigint|uint|int|float)/.test(intrinsicAdmission(node.Type) ?? ''),
+    intrinsicAdmission, primitiveConversion,
     admissionType: (node) => {
       if (node.type !== 'BindingIdentifier' && node.type !== 'IdentifierReference') return undefined;
       if (node.type === 'BindingIdentifier') return (node.parent as { TypeAnnotation?: ParseNode.TypeAnnotation } | undefined)?.TypeAnnotation?.Type;
@@ -911,5 +915,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   const mayRelinkConstructor = (declaration: ParseNode, site?: ParseNode): boolean => values.exhausted()
     || values.constructorRelinks(declaration).some((change) => site && contains(site, change) || mayPrecede(change, site));
-  return { mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, affects, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

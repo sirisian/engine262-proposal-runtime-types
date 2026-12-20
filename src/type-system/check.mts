@@ -131,7 +131,7 @@ import { hasRefiningPositionalCall, type PositionalSlot } from './overload-refin
 import { fixedResultBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { fixedOverloadResultConflict } from './generic-overload-refinement.mts';
 import { WithoutFreshAccessors } from './inferred-binding.mts';
-import { type CheckedNumberView, type NumericEvidence, type NumericInputs, dependentCallSignature, independentCallSignature, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
+import { type CheckedNumberView, type NumericEvidence, type NumericInputs, dependentCallSignature, independentCallSignature, sharedArgumentConflict, resolveOverloadByTypes, countedRefinementWins, assignArguments, parameterReceiving, operatorTableKey, IsNumericIndexType, type OverloadSignature as OperatorSignature } from './overloads.mts';
 import { ambiguousOnOmittedTail, changesReferenceContract, coversPublishedSelector, inheritedArmConflict, losesArgumentLists, overrideReturnConflict, sameParameterTypes } from './inherited-method-contracts.mts';
 import { PlanReferenceArguments, admitsMissingValue } from './reference-rest.mts';
 import { ReferenceRoutePossible, type RoutingContribution } from './reference-routing.mts';
@@ -30409,7 +30409,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           ? (mem as unknown as { IdentifierName?: { name: string } | null }).IdentifierName?.name
           : undefined;
         if ((calledName === 'map' || calledName === 'flatMap') && callee?.Kind === 'function' && mem
-            && (provenArrayMembers ??= ProvenArrayMembers(root, surroundingAgent.currentRealmRecord)).has(mem)) {
+            && arrayMemberIsProven(mem)) {
           const recv = mem && (mem as unknown as { MemberExpression?: ParseNode }).MemberExpression
             ? staticType((mem as unknown as { MemberExpression: ParseNode }).MemberExpression)
             : null;
@@ -47972,13 +47972,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   let provenArrayMembers: ReadonlySet<ParseNode> | undefined;
+  const arrayMemberIsProven = (member: ParseNode): boolean => {
+    provenArrayMembers ??= ProvenArrayMembers(root, surroundingAgent.currentRealmRecord, globalBindingMutations.primitiveConversion);
+    return provenArrayMembers.has(member);
+  };
   const checkFixedArrayMutation = (call: ParseNode.CallExpression): void => {
     const member = patternExpression(call.CallExpression);
     if (member?.type !== 'MemberExpression') return;
     const name = memberKey(member);
     if (typeof name !== 'string' || !['push', 'pop', 'shift', 'unshift', 'splice'].includes(name)) return;
-    provenArrayMembers ??= ProvenArrayMembers(root, surroundingAgent.currentRealmRecord);
-    if (!provenArrayMembers.has(member)) return;
+    if (!arrayMemberIsProven(member)) return;
     const receiver = staticType(member.MemberExpression);
     // A tuple with neither a rest nor a defaulted position has exactly one
     // permitted length, as a stated-extent array has one extent
@@ -48024,8 +48027,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (member?.type !== 'MemberExpression') return;
     const name = memberKey(member);
     if (typeof name !== 'string' || !['reverse', 'sort', 'copyWithin', 'fill', 'splice'].includes(name)) return;
-    provenArrayMembers ??= ProvenArrayMembers(root, surroundingAgent.currentRealmRecord);
-    if (!provenArrayMembers.has(member)) return;
+    if (!arrayMemberIsProven(member)) return;
     const receiver = staticType(member.MemberExpression);
     if (receiver?.Kind !== 'tuple' || receiver.Elements.some((entry) => entry.Rest || entry.InitializerNode
       || entry.Type.Kind !== 'primitive' || !knownNonObject(entry.Type))) return;
@@ -48121,8 +48123,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const arrayContract = (member: ParseNode, receiver: TypeRecord, name: string): Known => {
-    provenArrayMembers ??= ProvenArrayMembers(root, surroundingAgent.currentRealmRecord);
-    if (!provenArrayMembers.has(member)) return anyTypeRecord;
+    if (!arrayMemberIsProven(member)) return anyTypeRecord;
     if (IsArraySearchMethod(name)) {
       // Search uses one union, including the elements of nested rests and
       // excluding zero-length runs. Keep value-dependent partitions dynamic.
@@ -48574,7 +48575,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   // #sec-published-return-types: selection uses declared signatures alone;
   // result inference and argument checking ask the same resolver in the current context.
-  const selectCallSignature = (c: object, supplied: readonly ParseNode[], callee: TypeRecord & { Kind: 'function' }, n: ParseNode, diagnose: boolean,
+  const selectCallSignature = (c: { Arguments?: readonly ParseNode[] | null }, supplied: readonly ParseNode[], callee: TypeRecord & { Kind: 'function' }, n: ParseNode, diagnose: boolean,
     evidence?: CallEvidence): SignatureRecord | null => {
     let sig: SignatureRecord | null = callee.Signatures.length === 1 ? callee.Signatures[0] : null;
     // An object-literal spread supplies names too (#sec-bindarguments), and
@@ -48795,8 +48796,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         if (diagnose && resolution.Kind === 'none') {
           // "It is a type error if ResolveOverload returns ~none~."
-          const completion = CreateTypeDiagnostic('rt-call-argument', n, diagnosticPhase, 'no declared signature accepts an argument of type $1', Value(argTypes.length ? displayType(argTypes[0] as TypeRecord) : '()')) as ThrowCompletion;
-          errors.push(completion.Value as ObjectValue);
+          // Diagnostics must not initiate a new numeric trial, even when
+          // ranking short-circuited before examining a later argument.
+          let untried = false;
+          const conflict = fresh || erased || c.Arguments?.some((a) => a.type === 'AssignmentRestElement') ? undefined
+            : sharedArgumentConflict(candidates, ordinaryTypes, namedItems, context, (i, target) => {
+              if (!inputs[i]) return numericArgumentAdmits(i, target);
+              const cached = tried?.[i]?.get(target);
+              if (cached === undefined) untried = true;
+              return cached;
+            });
+          if (conflict === undefined || untried) {
+            reportType('rt-call-argument', n, 'no declared signature accepts this call');
+          } else {
+            const completion = CreateTypeDiagnostic('rt-call-argument', { owner: n, site: sources[conflict] }, diagnosticPhase,
+              'no declared signature accepts this argument of type $1 at this position', Value(displayType(sourceTypes[conflict]!)));
+            errors.push(completion.Value as ObjectValue);
+          }
         } else if (diagnose && resolution.Kind === 'ambiguous') {
           // "and it is a type error if it returns ~ambiguous~."
           reportType('rt-ambiguous-call', n, 'the call is ambiguous between two declared signatures');
@@ -49342,8 +49358,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       //
       // An OVERLOADED name does not reach this: `resolveOverloadByTypes`
       // has already answered, and where no arm accepts the count it
-      // reports "no declared signature accepts an argument of type ...",
-      // which is the better diagnostic for a set.
+      // reports the failed call as a whole.
       // A CALL'S `ref` AND A DECLARATION'S MUST AGREE. #sec-reference-parameters-and-arguments:
       // a `ref` parameter is bound to the caller's LOCATION
       // and written through, so the call has to name one. Whether the

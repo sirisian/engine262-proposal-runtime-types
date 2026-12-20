@@ -36,7 +36,8 @@ export function RememberArrayIntrinsics(realm: Realm, prototype: ObjectValue): v
  * Calls in functions stand down because a later script can invoke them after
  * replacing a dependency.
  */
-export function ProvenArrayMembers(root: ParseNode, realm: Realm): ReadonlySet<ParseNode> {
+export function ProvenArrayMembers(root: ParseNode, realm: Realm,
+  primitiveConversion: (node: ParseNode.TypedConversionExpression) => boolean): ReadonlySet<ParseNode> {
   const result = new Set<ParseNode>();
   const definitions = new Map<string, ParseNode>();
   const ambiguous = new Set<string>();
@@ -84,6 +85,9 @@ export function ProvenArrayMembers(root: ParseNode, realm: Realm): ReadonlySet<P
     seen.add(node);
     if (['NumericLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral', 'BigIntLiteral'].includes(node.type)) return true;
     if (node.type === 'UnaryExpression' && ['+', '-'].includes(node.operator)) return node.UnaryExpression.type === 'NumericLiteral';
+    // Conversion of a numeral to a proven intrinsic numeric type leaves
+    // lookup intact. Do not unwrap arbitrary conversions or execute them.
+    if (node.type === 'TypedConversionExpression') return primitiveConversion(node);
     if (node.type === 'ArrayLiteral') return node.ElementList.every((entry) => literalInput(entry, new Set(seen)));
     // An enumerator is a constant of the program, read without running code.
     if (IsDeclaredEnumeratorRead(node, definitions, (name) => ambiguous.has(name) || written.has(name) || directEval)) return true;
@@ -161,7 +165,7 @@ export function ProvenArrayMembers(root: ParseNode, realm: Realm): ReadonlySet<P
   };
   // Constructors and other calls can invoke iterators or conversions whose
   // effects are absent from this syntax. Admit only this method subset and
-  // primitive String conversions; callback bodies are screened separately.
+  // primitive conversions proven here. Callback bodies are screened separately.
   const declarationOf = (name: string): ParseNode | null | undefined => {
     if (!definitions.has(name)) return undefined;
     return ambiguous.has(name) || written.has(name) ? null : definitions.get(name);
@@ -171,6 +175,10 @@ export function ProvenArrayMembers(root: ParseNode, realm: Realm): ReadonlySet<P
     && intrinsicData(realm.GlobalObject, Value(name)) === (realm.Intrinsics as unknown as Record<string, Value>)[`%${name}%`];
   const scalarInput = (argument: ParseNode): boolean => literalInput(argument) && unwrap(argument).type !== 'ArrayLiteral';
   for (const node of nodes) {
+    // A separate conversion can invoke a constructor or look up its
+    // target through a getter during type evaluation, even when written
+    // after the call. Screen it independently of the receiver and inputs.
+    if (node.type === 'TypedConversionExpression' && !primitiveConversion(node)) return result;
     if (node.type === 'NewExpression' && !EffectFreeConstruction(node, declarationOf, isGlobalIntrinsic, scalarInput)) return result;
     if (node.type !== 'CallExpression' || safe(node)) continue;
     if (node.CallExpression.type !== 'MemberExpression' || !safe(node.CallExpression)) return result;

@@ -102,8 +102,8 @@ test('known single-body results and inherited entries keep their diagnostic phas
   const parent = 'class B{n(y:uint8):uint8 where y>3 where return>4{return y;}}';
   const child = 'class D extends B{n(x:uint8):uint8 where return>0{';
   expect(observeScript(parent + child + 'return 1;}}')).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-return-contract' } });
-  expect(observeScript(parent + child + 'return x;}}function never(){new D().n(2);}'))
-    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
+  expect(observeScript(parent + child + 'return x;}}const Saved=D;function never(){new Saved().n(2);}'))
+    .toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied', phase: 'pre-evaluation' } });
 });
 
 test('a suspended method owns its returns inside a function with a different promise', () => {

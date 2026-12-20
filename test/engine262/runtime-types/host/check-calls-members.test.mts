@@ -9,7 +9,7 @@ test.each([
   'function take(x: uint8) {} function f() { take?.("s"); }',
   'function take(x: uint8) {} function f(o: any) { o?.[take("s")]; }',
   'function tag(strings: any, x: uint8) {} function f() { tag`x${"s"}`; }',
-  'class C<T: type> { constructor(x: T) {} } function f() { new C.<uint8>("s"); }',
+  'class C<T: type> { constructor(x: T) {} } function f() { new C.<uint8>("s"); } f();',
   'function f(o: { n: uint8 }) { new o.n(); }',
   'function f(x: { a: uint8 } | null) { x.a; }',
   'function f(x: { a: uint8 }) { x["a"] = "s"; }',

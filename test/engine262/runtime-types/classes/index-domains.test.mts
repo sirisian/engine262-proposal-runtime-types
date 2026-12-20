@@ -26,7 +26,7 @@ test.each(['"0"', '0', '-0', '(0:=uint32)', '"42"', '4294967294', '"4294967295"'
   },
 );
 
-test.each(['00', '01', '-0', '-1', '1.0', '1e2', ' 1', '4294967296', '10000000000', '1', 'x'])(
+test.each(['00', '01', '-0', '-1', '1.0', '1e2', ' 1', '4294967296', '10000000000', '\uFF11', 'x'])(
   'distinct ordinary name %s', async (key) => {
     const k = JSON.stringify(key);
     expect(await run(dict + 'const x:I={' + k + ':1};')).toMatchObject(early('RT_UNDECLARED_MEMBER'));

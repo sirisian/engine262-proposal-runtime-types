@@ -740,6 +740,17 @@ export function dependentCallSignature(sig: OverloadSignature, values: readonly 
   return { Parameters, bindings, original, contributions, pending, excluded: excluded || excludedBySpecialization(binders, bindings) };
 }
 
+function numericTier(tier: Tier | null, i: number, target: TypeRecord, numericArgumentAdmits?: NumericArgumentAdmission): Tier | null {
+  if (tier === null && target.Kind === 'union' && numericArgumentAdmits?.(i, target)) return Tier.Assignable;
+  // A join can lose the individual literals. A source trial or an
+  // evaluated BigInt can establish adaptation even without a type match.
+  if ((tier === Tier.Literal || tier === null) && isNumericValueType(target)) {
+    const fits = numericArgumentAdmits?.(i, target);
+    if (fits !== undefined) return fits ? Tier.Literal : null;
+  }
+  return tier;
+}
+
 function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[], valueTypes: readonly TypeRecord[],
   referenceAdmits?: (index: number, target: TypeRecord) => boolean, items?: ArgumentNames, numericArgumentAdmits?: NumericArgumentAdmission,
   establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission,
@@ -763,14 +774,7 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
       if (state === 'refuted' && tier !== null) return null;
     }
     if (argTypes[i].Kind === 'reference') return tier;
-    if (tier === null && target.Kind === 'union' && numericArgumentAdmits?.(i, target)) return Tier.Assignable;
-    // A join can lose the individual literals. A source trial or an
-    // evaluated BigInt can establish adaptation even without a type match.
-    if ((tier === Tier.Literal || tier === null) && isNumericValueType(target)) {
-      const fits = numericArgumentAdmits?.(i, target);
-      if (fits !== undefined) return fits ? Tier.Literal : null;
-    }
-    return tier;
+    return numericTier(tier, i, target, numericArgumentAdmits);
   };
   const admits = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
     if ((ref || target.Kind === 'reference') && referenceAdmits && !referenceAdmits(i, target)) return false;
@@ -836,6 +840,33 @@ function placeSignature(sig: OverloadSignature, count: number, items: ArgumentNa
   let offset = 0;
   const groups = items ? matched.counts.map((count) => Array.from({ length: count }, () => offset++)) : undefined;
   return { sig, receivers: matched.receivers, indices: Array.from({ length: count }, (_, i) => i), groups, omittedPlain: matched.omittedPlain };
+}
+
+/** Explain a completed ~none~ without selecting a preferred declaration.
+ * A fixed by-value list has only one routing once names are bound. Every
+ * declaration must reject just the same surviving source, with a compatible
+ * result. Never infer a failing slot from a failed search through placements. */
+export function sharedArgumentConflict(signatures: readonly OverloadSignature[], types: readonly TypeRecord[],
+  items: ArgumentNames | undefined, context: TypeRecord | undefined, cachedAdmission: NumericArgumentAdmission): number | undefined {
+  if (!types.length || types.some((type) => type.Kind !== 'primitive')) return undefined;
+  let shared: number | undefined;
+  for (const sig of signatures) {
+    if (sig.Untyped || sig.TypeParameters?.length || !sig.Parameters.every((p) => requiredValueParameter(p) && p.Type.Kind === 'primitive')) return undefined;
+    if (context && (!sig.ReturnType || !IsAssignable(sig.ReturnType, context))) return undefined;
+    const placed = placeSignature(sig, types.length, items, () => true);
+    if (!placed) return undefined;
+    let failed: number | undefined;
+    for (const [slot, index] of placed.indices.entries()) {
+      const target = placed.receivers[slot].type;
+      const tier = argumentTier(types[index], target);
+      if (numericTier(tier, index, target, cachedAdmission) !== null) continue;
+      if (failed !== undefined) return undefined;
+      failed = index;
+    }
+    if (failed === undefined || (shared !== undefined && failed !== shared)) return undefined;
+    shared = failed;
+  }
+  return shared;
 }
 
 /** #sec-contextual-types. A possible placement supplies no match rank.
