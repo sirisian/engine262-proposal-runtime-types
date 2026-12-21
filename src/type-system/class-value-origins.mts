@@ -534,6 +534,10 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
     const after = (site: ParseNode) => mayPrecede(node, site) && !skipped(site);
     const dynamicGlobal = root.type === 'Script' && mutations.dynamicSourceCalls.some(after);
     for (const [binding, value] of entry.values) {
+      if (value.invocationOnly) {
+        entry.values.delete(binding);
+        continue;
+      }
       if (binding.immutable) continue;
       const changes = (site: ParseNode): boolean => {
         if (!after(site)) return false;
@@ -557,13 +561,19 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
   const deferredEntry = (state: State, classInitialization = false): State => {
     const entry = copy(state);
     entry.live = true;
-    for (const binding of entry.values.keys()) {
+    for (const [binding, value] of entry.values) {
+      // A const can capture a different constructor on another invocation.
+      // Its first capture cannot establish what a deferred body will see.
+      if (value.invocationOnly) {
+        entry.values.delete(binding);
+        continue;
+      }
       // A direct Script write after every known call cannot change an earlier
       // read. Escaped writes and direct eval still withdraw the entry candidate.
       const orderedGlobalWrites = binding.global && bindingWrites.has(binding) && !captured.has(binding) && !directEvals.length;
       if (!binding.immutable && (written.has(binding) && !orderedGlobalWrites || classInitialization && binding.global)) entry.values.delete(binding);
       else if (!binding.immutable && binding.global) {
-        entry.values.set(binding, { ...entry.values.get(binding)!, deferredGlobal: true });
+        entry.values.set(binding, { ...value, deferredGlobal: true });
       }
     }
     return entry;

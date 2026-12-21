@@ -10982,7 +10982,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // a tuple - since those are the array's storage as much as the element is.
     // An element that is a reference is where the walk stops: the object it
     // refers to is not the window's.
-    const readonlyWindow = readonlyWindowBeneath(m);
+    const storeType = !sealedReceiver || sealedReceiver.Kind === 'any' ? readonlyStoreTypes(m) : staticType;
+    const readonlyWindow = readonlyWindowBeneath(m, storeType);
     if (readonlyWindow) {
       reportType('rt-readonly-store', expression, '$1 is read-only, so nothing is stored through it', Value(displayType(readonlyWindow)));
       return;
@@ -10990,7 +10991,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // #sec-readonly-inline-values: a `readonly` member's value that is stored
     // in the member is the member's storage, so a store to a field or position
     // of it is a store to the member.
-    const readonlyHolder = readonlyMemberBeneath(m);
+    const readonlyHolder = readonlyMemberBeneath(m, storeType);
     if (readonlyHolder !== null) {
       reportType('rt-readonly-store', expression, '$1 is a readonly member and its value is stored in it, so no part of that value can be assigned; assign a copy of the value to change it',
         typeof readonlyHolder === 'string' ? Value(readonlyHolder) : readonlyHolder);
@@ -11080,7 +11081,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const parts = shape?.Kind === 'intersection' ? shape.Members : shape ? [shape] : [];
       return parts.some((part) => part.Kind === 'object' && part.Properties.some((property) => keys.includes(property.key) && property.readonly));
     };
-    if (hasReadonlyMember(sealedReceiver)) {
+    if (hasReadonlyMember(storeType === staticType ? sealedReceiver : storeType(m.MemberExpression))) {
       reportType('rt-readonly-store', expression, '$1 is a readonly member and cannot be assigned', keys.length === 1 && typeof keys[0] !== 'string' ? keys[0] : Value(keys.map((key) => typeof key === 'string'
           ? key : key.Description instanceof JSStringValue ? `[${key.Description.stringValue()}]` : '[symbol]').join(' | ')));
     }
@@ -23749,12 +23750,71 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  const readonlyWindowBeneath = (target: ParseNode.MemberExpression): TypeRecord | null => {
+  // #sec-class-value-origin-order: keep a known invocation's result solely
+  // for the readonly store judgment. In particular, never declare the local
+  // with this type or use it to infer a return or authorize a reference.
+  const readonlyConstructions = new WeakMap<ParseNode, TypeRecord>();
+  const readonlyConstruction = (expression: ParseNode): Known => {
+    const node = patternExpression(expression)!;
+    if (node.type === 'NewExpression' && !node.PlacementArguments) {
+      const target = patternExpression(node.MemberExpression)!;
+      if (!classValueOrigins.get(target)?.invocationOnly) return null;
+      const origin = stableClassOrigin(target);
+      if (!origin) return null;
+      const instance = staticType(node, true);
+      if (!instance || !nominalClass(instance) || instance.Declaration !== origin.declaration) return null;
+      const selected = selectedClassCase(instance);
+      if (selected === 'open' || !constructionPreservesInstance(selected?.Declaration ?? instance.Declaration)) return null;
+      return instance;
+    }
+    if (node.type !== 'IdentifierReference') return null;
+    const binding = ResolveBindingDeclaration(node, node.name);
+    if (binding?.kind !== 'const') return null;
+    const instance = readonlyConstructions.get(binding.node);
+    if (!instance) return null;
+    // Follow the actual declaration in this activation. An inner function
+    // may use a capture from a different invocation, even at the same site.
+    const scope = binding.node.parent?.parent;
+    for (let at = node.parent; at; at = at.parent) {
+      if (at === scope) return instance;
+      if (functionBoundary(at) || at.type === 'FieldDefinition' || at.type === 'WithStatement') break;
+    }
+    return null;
+  };
+
+  type StoreType = (node: ParseNode) => Known;
+  // Project only the store path. Each query has its own answers. A field
+  // read into a new binding can copy the value and ends this path.
+  const readonlyStoreTypes = (target: ParseNode.MemberExpression): StoreType => {
+    const path: ParseNode.MemberExpression[] = [];
+    let base = patternExpression(target.MemberExpression)!;
+    while (base.type === 'MemberExpression') {
+      path.push(base);
+      base = patternExpression(base.MemberExpression)!;
+    }
+    let type = readonlyConstruction(base);
+    if (!type) return staticType;
+    const types = new Map<ParseNode, TypeRecord>([[base, type]]);
+    for (const member of path.reverse()) {
+      const key = memberKey(member);
+      if (key === undefined) break;
+      const receiver = operationalType(type);
+      // No method calls, index operators, conversions or getter evaluation.
+      const shape = structureOf(receiver);
+      const field = shape?.Kind === 'object' ? shape.Properties.find((p) => p.key === key) : undefined;
+      type = field && !field.optional ? field.type : sequencePropertyContribution(receiver, key);
+      if (!type) break;
+      types.set(member, type);
+    }
+    return (node) => types.get(patternExpression(node)!) ?? staticType(node);
+  };
+
+  const readonlyWindowBeneath = (target: ParseNode.MemberExpression, storeType: StoreType): TypeRecord | null => {
     let current: ParseNode = target;
     for (;;) {
       if (current.type !== 'MemberExpression' || !(current as ParseNode.MemberExpression).MemberExpression) return null;
       const base: ParseNode = patternExpression((current as ParseNode.MemberExpression).MemberExpression as ParseNode) ?? (current as ParseNode.MemberExpression).MemberExpression as ParseNode;
-      const baseType = staticType(base);
+      const baseType = storeType(base);
       if (isReadonlySpanReceiver(baseType as TypeRecord | null)) return baseType as TypeRecord;
       const inline = storedInline(baseType);
       if (!inline) return null;
@@ -23776,21 +23836,27 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * so a path from `this` through a member the constructor may write is not
    * refused at that member.
    */
-  const readonlyMemberBeneath = (target: ParseNode.MemberExpression): string | SymbolValue | null => {
-    const declaresReadonly = (type: Known, keys: readonly (string | SymbolValue)[]): boolean => {
+  const readonlyMemberBeneath = (target: ParseNode.MemberExpression, storeType: StoreType): string | SymbolValue | null => {
+    // A getter can return a copy. Stop there even when an earlier field
+    // is readonly. A writable field, in contrast, continues the path into
+    // its containing value. Use the same selected body as the member read.
+    type Storage = 'readonly' | 'writable' | 'unknown';
+    const memberStorage = (type: Known, keys: readonly (string | SymbolValue)[]): Storage => {
       const receiver = operationalType(type);
-      if (receiver?.Kind === 'union') return receiver.Members.some((member) => declaresReadonly(member, keys));
-      // A class's member is storage only where it is a FIELD. A getter with no
-      // setter reads as `readonly` too, and it answers a copy, or is a field
-      // in a subclass: a store through it is #sec-store-to-a-copy's to judge.
-      const cls = programClassOf(receiver);
-      if (cls) {
-        const declared = keys.length === 1 && typeof keys[0] === 'string' ? declaredClassMember(cls, keys[0], false) : null;
-        return declared?.kind === 'field' && nodeField<boolean>(declared.node, 'readonly') === true;
+      if (receiver?.Kind === 'union') {
+        const arms = receiver.Members.map((member) => memberStorage(member, keys));
+        if (arms.includes('readonly')) return 'readonly';
+        return arms.includes('unknown') ? 'unknown' : 'writable';
+      }
+      if (receiver && nominalClass(receiver) && !valueArrayBaseOf(receiver)) {
+        const selected = selectedClassCase(receiver);
+        const body = selected && selected !== 'open' ? instanceTypeOf(selected.Declaration) : receiver;
+        if (body?.Kind !== 'nominal' || !keys.every((key) => body.InstanceFieldKeys?.includes(key))) return 'unknown';
       }
       const shape = structureOf(receiver);
       const parts = shape?.Kind === 'intersection' ? shape.Members : shape ? [shape] : [];
-      return parts.some((part) => part.Kind === 'object' && part.Properties.some((property) => keys.includes(property.key) && property.readonly));
+      return parts.some((part) => part.Kind === 'object' && part.Properties.some((property) => keys.includes(property.key) && property.readonly))
+        ? 'readonly' : 'writable';
     };
     // What the member's own storage holds: a value type class, and an array of
     // fixed length or a tuple of value types. A primitive with no layout, as a
@@ -23811,7 +23877,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (base?.type !== 'MemberExpression') return null;
       const holder = base as ParseNode.MemberExpression;
       // A value of any other type is reached by reference, or is not certainly a value.
-      if (!heldInline(staticType(holder))) return null;
+      if (!heldInline(storeType(holder))) return null;
       if (!constructorMayWrite(holder)) {
         if (holder.PrivateIdentifier) {
           if (privateMember(holder)?.readonly) return `#${holder.PrivateIdentifier.name}`;
@@ -23824,8 +23890,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // A static member of a class named here: a `static readonly` field, and not a static getter.
             const declared = keys?.length === 1 && typeof keys[0] === 'string' ? declaredClassMember(named.node, keys[0], true) : null;
             if (declared?.kind === 'field' && nodeField<boolean>(declared.node, 'readonly') === true) return keys![0];
-          } else if (keys?.length && owner && declaresReadonly(staticType(owner), keys)) {
-            return keys[0];
+          } else if (keys?.length && owner) {
+            const storage = memberStorage(storeType(owner), keys);
+            if (storage === 'unknown') return null;
+            if (storage === 'readonly') return keys[0];
           }
         }
       }
@@ -31577,8 +31645,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           });
           if (results.length) return results.length === 1 ? results[0] : CanonicalizeType({ Kind: 'union', Members: results });
         }
-        // A known invocation can diagnose its constructor arguments. It cannot
-        // publish an inferred instance contract for subsequent activations.
+        // A known invocation can diagnose constructor arguments and readonly
+        // stores. It cannot publish an instance contract for later activations.
         if (!atKnownInvocation && target && classValueOrigins.get(target)?.invocationOnly) return null;
         const origin = target ? stableClassOrigin(target) : undefined;
         // An unapplied immutable constructor alias retains its lexical class
@@ -53628,6 +53696,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (n.TypeAnnotation && !(n as { Ref?: boolean }).Ref && declared && !refinementBaseOf(declared as TypeRecord)
               && ['ArrayLiteral', 'ObjectLiteral'].includes(unparenthesized(n.Initializer).type)) recordAggregateRefinements(n as ParseNode, declared as TypeRecord, n.Initializer);
             initialized = staticType(n.Initializer);
+            if (isConstDeclaration && !n.TypeAnnotation && !n.Ref) {
+              // Resolve the application here, before a shadowing declaration
+              // or a later effect could change how its arguments are read.
+              const instance = initialized ? null : readonlyConstruction(n.Initializer);
+              if (instance) journalSet(readonlyConstructions, n, instance);
+              else if (readonlyConstructions.has(n)) journalDelete(readonlyConstructions, n);
+            }
             // #sec-void-type: "It is a type error if an actual binding
             // declaration resolves to the void type, independently of whether
             // it has an initializer or that initializer is statically known."

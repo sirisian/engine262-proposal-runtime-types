@@ -575,8 +575,12 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     return false;
   };
   const inPattern = (read: ParseNode, operation: ParseNode): boolean => {
+    // A destructuring operation can run user code before a read in its
+    // pattern. An ordinary store first evaluates its reference, including
+    // the constructor in `new H().k.n = v`, before invoking any setter.
+    const target = operation.type === 'AssignmentExpression' ? unwrap(operation.LeftHandSideExpression) : undefined;
     const pattern = operation.type === 'LexicalBinding' || operation.type === 'VariableDeclaration' ? operation.BindingPattern
-      : operation.type === 'AssignmentExpression' ? operation.LeftHandSideExpression : undefined;
+      : target?.type === 'ArrayLiteral' || target?.type === 'ObjectLiteral' ? target : undefined;
     if (!pattern) return false;
     for (let at: ParseNode | undefined = read; at && at !== operation; at = at.parent) if (at === pattern) return true;
     return false;
