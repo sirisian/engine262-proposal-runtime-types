@@ -2,9 +2,8 @@ import { DescribeEntryContract } from './entry-predicate-contracts.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value } from '../value.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
-import { CallableGroupHostFor, SelectorDefaultOf } from './component-patterns.mts';
-import { assignTypeArguments } from './type-argument-order.mts';
-import { MatchSpecializationList, SpecializationPatternError, SpecializationPatternsOf } from './specialization-patterns.mts';
+import { CallableGroupHostFor, FixedValuePatternResolver, SelectorDefaultOf } from './component-patterns.mts';
+import { MatchSpecializationList, SpecializationPatternError } from './specialization-patterns.mts';
 import { IsSubtype, SameType } from './relations.mts';
 import { operatorTableKey } from './overloads.mts';
 import { appendOperations, type OperationSlots, instantiateClassBodySelf, makePrimitive, mentionsTypeParameter, MethodContractDeclaration, substituteTypeParameters, type PropertyTypeRecord, type SignatureRecord, type TypeRecord } from './records.mts';
@@ -72,21 +71,7 @@ export function PartialBindings(type: TypeRecord, part: PartialStructureContribu
     let matched;
     try {
       const slots = parameters.map((p) => ({ Name: p.BindingIdentifier.name, Variadic: !!p.IsVariadic, HasDefault: !!p.TypeParameterDefault }));
-      const fixed = new Map<ParseNode, ParseNode.TypeParameter>();
-      if (part.AdmitValuePattern && parameters.some((p) => p.IsValueParameter && !p.IsVariadic)) {
-        const patterns = SpecializationPatternsOf(part.Declaration.TypeParameters);
-        const assigned = assignTypeArguments(slots, patterns, patterns.map(() => undefined), () => true);
-        if (assigned.ok) parameters.forEach((p, i) => {
-          if (p.IsValueParameter && !p.IsVariadic) for (const pattern of assigned.runs[i]) {
-            if (pattern.type === 'LiteralType') fixed.set(pattern, p);
-          }
-        });
-      }
-      const resolve = (node: ParseNode): TypeRecord | null => {
-        const written = part.Resolve(node);
-        const parameter = fixed.get(node);
-        return written && parameter ? part.AdmitValuePattern!(parameter, written) : written;
-      };
+      const resolve = FixedValuePatternResolver(parameters, [part.Declaration.TypeParameters], part.Resolve, part.AdmitValuePattern);
       matched = MatchSpecializationList(part.Declaration.TypeParameters, slots, type.Arguments, CallableGroupHostFor(resolve, (a, b) => IsSubtype(a, b, [])),
       (q, args) => SelectorDefaultOf(parameters, q, args, part.Resolve));
     } catch (error) {
@@ -241,6 +226,14 @@ export function MergePartialStructures(
     }
     let added = BoundPartialStructure(type, part, bindings);
     if (!added) continue;
+    // A partial contributes to the prototype. An open ancestor can mask
+    // this contribution just as it can a method in the primary body.
+    const possible = type.PossibleInstanceFieldKeys;
+    if (isClass && !staticMembers && possible && added.Kind === 'object') {
+      added = { ...added, Properties: added.Properties.map((property) =>
+        (possible === 'any' || possible.includes(property.key)) && !type.InstanceFieldKeys?.includes(property.key)
+          ? { ...property, mayBeMasked: true as const } : property) };
+    }
     if (!structure) {
       structure = added;
       if (added.Kind === 'object') for (const property of added.Properties) keys.add(property.key);

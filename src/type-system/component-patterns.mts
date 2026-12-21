@@ -35,7 +35,7 @@ import {
 import type { CallableGroupHost } from './specialization-selection.mts';
 import { MetadataObjectFromType, packElementTypeOf, packElementAdmits, sameValuePackElement, valuePackDomains } from './runtime.mts';
 import { CanonicalizeType } from './intern.mts';
-import { libraryTypeParameterNames, orderTypeArguments, typeArgumentNameOf } from './type-argument-order.mts';
+import { assignTypeArguments, libraryTypeParameterNames, orderTypeArguments, typeArgumentNameOf } from './type-argument-order.mts';
 import { intrinsicParameters } from './intrinsic-generics.mts';
 
 type Argument = TypeRecord | number;
@@ -559,6 +559,31 @@ export function FixedTypeSubtrees(node: ParseNode, names: ReadonlySet<string>): 
   };
   visit(node);
   return out;
+}
+
+// #sec-bindtypearguments. Resolve a case's fixed numeric literals in
+// the same domain as the corresponding admitted arguments. Only direct
+// value slots participate. Nested patterns and packs have their own rules.
+export function FixedValuePatternResolver(parameters: readonly ParseNode.TypeParameter[], lists: readonly ParseNode.TypeParameters[],
+  resolve: (node: ParseNode) => TypeRecord | null, admit?: (parameter: ParseNode.TypeParameter, pattern: TypeRecord) => TypeRecord) {
+  if (!admit || !parameters.some((p) => p.IsValueParameter && !p.IsVariadic)) return resolve;
+  const slots = parameters.map((p) => ({ Name: p.BindingIdentifier.name, Variadic: !!p.IsVariadic, HasDefault: !!p.TypeParameterDefault }));
+  const fixed = new Map<ParseNode, ParseNode.TypeParameter>();
+  for (const list of lists) {
+    const patterns = SpecializationPatternsOf(list);
+    const assigned = assignTypeArguments(slots, patterns, patterns.map(() => undefined), () => true);
+    if (assigned.ok) parameters.forEach((p, i) => {
+      if (p.IsValueParameter && !p.IsVariadic) for (const pattern of assigned.runs[i]) {
+        if (pattern.type === 'LiteralType') fixed.set(pattern, p);
+      }
+    });
+  }
+  if (!fixed.size) return resolve;
+  return (node: ParseNode): TypeRecord | null => {
+    const written = resolve(node);
+    const parameter = fixed.get(node);
+    return written && parameter ? admit(parameter, written) : written;
+  };
 }
 
 /**

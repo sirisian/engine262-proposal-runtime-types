@@ -53,7 +53,7 @@ import { IsArraySearchMethod, IsArrayStoreMethod, ProvenArrayMembers } from './a
 import { specializedVectorMethod, vectorSpecialization, SetVectorConstantIndex, vectorIndexOf } from './vector-specialization.mts';
 import { BlockCapturesOf, MatchSpecializationList, SpecializationPatternError, NestedComponentCapturesOf, PrimitiveDeclaresParameters, SpecializationPatternsOf, ValidateSpecializationList } from './specialization-patterns.mts';
 import { AnalyzeCallableGroup, CompareSpecificity, type SelectionResult, SelectApplicableSpecialization, RecordOwnerClauseRejection, RecordDisjointCases } from './specialization-selection.mts';
-import { IsUnknownMetadataCapture, MatchComponentListRaw, MatchComponentOperand, SelectorDefaultOf, InstantiateComponentType, BindMetadataCaptures, CallableGroupHostFor, PrimitiveSlotParameters, MatchStandaloneCase, FixedTypeSubtrees } from './component-patterns.mts';
+import { IsUnknownMetadataCapture, MatchComponentListRaw, MatchComponentOperand, SelectorDefaultOf, InstantiateComponentType, BindMetadataCaptures, CallableGroupHostFor, FixedValuePatternResolver, PrimitiveSlotParameters, MatchStandaloneCase, FixedTypeSubtrees } from './component-patterns.mts';
 import { StaticIterationContribution, AsyncIterationContribution, StaticDelegationContribution, StaticFlatteningContribution } from './iteration-contribution.mts';
 import { FirstClassInlineCycle, type InlineField } from './inline-layout.mts';
 import { LiteralContributions, type LiteralEntry } from './literal-contributions.mts';
@@ -164,7 +164,7 @@ import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } f
 import { declaredConstraintOf, rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures } from './records.mts';
 import { ArgumentContexts, CompositeSourceArgument, FreshArraySpreadSource, SpreadArgumentReceivers } from './argument-construction.mts';
 import {
-  R, Throw, wellKnownSymbols, IsSymbolicPropertyKey, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, ClassTypeContextOf, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
+  R, Throw, wellKnownSymbols, IsSymbolicPropertyKey, InitializedSymbolKey, RegisterSymbolKeyDeclaration, RememberCheckedPropertyKey, ClassTypeContextOf, LexicalClassFamily, ClassFamilyIdentityOf, SpecializedClassConstructor,
 } from '#self';
 import { constructAlternatives, constructGroups, operationBody, appendOperations, constructResult, type OperationSlots, type FunctionRecord } from './records.mts';
 
@@ -10450,6 +10450,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (name && Object.hasOwn(wellKnownSymbols, name)) return wellKnownSymbols[name as keyof typeof wellKnownSymbols];
     }
     if (expression.type === 'IdentifierReference') {
+      // #sec-module-type-checking-order. A computed access can be the
+      // consumer's only dependence on an imported key. Revisit declarations
+      // and uses alike once an immutable producer binding can supply it.
+      if (!afterTypeEvaluation && !deferredStructuralKeys.has(root) && importedMemberKey(expression)) {
+        journalMembership(deferredStructuralKeys, root, true);
+      }
       for (let i = frames.length - 1; i >= 0; i -= 1) {
         const key = frames[i].constPropertyKeys.get(expression.name);
         if (key !== undefined) return key;
@@ -10818,11 +10824,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!key) return undefined;
     if (key.type === 'PropertyName') {
       const value = memberKey({ Expression: key.ComputedPropertyName });
-      // Publish the completed shape even if the only receiving judgment is
-      // in another module. Ordinary class definition still evaluates the key.
-      if (value === undefined && !afterTypeEvaluation && importedMemberKey(key.ComputedPropertyName)) {
-        journalMembership(deferredStructuralKeys, root, true);
-      }
       RememberCheckedPropertyKey(key, value);
       return value;
     }
@@ -13163,7 +13164,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       const family = completed.get('instance')!;
       const members = completed.get('members');
-      const instance = contextualErrorBase(family.Kind === 'nominal' && members ? { ...family, Structure: members } : family);
+      // A field name and its property must close over the same producer
+      // binding. Otherwise a selected field can miss the method it masks.
+      const completeKey = (key: string | SymbolValue) => IsSymbolicPropertyKey(key) && environment
+        ? InitializedSymbolKey(key, environment) ?? key : key;
+      const instance = contextualErrorBase(family.Kind === 'nominal' && members ? {
+        ...family,
+        Structure: members,
+        InstanceFieldKeys: family.InstanceFieldKeys?.map(completeKey),
+        PossibleInstanceFieldKeys: family.PossibleInstanceFieldKeys === 'any' ? 'any' : family.PossibleInstanceFieldKeys?.map(completeKey),
+        OpenAncestorFields: family.OpenAncestorFields && { localKeys: family.OpenAncestorFields.localKeys?.map(completeKey) },
+      } : family);
       classTypeMemo.set(n, instance);
       return instance;
     }
@@ -15142,7 +15153,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     { Declaration: ParseNode, Bindings: Map<string, TypeRecord> } | 'open' | undefined => {
     if (args.some((a) => typeof a !== 'number' && mentionsTypeParameter(a))) return 'open';
     type D = ParseNode & { TypeParameters?: ParseNode.TypeParameters | null };
-    const host = CallableGroupHostFor((n) => resolveType(n as ParseNode.Type), (a, b) => IsSubtype(a, b, []));
+    const binders = (primary as D).TypeParameters!.TypeParameterList;
+    const resolve = FixedValuePatternResolver(binders, (cases as D[]).map((d) => d.TypeParameters!),
+      (n) => resolveType(n as ParseNode.Type), admittedValueArgument);
+    const host = CallableGroupHostFor(resolve, (a, b) => IsSubtype(a, b, []));
     const labelOf = (d: D) => `\`${name}${(d.TypeParameters as { sourceText?: string } | null | undefined)?.sourceText ?? ''}\``;
     const members = ([primary, ...cases] as D[]).map((d) => ({
       Node: d, List: d.TypeParameters ?? null, Label: labelOf(d),
@@ -15159,7 +15173,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const owner = analysis.Owners.find((o) => o.Node === primary);
     if (!owner) return undefined;
-    const binders = (primary as D).TypeParameters!.TypeParameterList;
     const parameters = owner.Parameters!.map((p, i) => ({ ...p, DefaultSource: binders[i].TypeParameterDefault ?? undefined }));
     const defaults = new Map<number, TypeRecord | number | undefined>();
     let pendingDefault = false;
@@ -15492,9 +15505,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const preceding = parameters?.TypeParameterList.length && !IsPartialDeclaration(n) ? parts : undefined;
     const choice = base && nominalClass(base) ? selectedClassCase(base, (base.Declaration as ParseNode.ClassDeclaration).TypeParameters ?? undefined) : undefined;
     const chosen = choice === 'open' ? undefined : choice;
-    const resolvedBase = !choice && base && nominalClass(base) ? refineAncestorFields(base) : base;
-    const baseStructure = resolvedBase?.Kind === 'nominal' ? structureOf(resolvedBase, { choice, preceding }) : null;
-    const baseInstance = chosen ? instanceTypeOf(chosen.Declaration) : resolvedBase;
+    const baseInstance = base?.Kind === 'nominal' ? memberReceiver(base, choice, preceding) : base;
+    const baseStructure = baseInstance?.Kind === 'nominal' ? receiverStructure(baseInstance) : null;
     // #sec-typed-classes, #sec-replacement-values: a decorated base is a bounded
     // origin. Override and accessor checks hold for every subclass of it, so
     // they read its declared members; merged members, constructor signatures,
@@ -19605,8 +19617,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           : expressionOrigin && !expressionOrigin.arguments ? expressionOrigin.declaration : undefined;
         const interfaceDeclaration = selected?.type === 'InterfaceDeclaration' ? selected : undefined;
         const enumDeclaration = selected?.type === 'EnumDeclaration' ? selected : undefined;
-        const selectedClass = (): Known => classDeclaration
-          ? publishedClass?.declaration === classDeclaration ? publishedClass.record : instanceTypeOf(classDeclaration) : null;
+        const selectedClass = (): Known => {
+          if (!classDeclaration) return null;
+          if (publishedClass?.declaration !== classDeclaration) return instanceTypeOf(classDeclaration);
+          // Keep the evaluated family's identity, heritage and contracts.
+          // Its runtime record need not carry the checker's open selectors
+          // or completed public keys for a consuming module.
+          const { record } = publishedClass;
+          if (!afterTypeEvaluation || record.Kind !== 'nominal' || !importedDeclarationSourceModule(classDeclaration)) return record;
+          const declared = instanceTypeOf(classDeclaration);
+          return declared?.Kind === 'nominal' ? {
+            ...record,
+            Structure: declared.Structure,
+            InstanceFieldKeys: declared.InstanceFieldKeys,
+            PossibleInstanceFieldKeys: declared.PossibleInstanceFieldKeys,
+            OpenAncestorFields: declared.OpenAncestorFields,
+          } : record;
+        };
         const selectedInterface = (): Known => interfaceDeclaration
           ? interfaceTypeOfNode(interfaceDeclaration, interfaceDeclarations.get(intrinsicName)) : null;
         const selectedAlias = (): Known => aliasDeclaration ? lookupAlias(intrinsicName, aliasDeclaration)
@@ -21100,22 +21127,29 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return bindings;
   };
 
-  // Close selectors along the actual heritage path, without projecting a
-  // selected body's extra fields onto the shared family or a discarded body.
-  const refineAncestorFields = (owner: Nominal, seen = new Set<ParseNode>()): Nominal => {
+  // Close selectors along the actual heritage path. The receiver retains
+  // its family and arguments, but the selected body's storage and binders
+  // determine which inherited field can hide a prototype declaration.
+  const refineAncestorFields = (owner: Nominal, body: Nominal, selected: ReturnType<typeof selectedClassCase>, seen: Set<ParseNode>): Nominal => {
     const open = owner.OpenAncestorFields;
-    if (!open || !owner.Base || owner.Structure?.Kind !== 'object' || !owner.Arguments.length
-        || mentionsTypeParameter(owner) || seen.has(owner.Declaration)) return owner;
-    const params = (owner.Declaration as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList;
-    if (!params || params.length !== owner.Arguments.length) return owner;
-    const parent = substituteFreeTypeParameters(owner.Base, nominalBindings(params, owner.Arguments), params);
+    if (!open || !body.Base || owner.Structure?.Kind !== 'object' || !owner.Arguments.length
+        || mentionsTypeParameter(owner) || seen.has(owner.Declaration) || selected === 'open') return owner;
+    let parent: Known;
+    if (selected) {
+      const captures = (selected.Declaration as ParseNode.ClassDeclaration).TypeParameters?.Captures ?? [];
+      parent = substituteFreeTypeParameters(body.Base, selected.Bindings, captures);
+    } else {
+      const params = (owner.Declaration as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList;
+      if (!params || params.length !== owner.Arguments.length) return owner;
+      parent = substituteFreeTypeParameters(body.Base, nominalBindings(params, owner.Arguments), params);
+    }
     if (!parent || !nominalClass(parent) || mentionsTypeParameter(parent)) return owner;
     const choice = selectedClassCase(parent);
     if (choice === 'open') return owner;
     seen.add(owner.Declaration);
-    const instance = choice ? instanceTypeOf(choice.Declaration) : refineAncestorFields(parent, seen);
+    const instance = memberReceiver(parent, choice, undefined, seen);
     if (instance?.Kind !== 'nominal' || instance.OpenAncestorFields) return owner;
-    const shape = choice ? selectedClassStructure(parent, false, choice) : instance.Structure;
+    const shape = instance.Structure;
     if (shape?.Kind !== 'object') return owner;
     const possible = addPossibleFields(addPossibleFields(undefined, open.localKeys), instance.PossibleInstanceFieldKeys);
     const keys = new Set(owner.InstanceFieldKeys);
@@ -21136,18 +21170,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       PossibleInstanceFieldKeys: possible === 'any' ? possible : possible && [...possible], OpenAncestorFields: undefined };
   };
 
-  const structureOf = (t: Known, heritage?: { choice: ReturnType<typeof selectedClassCase>, preceding?: readonly ParseNode[] }): Known => {
-    if (t && nominalClass(t) && !contributionReceiverTypes.has(t)) {
-      const choice = heritage ? heritage.choice : selectedClassCase(t, (t.Declaration as ParseNode.ClassDeclaration).TypeParameters ?? undefined);
-      const selected = selectedClassStructure(t, false, choice);
-      if (selected) {
-        const receiver = { ...t, Structure: selected, PartialBaseStructure: selected };
-        t = receiver;
-      } else if (!choice && !heritage) {
-        t = refineAncestorFields(t);
+  const memberReceiver = (owner: Nominal, choice: ReturnType<typeof selectedClassCase>,
+    preceding?: readonly ParseNode[], ancestors?: Set<ParseNode>): Known => {
+    let receiver = owner;
+    let body = owner;
+    if (choice && choice !== 'open') {
+      const selected = selectedClassStructure(owner, false, choice);
+      const instance = instanceTypeOf(choice.Declaration);
+      if (selected && instance?.Kind === 'nominal') {
+        body = instance;
+        const view = { ...owner, Structure: selected, PartialBaseStructure: selected,
+          InstanceFieldKeys: body.InstanceFieldKeys, PossibleInstanceFieldKeys: body.PossibleInstanceFieldKeys,
+          OpenAncestorFields: body.OpenAncestorFields };
+        receiver = view;
       }
     }
-    t = withPartialStructure(t, false, heritage?.preceding);
+    // Merge the applicable prototype declarations before resolving instance
+    // lookup. The recursive walk only needs storage, which a partial cannot add.
+    const merged = ancestors ? receiver : withPartialStructure(receiver, false, preceding);
+    return merged?.Kind === 'nominal' && merged.OpenAncestorFields
+      ? refineAncestorFields(merged, body, choice, ancestors ?? new Set()) : merged;
+  };
+
+  const structureOf = (t: Known): Known => {
+    const receiver = t && nominalClass(t) && !contributionReceiverTypes.has(t)
+      ? memberReceiver(t, selectedClassCase(t, (t.Declaration as ParseNode.ClassDeclaration).TypeParameters ?? undefined))
+      : withPartialStructure(t);
+    return receiverStructure(receiver);
+  };
+
+  const receiverStructure = (t: Known): Known => {
     if (t && t.Kind === 'nominal') {
       let s = t.Structure;
       if (!s) {
