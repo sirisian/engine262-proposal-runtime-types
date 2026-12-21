@@ -3,6 +3,7 @@ import { DefaultValueOf } from '../type-system/runtime.mts';
 import { RequireType } from '../abstract-ops/runtime-types.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import type { Realm } from '../execution-context/Realm.mts';
+import { FulfillPromise } from '../abstract-ops/promise-operations.mts';
 import { EnsureCompletion, AbruptCompletion } from '../completion.mts';
 import { assignProps, bootstrapConstructor } from './bootstrap.mts';
 import { OnAbort, type AbortSignalObject } from './AbortController.mts';
@@ -42,29 +43,30 @@ import {
  * simulation rather than of the clause.
  */
 
+interface LockHolding {
+  readonly agent: Agent;
+}
+
 interface LockObject extends ObjectValue {
-  LockOwner: Agent | undefined;
+  LockOwner: LockHolding | undefined;
   LockWaiters: LockWaiter[];
 }
 
 interface LockWaiter {
-  readonly agent: Agent;
+  readonly lock: LockObject;
+  readonly holding: LockHolding;
   readonly realm: Realm;
   readonly capability: PromiseCapabilityRecord;
-  settled: boolean;
+  // A Condition restores the original holding, even on an abrupt wakeup.
+  readonly condition?: ConditionObject;
+  state: 'parked' | 'queued' | 'selected' | 'settled';
+  abortReason?: Value;
+  cancelAbort?: () => void;
+  withdrawOnExit?: () => void;
 }
 
 interface ConditionObject extends ObjectValue {
-  ConditionWaiters: ConditionWaiter[];
-}
-
-interface ConditionWaiter {
-  readonly agent: Agent;
-  readonly realm: Realm;
-  readonly capability: PromiseCapabilityRecord;
-  readonly lock: LockObject;
-  settled: boolean;
-  cancelAbort?: () => void;
+  ConditionWaiters: LockWaiter[];
 }
 
 function isLock(value: Value): value is LockObject {
@@ -107,7 +109,7 @@ function* LockConstructor(_args: Arguments, { NewTarget }: FunctionCallContext):
  * owner is known because Condition.wait must check it anyway.
  */
 function selfAcquireCheck(lock: LockObject) {
-  if (lock.LockOwner === surroundingAgent) {
+  if (lock.LockOwner?.agent === surroundingAgent) {
     return Throw.TypeError('$1 is not assignable to $2', Value('this Lock'), Value('a Lock the calling agent does not already own'));
   }
   return undefined;
@@ -121,16 +123,19 @@ function* Lock_hold(args: Arguments, { thisValue }: FunctionCallContext): ValueE
   if (refused !== undefined) {
     return refused;
   }
-  if (thisValue.LockOwner !== undefined) {
+  if (thisValue.LockOwner !== undefined || thisValue.LockWaiters.length !== 0) {
     return refuseBlocking('Lock.prototype.hold');
   }
   const callback = args[0] ?? Value.undefined;
-  thisValue.LockOwner = surroundingAgent;
+  const holding = { agent: surroundingAgent };
+  thisValue.LockOwner = holding;
   // "If callback returns an abrupt completion, the Lock is released and the
   // completion propagates, so the release has the force of a finally."
   const result = EnsureCompletion(yield* Call(callback, Value.undefined, []));
-  thisValue.LockOwner = undefined;
-  grantNextWaiter(thisValue);
+  if (thisValue.LockOwner === holding) {
+    thisValue.LockOwner = undefined;
+    grantNextWaiter(thisValue);
+  }
   if (result instanceof AbruptCompletion) {
     return result;
   }
@@ -146,11 +151,12 @@ function* Lock_acquire(_args: Arguments, { thisValue }: FunctionCallContext): Va
   if (refused !== undefined) {
     return refused;
   }
-  if (thisValue.LockOwner !== undefined) {
+  if (thisValue.LockOwner !== undefined || thisValue.LockWaiters.length !== 0) {
     return refuseBlocking('Lock.prototype.acquire');
   }
-  thisValue.LockOwner = surroundingAgent;
-  return CreateLockGuard(thisValue);
+  const holding = { agent: surroundingAgent };
+  thisValue.LockOwner = holding;
+  return CreateLockGuard(thisValue, holding);
 }
 
 /**
@@ -158,13 +164,16 @@ function* Lock_acquire(_args: Arguments, { thisValue }: FunctionCallContext): Va
  * method that releases it", so `using guard = lock.acquire()` holds the Lock for
  * the enclosing block. Disposing twice is a TypeError, as releasing twice is.
  */
-function CreateLockGuard(lock: LockObject): ObjectValue {
+function CreateLockGuard(lock: LockObject, holding: LockHolding): ObjectValue {
   const realm = surroundingAgent.currentRealmRecord;
   const guard = OrdinaryObjectCreate(realm.Intrinsics['%Object.prototype%'], []);
   let disposed = false;
   const dispose = CreateBuiltinFunction(function* disposeGuard(): ValueEvaluator {
     if (disposed) {
       return Throw.TypeError('$1 is not assignable to $2', Value('this lock guard'), Value('an undisposed lock guard'));
+    }
+    if (lock.LockOwner !== holding) {
+      return Throw.TypeError('$1 is not assignable to $2', Value('this lock guard'), Value('an active holding'));
     }
     disposed = true;
     lock.LockOwner = undefined;
@@ -187,58 +196,133 @@ function* Lock_asyncHold(_args: Arguments, { thisValue }: FunctionCallContext): 
   const realm = surroundingAgent.currentRealmRecord;
   const capability = X(NewPromiseCapability(realm.Intrinsics['%Promise%']));
   const waiter: LockWaiter = {
-    agent: surroundingAgent, realm, capability, settled: false,
+    lock: thisValue, holding: { agent: surroundingAgent }, realm, capability, state: 'queued',
   };
-  // "asyncHold while holding is not a deadlock and is permitted. The acquisition
-  // queues, and the holder may release from a later job before anything awaits
-  // the pending promise."
-  if (thisValue.LockOwner === undefined) {
-    thisValue.LockOwner = surroundingAgent;
-    grantTo(thisValue, waiter);
-  } else {
-    thisValue.LockWaiters.push(waiter);
-  }
+  thisValue.LockWaiters.push(waiter);
+  registerWait(waiter);
+  grantNextWaiter(thisValue);
   return capability.Promise;
 }
 
-/** Fulfil a waiter with the release function for the Lock it now holds. */
-function grantTo(lock: LockObject, waiter: LockWaiter): void {
-  waiter.settled = true;
-  const release = CreateBuiltinFunction(function* releaseFn(): ValueEvaluator {
-    // "The release function may be called once, by the agent that received it. A
-    // second call, or a call from another agent, is a TypeError exception.
-    // Tolerating a stale release would unlock a critical section that by then
-    // belongs to somebody else."
-    if (released) {
-      return Throw.TypeError('$1 is not assignable to $2', Value('this release function'), Value('an uncalled release function'));
+function registerWait(waiter: LockWaiter): void {
+  const { agent } = waiter.holding;
+  if (agent.threadLockRequests !== undefined) {
+    waiter.withdrawOnExit = () => {
+      withdrawWait(waiter);
+      const reason = Throw.TypeError('$1 is not assignable to $2', Value('an ended thread'), Value('a live Lock requester')).Value;
+      X(Call(waiter.capability.Reject, Value.undefined, [reason]));
+    };
+    agent.threadLockRequests.add(waiter.withdrawOnExit);
+  }
+  const signal = agent.threadAbortSignal;
+  if (signal === undefined) {
+    return;
+  }
+  // Registration may deliver an already pending abort synchronously.
+  agent.threadPendingWaits = (agent.threadPendingWaits ?? 0) + 1;
+  waiter.cancelAbort = OnAbort(signal as unknown as AbortSignalObject, () => {
+    if (waiter.state === 'settled') {
+      return;
     }
-    if (surroundingAgent !== waiter.agent) {
+    agent.threadAbortDelivered = true;
+    if (waiter.condition !== undefined) {
+      // Even an abrupt completion needs the original holding. If notify
+      // already queued reacquisition, keep that single position in the queue.
+      waiter.abortReason = signal.AbortSignalReason;
+      if (waiter.state === 'parked') {
+        unlinkWaiter(waiter.condition.ConditionWaiters, waiter);
+        reacquire(waiter);
+      }
+      return;
+    }
+    withdrawWait(waiter);
+    HostEnqueuePromiseJob(function* rejectJob(): PlainEvaluator {
+      X(Call(waiter.capability.Reject, Value.undefined, [signal.AbortSignalReason]));
+    }, waiter.realm, agent);
+  });
+}
+
+function unlinkWaiter(queue: LockWaiter[], waiter: LockWaiter): void {
+  const index = queue.indexOf(waiter);
+  Assert(index !== -1);
+  queue.splice(index, 1);
+}
+
+function finishWait(waiter: LockWaiter): void {
+  const { agent } = waiter.holding;
+  waiter.state = 'settled';
+  waiter.cancelAbort?.();
+  if (agent.threadAbortSignal !== undefined) {
+    Assert(agent.threadPendingWaits !== undefined && agent.threadPendingWaits > 0);
+    agent.threadPendingWaits -= 1;
+  }
+  if (waiter.withdrawOnExit !== undefined) {
+    agent.threadLockRequests!.delete(waiter.withdrawOnExit);
+  }
+}
+
+function withdrawWait(waiter: LockWaiter): void {
+  const { lock, condition } = waiter;
+  if (condition !== undefined && waiter.state === 'parked') {
+    unlinkWaiter(condition.ConditionWaiters, waiter);
+  } else {
+    unlinkWaiter(lock.LockWaiters, waiter);
+  }
+  finishWait(waiter);
+  grantNextWaiter(lock);
+}
+
+function createRelease(lock: LockObject, holding: LockHolding, realm: Realm): Value {
+  let released = false;
+  return CreateBuiltinFunction(function* releaseFn(): ValueEvaluator {
+    if (released || lock.LockOwner !== holding) {
+      return Throw.TypeError('$1 is not assignable to $2', Value('this release function'), Value('an active holding'));
+    }
+    if (surroundingAgent !== holding.agent) {
       return Throw.TypeError('$1 is not assignable to $2', Value('this release function'), Value('the agent that received it'));
     }
     released = true;
     lock.LockOwner = undefined;
     grantNextWaiter(lock);
     return Value.undefined;
-  } as never, 0, Value('release'), [], waiter.realm);
-  let released = false;
-  settleOn(waiter.agent, waiter.realm, waiter.capability.Resolve, release);
+  } as never, 0, Value('release'), [], realm);
 }
 
 function grantNextWaiter(lock: LockObject): void {
-  // Which waiter obtains a released Lock is implementation-defined; this takes
-  // them in arrival order, which the clause neither requires nor forbids.
-  const next = lock.LockWaiters.shift();
-  if (next === undefined || next.settled) {
+  // A selected waiter stays at the head until its job runs. It reserves
+  // the Lock without becoming an owner that can start a Condition wait.
+  const next = lock.LockWaiters[0];
+  if (lock.LockOwner !== undefined || next === undefined || next.state !== 'queued') {
     return;
   }
-  lock.LockOwner = next.agent;
-  grantTo(lock, next);
-}
-
-/** Settle a capability on ITS OWN agent's queue, where its reactions live. */
-function settleOn(agent: Agent, realm: Realm, settle: Value, value: Value): void {
-  HostEnqueuePromiseJob(function* settleJob(): PlainEvaluator {
-    X(Call(settle, Value.undefined, [value]));
+  next.state = 'selected';
+  const { holding, realm, capability } = next;
+  const { agent } = holding;
+  HostEnqueuePromiseJob(function* grantJob(): PlainEvaluator {
+    if (next.state !== 'selected') {
+      return;
+    }
+    Assert(lock.LockOwner === undefined && lock.LockWaiters[0] === next);
+    lock.LockWaiters.shift();
+    finishWait(next);
+    lock.LockOwner = holding;
+    if (agent.threadLockRequests !== undefined) {
+      agent.threadUnusedGrant = () => {
+        if (lock.LockOwner === holding) {
+          lock.LockOwner = undefined;
+          grantNextWaiter(lock);
+        }
+      };
+    }
+    if (next.condition === undefined) {
+      // Fulfil directly. Resolving would consult Function.prototype.then
+      // and could run user code before the owner receives the capability.
+      FulfillPromise(capability.Promise, createRelease(lock, holding, realm));
+    } else if (next.abortReason !== undefined) {
+      X(Call(capability.Reject, Value.undefined, [next.abortReason]));
+    } else {
+      FulfillPromise(capability.Promise, Value.undefined);
+    }
   }, realm, agent);
 }
 
@@ -272,7 +356,7 @@ function validateConditionCall(thisValue: Value, lockValue: Value) {
   }
   // "It is a TypeError exception if lock is not a Lock owned by the surrounding
   // agent."
-  if (lockValue.LockOwner !== surroundingAgent) {
+  if (lockValue.LockOwner?.agent !== surroundingAgent) {
     return Throw.TypeError('$1 is not assignable to $2', lockValue, Value('a Lock held by the calling agent'));
   }
   return undefined;
@@ -286,48 +370,27 @@ function* Condition_asyncWait(args: Arguments, { thisValue }: FunctionCallContex
   if (!isLock(lockValue)) {
     return Throw.TypeError('$1 is not assignable to $2', lockValue, Value('a Lock'));
   }
-  if (lockValue.LockOwner !== surroundingAgent) {
+  if (lockValue.LockOwner?.agent !== surroundingAgent) {
     return Throw.TypeError('$1 is not assignable to $2', lockValue, Value('a Lock held by the calling agent'));
   }
   const realm = surroundingAgent.currentRealmRecord;
   const capability = X(NewPromiseCapability(realm.Intrinsics['%Promise%']));
-  const waiter: ConditionWaiter = {
-    agent: surroundingAgent, realm, capability, lock: lockValue, settled: false,
+  const waiter: LockWaiter = {
+    lock: lockValue, holding: lockValue.LockOwner, realm, capability, condition: thisValue, state: 'parked',
   };
-  // Release and park in one step, so no notification is missed between them.
+  // Release and park in one step. A pending abort can then move this
+  // exact waiter to the Lock queue without losing the original holding.
   lockValue.LockOwner = undefined;
-  grantNextWaiter(lockValue);
   thisValue.ConditionWaiters.push(waiter);
-
-  // #sec-condition-cancellation: an abort wakes a parked waiter, "and the wait
-  // then completes abruptly with the signal's abort reason - AFTER reacquiring
-  // the Lock, so that the unwinding runs with the invariant the waiter was
-  // holding".
-  const signal = surroundingAgent.threadAbortSignal;
-  if (signal !== undefined) {
-    waiter.cancelAbort = OnAbort(signal as unknown as AbortSignalObject, () => {
-      if (waiter.settled) {
-        return;
-      }
-      waiter.settled = true;
-      waiter.agent.threadAbortDelivered = true;
-      waiter.agent.threadPendingWaits = Math.max(0, (waiter.agent.threadPendingWaits ?? 1) - 1);
-      waiter.lock.LockOwner = waiter.agent;
-      settleOn(waiter.agent, waiter.realm, waiter.capability.Reject, signal.AbortSignalReason);
-    });
-  }
-  surroundingAgent.threadPendingWaits = (surroundingAgent.threadPendingWaits ?? 0) + 1;
+  registerWait(waiter);
+  grantNextWaiter(lockValue);
   return capability.Promise;
 }
 
-function wakeConditionWaiter(waiter: ConditionWaiter): void {
-  waiter.settled = true;
-  waiter.cancelAbort?.();
-  waiter.agent.threadPendingWaits = Math.max(0, (waiter.agent.threadPendingWaits ?? 1) - 1);
-  // Reacquire before fulfilling, so "the code after the await holds the Lock
-  // exactly as the code after wait does".
-  waiter.lock.LockOwner = waiter.agent;
-  settleOn(waiter.agent, waiter.realm, waiter.capability.Resolve, Value.undefined);
+function reacquire(waiter: LockWaiter): void {
+  waiter.state = 'queued';
+  waiter.lock.LockWaiters.push(waiter);
+  grantNextWaiter(waiter.lock);
 }
 
 function* Condition_notify(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
@@ -335,8 +398,8 @@ function* Condition_notify(_args: Arguments, { thisValue }: FunctionCallContext)
     return Throw.TypeError('$1 is not assignable to $2', thisValue, Value('a Condition'));
   }
   const waiter = thisValue.ConditionWaiters.shift();
-  if (waiter !== undefined && !waiter.settled) {
-    wakeConditionWaiter(waiter);
+  if (waiter !== undefined) {
+    reacquire(waiter);
     return Value(1);
   }
   return Value(0);
@@ -347,14 +410,10 @@ function* Condition_notifyAll(_args: Arguments, { thisValue }: FunctionCallConte
     return Throw.TypeError('$1 is not assignable to $2', thisValue, Value('a Condition'));
   }
   const waiters = thisValue.ConditionWaiters.splice(0);
-  let woken = 0;
   for (const waiter of waiters) {
-    if (!waiter.settled) {
-      wakeConditionWaiter(waiter);
-      woken += 1;
-    }
+    reacquire(waiter);
   }
-  return Value(woken);
+  return Value(waiters.length);
 }
 
 // -- ThreadLocal ---------------------------------------------------------------

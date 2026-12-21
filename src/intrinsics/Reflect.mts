@@ -4,7 +4,7 @@ import { MetadataEntries } from '../type-system/metadata-keys.mts';
 import { registerIntrinsicEffectOrigins } from '../type-system/intrinsic-effect-origin.mts';
 import { ResolveConstructorOperand, SelectedDeclarationOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { JSStringValue, ObjectValue, ReferenceRunValue, ReferenceValue, Value, type Arguments } from '../value.mts';
-import { Q } from '../completion.mts';
+import { NormalCompletion, Q } from '../completion.mts';
 import {
   IsDecorationContextOpen, DeclareInverse } from '../abstract-ops/runtime-types.mts';
 import { type ClassLayout, IsValueType } from '../type-system/layout.mts';
@@ -81,7 +81,7 @@ export function* Reflect_apply(inputs: Arguments) {
 }
 
 /** https://tc39.es/ecma262/#sec-reflect.construct */
-function* Reflect_construct(inputs: Arguments) {
+export function* Reflect_construct(inputs: Arguments) {
   let [target = Value.undefined, argumentsList = Value.undefined, newTarget] = inputs;
   const view = surroundingAgent.feature('runtime-types') ? ConstructGroupsInFrame(ConstructViewOfResult(ArgumentResultOf(inputs, 0))) : undefined;
   if (surroundingAgent.feature('runtime-types')) target = Q(yield* ResolveConstructorOperand(target));
@@ -102,7 +102,7 @@ function* Reflect_construct(inputs: Arguments) {
   if (!view) return Q(yield* Construct(target, args, newTarget as FunctionObject));
   const contract = Q(yield* BindConstructView(view, target, CallArgumentItems(args)));
   const result = Q(yield* Construct(target, contract.args, newTarget as FunctionObject));
-  if (target === newTarget) return Q(yield* CheckConstructResult(result, contract.result));
+  if (target === newTarget) return yield* CheckConstructResult(NormalCompletion(result), contract.result);
   return result;
 }
 

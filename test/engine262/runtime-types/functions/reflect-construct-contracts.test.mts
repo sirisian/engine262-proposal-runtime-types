@@ -372,8 +372,16 @@ test('changing only a literal field attribute preserves the contribution and sup
 test('a checked structural list supplies its declared first slot, including an explicitly erased slot', () => {
   expect(resultProbe('function go(list: {0: Make, 1: any, length: number}) { return Reflect.apply(r, null, list); }',
     'go({0: Body, 1: [], length: 2})')).toBe('TypeError,1');
-  expect(resultProbe('function go(list: {0: any, 1: any, length: number}) { return Reflect.apply(r, null, list); }',
+  expect(resultProbe('function go(list: {readonly 0: any, 1: any, length: number}) { return Reflect.apply(r, null, list); }',
     'go({get 0(): Make { return k; }, 1: [], length: 2})')).toBe('ok,1');
+});
+
+test('an erased writable list slot still requires a setter on a fresh accessor', () => {
+  expect(observeScript(`
+    class R {} type Make = new () => R;
+    function go(list: {0: any, 1: any, length: number}) { return Reflect.apply(Reflect.construct, null, list); }
+    function use(k: Make) { go({get 0(): Make { return k; }, 1: [], length: 2}); }
+  `)).toMatchObject({ bodyEntered: false, diagnostic: { code: 'RT_ASSIGNABILITY', phase: 'static' } });
 });
 
 test('the adapters keep ordinary argument order and identity with runtime types disabled', () => {

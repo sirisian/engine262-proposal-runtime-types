@@ -1,6 +1,6 @@
-import { Q, X } from '../completion.mts';
+import { Q, X, type NormalCompletion } from '../completion.mts';
 import type { CallNumericInputs } from '../type-system/check.mts';
-import { type PlainEvaluator } from '../evaluator.mts';
+import { type PlainEvaluator, type ValueEvaluator } from '../evaluator.mts';
 import { type Arguments, ObjectValue, ReferenceRunValue, ReferenceValue, Value } from '../value.mts';
 import { CreateArrayFromList, CreateUnmappedArgumentsObject, surroundingAgent, Throw, ToBoolean } from '#self';
 import { CreateRefBinding, DeclarativeEnvironmentRecord } from '../execution-context/Environment.mts';
@@ -14,6 +14,7 @@ import { IsOfType, RuntimeTypeOf, currentTypeParameterFrame, instantiateTypeInFr
 import type { ConstructInput, NumericInputs } from '../type-system/overloads.mts';
 import { SameArgumentPlacement, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { EvaluateContractPredicate, LookupClassType, PopContractReturn, PushContractReturn } from '../abstract-ops/runtime-types.mts';
+import { RetainCheckedResult } from '../type-system/result-dependencies.mts';
 import { SameType } from '../type-system/relations.mts';
 import { BindCallArgumentItems, TrySelectCallView, type ForwardedNumbers } from './ArgumentListEvaluation.mts';
 
@@ -260,7 +261,8 @@ export function* BindConstructView(alternatives: readonly (readonly FunctionReco
   return { args, result: results };
 }
 
-export function* CheckConstructResult(value: Value, results: ConstructResultContract): PlainEvaluator<Value> {
+export function* CheckConstructResult(result: NormalCompletion<Value>, results: ConstructResultContract): ValueEvaluator {
+  const value = result.Value;
   const observations = new Map();
   const checked = new Map<BoundPredicate, ParseNode.WhereClause | undefined>();
   let refusal: ParseNode.WhereClause | undefined;
@@ -275,7 +277,12 @@ export function* CheckConstructResult(value: Value, results: ConstructResultCont
       failure = checked.get(predicate);
       if (failure) break;
     }
-    if (!failure) return value;
+    if (!failure) {
+      // A later inferred binding or return can require the very same local
+      // class. Its identity comes from the admitted view, never the object.
+      RetainCheckedResult(result, type);
+      return result;
+    }
     refusal ??= failure;
   }
   if (refusal) return refusedClause(refusal);

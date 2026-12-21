@@ -48,6 +48,7 @@ export class ThreadCluster {
   }
 
   addThread(agent: Agent): void {
+    agent.threadLockRequests = new Set();
     this.#threads.push(agent);
   }
 
@@ -55,6 +56,10 @@ export class ThreadCluster {
     const i = this.#threads.indexOf(agent);
     if (i >= 0) {
       this.#threads.splice(i, 1);
+      // No future job can accept a reservation or use an untouched grant.
+      agent.threadLockRequests?.forEach((withdraw) => withdraw());
+      agent.threadUnusedGrant?.();
+      agent.threadUnusedGrant = undefined;
     }
   }
 
@@ -150,6 +155,9 @@ export class ThreadCluster {
  * job at a time by whoever is driving.
  */
 export function runJobOn(agent: Agent, job: Job): void {
+  // Cancellation is checked before getting here. Once an owner job begins,
+  // exit alone cannot establish that the critical section is untouched.
+  agent.threadUnusedGrant = undefined;
   const previous = surroundingAgent;
   setSurroundingAgent(agent);
   try {

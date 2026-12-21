@@ -60,6 +60,49 @@ test('an exhausted budget abandons the type evaluation', () => {
   expect(runWithBudget(crossing, { steps: 100 })).toMatchObject({ Type: 'normal' });
 });
 
+test('deferred metadata checks share one source budget and a later Script starts fresh', () => {
+  const declaration = (iterations: number) => `
+    type LK = { lk?: boolean };
+    meta LK {
+      default = { lk: false };
+      subtype(sub, sup) {
+        let n = 0;
+        for (let i = 0; i < ${iterations}; i += 1) { n += i; }
+        return true;
+      }
+    }
+  `;
+  const check = (name: string) => `function ${name}(a: uint8.<{ lk: false }>) { let x: uint8.<{ lk: true }> = a; }`;
+  const checks = check('first') + check('second') + check('third');
+  const agent = new Agent({ features: ['runtime-types'] });
+  setSurroundingAgent(agent);
+  let bodyEntered = false;
+  agent.hostDefinedOptions.onNodeEvaluation = (node) => {
+    if (node.type === 'ScriptBody') bodyEntered = true;
+  };
+  const realm = new ManagedRealm({ typeEvaluationBudget: { steps: 1000 } });
+  const run = (source: string) => {
+    bodyEntered = false;
+    return EnsureCompletion(realm.evaluateScriptSkipDebugger(source));
+  };
+
+  // Install the hook separately. Only the unused functions need checking.
+  expect(run(declaration(60)).Type).toBe('normal');
+  const failure = run(checks);
+  expect(failure.Type).toBe('throw');
+  expect(bodyEntered).toBe(false);
+  expect(TypeDiagnosticOf(failure.Value)).toMatchObject({
+    code: 'RT_TYPE_EVALUATION_LIMIT', phase: 'pre-evaluation', errorClass: 'StaticTypeError',
+  });
+  for (const name of ['next', 'another', 'last']) {
+    expect(run(check(name)).Type).toBe('normal');
+    expect(bodyEntered).toBe(true);
+  }
+  expect(runWithBudget(declaration(60) + checks, { steps: 2400 })).toMatchObject({ Type: 'normal' });
+  const longer = EnsureCompletion(runWithBudget(declaration(180) + check('single'), { steps: 1000 }));
+  expect(TypeDiagnosticOf(longer.Value)?.code).toBe('RT_TYPE_EVALUATION_LIMIT');
+});
+
 test('exhaustion is not catchable by the evaluated code', () => {
   // "Exhaustion is not an abrupt completion the evaluated code can observe. No
   // `try` statement within the evaluation handles it." A hook that wraps its

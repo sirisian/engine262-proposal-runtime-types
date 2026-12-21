@@ -197,12 +197,7 @@ test('Condition: an abort wakes an asyncWait parked in a thread, holding the Loc
 // #sec-condition-cancellation: "A Lock acquisition is a checkpoint on the same
 // terms" as a wait, so an abort delivered while an `asyncHold` is queued behind a
 // held Lock wakes it and the acquisition completes abruptly with the abort reason.
-//
-// Pinned as `test.fails`: the engine delivers an abort to a parked `asyncWait` and
-// to `Atomics.waitAsync` but not to a queued `asyncHold`, which stays pending
-// and leaves the thread waiting. Flips to `test` when the acquisition is a
-// checkpoint.
-test.fails('Lock: an abort wakes an asyncHold queued behind a held Lock', () => {
+test('Lock: an abort wakes an asyncHold queued behind a held Lock', () => {
   const h = makeCluster(`
     globalThis.c = new AbortController();
     globalThis.lock = new Lock();
@@ -218,6 +213,283 @@ test.fails('Lock: an abort wakes an asyncHold queued behind a held Lock', () => 
   h.evaluate('c.abort("stop");');
   h.cluster.runUntilIdle();
   expect(h.log()).toBe('asking | abort: stop');
+});
+
+for (const order of ['abort first', 'release first']) {
+  test(`Lock: ${order} in one job withdraws only the pending acquisition`, () => {
+    const h = makeCluster(`
+      globalThis.c = new AbortController();
+      globalThis.reason = {};
+      globalThis.lock = new Lock();
+      globalThis.guard = lock.acquire();
+      async function want(name) {
+        try {
+          const release = await lock.asyncHold();
+          log.push('got ' + name);
+          release();
+        } catch (e) {
+          log.push('caught ' + name + ' ' + (e === reason));
+        } finally {
+          log.push('done ' + name);
+        }
+      }
+      want.callThread({ signal: c.signal }, 'A');
+    `);
+    h.cluster.runUntilIdle();
+    h.evaluate('want.callThread({}, "B");');
+    h.cluster.runUntilIdle();
+    expect(h.log()).toBe('');
+    h.evaluate(order === 'abort first'
+      ? 'c.abort(reason); guard[Symbol.dispose]();'
+      : 'guard[Symbol.dispose](); c.abort(reason);');
+    h.cluster.runUntilIdle();
+    expect(h.log().split(' | ').sort()).toEqual(['caught A true', 'done A', 'done B', 'got B']);
+    expect(h.evaluate('lock.hold(() => "free");')).toBe('free');
+  });
+}
+
+test('Lock: aborting a queued self-acquisition preserves the original release and rejects a retry', () => {
+  const h = makeCluster(`
+    globalThis.c = new AbortController();
+    globalThis.lock = new Lock();
+    async function owner() {
+      const release = await lock.asyncHold();
+      log.push('held');
+      try { await lock.asyncHold(); }
+      catch (e) { log.push(e); }
+      try { await lock.asyncHold(); }
+      catch (e) { log.push('retry ' + e); }
+      release();
+      log.push('released');
+    }
+    owner.callThread({ signal: c.signal });
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('held');
+  h.evaluate(`
+    (async () => {
+      const release = await lock.asyncHold();
+      log.push('other');
+      release();
+    })();
+    c.abort('stop');
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('held | stop | retry stop | released | other');
+  expect(h.evaluate('lock.hold(() => "free");')).toBe('free');
+});
+
+test('Lock: exit after fulfillment but before the first owner job gives the unused grant back', () => {
+  const h = makeCluster(`
+    globalThis.c = new AbortController();
+    globalThis.lock = new Lock();
+    globalThis.guard = lock.acquire();
+    async function owner() {
+      const release = await lock.asyncHold();
+      try { log.push('entered'); } finally { release(); }
+    }
+    owner.callThread({ signal: c.signal }).catch(e => log.push(e));
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate('guard[Symbol.dispose]();');
+  expect(h.cluster.runOneThreadJob()).toBe(true);
+  expect(h.log()).toBe('');
+  h.evaluate(`
+    (async () => {
+      const release = await lock.asyncHold();
+      log.push('next');
+      release();
+    })();
+    c.abort('stop');
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log().split(' | ').sort()).toEqual(['next', 'stop']);
+  expect(h.evaluate('lock.hold(() => "free");')).toBe('free');
+});
+
+test('Lock: a thread exiting with a pending acquisition cannot strand it or its observer', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    globalThis.guard = lock.acquire();
+    globalThis.pending = null;
+    function start() { pending = lock.asyncHold(); }
+    start.callThread();
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate(`
+    pending.catch(e => log.push(e instanceof TypeError));
+    (async () => {
+      const release = await lock.asyncHold();
+      log.push('next');
+      release();
+    })();
+    guard[Symbol.dispose]();
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('true | next');
+});
+
+test('Lock: a grant fulfills with the release function without consulting an inherited then', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    Object.defineProperty(Function.prototype, 'then', {
+      configurable: true, get() { log.push('read'); return undefined; }
+    });
+    (async () => {
+      const release = await lock.asyncHold();
+      delete Function.prototype.then;
+      release();
+      log.push('done');
+    })();
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('done');
+});
+
+test('Lock: a reservation is unavailable and cannot be used as an active holding', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    globalThis.cond = new Condition();
+    (async () => { const release = await lock.asyncHold(); release(); log.push('done'); })();
+    try { lock.acquire(); } catch (e) { log.push(e instanceof TypeError); }
+    try { cond.asyncWait(lock); } catch (e) { log.push(e instanceof TypeError); }
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('true | true | done');
+});
+
+for (const action of ['notify', 'abort', 'notify then abort', 'abort then notify']) {
+  test(`Condition: ${action} waits for the intervening owner to release`, () => {
+    const h = makeCluster(`
+      globalThis.c = new AbortController();
+      globalThis.lock = new Lock();
+      globalThis.cond = new Condition();
+      async function wait() {
+        const release = await lock.asyncHold();
+        log.push('held');
+        try { await cond.asyncWait(lock); log.push('woke'); }
+        catch (e) { log.push(e); }
+        finally { release(); log.push('released'); }
+      }
+      wait.callThread({ signal: c.signal });
+    `);
+    h.cluster.runUntilIdle();
+    h.evaluate('globalThis.guard = lock.acquire();');
+    for (const step of action.split(' then ')) {
+      h.evaluate(step === 'notify' ? 'cond.notify();' : 'c.abort("stop");');
+    }
+    h.cluster.runUntilIdle();
+    expect(h.log()).toBe('held');
+    h.evaluate('guard[Symbol.dispose]();');
+    h.cluster.runUntilIdle();
+    expect(h.log()).toBe(action === 'notify' ? 'held | woke | released' : 'held | stop | released');
+    expect(h.evaluate('lock.hold(() => "free");')).toBe('free');
+  });
+}
+
+test('Condition: an aborted waiter cannot consume the next notification', () => {
+  const h = makeCluster(`
+    globalThis.c = new AbortController();
+    globalThis.lock = new Lock();
+    globalThis.cond = new Condition();
+    async function wait(name) {
+      const release = await lock.asyncHold();
+      try { await cond.asyncWait(lock); log.push(name); }
+      catch (e) { log.push(e); }
+      finally { release(); }
+    }
+    wait.callThread({ signal: c.signal }, 'A');
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate('wait.callThread({}, "B");');
+  h.cluster.runUntilIdle();
+  h.evaluate('c.abort("stop"); log.push(cond.notify());');
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('1 | stop | B');
+});
+
+test('Condition: the original release function cannot discharge another holding on the same agent', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    globalThis.cond = new Condition();
+    globalThis.release = null;
+    (async () => {
+      release = await lock.asyncHold();
+      await cond.asyncWait(lock);
+      release();
+      log.push('released');
+    })();
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate(`
+    const guard = lock.acquire();
+    try { release(); } catch (e) { log.push(e instanceof TypeError); }
+    cond.notify();
+    guard[Symbol.dispose]();
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('true | released');
+  expect(h.evaluate('lock.hold(() => "free");')).toBe('free');
+});
+
+test('Condition: a suspended guard can only dispose its original holding after reacquisition', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    globalThis.cond = new Condition();
+    globalThis.guard = lock.acquire();
+    (async () => {
+      await cond.asyncWait(lock);
+      guard[Symbol.dispose]();
+      log.push('disposed');
+    })();
+    const other = lock.acquire();
+    try { guard[Symbol.dispose](); } catch (e) { log.push(e instanceof TypeError); }
+    cond.notify();
+    other[Symbol.dispose]();
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('true | disposed');
+  expect(h.evaluate('lock.hold(() => "free");')).toBe('free');
+});
+
+test('Condition: a selected reacquisition can still deliver the abort with the lock held', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    globalThis.cond = new Condition();
+    globalThis.c = new AbortController();
+    async function worker() {
+      const release = await lock.asyncHold();
+      try { await cond.asyncWait(lock); }
+      catch (e) { log.push(e); }
+      finally { release(); log.push('released'); }
+    }
+    worker.callThread({ signal: c.signal });
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate('cond.notify(); c.abort("stop");');
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('stop | released');
+  expect(h.evaluate('lock.hold(() => "free");')).toBe('free');
+});
+
+test('Lock: exit withdrawing a selected unobserved grant leaves the next request live', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    globalThis.pending = null;
+    function start() { pending = lock.asyncHold(); }
+    start.callThread();
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate(`
+    pending.catch(e => log.push(e instanceof TypeError));
+    (async () => {
+      const release = await lock.asyncHold();
+      log.push('next');
+      release();
+    })();
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('true | next');
 });
 
 // -- The blocking forms where an agent cannot block ------------------------------

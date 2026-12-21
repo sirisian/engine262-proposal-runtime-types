@@ -345,8 +345,8 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
       Q(yield* StampTypedCollection(constructed, inherited));
     }
   }
-  if (resultContract) Q(yield* CheckConstructResult(constructed, resultContract));
   const result = TransferTypeResultContext(completion, NormalCompletion(constructed));
+  if (resultContract) return yield* CheckConstructResult(result, resultContract);
   const description = newExpression && ComputedConstructionOf(newExpression);
   if (description && actualConstructor instanceof ObjectValue) {
     const applied = (LookupClassType(actualConstructor) as { TypeRecord?: TypeRecord } | undefined)?.TypeRecord;

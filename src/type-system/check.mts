@@ -19235,9 +19235,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   const checkedConstructSignature = (fn: FunctionRecord, at: ParseNode, omitted = false): FunctionRecord => {
     const signature = fn.Signatures[0];
-    const result = omitted ? makePrimitive('object') : constructResult(signature.Return!);
-    if (!result) reportType('rt-type-required', at, '$1', Value('a construct signature requires an object result'));
-    return { Kind: 'function', Signatures: [{ ...signature, Return: result ?? neverType,
+    // An unresolved written result keeps its ordinary evaluation obligation.
+    // Only a resolved result can establish a formation error.
+    const result = omitted ? makePrimitive('object') : signature.Return && constructResult(signature.Return);
+    if (result === undefined) reportType('rt-type-required', at, '$1', Value('a construct signature requires an object result'));
+    return { Kind: 'function', Signatures: [{ ...signature, Return: result === undefined ? neverType : result,
       ...(at.type === 'MethodSignature' ? { [MethodContractDeclaration]: at, ConstructContract: checkedConstructContract(at) } : {}) }] };
   };
   const operationSlotsOf = (members: readonly ParseNode[]): OperationSlots => {
@@ -21115,13 +21117,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   type Nominal = Extract<TypeRecord, { Kind: 'nominal' }>;
   // An imported annotation, value or call result can still carry the
-  // link-time member template. Use the completed producer keys and field
-  // selectors only for the same evaluated family. Keep this application's
-  // arguments, captures, actual heritage and contracts.
+  // link-time member template. A class local to a factory can still be
+  // symbolic on both sides. Its declaration supplies member keys without
+  // choosing an activation. Never mix that template with a concrete family.
   const importedMemberView = (owner: Nominal): Nominal => {
-    if (!afterTypeEvaluation || root.type !== 'Module' || !owner.DeclarationIdentity || !foreignDeclaration(owner.Declaration)) return owner;
+    if (!afterTypeEvaluation || root.type !== 'Module' || !foreignDeclaration(owner.Declaration)) return owner;
     const declared = instanceTypeOf(owner.Declaration);
     if (declared?.Kind !== 'nominal' || declared.DeclarationIdentity !== owner.DeclarationIdentity
+        || (!owner.DeclarationIdentity && (owner.Constructor || declared.Constructor))
         || !declared.Structure || declared.Structure === owner.Structure) return owner;
     return {
       ...owner,
@@ -29689,7 +29692,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return withPatternScope(node, () => {
       let type = aggregateValue(withPartialStructure(inferStaticType(node, atKnownInvocation)));
-      if (node.type === 'NewExpression' && constructionMayReplaceInstance(type, node)) return null;
       if ((!type || type.Kind === 'any') && (node.type === 'IdentifierReference' || node.type === 'MemberExpression'
         || node.type === 'LogicalANDExpression' || node.type === 'LogicalORExpression' || node.type === 'CoalesceExpression')
         && producesTypedInitializer(node, true)) type = immutableCallable(node) ?? type;
@@ -31862,6 +31864,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           });
           if (results.length) return results.length === 1 ? results[0] : CanonicalizeType({ Kind: 'union', Members: results });
         }
+        // #sec-construct-signatures checks even a replacement against its
+        // promised result above. Only a conclusion drawn from the class
+        // constructor itself needs proof that construction keeps the instance.
+        const fromConstructor = (type: Known): Known => constructionMayReplaceInstance(type, node) ? null : type;
         // A known invocation can diagnose constructor arguments and readonly
         // stores. It cannot publish an instance contract for later activations.
         if (!atKnownInvocation && target && classValueOrigins.get(target)?.invocationOnly) return null;
@@ -31869,20 +31875,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // An unapplied immutable constructor alias retains its lexical class
         // declaration. Application bindings still belong to their source use.
         const application = target?.type === 'TypeArgumentsExpression' ? target : undefined;
-        if (origin?.arguments && !application) return retainPackConstruction(node, selectedConstructorInstance(origin));
+        if (origin?.arguments && !application) return fromConstructor(retainPackConstruction(node, selectedConstructorInstance(origin)));
         // A result belongs to the constructor captured at this read, including
         // a replacement selected before this expression. An open value binding
         // supplies no inferred instance through its declaration's type name.
         if (origin && !application) {
           const declared = instanceTypeOf(origin.declaration);
-          return origin.self ? classBodySelfType(origin.self) : ownBodyConstruction(node, declared) ?? constructedType(node, declared);
+          return fromConstructor(origin.self ? classBodySelfType(origin.self) : ownBodyConstruction(node, declared) ?? constructedType(node, declared));
         }
         if (target && target.type === 'IdentifierReference' && !application) {
           const targetName = (target as { name: string }).name;
           // Question AI, AI1: `new` of a type alias of a class constructs the
           // class, an application of a generic one included.
           const aliased = ResolveBindingDeclaration(target, targetName)?.kind === 'type' ? calleeClassType(target, null) : null;
-          if (aliased) return aliased;
+          if (aliased) return fromConstructor(aliased);
           // A BUILTIN constructor, where the
           // call determines its own answer. `classTypeOf` knows only declared
           // classes, so `new WeakRef(_k_)` and `new Error("x")` were ~any~.
@@ -32044,7 +32050,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                     ? arg.Elements.map((element) => element.Type) : [arg]);
                   const result = CanonicalizeType({ ...base, Arguments: written });
                   if (result.Kind === 'nominal') computedConstructions.set(node, result);
-                  return result;
+                  return fromConstructor(result);
                 }
               }
               // An argument naming an enclosing declaration's parameter - a
@@ -32188,10 +32194,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 const ordered = orderTypeArgumentsShared(specParams.map((q) => q.BindingIdentifier.name), valueArgs, argNameAt);
                 const completed = fillClassDefaults(base, ordered.ok ? ordered.ordered : valueArgs, node);
                 if (completed.some((a) => typeof a !== 'number' && a.Kind === 'deferred' && a.DefaultNode)) return null;
-                return CanonicalizeType({ ...base, Arguments: completed });
+                return fromConstructor(CanonicalizeType({ ...base, Arguments: completed }));
               }
             }
-            return base;
+            return fromConstructor(base);
           }
         }
         return null;

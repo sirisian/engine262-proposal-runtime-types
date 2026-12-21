@@ -40,7 +40,7 @@ import { DefaultValueOf, IsOfType, SpecializedFunctionSignatureOf } from '../typ
 import { substituteTypeParameters, type TypeRecord } from '../type-system/records.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { ForwardArgumentResults, ForwardConstructView } from '../type-system/result-dependencies.mts';
-import { Reflect_apply } from '../intrinsics/Reflect.mts';
+import { Reflect_apply, Reflect_construct } from '../intrinsics/Reflect.mts';
 import { FunctionProto_apply, FunctionProto_call, FunctionProto_toString, type BoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
 import {
   currentTypeParameterFrame, copyTypeParameterFrame, pushTypeParameterFrame, popTypeParameterFrame,
@@ -1225,6 +1225,9 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
     // Dispatch/specialization wrappers forward the selected invocation's
     // checked result. The built-in call frame is not another value boundary.
     if (forwardsResult || SelectionOfValue(F) !== undefined) return TransferResultDependency(completion, returned);
+    // Reflect.construct publishes a checked result only for direct
+    // construction. Preserve its admission through the native return frame.
+    if (F.nativeFunction === Reflect_construct) return TransferResultDependency(completion, returned, false);
     // A genuine call adapter returns the target's checked constructor view.
     // This result grants no reference permission and carries no fresh literal.
     if (F.nativeFunction === FunctionProto_call || F.nativeFunction === FunctionProto_apply || F.nativeFunction === Reflect_apply) {

@@ -189,6 +189,12 @@ export class Agent {
    */
   threadPendingWaits?: number;
 
+  // Outstanding Lock and Condition requests belong to the requesting agent.
+  // A fresh grant can still be returned on exit until its first owner job.
+  threadLockRequests?: Set<() => void>;
+
+  threadUnusedGrant?: (() => void) | undefined;
+
   // NON-SPEC
   /** Evaluate an evaluator. It will skip the debugger if the agent is already debugger-paused. */
   evaluate<T extends Value>(evaluator: ValueEvaluator<T>, onFinished: (completion: NormalCompletion<T> | ThrowCompletion) => void, evaluationOptions?: ResumeEvaluateOptions | false): void {

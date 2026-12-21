@@ -237,7 +237,7 @@ function* FulfillTypedPromise(promise: PromiseObject, value: Value): PlainEvalua
 }
 
 /** https://tc39.es/ecma262/#sec-fulfillpromise */
-function FulfillPromise(promise: PromiseObject, value: Value) {
+export function FulfillPromise(promise: PromiseObject, value: Value) {
   Assert(promise.PromiseState === 'pending');
   const reactions = promise.PromiseFulfillReactions;
   promise.PromiseResult = value;
