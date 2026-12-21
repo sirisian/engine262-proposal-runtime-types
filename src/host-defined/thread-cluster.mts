@@ -34,6 +34,8 @@ export class ThreadCluster {
    */
   selfDriven = false;
 
+  pumpScheduled = false;
+
   #threads: Agent[] = [];
 
   #order: Agent[] = [];
@@ -49,6 +51,7 @@ export class ThreadCluster {
 
   addThread(agent: Agent): void {
     agent.threadLockRequests = new Set();
+    agent.threadUnusedGrants = new Map();
     this.#threads.push(agent);
   }
 
@@ -56,10 +59,11 @@ export class ThreadCluster {
     const i = this.#threads.indexOf(agent);
     if (i >= 0) {
       this.#threads.splice(i, 1);
+      agent.threadCancellation?.close();
       // No future job can accept a reservation or use an untouched grant.
       agent.threadLockRequests?.forEach((withdraw) => withdraw());
-      agent.threadUnusedGrant?.();
-      agent.threadUnusedGrant = undefined;
+      agent.threadUnusedGrants?.forEach((release) => release());
+      agent.threadUnusedGrants?.clear();
     }
   }
 
@@ -87,11 +91,8 @@ export class ThreadCluster {
     const agent = ready[startAt === -1 ? 0 : startAt];
     this.#order.push(agent);
     const job = agent.jobQueue.shift()!;
-    // proposal-runtime-types #sec-thread-cancellation: taking a job from the queue
-    // IS a cancellation checkpoint. An aborted thread runs nothing further, and
-    // because the body, every await resumption inside it, and every trailing
-    // microtask are all jobs of this queue, checking here covers all of them
-    // without naming them separately.
+    // Suspended code observes cancellation through its own resumption.
+    // Only an idle agent with no delivery in progress abandons its queue.
     if (agent.threadAbortSignal?.AbortSignalAborted === true && agent.threadAbortDelivered !== true) {
       agent.jobQueue.clearForAbort?.();
       return true;
@@ -155,15 +156,15 @@ export class ThreadCluster {
  * job at a time by whoever is driving.
  */
 export function runJobOn(agent: Agent, job: Job): void {
-  // Cancellation is checked before getting here. Once an owner job begins,
-  // exit alone cannot establish that the critical section is untouched.
-  agent.threadUnusedGrant = undefined;
   const previous = surroundingAgent;
   setSurroundingAgent(agent);
   try {
     runSingleJobInQueue(job, (error: Value) => {
       agent.hostDefinedOptions.uncaughtExceptionTrackers?.forEach((tracker) => tracker(error));
-    }, () => {});
+    }, () => {
+      // A self-abort cannot tear down the job that is still registering its await.
+      agent.threadCancellation?.checkpoint();
+    });
   } finally {
     setSurroundingAgent(previous);
   }

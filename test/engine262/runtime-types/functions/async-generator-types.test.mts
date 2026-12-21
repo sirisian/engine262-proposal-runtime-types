@@ -1,10 +1,16 @@
 import { expect, test } from 'vitest';
 import { evaluated, expectThrown, settledAfterJobs, ok, expectStaticTypeError } from '../harness.mts';
 
-/**
- * Annotations on an `async` function or a generator are not enforced; this
- * suite covers what has landed.
- */
+// A promise-returning async function creates its promise before parameter
+// admission. Generators, including async generators, still throw at the call.
+function expectRejectedParameter(declarations: string): void {
+  expect(settledAfterJobs(`globalThis.settled = 'pending';
+    ${declarations}
+    h("nope").then(
+      () => { globalThis.settled = 'fulfilled'; },
+      error => { globalThis.settled = error instanceof TypeError ? 'TypeError' : 'other'; }
+    );`)).toBe('TypeError');
+}
 
 test('a typed async arrow parses and runs', () => {
   // `async (a: uint8) => a` is first parsed as a CALL, and inside a call
@@ -39,9 +45,9 @@ test('a plain parameter is enforced on every async and generator form', () => {
   // `IteratorBindingInitialization`'s own path, which made the gap look
   // narrower than it was.
   expectThrown('function* g(a: uint8) { yield a; } function h(x) { return g(x).next(); } h("nope");');
-  expectThrown('async function f(a: uint8) { return a; } function h(x) { return f(x); } h("nope");');
+  expectRejectedParameter('async function f(a: uint8) { return a; } function h(x) { return f(x); }');
   expectThrown('async function* ag(a: uint8) { yield a; } function h(x) { return ag(x); } h("nope");');
-  expectThrown('const g = async (a: uint8) => a; function h(x) { return g(x); } h("nope");');
+  expectRejectedParameter('const g = async (a: uint8) => a; function h(x) { return g(x); }');
 });
 
 test('a correct argument still passes on every form', () => {
@@ -143,8 +149,8 @@ test('every function form enforces its parameter', () => {
   // names "typed generator methods" explicitly among them.
   expectThrown('class C { *m(a: uint8) { yield a; } } function h(x) { return new C().m(x).next(); } h("nope");');
   expectThrown('class C { async *m(a: uint8) { yield a; } } function h(x) { return new C().m(x); } h("nope");');
-  expectThrown('const o = { async m(a: uint8) { return a; } }; function h(x) { return o.m(x); } h("nope");');
-  expectThrown('const g = async (a: uint8) => a; function h(x) { return g(x); } h("nope");');
+  expectRejectedParameter('const o = { async m(a: uint8) { return a; } }; function h(x) { return o.m(x); }');
+  expectRejectedParameter('const g = async (a: uint8) => { return a; }; function h(x) { return g(x); }');
 });
 
 test('the explicit Generator spelling checks its yields', () => {

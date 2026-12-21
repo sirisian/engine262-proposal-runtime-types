@@ -360,6 +360,9 @@ function* Atomics_waitAsync(args: Arguments): ValueEvaluator {
     realm: surroundingAgent.currentRealmRecord,
     notified: false,
   };
+  surroundingAgent.threadPendingWaits = (surroundingAgent.threadPendingWaits ?? 0) + 1;
+  surroundingAgent.threadWaitingOn?.add(capability.Promise);
+  waiterListFor(target).push(waiter);
   const signal = surroundingAgent.threadAbortSignal;
   if (signal !== undefined) {
     waiter.cancelAbort = OnAbort(signal as never, () => {
@@ -373,13 +376,12 @@ function* Atomics_waitAsync(args: Arguments): ValueEvaluator {
       settleWaiter(waiter, capability.Reject, signal.AbortSignalReason);
     });
   }
-  surroundingAgent.threadPendingWaits = (surroundingAgent.threadPendingWaits ?? 0) + 1;
-  waiterListFor(target).push(waiter);
   return capability.Promise;
 }
 
 /** Settle a waiter on ITS OWN agent's queue, which is where its reactions live. */
 function settleWaiter(waiter: Waiter, settle: Value, value: Value): void {
+  waiter.agent.threadWaitingOn?.delete(waiter.capability.Promise);
   waiter.agent.threadPendingWaits = Math.max(0, (waiter.agent.threadPendingWaits ?? 1) - 1);
   HostEnqueuePromiseJob(function* settleJob(): PlainEvaluator {
     X(Call(settle, Value.undefined, [value]));

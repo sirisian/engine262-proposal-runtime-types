@@ -1,3 +1,4 @@
+import { ThreadCancellation } from '../host-defined/thread-cancellation.mts';
 import { IsOfType, TypeNodeToTypeRecord } from '../type-system/runtime.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
@@ -5,10 +6,11 @@ import type { AnnotatedFunction } from '../abstract-ops/runtime-types.mts';
 import { DispatchSignaturesOf } from '../abstract-ops/runtime-types.mts';
 import { ThreadCluster } from '../host-defined/thread-cluster.mts';
 import {
-  AbortReasonOf, IsAborted, isAbortSignal, OnAbort, type AbortSignalObject,
+  AbortReasonOf, IsAborted, isAbortSignal, type AbortSignalObject,
 } from '../intrinsics/AbortController.mts';
 import {
   Agent,
+  BasicJobQueue,
   AbruptCompletion,
   Call,
   EnsureCompletion,
@@ -169,6 +171,10 @@ export function CreateThread(func: FunctionObject, args: Arguments, signal: Abor
     // may still block; #sec-threading-agent-cluster leaves [[CanBlock]] to the
     // host, and permitting it on a spawned thread is the usual host choice.
     threadCluster: cluster,
+    // The cluster drives this agent. Never share a host-supplied main
+    // queue or let a second event loop take jobs past its checkpoints.
+    jobQueue: new BasicJobQueue(),
+    startEventLoop: false,
   });
   thread.executionContextStack.push(...[]);
   cluster.addThread(thread);
@@ -177,19 +183,19 @@ export function CreateThread(func: FunctionObject, args: Arguments, signal: Abor
   // the adoption of a thenable result, its trailing microtasks - happens there.
   const realm = surroundingAgent.currentRealmRecord;
   const spawner = surroundingAgent;
-  // proposal-runtime-types #sec-thread-cancellation: a thread observes an abort
-  // at a CANCELLATION CHECKPOINT, and one of them is "when it takes a job from
-  // its microtask queue". Registering the check on the agent rather than on this
-  // one job is what makes the rule hold for the thread's whole life: the body,
-  // the resumption of any await inside it, and every trailing microtask are all
-  // jobs of this queue, so all of them are checkpoints without needing to be
-  // named separately.
-  //
-  // The checkpoint THROWS the signal's reason, which is an ordinary abrupt
-  // completion - finally blocks run, using declarations dispose - rather than
-  // tearing the thread down where it stands.
+  if (cluster.selfDriven) {
+    // An abort or a later promise settlement can wake a completely idle
+    // cluster. The driver belongs to its main agent, even for a nested spawn.
+    thread.jobQueue.onNewJob.add(() => SchedulePump(cluster, realm));
+  }
   if (signal !== undefined) {
     thread.threadAbortSignal = signal;
+    thread.threadWaitingOn = new WeakSet();
+    thread.threadCancellation = new ThreadCancellation(thread, signal, () => {
+      thread.jobQueue.clearForAbort?.();
+      SettleFromThread(spawner, realm, capability, ThrowCompletion(AbortReasonOf(signal)));
+      cluster.removeThread(thread);
+    });
   }
   enqueueOn(thread, realm, function* threadBody(): PlainEvaluator {
     const result = EnsureCompletion(yield* Call(func, Value.undefined, args));
@@ -227,27 +233,6 @@ export function CreateThread(func: FunctionObject, args: Arguments, signal: Abor
     finish(result);
   });
 
-  // A thread aborted while it still has queued work abandons that work and
-  // rejects, which is the same completion the checkpoint would have produced had
-  // the queue been reached. The waker is what the clause means by an abort
-  // reaching a thread that is not currently running.
-  if (signal !== undefined) {
-    OnAbort(signal, () => {
-      if (!cluster.agents.includes(thread)
-        || thread.threadAbortDelivered === true
-        || (thread.threadPendingWaits ?? 0) > 0) {
-        // Delivered through something the thread was waiting on, which throws the
-        // reason from that operation and unwinds ordinarily. The thread settles
-        // its own handle when the unwinding reaches the top of its function.
-        return;
-      }
-      thread.jobQueue.clearForAbort?.();
-      SettleFromThread(spawner, realm, capability, ThrowCompletion(AbortReasonOf(signal)));
-      cluster.removeThread(thread);
-    });
-  }
-
-  SchedulePump(cluster, spawner, realm);
   return capability.Promise;
 }
 
@@ -294,20 +279,22 @@ function GetOrCreateThreadCluster(): ThreadCluster {
 }
 
 /**
- * Keep a self-driven cluster moving by riding the spawner's queue. One job per
+ * Keep a self-driven cluster moving on its main agent's queue. One job per
  * pump, so a thread cannot starve the agent that is pumping it, and no pump is
  * scheduled once every thread is idle.
  */
-function SchedulePump(cluster: ThreadCluster, spawner: Agent, realm: Agent['currentRealmRecord']): void {
-  if (!cluster.selfDriven) {
+function SchedulePump(cluster: ThreadCluster, realm: Agent['currentRealmRecord']): void {
+  if (cluster.pumpScheduled) {
     return;
   }
+  cluster.pumpScheduled = true;
   HostEnqueuePromiseJob(function* pump(): PlainEvaluator {
-    const ran = cluster.runOneThreadJob();
-    if (ran || cluster.hasThreadWork) {
-      SchedulePump(cluster, spawner, realm);
+    cluster.runOneThreadJob();
+    cluster.pumpScheduled = false;
+    if (cluster.hasThreadWork) {
+      SchedulePump(cluster, realm);
     }
-  }, realm, spawner);
+  }, realm, cluster.mainAgent);
 }
 
 function enqueueOn(agent: Agent, realm: ReturnType<() => Agent['currentRealmRecord']>, job: () => PlainEvaluator): void {

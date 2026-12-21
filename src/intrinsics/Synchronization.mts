@@ -45,6 +45,7 @@ import {
 
 interface LockHolding {
   readonly agent: Agent;
+  release?: Value;
 }
 
 interface LockObject extends ObjectValue {
@@ -219,6 +220,7 @@ function registerWait(waiter: LockWaiter): void {
     return;
   }
   // Registration may deliver an already pending abort synchronously.
+  agent.threadWaitingOn?.add(waiter.capability.Promise);
   agent.threadPendingWaits = (agent.threadPendingWaits ?? 0) + 1;
   waiter.cancelAbort = OnAbort(signal as unknown as AbortSignalObject, () => {
     if (waiter.state === 'settled') {
@@ -254,6 +256,7 @@ function finishWait(waiter: LockWaiter): void {
   waiter.cancelAbort?.();
   if (agent.threadAbortSignal !== undefined) {
     Assert(agent.threadPendingWaits !== undefined && agent.threadPendingWaits > 0);
+    agent.threadWaitingOn?.delete(waiter.capability.Promise);
     agent.threadPendingWaits -= 1;
   }
   if (waiter.withdrawOnExit !== undefined) {
@@ -281,6 +284,7 @@ function createRelease(lock: LockObject, holding: LockHolding, realm: Realm): Va
     if (surroundingAgent !== holding.agent) {
       return Throw.TypeError('$1 is not assignable to $2', Value('this release function'), Value('the agent that received it'));
     }
+    holding.agent.threadUnusedGrants?.delete(holding.release!);
     released = true;
     lock.LockOwner = undefined;
     grantNextWaiter(lock);
@@ -306,18 +310,17 @@ function grantNextWaiter(lock: LockObject): void {
     lock.LockWaiters.shift();
     finishWait(next);
     lock.LockOwner = holding;
-    if (agent.threadLockRequests !== undefined) {
-      agent.threadUnusedGrant = () => {
+    if (next.condition === undefined) {
+      const release = createRelease(lock, holding, realm);
+      holding.release = release;
+      agent.threadUnusedGrants?.set(release, () => {
         if (lock.LockOwner === holding) {
           lock.LockOwner = undefined;
           grantNextWaiter(lock);
         }
-      };
-    }
-    if (next.condition === undefined) {
-      // Fulfil directly. Resolving would consult Function.prototype.then
-      // and could run user code before the owner receives the capability.
-      FulfillPromise(capability.Promise, createRelease(lock, holding, realm));
+      });
+      // Direct fulfillment prevents a lookup of Function.prototype.then.
+      FulfillPromise(capability.Promise, release);
     } else if (next.abortReason !== undefined) {
       X(Call(capability.Reject, Value.undefined, [next.abortReason]));
     } else {
@@ -380,6 +383,9 @@ function* Condition_asyncWait(args: Arguments, { thisValue }: FunctionCallContex
   };
   // Release and park in one step. A pending abort can then move this
   // exact waiter to the Lock queue without losing the original holding.
+  if (waiter.holding.release !== undefined) {
+    surroundingAgent.threadUnusedGrants?.delete(waiter.holding.release);
+  }
   lockValue.LockOwner = undefined;
   thisValue.ConditionWaiters.push(waiter);
   registerWait(waiter);

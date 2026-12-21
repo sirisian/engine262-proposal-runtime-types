@@ -5,6 +5,7 @@ import { kAsyncContext } from './utils/internal.mts';
 import { callable, OutOfRange } from './utils/language.mts';
 import type { Evaluator } from './evaluator.mts';
 import {
+  surroundingAgent,
   type GCMarker,
   Assert,
   CreateBuiltinFunction,
@@ -458,20 +459,27 @@ export function ValueOfNormalCompletion<T>(value: NormalCompletion<T> | T) {
 export function* Await(arg: Value): ValueEvaluator {
   const asyncContext = runningExecutionContext();
   const promise = Q(yield* PromiseResolve(intrinsics()['%Promise%'], arg));
+  const agent = surroundingAgent;
+  const suspension = agent.threadCancellation?.suspend(asyncContext, promise);
   const fulfilledClosure = function* fulfilledClosure([v = Value.undefined]: Arguments) {
-    yield* RunSuspendedContext(asyncContext, { resume: 'await', value: NormalCompletion(v) });
+    const abort = suspension?.resume();
+    if (abort === undefined) {
+      agent.threadUnusedGrants?.delete(v);
+    }
+    yield* RunSuspendedContext(asyncContext, { resume: 'await', value: abort ?? NormalCompletion(v) });
     return Value.undefined;
   };
   const onFulfilled = CreateBuiltinFunction(fulfilledClosure, 1, Value(''), []);
   // @ts-expect-error TODO(ts): CreateBuiltinFunction should return a specalized type FunctionObjectValue that has a kAsyncContext on it.
   onFulfilled[kAsyncContext] = asyncContext;
   const rejectedClosure = function* rejectedClosure([reason = Value.undefined]: Arguments) {
-    yield* RunSuspendedContext(asyncContext, { resume: 'await', value: ThrowCompletion(reason) });
+    yield* RunSuspendedContext(asyncContext, { resume: 'await', value: suspension?.resume() ?? ThrowCompletion(reason) });
     return Value.undefined;
   };
   const onRejected = CreateBuiltinFunction(rejectedClosure, 1, Value(''), []);
   // @ts-expect-error TODO(ts): CreateBuiltinFunction should return a specalized type FunctionObjectValue that has a kAsyncContext on it.
   onRejected[kAsyncContext] = asyncContext;
   PerformPromiseThen(promise, onFulfilled, onRejected);
+  suspension?.attach(onFulfilled, onRejected);
   return yield* RunCallerContext({ suspend: 'await' });
 }

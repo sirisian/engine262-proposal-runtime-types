@@ -1,3 +1,4 @@
+import { kAsyncContext } from '../utils/internal.mts';
 import {
   HostEnqueuePromiseJob,
   HostMakeJobCallback,
@@ -150,6 +151,13 @@ export function CreateResolvingFunctions(toResolve: PromiseObject) {
     if (surroundingAgent.debugger_isPreviewing) {
       return Value.undefined;
     }
+    // Reuse the one observable Get above. An arbitrary thenable does
+    // not establish a dependency on the object it happens to wrap.
+    const cancellation = surroundingAgent.threadCancellation;
+    if (cancellation && thenAction === surroundingAgent.intrinsic('%Promise.prototype.then%')
+        && IsPromise(resolution) === Value.true) {
+      cancellation.adopt(promise, resolution as PromiseObject);
+    }
     // 13. Let thenJobCallback be HostMakeJobCallback(thenAction).
     const thenJobCallback = HostMakeJobCallback(thenAction);
     // 14. Let job be NewPromiseResolveThenableJob(promise, resolution, thenJobCallback).
@@ -188,6 +196,10 @@ export function CreateResolvingFunctions(toResolve: PromiseObject) {
   };
 }
 
+// An intrinsic adoption reaction forwards the value. Only its eventual
+// consumer can take responsibility for an asynchronous Lock grant.
+const adoptionResolvers = new WeakSet<FunctionObject>();
+
 /** https://tc39.es/ecma262/#sec-newpromiseresolvethenablejob */
 function NewPromiseResolveThenableJob(promiseToResolve: PromiseObject, thenable: Value, then: JobCallbackRecord) {
   // 1. Let job be a new Job abstract closure with no parameters that captures
@@ -195,6 +207,9 @@ function NewPromiseResolveThenableJob(promiseToResolve: PromiseObject, thenable:
   function* job(): PlainEvaluator {
     // a. Let resolvingFunctions be CreateResolvingFunctions(promiseToResolve).
     const resolvingFunctions = CreateResolvingFunctions(promiseToResolve);
+    if (surroundingAgent.threadUnusedGrants && then.Callback === surroundingAgent.intrinsic('%Promise.prototype.then%')) {
+      adoptionResolvers.add(resolvingFunctions.Resolve);
+    }
     // b. Let thenCallResult be HostCallJobCallback(then, thenable, « resolvingFunctions.[[Resolve]], resolvingFunctions.[[Reject]] »).
     const thenCallResult = yield* HostCallJobCallback(then, thenable, [resolvingFunctions.Resolve, resolvingFunctions.Reject]);
     // c. If thenCallResult is an abrupt completion, then
@@ -362,6 +377,12 @@ function NewPromiseReactionJob(reaction: PromiseReactionRecord, argument: Value)
         handlerResult = ThrowCompletion(argument);
       }
     } else {
+      // A fresh grant is observed when this agent receives its release
+      // function. A different job on the same agent cannot consume it.
+      if (type === 'Fulfill' && reaction.Agent.threadUnusedGrants?.size
+          && !handler.Callback[kAsyncContext] && !adoptionResolvers.has(handler.Callback)) {
+        reaction.Agent.threadUnusedGrants.delete(argument);
+      }
       // f. Else, let handlerResult be HostCallJobCallback(handler, undefined, « argument »).
       handlerResult = yield* HostCallJobCallback(handler, Value.undefined, [argument]);
     }

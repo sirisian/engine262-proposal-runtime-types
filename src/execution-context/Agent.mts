@@ -1,4 +1,5 @@
 import type { Protocol } from 'devtools-protocol';
+import type { ThreadCancellation } from '../host-defined/thread-cancellation.mts';
 import { ResumeEvaluator } from '../evaluator-trampoline.mts';
 import { shouldStepOnNode } from '../host-defined/debugger-util.mts';
 import {
@@ -181,6 +182,12 @@ export class Agent {
    */
   threadAbortDelivered?: boolean;
 
+  threadCancellation?: ThreadCancellation;
+
+  // A provider with stronger cancellation rules delivers the reason through
+  // its own promise. An unrelated suspension on this agent can still unwind.
+  threadWaitingOn?: WeakSet<object>;
+
   /**
    * How many waits this thread is currently parked on
    * (#sec-atomics-typed-wait). A thread parked on one is not idle: an abort is
@@ -190,10 +197,10 @@ export class Agent {
   threadPendingWaits?: number;
 
   // Outstanding Lock and Condition requests belong to the requesting agent.
-  // A fresh grant can still be returned on exit until its first owner job.
+  // Unobserved grants are keyed by the actual release function.
   threadLockRequests?: Set<() => void>;
 
-  threadUnusedGrant?: (() => void) | undefined;
+  threadUnusedGrants?: Map<Value, () => void>;
 
   // NON-SPEC
   /** Evaluate an evaluator. It will skip the debugger if the agent is already debugger-paused. */
