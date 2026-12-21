@@ -72,7 +72,7 @@ import { intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 import { CheckReferencePermissions, ReferenceFunction, type ReferenceSlot, type ReferenceLocation, type ReferenceOperation } from './reference-permissions.mts';
 import { ProducingOperand, isWellKnownNumericConstant, integerContextOperands, bigIntComparisonOperands, exactConstantOperands } from './numeric-constants.mts';
 import { ForPatternPositions, PatternBindingNames, PatternHasGovernedPosition, PatternScopeOf } from './pattern-scopes.mts';
-import { resolvedAlias, resolvedAliasContext, resolvedAliasDeclaration, resolvedNamespaceBinding } from './resolving-aliases.mts';
+import { declarationModuleEnvironment, resolvedAlias, resolvedAliasContext, resolvedAliasDeclaration, resolvedNamespaceBinding } from './resolving-aliases.mts';
 import { PublishedClassDenotation } from './class-denotation.mts';
 import { LexicalTypeParameterArgument, currentTypeParameterFrame, TypeParameterBindingsFor } from './runtime.mts';
 import { IsCallableStorage, PublishedConstantBindings, type StringConstantEvidence } from './published-constants.mts';
@@ -11340,6 +11340,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     },
   });
+  // A value import can carry an instance without importing its class or
+  // constructor. Resolve the source by declaration through the linked graph.
+  const producerEnvironment = (node: ParseNode) => importedDeclarationSourceModule(node)?.Environment
+    ?? declarationModuleEnvironment(checkingEnvironment, node);
+
   // A published partial closes over its producer's checking frame. Complete
   // the retained keys in that producer, keeping the shared shape symbolic.
   const completedParts = new Map<PartialStructureContribution, PartialStructureContribution>();
@@ -11349,7 +11354,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (cached) return cached;
     let owner: ParseNode = part.Declaration;
     while (owner.parent) owner = owner.parent;
-    const environment = (importedDeclarationSourceModule(part.Declaration) ?? moduleCheckInputs.get(owner)?.sourceModule)?.Environment;
+    const environment = producerEnvironment(part.Declaration) ?? moduleCheckInputs.get(owner)?.sourceModule?.Environment;
     if (!environment) return part;
     let resolved: TypeRecord | undefined;
     const completed: PartialStructureContribution = { ...part, Structure: () => {
@@ -13150,7 +13155,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const constructors = publishedConstructSignatures.get(n);
       if (constructors) descriptions.set('construct', { Kind: 'function',
         Signatures: constructors.map((signature) => ({ ...signature, Return: null })) });
-      const environment = afterTypeEvaluation ? importedDeclarationSourceModule(n)?.Environment : undefined;
+      const environment = afterTypeEvaluation ? producerEnvironment(n) : undefined;
       // Instantiating a nominal completes its family, not its public member
       // signatures. Resolve those in the same producer walk so a method
       // returning its own class agrees with an imported interface argument.
@@ -15075,7 +15080,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // primary's obligations and resolve its type names in a different scope.
     const shapeOf = (node: ParseNode) => foreignDeclaration(node) ? instanceTypeOf(node) : classInstanceType(node);
     const primaryShape = shapeOf(primaryNode);
-    const caseShape = shapeOf(caseNode);
+    // A nested case may first be selected after leaving its enclosing
+    // function. Keep the template checked in declaration scope. Rebuilding
+    // it at the use can erase an outer T or pick up the caller's T.
+    const caseShape = applied ? shapeOf(caseNode) : instanceTypeOf(caseNode);
     if (primaryShape?.Kind !== 'nominal' || primaryShape.Structure?.Kind !== 'object'
       || caseShape?.Kind !== 'nominal' || caseShape.Structure?.Kind !== 'object') return;
     const primaryMembers = primaryShape.Structure.Properties;
@@ -19620,19 +19628,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const selectedClass = (): Known => {
           if (!classDeclaration) return null;
           if (publishedClass?.declaration !== classDeclaration) return instanceTypeOf(classDeclaration);
-          // Keep the evaluated family's identity, heritage and contracts.
-          // Its runtime record need not carry the checker's open selectors
-          // or completed public keys for a consuming module.
           const { record } = publishedClass;
-          if (!afterTypeEvaluation || record.Kind !== 'nominal' || !importedDeclarationSourceModule(classDeclaration)) return record;
-          const declared = instanceTypeOf(classDeclaration);
-          return declared?.Kind === 'nominal' ? {
-            ...record,
-            Structure: declared.Structure,
-            InstanceFieldKeys: declared.InstanceFieldKeys,
-            PossibleInstanceFieldKeys: declared.PossibleInstanceFieldKeys,
-            OpenAncestorFields: declared.OpenAncestorFields,
-          } : record;
+          return record.Kind === 'nominal' ? importedMemberView(record) : record;
         };
         const selectedInterface = (): Known => interfaceDeclaration
           ? interfaceTypeOfNode(interfaceDeclaration, interfaceDeclarations.get(intrinsicName)) : null;
@@ -21117,6 +21114,33 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   type Nominal = Extract<TypeRecord, { Kind: 'nominal' }>;
+  // An imported annotation, value or call result can still carry the
+  // link-time member template. Use the completed producer keys and field
+  // selectors only for the same evaluated family. Keep this application's
+  // arguments, captures, actual heritage and contracts.
+  const importedMemberView = (owner: Nominal): Nominal => {
+    if (!afterTypeEvaluation || root.type !== 'Module' || !owner.DeclarationIdentity || !foreignDeclaration(owner.Declaration)) return owner;
+    const declared = instanceTypeOf(owner.Declaration);
+    if (declared?.Kind !== 'nominal' || declared.DeclarationIdentity !== owner.DeclarationIdentity
+        || !declared.Structure || declared.Structure === owner.Structure) return owner;
+    return {
+      ...owner,
+      Structure: declared.Structure,
+      ...('PartialBaseStructure' in owner ? { PartialBaseStructure: declared.Structure } : {}),
+      InstanceFieldKeys: declared.InstanceFieldKeys,
+      PossibleInstanceFieldKeys: declared.PossibleInstanceFieldKeys,
+      OpenAncestorFields: declared.OpenAncestorFields,
+    };
+  };
+
+  const closeReceiverCaptures = (type: Known, captures: Nominal['CapturedBindings']): Known => {
+    if (!captures?.length) return type;
+    return substituteFreeTypeParameters(type,
+      new Map(captures.map((capture) => [capture.Declaration.BindingIdentifier.name, capture.Type])),
+      captures.map((capture) => capture.Declaration),
+      new Map(captures.map((capture) => [capture.Declaration, capture.Type])));
+  };
+
   const nominalBindings = (params: readonly ParseNode.TypeParameter[], args: Nominal['Arguments']) => {
     const bindings = new Map<string, TypeRecord>();
     params.forEach((q, i) => {
@@ -21132,17 +21156,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // determine which inherited field can hide a prototype declaration.
   const refineAncestorFields = (owner: Nominal, body: Nominal, selected: ReturnType<typeof selectedClassCase>, seen: Set<ParseNode>): Nominal => {
     const open = owner.OpenAncestorFields;
-    if (!open || !body.Base || owner.Structure?.Kind !== 'object' || !owner.Arguments.length
+    if (!open || !body.Base || owner.Structure?.Kind !== 'object'
+        || (!owner.Arguments.length && !owner.CapturedBindings?.length)
         || mentionsTypeParameter(owner) || seen.has(owner.Declaration) || selected === 'open') return owner;
     let parent: Known;
     if (selected) {
       const captures = (selected.Declaration as ParseNode.ClassDeclaration).TypeParameters?.Captures ?? [];
       parent = substituteFreeTypeParameters(body.Base, selected.Bindings, captures);
+    } else if (!owner.Arguments.length) {
+      // A local nongeneric child can extend Mid.<N> for an enclosing N.
+      parent = body.Base;
     } else {
       const params = (owner.Declaration as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList;
       if (!params || params.length !== owner.Arguments.length) return owner;
       parent = substituteFreeTypeParameters(body.Base, nominalBindings(params, owner.Arguments), params);
     }
+    // A closed selector can still carry the parent's lexical inputs.
+    // Forward those before testing openness, at every heritage step.
+    parent = closeReceiverCaptures(parent, owner.CapturedBindings);
     if (!parent || !nominalClass(parent) || mentionsTypeParameter(parent)) return owner;
     const choice = selectedClassCase(parent);
     if (choice === 'open') return owner;
@@ -21172,8 +21203,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const memberReceiver = (owner: Nominal, choice: ReturnType<typeof selectedClassCase>,
     preceding?: readonly ParseNode[], ancestors?: Set<ParseNode>): Known => {
-    let receiver = owner;
-    let body = owner;
+    let receiver = importedMemberView(owner);
+    let body = receiver;
     if (choice && choice !== 'open') {
       const selected = selectedClassStructure(owner, false, choice);
       const instance = instanceTypeOf(choice.Declaration);
@@ -21201,17 +21232,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const receiverStructure = (t: Known): Known => {
     if (t && t.Kind === 'nominal') {
-      let s = t.Structure;
-      if (!s) {
-        return null;
-      }
-      if (t.CapturedBindings?.length) {
-        const captures = t.CapturedBindings;
-        s = substituteFreeTypeParameters(s,
-          new Map(captures.map((capture) => [capture.Declaration.BindingIdentifier.name, capture.Type])),
-          captures.map((capture) => capture.Declaration),
-          new Map(captures.map((capture) => [capture.Declaration, capture.Type])))!;
-      }
+      const s = closeReceiverCaptures(t.Structure ?? null, t.CapturedBindings);
+      if (!s) return null;
       const args = t.Arguments ?? [];
       const params = (t.Declaration as ParseNode.ClassDeclaration)?.TypeParameters?.TypeParameterList ?? [];
       // The declaration receiver already expresses its members over the class's

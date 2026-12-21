@@ -7678,11 +7678,8 @@ export function withValueTypeReturn(steps: NativeSteps, typeName: string): Nativ
  * which #sec-value-types requires it to have.
  */
 /**
- * The table lives on the AGENT - see Agent.enumeratorClaims for the scope and
- * why it is that one. It was a module-level table here, which made it per
- * PROCESS: a claim on a value the engine shares across realms, a well-known
- * symbol being the reachable case, refused the same declaration in every other
- * realm and agent, so two unrelated embeddings interfered.
+ * Agent.enumeratorClaims belongs to the shared heap. Independent heaps
+ * may each claim the same host-provided well-known symbol.
  */
 function claimTable(): WeakMap<object, unknown> | undefined {
   // RuntimeTypeOf is reachable from host code, where there may be no agent yet.

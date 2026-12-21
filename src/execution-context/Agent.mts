@@ -75,22 +75,13 @@ export class Agent {
 
   readonly finalizationRegistryScheduledForCleanup = new Set<FinalizationRegistryObject>();
 
-  /**
-   * proposal-runtime-types #sec-enums: the enum each identity-compared value has
-   * been claimed by, as its enumerator - a symbol, a class instance, or a
-   * function, whose values carry their own identity and so have nowhere to hold
-   * the enum themselves.
-   *
-   * Per AGENT. A value two realms of one agent can both name - a well-known
-   * symbol is the reachable case - must have ONE answer from RuntimeTypeOf, so
-   * the claim reaches across the realms of an agent. It must not reach further:
-   * two agents share no value a program can observe, and a module-level table
-   * made a claim in one of them refuse a declaration in the other.
-   *
-   * Typed `unknown` rather than TypeRecord because this file sits below the type
-   * system; the accessors in abstract-ops/runtime-types.mts hold the type.
-   */
-  readonly enumeratorClaims = new WeakMap<object, unknown>();
+  // #sec-types-across-agents. A main agent can intern values before its
+  // first callThread creates a cluster. Its heap key survives that transition.
+  readonly heapIdentity: object;
+
+  // #sec-enums. A shared symbol, object or function must have one enum
+  // claim throughout its heap, including across realms and threads.
+  readonly enumeratorClaims: WeakMap<object, unknown>;
 
   hostDefinedOptions: AgentHostDefined;
 
@@ -108,6 +99,9 @@ export class Agent {
     if (enabled.includes('runtime-types') && enabled.includes('decorators')) {
       throw new RangeError('the "runtime-types" and "decorators" features are mutually exclusive: they are competing decorator proposals that share the `@` grammar and disagree on what a decorator means');
     }
+    const main = options.threadCluster?.mainAgent;
+    this.heapIdentity = main?.heapIdentity ?? {};
+    this.enumeratorClaims = main?.enumeratorClaims ?? new WeakMap();
     const Signifier = agentSignifier;
     agentSignifier += 1;
     this.AgentRecord = {
@@ -120,7 +114,7 @@ export class Agent {
       CandidateExecution: undefined!,
       KeptAlive: new Set(),
       ModuleAsyncEvaluationCount: 0,
-      GlobalSymbolRegistry: [],
+      GlobalSymbolRegistry: main?.AgentRecord.GlobalSymbolRegistry ?? [],
     };
 
     this.hostDefinedOptions = options;

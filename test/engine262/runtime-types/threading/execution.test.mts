@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest';
 import {
-  Agent, ManagedRealm, runSingleJobInQueue, setSurroundingAgent, ThreadCluster,
+  Agent, EnsureCompletion, ManagedRealm, runSingleJobInQueue, setSurroundingAgent, ThreadCluster,
 } from '#self';
 
 /**
@@ -131,12 +131,7 @@ test('callThread: arguments are forwarded', () => {
 // Registry is. "A type constructed on one thread is the same Type Object on every
 // other", so `===` answers on any thread what it answers on the thread that built
 // the type.
-//
-// Pinned as `test.fails`: the engine keeps one intern table and one registry per
-// Agent, so a type or composite built on a thread is a different object from the
-// same one built on the main thread. Each flips to `test` when the tables are
-// shared across a cluster.
-test.fails('a type built on a thread is the same Type Object on the main thread', () => {
+test('a type built on a thread is the same Type Object on the main thread', () => {
   const h = makeCluster(`
     globalThis.mainSide = (type [].<uint8>);
     function build() { return (type [].<uint8>); }
@@ -146,7 +141,7 @@ test.fails('a type built on a thread is the same Type Object on the main thread'
   expect(h.evaluate('log.join(" | ")')).toBe('identical: true');
 });
 
-test.fails('a composite built on a thread is the same object as the one built on the main thread', () => {
+test('a composite built on a thread is the same object as the one built on the main thread', () => {
   const h = makeCluster(`
     globalThis.mainSide = Composite([1, 2]);
     function build() { return Composite([1, 2]); }
@@ -154,6 +149,46 @@ test.fails('a composite built on a thread is the same object as the one built on
   `);
   h.cluster.runUntilIdle();
   expect(h.evaluate('log.join(" | ")')).toBe('identical: true');
+});
+
+test('two sibling threads share the first published type and composite', () => {
+  const h = makeCluster(`
+    function build() { return [(type [].<uint16>), Composite({x: 19})]; }
+    Promise.all([build.callThread(), build.callThread()]).then(([a, b]) => {
+      log.push(String(a[0] === b[0]) + "/" + String(a[1] === b[1]));
+    });
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.evaluate('log.join()')).toBe('true/true');
+});
+
+test('registry symbols and enum claims on shared values agree across threads', () => {
+  const h = makeCluster(`
+    const key = Symbol.for("shared");
+    enum Tag: symbol { A = Symbol("a") }
+    function check() {
+      return String(Symbol.for("shared") === key) + "/" + Symbol.keyFor(key)
+        + "/" + String(Reflect.typeOf(Tag.A) === Tag) + "/" + String(Symbol("a") === Tag.A);
+    }
+    check.callThread().then(v => log.push(v));
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.evaluate('log.join()')).toBe('true/shared/true/false');
+});
+
+test('independent heaps do not intern their types or composites together', () => {
+  const create = () => {
+    const { realm } = makeCluster('');
+    return ['(type [].<uint8>)', 'Composite([1, 2])'].map((source) => {
+      const result = EnsureCompletion(realm.evaluateScriptSkipDebugger(source));
+      expect(result.Type).toBe('normal');
+      return result.Value;
+    });
+  };
+  const a = create();
+  const b = create();
+  expect(a[0]).not.toBe(b[0]);
+  expect(a[1]).not.toBe(b[1]);
 });
 
 test('a type is the same Type Object wherever on one thread it is built', () => {
@@ -311,7 +346,9 @@ test('callThread works in a host that configured no cluster', () => {
   };
   evaluate(`
     globalThis.out = 'pending';
-    function body() { return 7; }
+    const before = (type [].<uint8>);
+    const tuple = Composite([1, 2]);
+    function body() { return before === (type [].<uint8>) && tuple === Composite([1, 2]) ? 7 : 0; }
     body.callThread().then((v) => { out = 'resolved ' + v; });
     "";
   `);

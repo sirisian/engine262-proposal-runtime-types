@@ -503,8 +503,8 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
   return t;
 }
 
-// The intern table is a property of a heap; engine262's Agent plays that
-// part, so the table is keyed by the surrounding agent.
+// #sec-types-across-agents. Construction and partial completion consult
+// the same table on every thread of this heap.
 const internTables = new WeakMap<object, TypeObject[]>();
 
 /** #sec-gettypeobject */
@@ -611,7 +611,7 @@ export function isClassTypeObject(value: unknown): boolean {
 
 /** Existing applications retain identity when a partial interface is loaded. */
 export function NominalRecordsOf(declaration: object): TypeRecord[] {
-  return (internTables.get(surroundingAgent) ?? []).map((object) => object.TypeRecord)
+  return (internTables.get(surroundingAgent.heapIdentity) ?? []).map((object) => object.TypeRecord)
     .filter((record) => record.Kind === 'nominal' && record.Declaration === declaration);
 }
 
@@ -673,11 +673,11 @@ export function GetTypeObject(t: TypeRecord, realm?: { readonly Intrinsics: { re
       }
     }
   }
-  const agent = surroundingAgent as unknown as object;
-  let table = internTables.get(agent);
+  const { heapIdentity } = surroundingAgent;
+  let table = internTables.get(heapIdentity);
   if (!table) {
     table = [];
-    internTables.set(agent, table);
+    internTables.set(heapIdentity, table);
   }
   for (const existing of table) {
     // STRUCTURAL identity, not mutual assignability: two records that denote the

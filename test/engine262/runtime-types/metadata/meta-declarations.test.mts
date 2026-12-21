@@ -11,9 +11,11 @@ import { Agent, ManagedRealm, setSurroundingAgent } from '#self';
  * hook is asked and when, and the errors a malformed one produces.
  */
 
-function run(source: string) {
+type Budget = { steps?: number, records?: number };
+
+function run(source: string, typeEvaluationBudget?: Budget) {
   setSurroundingAgent(new Agent({ features: ['runtime-types'] }));
-  const realm = new ManagedRealm();
+  const realm = new ManagedRealm({ typeEvaluationBudget });
   return realm.evaluateScriptSkipDebugger(source);
 }
 
@@ -21,14 +23,14 @@ function expectThrown(source: string) {
   expect(run(source)).toMatchObject({ Type: 'throw' });
 }
 
-function evaluated(source: string): string {
-  const completion = run(source);
+function evaluated(source: string, budget?: Budget): string {
+  const completion = run(source, budget);
   expect(completion).toMatchObject({ Type: 'normal' });
   return (completion as unknown as { Value: { stringValue(): string } }).Value.stringValue();
 }
 
-function errorMessage(source: string): string {
-  const completion = run(source) as unknown as { Type: string, Value: unknown };
+function errorMessage(source: string, budget?: Budget): string {
+  const completion = run(source, budget) as unknown as { Type: string, Value: unknown };
   if (completion.Type !== 'throw') {
     return '(no error)';
   }
@@ -659,67 +661,48 @@ test('a hook signature is its ARITY, which is what the table gives', () => {
     .toMatchObject({ Type: 'normal' });
 });
 
-// 300s: the record-limit probe drives 1.2M iterations to reach its bound, and a
-// bounded runaway still takes real time to GET there. Measured at ~162s on this
-// machine, which is why 120s was not enough - the bound works, the wait is the
-// cost of proving it.
 test('a meta hook is bounded by the evaluation budget', { timeout: 300000 }, () => {
-  // #sec-evaluation-budget: "The budget bounds a
-  // computation, which either completes or is abandoned and reported." A hook
-  // that looped forever did NEITHER - the engine hung.
-  //
-  // TWO causes, one per crossing, which is why a fix for `validate` alone would
-  // have left the other open:
-  //   - the meter charged one step per hook CALL, so a hook that never returned
-  //     was never charged again
-  //   - a crossing from an UNCONSTRAINED value opened no budget frame at all,
-  //     so the charge had nothing to charge
-  //
-  // The timeout on this test is load-bearing: the failure mode is a hang, and a
-  // hanging test reads as a slow one.
+  // #sec-evaluation-budget. Use explicit host limits so the test depends
+  // on the meter and the affected hook, independently of the host defaults.
+  const budget = { steps: 3200 };
   const loop = 'while (true) { }';
   expect(errorMessage('type LB = { lb?: boolean }; '
     + `meta LB { default = { lb: false }; subtype(sub, sup) { ${loop} } } `
-    + 'let a: uint8.<{ lb: false }> = (1 := uint8.<{ lb: false }>); let b: uint8.<{ lb: true }> = a;'))
-    // And it NAMES the hook. #sec-evaluation-budget: an evaluation that "ends in
-    // a way no program can observe and no diagnostic names" is "the outcome this
-    // clause exists to prevent" - so "a meta hook" was not enough.
+    + 'let a: uint8.<{ lb: false }> = (1 := uint8.<{ lb: false }>); let b: uint8.<{ lb: true }> = a;', budget))
     .toMatch(/exhausted at "LB's subtype hook"/);
+  // Admission from an unconstrained value must also open a frame.
   expect(errorMessage('type VB = { vb?: boolean }; '
     + `meta VB { default = { vb: false }; subtype(a, b) { return true; } validate(v, c) { ${loop} } } `
-    + 'let p: uint8 = (5 := uint8); let w: uint8.<{ vb: true }> = p;'))
+    + 'let p: uint8 = (5 := uint8); let w: uint8.<{ vb: true }> = p;', budget))
     .toMatch(/exhausted at "VB's validate hook"/);
-  // A hook that TERMINATES is unaffected, and its cost does not leak into the
-  // next crossing - the charge is per evaluation, not cumulative across them.
-  // The RECORD limit rides on the same frame: `CountConstructedTypeRecord` reads
-  // the same `current()` frame the step counter does, so one frame makes BOTH
-  // limits live at a crossing. A
-  // hook constructing types in a loop is bounded - by steps in practice, since
-  // the default step limit binds long before a million records, but the record
-  // counter is charged and would bind on a host that sets the limits otherwise.
-  expect(errorMessage('type RD = { rd?: boolean }; meta RD { default = { rd: false }; '
-    + 'subtype(sub, sup) { for (let i = 0; i < 1200000; i += 1) { '
+
+  // Make record exhaustion observable independently of step exhaustion.
+  // Repeated construction of the same tuple counts even on an intern hit.
+  const construct = 'type RD = { rd?: boolean }; meta RD { default = { rd: false }; '
+    + 'subtype(sub, sup) { for (let i = 0; i < 36; i += 1) { '
     + 'Reflect.makeType({ kind: "tuple", elements: [{ type: Reflect.typeOf(i), rest: false }] }); } return true; } } '
-    + 'let a: uint8.<{ rd: false }> = (1 := uint8.<{ rd: false }>); let b: uint8.<{ rd: true }> = a;'))
-    .toMatch(/budget was exhausted/);
-  // A hook reached THROUGH a generic alias instantiation is bounded too, and
-  // named. BeginTypeEvaluation joins an enclosing frame rather than opening a
-  // new one, so the alias's budget and the hook's are ONE - the property
-  // `runtime.mts` relies on for recursion, here exercised from the other side.
+    + 'let a: uint8.<{ rd: false }> = (1 := uint8.<{ rd: false }>); let b: uint8.<{ rd: true }> = a; String(b);';
+  expect(errorMessage(construct, { steps: 50000, records: 50 })).toMatch(/exhausted .*records.*RD's subtype hook/);
+  expect(evaluated(construct, { steps: 50000, records: 500 })).toBe('1');
+
+  // A hook reached through a generic alias joins the enclosing evaluation.
   expect(errorMessage('type NB = { nb?: boolean }; '
     + 'meta NB { default = { nb: false }; subtype(sub, sup) { while (true) { } return true; } } '
     + 'type Wrap<T: type> = uint8.<{ nb: true }>; '
-    + 'let a: uint8.<{ nb: false }> = (1 := uint8.<{ nb: false }>); let b: Wrap.<uint8> = a;'))
+    + 'let a: uint8.<{ nb: false }> = (1 := uint8.<{ nb: false }>); let b: Wrap.<uint8> = a;', budget))
     .toMatch(/exhausted at "NB's subtype hook"/);
-  // Cost does NOT leak between crossings: three crossings each spending most of
-  // a budget all complete, because the budget is per top-level type-position
-  // evaluation rather than cumulative. A leak would have made the third fail.
-  const spend = 'type LK = { lk?: boolean }; '
+
+  // Force three separate runtime admissions through an erased parameter.
+  // Identical metadata could skip the hook. Three static judgments could
+  // instead share a source check. Compare the same work in one invocation.
+  const spend = (iterations: number) => 'type LK = { lk?: boolean }; '
     + 'meta LK { default = { lk: false }; subtype(sub, sup) { let n = 0; '
-    + 'for (let i = 0; i < 600000; i += 1) { n += i; } return true; } } '
-    + 'let a: uint8.<{ lk: false }> = (1 := uint8.<{ lk: false }>); ';
-  expect(evaluated(`${spend} let b: uint8.<{ lk: false }> = a; let c: uint8.<{ lk: false }> = a; `
-    + 'let d: uint8.<{ lk: false }> = a; String(d);')).toBe('1');
+    + `for (let i = 0; i < ${iterations}; i += 1) { n += i; } return true; } } `
+    + 'let a: uint8.<{ lk: false }> = (1 := uint8.<{ lk: false }>); '
+    + 'function f(x:any):uint8.<{ lk: true }> {return x;} ';
+  const crossing = { steps: 1000 };
+  expect(evaluated(spend(60) + 'f(a); f(a); String(f(a));', crossing)).toBe('1');
+  expect(errorMessage(spend(180) + 'f(a);', crossing)).toMatch(/exhausted at "LK's subtype hook"/);
   // NOT COVERED, and recorded rather than faked: mutual recursion between two
   // meta types. Every probe for it is refused before the recursion starts -
   // a hook's body cannot construct a constrained value to cross, because

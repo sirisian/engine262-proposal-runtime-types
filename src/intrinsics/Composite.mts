@@ -45,17 +45,13 @@ import {
 /**
  * `sec-composite-registry`: the registry belongs to the HEAP.
  *
- * Under the worker model a heap is an agent and the two spellings coincide, so
- * hanging it on the Agent is correct today - but the threading extension shares
- * one heap across threads, and a registry scoped more finely than objects are
- * reachable would put two composites of equal contents, both reachable from
- * both threads, in one heap. Named for the heap so that work does not have to
- * find it.
+ * The registry and the domain identities used in its keys must have the
+ * same lifetime and scope, including for values first built on a thread.
  */
 const heapCompositeRegistry = new WeakMap<object, Map<string, ObjectValue>>();
 
 function registryOfHeap(): Map<string, ObjectValue> {
-  const heap = surroundingAgent as unknown as object;
+  const heap = surroundingAgent.heapIdentity;
   let registry = heapCompositeRegistry.get(heap);
   if (!registry) {
     registry = new Map();
@@ -193,10 +189,11 @@ function registryKeyFor(kind: 'record' | 'tuple', entries: readonly CompositeEnt
 const carriedDomains = new WeakMap<object, { buckets: Map<string, TypeRecord[]>, ids: WeakMap<TypeRecord, number> }>();
 function domainKey(type: TypeRecord): string {
   if (type.Kind === 'primitive') return orderKey(type);
-  let domains = carriedDomains.get(surroundingAgent);
+  const { heapIdentity } = surroundingAgent;
+  let domains = carriedDomains.get(heapIdentity);
   if (!domains) {
     domains = { buckets: new Map(), ids: new WeakMap() };
-    carriedDomains.set(surroundingAgent, domains);
+    carriedDomains.set(heapIdentity, domains);
   }
   let id = domains.ids.get(type);
   if (id === undefined) {
