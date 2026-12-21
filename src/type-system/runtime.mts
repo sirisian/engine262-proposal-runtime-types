@@ -8066,6 +8066,9 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       if (isTypeObject(result)) {
         return TypeResultContextOf(completion) ?? result.TypeRecord;
       }
+      // A repeated builder call can supply a graph edge. Resolving this
+      // type position needs a completed type, even inside an alias.
+      if (BuilderOperand(result)) return Throw.TypeError('the recursive type is not complete');
       return Throw.TypeError('$1 is not a type', result);
     }
     default:

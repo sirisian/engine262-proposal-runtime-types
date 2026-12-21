@@ -32,6 +32,10 @@ export interface PropertyTypeRecord {
   readonly type: TypeRecord;
   /** A ranked method with an unresolved superclass. Its declared arms still constrain overrides. */
   readonly openMethod?: 'instance' | 'static';
+  /** A required interface or abstract item survives a change of descriptor. */
+  readonly requiredByContract?: true;
+  /** An instance field may win lookup ahead of this prototype declaration. */
+  readonly mayBeMasked?: true;
   /** A real class method's placement within this effective class shape. */
   readonly classMethod?: 'own' | 'inherited';
   /** An implements clause supplied this lookup without a declaration. Keep
@@ -747,6 +751,12 @@ export type TypeRecord =
     readonly Implements?: readonly TypeRecord[],
     readonly SpecializationBindings?: ReadonlyMap<string, TypeRecord>,
     readonly InstanceFieldKeys?: readonly (string | SymbolValue)[],
+    // Additional instance storage possible through an unevaluated field key,
+    // an open ancestor selector or unresolved heritage. Never a required key.
+    readonly PossibleInstanceFieldKeys?: readonly (string | SymbolValue)[] | 'any',
+    // When an ancestor selector closes, recompute inherited storage while
+    // preserving this class's own unresolved field names.
+    readonly OpenAncestorFields?: { localKeys?: readonly (string | SymbolValue)[] },
     // A class case or partial's self template is closed by its receiving application before
     // a member's own generic binders are applied. This is not type identity.
     readonly ClassBodySelf?: ParseNode.ClassDeclaration,

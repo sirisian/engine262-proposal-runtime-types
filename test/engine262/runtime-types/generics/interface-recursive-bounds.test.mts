@@ -16,19 +16,25 @@ test.each(corpus.cases)('Module: $name', async ({ modules, expected }) => {
   if (!('diagnostic' in expected)) expect(result.diagnostic).toBeUndefined();
 });
 
-const divergent = [
-  ['growing arguments', 'interface I<T:type extends I.<[T]>>{get():T;}const H:any=I;H.<string>;'],
-  ['computed alias cycle', 'function recur(t:type):type{return I.<t>;}type Bound<T:type>=recur(T);interface I<T:type extends Bound.<T>>{value:T;}const H:any=I;H.<string>;'],
-];
-for (const [name, source] of divergent) for (const depth of [8, 32]) {
-  test(`${name} observes depth ${depth} and restores the enclosing state`, () => {
+// #sec-evaluatebuildercall: re-entering the same builder application
+// supplies an unfinished operand. A bound cannot inspect it. Changing the
+// argument instead keeps evaluating and can exhaust the depth budget.
+const aliasBound = (argument: string) => `function recur(t:type):type{return I.<${argument}>;}type Bound<T:type>=recur(T);
+  interface I<T:type extends Bound.<T>>{value:T;}const H:any=I;H.<string>;`;
+const recursiveBounds = [
+  ['growing arguments', 'interface I<T:type extends I.<[T]>>{get():T;}const H:any=I;H.<string>;', 'budget'],
+  ['growing computed alias', aliasBound('[t]'), 'budget'],
+  ['computed alias cycle', aliasBound('t'), 'the recursive type is not complete'],
+] as const;
+for (const [name, source, reason] of recursiveBounds) for (const depth of [8, 32]) {
+  test(`${name} at depth ${depth} reports its cause and restores the enclosing state`, () => {
     const agent = new Agent({ features: ['runtime-types'] });
     setSurroundingAgent(agent);
     const realm = new ManagedRealm({ typeEvaluationBudget: { depth } } as never);
     const failed = EnsureCompletion(realm.evaluateScriptSkipDebugger(source));
     expect(failed.Type).toBe('throw');
     expect(nativeErrorClass(failed.Value, realm)).toBe('TypeError');
-    expect((failed.Value as { HostDefinedMessageString?: string }).HostDefinedMessageString).toContain('budget');
+    expect((failed.Value as { HostDefinedMessageString?: string }).HostDefinedMessageString).toContain(reason);
     expect(TypeDiagnosticOf(failed.Value)).toBeUndefined();
     const next = EnsureCompletion(realm.evaluateScriptSkipDebugger('interface Good<T:type extends Good.<T>>{get():T;}class D implements Good.<D>{get():D{return this;}}String(Good.<D>===Good.<D>);'));
     expect(next.Type).toBe('normal');

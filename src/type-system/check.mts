@@ -10655,7 +10655,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (shape?.Kind !== 'object') return null;
       const property = shape.Properties.find((candidate) => candidate.key === key);
       if (property) {
-        const read = property.openMethod ? openMethodRead(property) : inferredPropertyType(property);
+        const read = property.mayBeMasked ? anyTypeRecord : property.openMethod ? openMethodRead(property) : inferredPropertyType(property);
         const result = property.optional ? joinTypes(read, undefinedType) : read;
         const members = literalMemberReadAnchors.get(shape);
         return members ? selectedMemberType(result, members.get(key) ?? false)
@@ -10756,7 +10756,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (shape?.Kind !== 'object') return [];
       if (keys) return keys.flatMap((key) => {
         const prop = propertyContract(shape, key);
-        return prop ? [prop.writeType ?? prop.type] : [];
+        return prop && !prop.mayBeMasked ? [prop.writeType ?? prop.type] : [];
       });
       return shape.IndexSignatures.filter((ix) => keyType !== null && !AreDisjoint(keyType, ix.Key)).map((ix) => ix.Value);
     };
@@ -11079,7 +11079,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // The members of an interface that extends an array type are one part
       // of its structural form, the intersection of the base with them.
       const parts = shape?.Kind === 'intersection' ? shape.Members : shape ? [shape] : [];
-      return parts.some((part) => part.Kind === 'object' && part.Properties.some((property) => keys.includes(property.key) && property.readonly));
+      return parts.some((part) => part.Kind === 'object' && part.Properties.some((property) => keys.includes(property.key)
+        && !property.mayBeMasked && property.readonly));
     };
     if (hasReadonlyMember(storeType === staticType ? sealedReceiver : storeType(m.MemberExpression))) {
       reportType('rt-readonly-store', expression, '$1 is a readonly member and cannot be assigned', keys.length === 1 && typeof keys[0] !== 'string' ? keys[0] : Value(keys.map((key) => typeof key === 'string'
@@ -11108,7 +11109,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (key === 'length' && spanElementOfReceiver(receiver)) return [{ key }];
       const shape = structureOf(receiver);
       const property = shape?.Kind === 'object' ? shape.Properties.find((p) => p.key === key) : undefined;
-      if (!property?.readonly) return [];
+      if (!property?.readonly || property.mayBeMasked) return [];
       // Only a declared field of this receiver may use constructor permission.
       // The actual write must still occur in that constructor, not a callback.
       const declaration = receiver?.Kind === 'nominal' ? receiver.Declaration as ParseNode.ClassDeclaration : undefined;
@@ -13691,6 +13692,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const checkInheritedArms = (cls: ParseNode, key: string | SymbolValue, own: readonly SignatureRecord[], kept: readonly SignatureRecord[], at: ParseNode = cls, diagnose = reportType): void => {
     const name = typeof key === 'string' ? Value(key) : key;
     for (const mine of own) for (const theirs of kept) {
+      // An exact override retains the abstract call view for labels and
+      // defaults. Its return and reference contracts belong to the override
+      // check, even when the body fails to implement the declaration.
+      if (fixedAbstractMethod(theirs) && !mine[AbstractMethodDeclaration] && sameParameterTypes(mine, theirs)) continue;
       const conflict = inheritedArmConflict(mine, theirs, selectClassOverload);
       if (!conflict) continue;
       if (conflict.kind === 'ambiguous') {
@@ -14049,6 +14054,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return !!prototypeMayVary || unresolvedBase;
   };
 
+  type FieldKeys = Set<string | SymbolValue> | 'any' | undefined;
+  const addPossibleFields = (prior: FieldKeys, keys?: readonly (string | SymbolValue)[] | 'any'): FieldKeys => {
+    if (!keys || prior === 'any') return prior;
+    if (keys === 'any') return keys;
+    if (!prior) return new Set(keys);
+    for (const key of keys) prior.add(key);
+    return prior;
+  };
+
   const classMemberWalk = (n: ParseNode, want: 'instance' | 'static', privateNames = false) => {
     const cls = n as unknown as {
       BindingIdentifier?: { name: string } | null,
@@ -14086,6 +14100,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const setterKeys = new Set<string | SymbolValue>();
     const fieldProperties = new Map<string | SymbolValue, typeof Properties[number]>();
     const setterTypes = new Map<string | SymbolValue, TypeRecord>();
+    const abstractKeys = new Set<string | SymbolValue>();
+    let possibleFields: FieldKeys;
     for (const el of cls.ClassTail?.ClassBody ?? []) {
       if (el.type === 'AbstractMethodDefinition') {
         // A member is abstract because it has no body; the keyword is optional.
@@ -14107,6 +14123,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (classScope) typeParameterScopes.pop();
           }
           if (!privateNames && !!(el as { static?: boolean }).static === wantStatic) {
+            abstractKeys.add(akey);
             const signature = type?.Kind === 'function' ? type.Signatures[0] : null;
             if (el.Accessor === 'set') {
               setterKeys.add(akey);
@@ -14473,7 +14490,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // Computed names can be unknown to checking while the initializer's
       // contract is known. Runtime declaration evidence supplies the actual key.
       declaredClassFieldTypes.set(el, t ?? anyTypeRecord);
-      if (key === undefined) continue;
+      if (key === undefined) {
+        if (!wantStatic && !privateNames && !el.accessor && possibleFields !== 'any' && el.ClassElementName.type === 'PropertyName') {
+          possibleFields = addPossibleFields(possibleFields, memberKeys({ Expression: el.ClassElementName.ComputedPropertyName }) ?? 'any');
+        }
+        continue;
+      }
       if (t || !annotated) {
         const readonly = !!el.readonly;
         const property = {
@@ -14508,7 +14530,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // `construct` is set by the constructor branch and read by the tail's
     // nominal record, so it travels with the rest.
     return { Properties, methods, unusable, accessorKeys, getterKeys, setterKeys, setterTypes, fieldProperties, construct,
-      protectedKeys, owner: n, inferences };
+      protectedKeys, abstractKeys, possibleFields, owner: n, inferences };
   };
 
   /** Fold the walk's setters and methods into its Properties. Both callers need it. */
@@ -14988,15 +15010,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return null;
   };
+
+  const possibleInstanceField = (shape: Pick<Extract<TypeRecord, { Kind: 'nominal' }>, 'InstanceFieldKeys' | 'PossibleInstanceFieldKeys'>,
+    key: string | SymbolValue) =>
+    (shape.PossibleInstanceFieldKeys === 'any' || shape.PossibleInstanceFieldKeys?.includes(key))
+    && !shape.InstanceFieldKeys?.includes(key);
+
   /**
-   * #sec-specialization-lists: a class CASE supplies a complete body, and keeps the
-   * primary's public contract after substitution - every public instance
-   * member the primary declares, at a type the primary's member accepts (a
-   * method by function assignability), and a constructor that accepts each of
-   * the primary's signatures - so code written against `Box.<T>` stays correct
-   * whichever body runs. It may add members or use another private
-   * representation. A comparison over a capture's own parameter is deferred to
-   * its bindings (recorded), not guessed here.
+   * #sec-class-replacement-contracts: compare established public instance
+   * keys, their effective capabilities and the admitted constructor inputs.
+   * Comparisons involving a case capture wait for its bindings.
    */
   const checkCaseContract = (caseNode: ParseNode, primaryNode: ParseNode, name: string,
     applied?: { primary: ReadonlyMap<string, TypeRecord>, captures: ReadonlyMap<string, TypeRecord> }): void => {
@@ -15047,11 +15070,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const primaryMembers = primaryShape.Structure.Properties;
     const caseMembers = caseShape.Structure.Properties;
     const primaryFields = new Set(primaryShape.InstanceFieldKeys);
-    // A case reads its heritage when selected, possibly in another Script.
-    // Only the inherited portion can wait for the actual constructor.
+    // Only the selected case evaluates its heritage and computed fields.
+    // A known instance field already takes precedence over the prototype.
     const openBase = DeclaredClassContractOf(caseNode)?.UnresolvedReplacementBase;
     for (const member of primaryMembers) {
-      if (openBase && interfaceMemberKeyMayVary(caseNode, member.key, true)) continue;
+      if (possibleInstanceField(caseShape, member.key)
+        || openBase && interfaceMemberKeyMayVary(caseNode, member.key, true)) continue;
       const actual = caseMembers.find((m) => m.key === member.key);
       const mismatch = ReplacementMemberMismatch({
         ...member, type: closePrimary(member.type) ?? member.type,
@@ -15468,8 +15492,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const preceding = parameters?.TypeParameterList.length && !IsPartialDeclaration(n) ? parts : undefined;
     const choice = base && nominalClass(base) ? selectedClassCase(base, (base.Declaration as ParseNode.ClassDeclaration).TypeParameters ?? undefined) : undefined;
     const chosen = choice === 'open' ? undefined : choice;
-    const baseStructure = base?.Kind === 'nominal' ? structureOf(base, { choice, preceding }) : null;
-    const baseInstance = chosen ? instanceTypeOf(chosen.Declaration) : base;
+    const resolvedBase = !choice && base && nominalClass(base) ? refineAncestorFields(base) : base;
+    const baseStructure = resolvedBase?.Kind === 'nominal' ? structureOf(resolvedBase, { choice, preceding }) : null;
+    const baseInstance = chosen ? instanceTypeOf(chosen.Declaration) : resolvedBase;
     // #sec-typed-classes, #sec-replacement-values: a decorated base is a bounded
     // origin. Override and accessor checks hold for every subclass of it, so
     // they read its declared members; merged members, constructor signatures,
@@ -15479,6 +15504,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const overrideStructure = baseStructure ?? (boundedBase?.Kind === 'nominal' ? structureOf(boundedBase) : null);
     const implemented = (cls.ClassTail as { ImplementsClause?: readonly ParseNode[] | null } | null | undefined)?.ImplementsClause ?? [];
     const resolvedInterfaces: TypeRecord[] = [];
+    const requiredKeys = acc.abstractKeys;
     // A family can receive partials after publication, including from another
     // module. Absence is decided at application; a declared incompatibility
     // that no legal contribution can replace remains an early error.
@@ -15486,6 +15512,30 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       || parameters.TypeParameterList.length > 0);
     const inheritedFields = baseInstance?.Kind === 'nominal' ? baseInstance.InstanceFieldKeys ?? [] : [];
     const instanceFieldKeys = [...new Set([...inheritedFields, ...acc.fieldProperties.keys()])];
+    // Keep possible storage separate from definite fields. A field on a
+    // possible ancestor body can hide a later prototype declaration without
+    // adding a required member to the family. Carry the producer's evidence
+    // through intermediate classes, even those with no methods of their own.
+    let possible = acc.possibleFields;
+    const ancestorCanClose = baseInstance?.Kind === 'nominal' && (choice === 'open' || !!baseInstance.OpenAncestorFields);
+    // Keep local computed keys separate when an ancestor choice can close.
+    // The intermediate class need not declare the affected property itself.
+    const open = ancestorCanClose && possible !== 'any' ? { localKeys: possible && [...possible] } : undefined;
+    if (baseInstance?.Kind === 'nominal') possible = addPossibleFields(possible, baseInstance.PossibleInstanceFieldKeys);
+    else if (heritage && hasUnresolvedHeritage(n)) possible = 'any';
+    if (choice === 'open' && base?.Kind === 'nominal' && possible !== 'any') {
+      for (const alternative of classCasesOf(base.Declaration)) {
+        const body = instanceTypeOf(alternative);
+        if (body?.Kind !== 'nominal') continue;
+        possible = addPossibleFields(possible, body.InstanceFieldKeys);
+        possible = addPossibleFields(possible, body.PossibleInstanceFieldKeys);
+      }
+    }
+    const fields = {
+      InstanceFieldKeys: instanceFieldKeys,
+      OpenAncestorFields: possible ? open : undefined,
+      PossibleInstanceFieldKeys: possible === 'any' ? 'any' as const : possible ? [...possible] : undefined,
+    };
     // An inherited own field takes precedence over a derived prototype member.
     if (baseStructure?.Kind === 'object') {
       for (const key of inheritedFields) {
@@ -15530,13 +15580,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const withArms = withInheritedArms(n, Properties, instanceMethodKeys, inheritedMembers, origin?.declaration, false, parts, base);
     const effectiveDeclaredProperties = [...withArms];
+    // Keep the declaration for overriding and super. A read through this,
+    // including one used in return inference, sees ordinary field precedence.
+    for (const inherited of inheritedMembers ?? []) {
+      if (inherited.requiredByContract || inherited.lookupOnly) requiredKeys.add(inherited.key);
+    }
+    const exposed = fields.PossibleInstanceFieldKeys ? withArms.map((property) =>
+      possibleInstanceField(fields, property.key) && !requiredKeys.has(property.key)
+        ? { ...property, mayBeMasked: true as const } : property) : withArms;
     const receiver: TypeRecord = {
       Kind: 'nominal', Declaration: n,
       Arguments: ((n as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList ?? [])
         .map((parameter) => ({ Kind: 'parameter', Name: parameter.BindingIdentifier.name } as TypeRecord)),
       Structure: { Kind: 'object', Properties: baseStructure?.Kind === 'object'
-        ? [...InheritedClassProperties(baseStructure.Properties, Properties), ...withArms]
-        : withArms, IndexSignatures: [] },
+        ? [...InheritedClassProperties(baseStructure.Properties, Properties), ...exposed]
+        : exposed, IndexSignatures: [] },
       Base: base ?? undefined,
       UnresolvedHeritage: heritage && !base && bareHeritage?.type !== 'NullLiteral' ? true : undefined,
       PendingHeritageArguments: pendingHeritageArguments || undefined,
@@ -15711,6 +15769,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       for (const [name, type] of it.SpecializationBindings ?? []) ifaceBindings.set(name, type);
       const bound = ifaceBindings.size > 0;
       const istruct = structureOf(it);
+      if (istruct?.Kind === 'object') {
+        for (const member of istruct.Properties) if (!member.optional) requiredKeys.add(member.key);
+      }
       // #sec-interface-declaration-identity: a class implements an interface
       // with a base that is not an object type only where it can satisfy that
       // base, and a class is neither an array nor a tuple.
@@ -16020,9 +16081,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (property === own || own.type?.Kind !== 'function' || property.type?.Kind !== 'function') return;
       checkInheritedArms(n, own.key, property.type.Signatures.slice(0, own.type.Signatures.length), property.type.Signatures.slice(own.type.Signatures.length));
     });
-    const merged = baseStructure && baseStructure.Kind === 'object'
-      ? [...InheritedClassProperties(baseStructure.Properties, Properties), ...withArms, ...Properties.slice(withArms.length)]
-      : [...withArms, ...Properties.slice(withArms.length)];
+    const merged = baseStructure?.Kind === 'object'
+      ? [...InheritedClassProperties(baseStructure.Properties, Properties), ...exposed, ...Properties.slice(withArms.length)]
+      : [...exposed, ...Properties.slice(withArms.length)];
+    // Independent interface and abstract requirements can also apply to a
+    // member inherited through another producer. Never mutate its shape.
+    if (requiredKeys.size) merged.forEach((property, index) => {
+      if (!requiredKeys.has(property.key)) return;
+      const required = { ...property, requiredByContract: true as const, mayBeMasked: undefined };
+      merged[index] = required;
+    });
     // #sec-typed-classes, overriding: a method whose parameter types match an
     // inherited signature's OVERRIDES it, and an override may narrow the return
     // (covariant returns) but may not change it - "cannot change the return
@@ -16089,7 +16157,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       UnresolvedHeritage: heritage && !base && bareHeritage?.type !== 'NullLiteral' ? true : undefined,
       PendingHeritageArguments: pendingHeritageArguments || undefined,
       Implements: resolvedInterfaces,
-      InstanceFieldKeys: instanceFieldKeys,
+      ...fields,
       // The WRITE type of each setter, which a derived class needs to check
       // its own setters against and which the Structure cannot carry: a
       // property has one type there, and a getter already claims it. Carried
@@ -21021,6 +21089,53 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return substituteFreeTypeParameters(instantiateClassBodySelf(template, kase, owner), chosen.Bindings, captures);
   };
 
+  type Nominal = Extract<TypeRecord, { Kind: 'nominal' }>;
+  const nominalBindings = (params: readonly ParseNode.TypeParameter[], args: Nominal['Arguments']) => {
+    const bindings = new Map<string, TypeRecord>();
+    params.forEach((q, i) => {
+      const a = args[i]!;
+      bindings.set(q.BindingIdentifier.name, typeof a === 'number'
+        ? { Kind: 'literal', Value: Value(a), Base: makePrimitive('number') } : a);
+    });
+    return bindings;
+  };
+
+  // Close selectors along the actual heritage path, without projecting a
+  // selected body's extra fields onto the shared family or a discarded body.
+  const refineAncestorFields = (owner: Nominal, seen = new Set<ParseNode>()): Nominal => {
+    const open = owner.OpenAncestorFields;
+    if (!open || !owner.Base || owner.Structure?.Kind !== 'object' || !owner.Arguments.length
+        || mentionsTypeParameter(owner) || seen.has(owner.Declaration)) return owner;
+    const params = (owner.Declaration as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList;
+    if (!params || params.length !== owner.Arguments.length) return owner;
+    const parent = substituteFreeTypeParameters(owner.Base, nominalBindings(params, owner.Arguments), params);
+    if (!parent || !nominalClass(parent) || mentionsTypeParameter(parent)) return owner;
+    const choice = selectedClassCase(parent);
+    if (choice === 'open') return owner;
+    seen.add(owner.Declaration);
+    const instance = choice ? instanceTypeOf(choice.Declaration) : refineAncestorFields(parent, seen);
+    if (instance?.Kind !== 'nominal' || instance.OpenAncestorFields) return owner;
+    const shape = choice ? selectedClassStructure(parent, false, choice) : instance.Structure;
+    if (shape?.Kind !== 'object') return owner;
+    const possible = addPossibleFields(addPossibleFields(undefined, open.localKeys), instance.PossibleInstanceFieldKeys);
+    const keys = new Set(owner.InstanceFieldKeys);
+    const Properties = [...owner.Structure.Properties];
+    for (const key of instance.InstanceFieldKeys ?? []) {
+      if (keys.has(key) || open.localKeys?.includes(key)) continue;
+      const field = shape.Properties.find((p) => p.key === key);
+      if (!field) continue;
+      const i = Properties.findIndex((p) => p.key === key);
+      if (i < 0) Properties.push(field);
+      else if (Properties[i]!.mayBeMasked) Properties[i] = field;
+      keys.add(key);
+    }
+    if (possible !== 'any') Properties.forEach((property, i) => {
+      if (property.mayBeMasked && !possible?.has(property.key)) Properties[i] = { ...property, mayBeMasked: undefined };
+    });
+    return { ...owner, Structure: { ...owner.Structure, Properties }, InstanceFieldKeys: [...keys],
+      PossibleInstanceFieldKeys: possible === 'any' ? possible : possible && [...possible], OpenAncestorFields: undefined };
+  };
+
   const structureOf = (t: Known, heritage?: { choice: ReturnType<typeof selectedClassCase>, preceding?: readonly ParseNode[] }): Known => {
     if (t && nominalClass(t) && !contributionReceiverTypes.has(t)) {
       const choice = heritage ? heritage.choice : selectedClassCase(t, (t.Declaration as ParseNode.ClassDeclaration).TypeParameters ?? undefined);
@@ -21028,6 +21143,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (selected) {
         const receiver = { ...t, Structure: selected, PartialBaseStructure: selected };
         t = receiver;
+      } else if (!choice && !heritage) {
+        t = refineAncestorFields(t);
       }
     }
     t = withPartialStructure(t, false, heritage?.preceding);
@@ -21043,9 +21160,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           captures.map((capture) => capture.Declaration),
           new Map(captures.map((capture) => [capture.Declaration, capture.Type])))!;
       }
-      const args = (t as unknown as { Arguments?: readonly (TypeRecord | number)[] }).Arguments ?? [];
-      const params = (((t as unknown as { Declaration?: { TypeParameters?: { TypeParameterList?: readonly ParseNode[] } | null } }).Declaration)
-        ?.TypeParameters?.TypeParameterList) ?? [];
+      const args = t.Arguments ?? [];
+      const params = (t.Declaration as ParseNode.ClassDeclaration)?.TypeParameters?.TypeParameterList ?? [];
       // The declaration receiver already expresses its members over the class's
       // own parameters. Keep their inference identities until publication.
       if (contributionReceiverTypes.has(t) || args.length === 0 || params.length === 0 || args.length !== params.length) {
@@ -21055,18 +21171,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (memo !== undefined) {
         return memo;
       }
-      const bindings = new Map<string, TypeRecord>();
-      params.forEach((q, i) => {
-        const name = (q as unknown as { BindingIdentifier?: { name?: string } }).BindingIdentifier?.name;
-        const a = args[i]!;
-        if (name) {
-          bindings.set(name, typeof a === 'number'
-            ? { Kind: 'literal', Value: Value(a), Base: makePrimitive('number') } as TypeRecord
-            : a);
-        }
-      });
-      const substituted = mentionsTypeParameter(s) ? substituteFreeTypeParameters(s, bindings,
-        params as readonly ParseNode.TypeParameter[]) : s;
+      const substituted = mentionsTypeParameter(s) ? substituteFreeTypeParameters(s, nominalBindings(params, args), params) : s;
       substitutedStructures.set(t as object, substituted);
       return substituted;
     }
@@ -46002,7 +46107,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (shape?.Kind !== 'object') return null;
       const property = shape.Properties.find((p) => p.key === key);
       if (!property) return indexReadType(shape, key, expr);
-      const read = property.openMethod ? openMethodRead(property) : property.type;
+      const read = property.mayBeMasked ? anyTypeRecord : property.openMethod ? openMethodRead(property) : property.type;
       return property.optional ? joinTypes(read, undefinedType) : read;
     };
     const type = declaredContribution(source.type);
