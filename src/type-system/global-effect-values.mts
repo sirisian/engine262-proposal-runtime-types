@@ -620,6 +620,9 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     if (object.native ? object.native.Set !== ObjectValue.prototype.Set
       || object.native.GetOwnProperty !== ObjectValue.prototype.GetOwnProperty
       || object.native.GetPrototypeOf !== ObjectValue.prototype.GetPrototypeOf : !object.ordinaryPrototypeMutation) {
+      // A source class is opaque here. An inherited legacy setter may
+      // still change the constructor used by super() on the receiver.
+      if (object.sourceClass && (key === '__proto__' || key === undefined)) pendingPrototypeTargets.push({ source: receiver, site });
       opaqueEffects.add(site); return;
     }
     receiverAdmissionEffects(receiver, key, site);

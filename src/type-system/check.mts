@@ -12473,7 +12473,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     /** A bare read of the immutable name inside a selected class case. */
     readonly self?: ParseNode.ClassDeclaration;
   };
-  const { observations: classValueOrigins, containsPartial } = ClassValueOrigins(root, globalBindingMutations, classCasesOf);
+  const { observations: classValueOrigins, containsPartial, constructionBases } = ClassValueOrigins(root, globalBindingMutations, classCasesOf);
   const constructorSelections = new WeakMap<ParseNode, ConstructorSelection>();
   // Contribution queries can reach a const before its ordinary source walk.
   // Re-enter that declaration's prepared scope, never the querying function's.
@@ -15300,31 +15300,69 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   // An ordinary construction may yield the object returned by its constructor,
   // including a base constructor. Only successful paths matter for a receiver.
-  const preservesInstance = new WeakMap<ParseNode, boolean>();
-  const constructionPreservesInstance = (cls: ParseNode, path = new Set<ParseNode>()): boolean => {
-    const known = preservesInstance.get(cls);
+  // Cache local returns independently of any application or active parent.
+  const localConstructorReturns = new WeakMap<ParseNode, boolean>();
+  const constructorKeepsThis = (cls: ParseNode.ClassDeclaration | ParseNode.ClassExpression): boolean => {
+    const known = localConstructorReturns.get(cls);
     if (known !== undefined) return known;
-    if (path.has(cls) || (cls.type !== 'ClassDeclaration' && cls.type !== 'ClassExpression')) return false;
-    path.add(cls);
     const keepsThis = !classDecorators(cls)?.length && ConstructorMethods(cls.ClassTail.ClassBody ?? []).every((ctor) =>
       constructorReturnExpressions(ctor.FunctionBody?.FunctionStatementList).every((expression) => {
         const value = patternExpression(expression);
         return !!value && ['ThisExpression', 'NullLiteral', 'BooleanLiteral', 'NumericLiteral', 'BigIntLiteral',
           'StringLiteral', 'VoidExpression'].includes(value.type);
       }));
-    const base = keepsThis && cls.ClassTail.ClassHeritage ? heritageClassOf(cls) : undefined;
-    const result = keepsThis && (!cls.ClassTail.ClassHeritage || !!base && [base, ...classCasesOf(base)].every((body) => constructionPreservesInstance(body, new Set(path))));
-    preservesInstance.set(cls, result);
-    return result;
+    localConstructorReturns.set(cls, keepsThis);
+    return keepsThis;
   };
-  const constructionMayReplaceInstance = (type: Known): boolean => {
+  // A derived constructor can relink itself or an ancestor before
+  // super(). Accept only inert setup and forwarding in the local proof.
+  const inertConstructorInput = (node: ParseNode) =>
+    ['NumericLiteral', 'BooleanLiteral', 'StringLiteral', 'NullLiteral'].includes(node.type)
+      || node.type === 'IdentifierReference' && ResolveBindingDeclaration(node, node.name)?.kind === 'class';
+  const capturesSuperOnEntry = (cls: ParseNode.ClassDeclaration | ParseNode.ClassExpression) =>
+    ConstructorMethods(cls.ClassTail.ClassBody ?? []).every((ctor) => {
+      if (ctor.WhereClauses?.length || ctor.UniqueFormalParameters?.some((p) => p.type !== 'SingleNameBinding'
+        || p.TypedInitializer || p.Ref || p.Initializer && !inertConstructorInput(p.Initializer)
+        || p.TypeAnnotation && !globalBindingMutations.intrinsicAdmission(p.TypeAnnotation.Type))) return false;
+      const first = ctor.FunctionBody.FunctionStatementList?.find((s) => s.type !== 'EmptyStatement'
+        && !(s.type === 'LexicalDeclaration' && !s.Decorators?.length && s.LetOrConst !== 'using'
+          && s.BindingList.every((b) => b.BindingIdentifier && !b.Ref && !b.TypeAnnotation && !b.TypedInitializer
+            && (!b.Initializer || inertConstructorInput(b.Initializer)))));
+      const call = first?.type === 'ExpressionStatement' && patternExpression(first.Expression);
+      return !!call && call.type === 'SuperCall' && call.Arguments.every((arg) => {
+        const value = patternExpression(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg);
+        return !!value && (inertConstructorInput(value) || value.type === 'IdentifierReference'
+          && ctor.UniqueFormalParameters?.some((p) => p.type === 'SingleNameBinding' && p.BindingIdentifier.name === value.name));
+      });
+    });
+  const constructionPreservesInstance = (cls: ParseNode, site?: ParseNode.NewExpression, path = new Set<ParseNode>()): boolean => {
+    if (path.has(cls) || (cls.type !== 'ClassDeclaration' && cls.type !== 'ClassExpression') || !constructorKeepsThis(cls)) return false;
+    if (!cls.ClassTail.ClassHeritage) return true;
+    if (site && globalBindingMutations.mayRelinkConstructor(cls, site)) return false;
+    // #sec-class-value-origin-order: a parent captured by one application
+    // cannot justify a contract for the primary, a case or a later caller.
+    const application = site && constructionBases.get(site);
+    const invariant = heritageClassOf(cls);
+    const base = path.size === 0 && application?.primary === cls ? application.base : invariant;
+    if (!base) return false;
+    // An independent parent proof survives ordinary constructor work.
+    // A relink in a constructor or its defaults can occur after the new
+    // operand was read but before super(), even outside a fresh prefix.
+    if (site && (!invariant || globalBindingMutations.dynamicSourceCalls.length
+      || globalBindingMutations.mayRelinkConstructor(cls)) && !capturesSuperOnEntry(cls)) return false;
+    path.add(cls);
+    const kept = [base, ...classCasesOf(base)].every((body) => constructionPreservesInstance(body, site, path));
+    path.delete(cls);
+    return kept;
+  };
+  const constructionMayReplaceInstance = (type: Known, site: ParseNode.NewExpression): boolean => {
     if (!type || !nominalClass(type) || !type.Arguments.length) return false;
     const primary = type.Declaration as ParseNode.ClassDeclaration;
     const cases = classCasesOf(primary);
-    if (!cases.length) return !constructionPreservesInstance(primary);
-    if ([primary, ...cases].every((cls) => constructionPreservesInstance(cls))) return false;
+    if (!cases.length) return !constructionPreservesInstance(primary, site);
+    if ([primary, ...cases].every((cls) => constructionPreservesInstance(cls, site))) return false;
     const chosen = selectedClassCase(type);
-    return chosen === 'open' || !constructionPreservesInstance(chosen?.Declaration ?? primary);
+    return chosen === 'open' || !constructionPreservesInstance(chosen?.Declaration ?? primary, site);
   };
 
   // #sec-interfaces-semantics: implements does not add [[Call]] to an instance.
@@ -29472,7 +29510,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return withPatternScope(node, () => {
       let type = aggregateValue(withPartialStructure(inferStaticType(node, atKnownInvocation)));
-      if (node.type === 'NewExpression' && constructionMayReplaceInstance(type)) return null;
+      if (node.type === 'NewExpression' && constructionMayReplaceInstance(type, node)) return null;
       if ((!type || type.Kind === 'any') && (node.type === 'IdentifierReference' || node.type === 'MemberExpression'
         || node.type === 'LogicalANDExpression' || node.type === 'LogicalORExpression' || node.type === 'CoalesceExpression')
         && producesTypedInitializer(node, true)) type = immutableCallable(node) ?? type;

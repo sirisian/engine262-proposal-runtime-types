@@ -74,6 +74,7 @@ const propertyKey = (node: Node): string | undefined => node.type === 'Identifie
  */
 export function GlobalBindingMutations(root: ParseNode, environment: EnvironmentRecord, realm: Realm): {
   affects: (expression: ParseNode) => boolean,
+  affectsTypeArgument: (id: ParseNode.IdentifierReference, deferred?: ParseNode.ClassTail) => boolean,
   dynamicSourceCalls: readonly ParseNode[],
   mayReplaceInitializedLet: (node: ParseNode.IdentifierReference, binding: ParseNode.LexicalBinding) => boolean,
   mayReplaceFunction: (node: ParseNode.IdentifierReference) => boolean,
@@ -675,8 +676,13 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       return deferred(site) || deferred(effect.node) || beforeInActivation(effect.node, site);
     });
   };
-  const affected = (node: ParseNode.IdentifierReference, observation: ParseNode = node): boolean => !provenDelegationCallees.has(node) && (values.exhausted() && globalName(node, false) || effects.some((effect) =>
-    globalName(node, !effect.lexical) && (!effect.names || effect.names.has(node.name)) && effectMayPrecede(effect, observation)));
+  const affected = (node: ParseNode.IdentifierReference, observation: ParseNode = node, deferred?: ParseNode.ClassTail): boolean =>
+    !provenDelegationCallees.has(node) && (values.exhausted() && globalName(node, false) || effects.some((effect) =>
+      effect.node !== deferred && globalName(node, !effect.lexical) && (!effect.names || effect.names.has(node.name))
+      && effectMayPrecede(effect, observation)));
+  // Only the fresh-family analysis can discharge the deferred heritage
+  // lookup at an argument read. Other effects keep their normal ordering.
+  const affectsTypeArgument = (id: ParseNode.IdentifierReference, deferred?: ParseNode.ClassTail) => affected(id, id, deferred);
   // The checker has proved an unassigned lexical let and a read in the
   // same activation. Its own admission runs before InitializeBinding, so
   // even an opaque conversion there cannot replace the initialized value.
@@ -921,8 +927,17 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     }
     return false;
   };
-  const mayRelinkConstructor = (declaration: ParseNode, site?: ParseNode): boolean => values.exhausted()
-    || values.constructorRelinks(declaration).some((change) => site && contains(site, change) || mayPrecede(change, site));
+  const mayRelinkConstructor = (declaration: ParseNode, site?: ParseNode): boolean => {
+    // A helper reached from an argument runs before construction. A change
+    // projected onto the construction itself belongs to the constructor,
+    // where its order relative to super() matters.
+    const beforeConstruction = (change: ParseNode) => mayPrecede(change, site) || !!site && (contains(site, change)
+      || (values.executionSites(change, activationOwner(site)) ?? []).some((point) => point !== site && contains(site, point)));
+    // Dynamic source can reach a saved selection even when the binding in
+    // its heritage is immutable. Never inspect the source string.
+    return values.exhausted() || values.constructorRelinks(declaration).some(beforeConstruction)
+      || site?.type === 'NewExpression' && dynamicSourceCalls.some(beforeConstruction);
+  };
   // Lookup follows the evaluation of the base and key and precedes
   // argument evaluation. A source helper can run inside either expression.
   const mayReplaceMethod = (lookup: MethodLookup, read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean): boolean =>
@@ -934,5 +949,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       if (contains(read, site) && owner === activationOwner(site)) return true;
       return (values.executionSites(site, owner) ?? []).some((point) => contains(read, point));
     });
-  return { dynamicSourceCalls, mayReplaceMethod, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { dynamicSourceCalls, mayReplaceMethod, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, affectsTypeArgument, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

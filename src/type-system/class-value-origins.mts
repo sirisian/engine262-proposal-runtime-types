@@ -69,7 +69,7 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
   casesOf: (node: ParseNode) => readonly ParseNode[]) {
   const { bindingIsStableAtKnownInvocations: globalBindingIsStable, mayPrecede, transparentlyConstructed,
     inertErrorConstruction, intrinsicAdmission: intrinsic } = mutations;
-  const applications = ClassApplicationEffects(casesOf, intrinsic, mutations.affects);
+  const applications = ClassApplicationEffects(casesOf, intrinsic, mutations.affectsTypeArgument);
   const observations = new WeakMap<ParseNode, Origin | undefined>();
   const containsPartial = new WeakSet<ParseNode>();
   const bindings = new Map<ParseNode, Map<string, Binding>>();
@@ -1001,5 +1001,5 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
       for (const key of bodyKeys) visit(node[key], state);
     }
   }
-  return { observations, containsPartial };
+  return { observations, containsPartial, constructionBases: applications.constructionBases };
 }

@@ -11,7 +11,21 @@ interface Write {
   target: ParseNode.IdentifierReference;
   source: ParseNode.IdentifierReference;
 }
-interface Application { writes: readonly Write[], cold: boolean }
+interface Application {
+  primary: Class;
+  base?: Class;
+  writes: readonly Write[];
+  cold: boolean;
+}
+
+interface Family {
+  cold: boolean;
+  writes?: Write[];
+  // An entry with no base is a known hit with unresolved heritage.
+  completed?: Map<string, Class | undefined>;
+  commonBase?: Class;
+}
+
 const unwrapped = (node: ParseNode): ParseNode => node.type === 'ParenthesizedExpression' ? unwrapped(node.Expression) : node;
 const primitiveKey = (node: ParseNode) => ['NumericLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(node.type);
 
@@ -23,17 +37,19 @@ export function isClassCase(node: Class): boolean {
  * statements of this Script or Module. An unaccounted operation can populate a
  * cache or register a partial through an alias, including from another Script. */
 export function ClassApplicationEffects(casesOf: (node: Class) => readonly ParseNode[],
-  intrinsic: (type: ParseNode.Type) => string | undefined, affects: (reference: ParseNode) => boolean) {
-  const families = new Map<Class, { cold: boolean, writes?: Write[], completed?: Set<string> }>();
+  intrinsic: (type: ParseNode.Type) => string | undefined, affects: (id: ParseNode.IdentifierReference, deferred?: ParseNode.ClassTail) => boolean) {
+  const families = new Map<Class, Family>();
+  const constructionBases = new WeakMap<ParseNode.NewExpression, { primary: Class, base: Class }>();
   const applications = new WeakMap<ParseNode.TypeArguments, Application>();
   const coldPartials = new WeakSet<ParseNode.ClassDeclaration>();
   const inertPartials = new WeakSet<ParseNode.ClassDeclaration>();
   const simpleType = (type: ParseNode.Type | undefined | null) => !type || type.type === 'LiteralType' || !!intrinsic(type);
   // A getter installed on the global object can change a later constructor
   // read even if it returns the expected intrinsic Type Object.
-  const inertArgument = (arg: ParseNode.Type) => !('IsSpread' in arg && arg.IsSpread) && simpleType(arg)
-    && (arg.type !== 'TypeReference' || !affects(arg.TypeName.IdentifierReference));
-  const inertArguments = (args: ParseNode.TypeArguments) => args.TypeArgumentList.every(inertArgument);
+  const inertArgument = (arg: ParseNode.Type, deferred?: ParseNode.ClassTail) => !('IsSpread' in arg && arg.IsSpread) && simpleType(arg)
+    && (arg.type !== 'TypeReference' || !affects(arg.TypeName.IdentifierReference, deferred));
+  const inertArguments = (args: ParseNode.TypeArguments, deferred?: ParseNode.ClassTail) =>
+    args.TypeArgumentList.every((arg) => inertArgument(arg, deferred));
   const simpleSelector = (cls: Class) => !cls.ClassTail.WhereClauses?.length
     && (cls.TypeParameters?.SpecializationEntryList ?? []).every(({ Pattern: p }) =>
       p.type === 'LiteralType' || p.type === 'TypeReference' && !p.TypeArguments
@@ -85,17 +101,22 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     const declaration = binding.node as ParseNode.LexicalBinding;
     return !declaration.Ref && !declaration.TypeAnnotation && !declaration.TypedInitializer;
   };
+  const lexicalAssignment = (node: ParseNode, cls?: Class): Write | undefined => {
+    if (node.type !== 'AssignmentExpression' || node.AssignmentOperator !== '=') return undefined;
+    const target = unwrapped(node.LeftHandSideExpression), source = unwrapped(node.AssignmentExpression);
+    if (target.type !== 'IdentifierReference' || source.type !== 'IdentifierReference'
+      || !lexical(target, cls, true) || !lexical(source, cls, false)) return undefined;
+    return { target, source };
+  };
   const initializationWrites = (cls: Class, partial: boolean): Write[] | undefined => {
     if (!partial && !simpleMembers(cls, 'publish', cls)) return undefined;
     const keys: Write[] = [], statics: Write[] = [];
     const account = (expr: ParseNode, into: Write[]): boolean => {
       const node = unwrapped(expr);
       if (primitiveKey(node)) return true;
-      if (node.type !== 'AssignmentExpression' || node.AssignmentOperator !== '=') return false;
-      const target = unwrapped(node.LeftHandSideExpression), source = unwrapped(node.AssignmentExpression);
-      if (target.type !== 'IdentifierReference' || source.type !== 'IdentifierReference'
-        || !lexical(target, cls, true) || !lexical(source, cls, false)) return false;
-      into.push({ target, source });
+      const write = lexicalAssignment(node, cls);
+      if (!write) return false;
+      into.push(write);
       return true;
     };
     for (const member of cls.ClassTail.ClassBody ?? []) {
@@ -129,13 +150,13 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     const origin = read(operand);
     return origin && !origin.deeper ? origin : undefined;
   };
-  const ordinaryBase = (base: ParseNode, read: Read): boolean => {
+  const ordinaryBase = (base: ParseNode, read: Read): Class | undefined => {
     const origin = reference(base, read);
     const source = origin?.source;
     // A generic used as bare heritage can implicitly apply its defaults.
-    return !!source && (source.type === 'ClassDeclaration' || source.type === 'ClassExpression')
-      && !source.Decorators?.length && !(source.parent?.type === 'ExportDeclaration' && source.parent.Decorators?.length)
-      && (!source.TypeParameters || !!origin?.arguments);
+    if (!source || (source.type !== 'ClassDeclaration' && source.type !== 'ClassExpression')) return undefined;
+    return !source.Decorators?.length && !(source.parent?.type === 'ExportDeclaration' && source.parent.Decorators?.length)
+      && (!source.TypeParameters || !!origin?.arguments) ? source : undefined;
   };
   // An argument at a higher-kinded slot names a declaration. It does
   // not apply the alias, reach its defaults or evaluate its right hand side.
@@ -152,15 +173,20 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     if (!family?.writes) return false;
     // A generic class evaluates its heritage at specialization. Even a
     // plain identifier can have acquired a different base since publication.
-    const base = primary.ClassTail.ClassHeritage;
-    if (base && !ordinaryBase(base, read)) return false;
+    const heritage = primary.ClassTail.ClassHeritage;
+    let base = heritage ? ordinaryBase(heritage, read) : undefined;
+    if (heritage && !base) return false;
+    // This ordinary parent has a data property for prototype. Its lookup
+    // follows the arguments on a miss and is skipped on a hit. Every prior
+    // application in this prefix has already passed the same check.
+    const deferred = base ? primary.ClassTail : undefined;
     const params = primary.TypeParameters!.TypeParameterList;
     const args = argsNode.TypeArgumentList;
     const kinded = params.some((p) => p.Arity);
     if (kinded) {
       // The scalar cache keys below cannot represent declaration identity.
       if (family.writes.length || args.some((arg) => 'IsSpread' in arg && arg.IsSpread)) return false;
-    } else if (!inertArguments(argsNode)) return false;
+    } else if (!inertArguments(argsNode, deferred)) return false;
     const ordered = assignTypeArguments(params.map((p) => ({
       Name: p.BindingIdentifier.name, Variadic: false, HasDefault: false,
     })), args, args.map(typeArgumentNameOf), () => true);
@@ -168,23 +194,32 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
       const arg = ordered.runs[i][0];
       if (!arg) return false;
       if (p.Arity) return declarationArgument(arg, p.Arity);
-      if (kinded && !inertArgument(arg)) return false;
+      if (kinded && !inertArgument(arg, deferred)) return false;
       if (!p.IsValueParameter) return true;
       const domain = intrinsic(p.TypeParameterConstraint!);
       return arg.type === 'LiteralType' && !!domain && (domain === 'any' || domain === arg.kind
         || arg.kind === 'number' && /^(?:u?int|float)\d*$/.test(domain));
     })) return false;
     let writes: readonly Write[] = family.writes;
-    if (writes.length) {
-      // Identical resolved scalar inputs guarantee a hit for this family.
-      // Different inputs may normalize to the same tuple (float32, -0).
-      // Their spelling can never establish a miss.
+    if (!kinded && (writes.length || heritage)) {
+      // An identical tuple reuses both the constructor and its captured
+      // parent. Only distinct intrinsic type arguments prove distinct keys
+      // here. Literal inputs can normalize to the same value (float32, -0).
       const key = JSON.stringify(ordered.runs.map(([arg]) => arg.type === 'LiteralType'
         ? [arg.kind, arg.negated, String(arg.value)] : ['intrinsic', intrinsic(arg)]));
-      family.completed ??= new Set();
-      if (family.completed.has(key)) writes = [];
-      family.completed.add(key);
-    }
+      family.completed ??= new Map();
+      if (family.completed.has(key)) {
+        writes = [];
+        base = family.completed.get(key);
+      } else {
+        if (family.cold) family.commonBase = base;
+        else if (base !== family.commonBase) {
+          family.commonBase = undefined;
+          if (ordered.runs.some(([arg]) => arg.type === 'LiteralType')) base = undefined;
+        }
+        family.completed.set(key, base);
+      }
+    } else if (kinded) base = undefined;
     // A lexical write requires both cells to have finished initialization at
     // the application site. A TDZ throw can precede the following writes.
     const initialized = (id: ParseNode.IdentifierReference) => {
@@ -192,7 +227,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
       return !!argsNode.location && !!declaration?.location && declaration.location.endIndex <= argsNode.location.startIndex;
     };
     if (writes.some(({ target, source }) => !initialized(target) || !initialized(source))) return false;
-    applications.set(argsNode, { cold: family.cold, writes });
+    applications.set(argsNode, { primary, base, cold: family.cold, writes });
     family.cold = false;
     return true;
   };
@@ -261,15 +296,34 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     while (base?.type === 'ParenthesizedExpression') base = base.Expression;
     if (!base) return true;
     if (base.type === 'TypeArgumentsExpression') return application(base, read);
-    return ordinaryBase(base, read);
+    return !!ordinaryBase(base, read);
+  };
+  // The application precedes the constructor call. Retain its parent for
+  // this construction only, including when the operand is a saved selection.
+  // The call itself can re-enter or populate a cache, so it ends the prefix.
+  const construction = (node: ParseNode.NewExpression, read: Read): void => {
+    if (node.PlacementArguments) return;
+    const target = unwrapped(node.MemberExpression);
+    const args = target.type === 'TypeArgumentsExpression'
+      ? application(target, read) && target.TypeArguments : reference(target, read)?.arguments;
+    const plan = args && applications.get(args);
+    if (!plan || !plan.base || !families.has(plan.primary)) return;
+    // A plain lexical assignment can rebind the name but cannot relink
+    // this constructor. Spreads and calls can invoke arbitrary user code.
+    if (node.Arguments?.some((arg) => {
+      const value = unwrapped(arg.type === 'NamedArgument' ? arg.AssignmentExpression : arg);
+      return !primitiveKey(value) && !lexicalAssignment(value)
+        && !(value.type === 'UnaryExpression' && value.operator === '-' && value.UnaryExpression?.type === 'NumericLiteral');
+    })) return;
+    constructionBases.set(node, { primary: plan.primary, base: plan.base });
   };
   const expression = (node: ParseNode | null, read: Read): boolean => {
     if (!node) return true;
     if (node.type === 'ParenthesizedExpression') return expression(node.Expression, read);
-    if (node.type === 'AssignmentExpression' && node.AssignmentOperator === '=') {
-      const target = unwrapped(node.LeftHandSideExpression), source = unwrapped(node.AssignmentExpression);
-      return target.type === 'IdentifierReference' && source.type === 'IdentifierReference'
-        && lexical(target, undefined, true) && lexical(source, undefined, false);
+    if (node.type === 'AssignmentExpression') return !!lexicalAssignment(node);
+    if (node.type === 'NewExpression') {
+      construction(node, read);
+      return false;
     }
     if (node.type === 'ClassExpression') return definition(node, read);
     if (node.type === 'TypeArgumentsExpression') return application(node, read);
@@ -298,5 +352,5 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
   const beforeStatement = (node: ParseNode, read: Read): void => {
     if (!accounted(node, read)) families.clear();
   };
-  return { applications, coldPartials, inertRegistration, inertArguments, beforeStatement };
+  return { applications, constructionBases, coldPartials, inertRegistration, inertArguments, beforeStatement };
 }
