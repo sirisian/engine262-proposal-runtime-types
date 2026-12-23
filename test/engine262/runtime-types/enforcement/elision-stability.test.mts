@@ -97,3 +97,16 @@ test('the rule reads the whole source text, not the text before the call', () =>
     f = function () { return 'late'; };
     g();`);
 });
+
+test('a check that evaluates a clause of a value that can change is run', () => {
+  // The static type says what the clause found when the value was checked last.
+  const adult = 'type Adult = { age: uint8 } where this.age >= 18; type Old = Adult where this.age > 60; ';
+  expectThrows(`${adult}function f(a: Adult): Adult { a.age = 5; return a; } const v: any = { age: 20 }; f(v);`);
+  expectThrows(`${adult}function f(a: Old): Adult { a.age = 5; return a; } const v: any = { age: 70 }; f(v);`);
+  expectThrows(`${adult}function f(o: { a: Adult }): { a: Adult } { o.a.age = 5; return o; } const v: any = { a: { age: 20 } }; f(v);`);
+  expectThrows(`${adult}function f(o: [].<Adult>): [].<Adult> { o[0].age = 5; return o; } const v: any = [{ age: 20 }]; f(v);`);
+  expectThrows(`${adult}function f(o: { a: Adult }) { o.a.age = 5; const p: { a: Adult } = o; } const v: any = { a: { age: 20 } }; f(v);`);
+  expectThrows(`${adult}function f(a: Adult & { age: uint8 }): Adult & { age: uint8 } { a.age = 5; return a; } const v: any = { age: 20 }; f(v);`);
+  expect(value(`${adult}function f(a: Adult): { age: uint8 } { a.age = 5; return a; } const v: any = { age: 20 }; \`\${f(v).age}\`;`)).toBe('5');
+  expect(value(`${adult}function f(o: { a: Adult }): { a: Adult } { o.a.age = 50; return o; } const v: any = { a: { age: 20 } }; \`\${f(v).a.age}\`;`)).toBe('50');
+});

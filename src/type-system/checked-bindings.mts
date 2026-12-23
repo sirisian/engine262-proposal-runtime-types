@@ -114,6 +114,7 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
         break;
       case 'tuple':
         copy.Elements = copy.Elements.map((entry) => ({ ...entry, Type: walk(entry.Type, context) }));
+        if (copy.declared) copy.declared = walk(copy.declared, context);
         break;
       case 'union': case 'intersection':
         copy.Members = copy.Members.map((member) => walk(member, context));
@@ -138,7 +139,8 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
             if (actual) property = { ...property, key: actual, keyDependency: key };
           }
           return { ...property, type: walk(property.type, context),
-            ...(property.writeType ? { writeType: walk(property.writeType, context) } : {}) };
+            ...(property.writeType ? { writeType: walk(property.writeType, context) } : {}),
+            ...(property.declared ? { declared: { ...property.declared, type: walk(property.declared.type, context) } } : {}) };
         });
         copy.IndexSignatures = copy.IndexSignatures.map((index) => ({ ...index, Key: walk(index.Key, context), Value: walk(index.Value, context) }));
         break;

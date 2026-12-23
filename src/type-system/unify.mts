@@ -4,6 +4,7 @@ import { CanonicalizeType } from './intern.mts';
 import { iterationInterfaceRecord, protocolNameOf } from './iteration-types.mts';
 import { makePrimitive, substituteTypeParameters, type TypeRecord } from './records.mts';
 import { IsAssignable, SameType } from './relations.mts';
+import { WithoutFound } from './narrowing.mts';
 
 /**
  * proposal-runtime-types #sec-computed-constraints, #sec-variadic-parameters:
@@ -34,12 +35,12 @@ export interface UnifyHelpers {
 
 export const ITERATION_INTERFACES_FOR_INFERENCE = ['Iterable', 'Iterator', 'IterableIterator'] as const;
 
-/** A literal widened to its base, as a binding from an argument reads it. */
+/** A literal widened to its base, as a binding from an argument reads it, and an object at the type it is declared with. */
 export function widenForBinding(t: TypeRecord): TypeRecord {
   if (t.Kind === 'literal') {
     return ((t as { Base?: TypeRecord }).Base ?? t) as TypeRecord;
   }
-  return t;
+  return WithoutFound(t);
 }
 
 /**
@@ -174,11 +175,14 @@ export function substituteParametersNamed(t: TypeRecord | null, bindings: Readon
  */
 export function unifyTypeParameters(
   parameters: readonly { Type?: TypeRecord | null, Rest?: boolean }[],
-  argumentTypes: readonly (TypeRecord | null)[],
+  suppliedTypes: readonly (TypeRecord | null)[],
   names: ReadonlySet<string>,
   into: Map<string, TypeRecord>,
   helpers: UnifyHelpers,
 ): void {
+  // #sec-narrowing-flow: a test leaves an object the type it is declared with,
+  // and that is the type a parameter binds to.
+  const argumentTypes = suppliedTypes.map((type) => type && WithoutFound(type));
   // The names THIS call has bound, as distinct from the ones already in `into`
   // when it started. A context seed is placed in the map before unification and
   // wins by being there - "a call binds from its context BEFORE its arguments,

@@ -5,7 +5,8 @@ import { evaluated, observeScript } from '../harness.mts';
  * #sec-refinement-narrowing: a refinement applied to value arguments projects
  * its clauses with those arguments read as their constants, and
  * #sec-check-insertion: it decides a constant with its parameters bound to
- * them. A refinement applied to an open argument does neither.
+ * them. One applied to an enclosing parameter projects clauses that name that
+ * parameter, and leaves a constant to each specialization.
  */
 const LT = 'type Lt<N: uint8> = uint8 where this < N; ';
 const refused = (source: string, rule: string): void => {
@@ -27,7 +28,7 @@ test('an applied refinement decides a constant where it is written', () => {
   expect(evaluated(`${LT}let v: Lt.<10> = 5; String(v);`)).toBe('5');
 });
 
-test('an open argument leaves both to each application', () => {
+test('an open argument leaves what depends on its value to each application', () => {
   expect(evaluated(`${LT}function f<M: uint8>(x: Lt.<M>) where x > 100 { return x; } 'ok';`)).toBe('ok');
   expect(evaluated(`${LT}function f<M: uint8>(x: Lt.<M>) { return x; } String(f.<10>(5));`)).toBe('5');
 });

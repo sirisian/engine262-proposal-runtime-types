@@ -134,16 +134,24 @@ test('the tests of an object settle one another', () => {
     [`{ p: ${RECORD} }`, "this.p is { k: 'a' }", "this is { p: { k: 'b' } }"],
     ['{ v: number }', 'this is { v: 0 }', 'this is { v: -0 }'],
     ['[string, uint8]', "this is ['ab', 3]", "this is ['ab', 4]"],
+    // The literal is of the type that the alternative the pattern asks for declares.
+    ["({ k: 'a', v: uint8 } | { k: 'b', v: int32 })", "this is { k: 'a' }", "this is { k: 'b', v: 3 }"],
+    // So do tests of which the declared type rules one out, or both.
+    ["{ k: 'a', v: uint8 }", "this is { k: 'a' }", "this is { k: 'b' }"],
+    ["{ k: 'a', v: uint8 }", "this is { k: 'b' }", "this is { k: 'c' }"],
+    ["{ k: 'a', v: uint8 }", "this is { k: 'a' }", "!(this is { k: 'a' })"],
   ] as const) {
     refused(alias(base, [first, second]));
     refused(alias(base, [second, first]));
   }
   accepted(alias(RECORD, ['this is { v: 3 }', "this is { k: 'a' }"]));
+  accepted(alias("({ k: 'a', v: uint8 } | { k: 'b', v: int32 })", ["this is { k: 'b' }", "this is { k: 'b', v: 3 }"]));
   accepted(alias(RECORD, ['!(this is { v: 3 })', 'this is { v: 4 }']));
   accepted(alias(RECORD, ['this is { v: 3 } || this is { v: 4 }', 'this is { v: 4 }']));
   accepted(alias('[string, uint8]', ["this is ['ab', uint8]", 'this is [string, 4]']));
   // The declared type was checked when the value arrived, and not since.
   accepted('function f(p: { v: 3 }) where p is { v: 4 } {}');
+  accepted('function f(p: { v: 3, k: uint8 }) where p is { v: 4 } where p is { v: 4, k: 1 } {}');
   const I = 'interface I { v: 3; k: uint8; } function f(p: I) where p is { v: 4 } where p is { k: 1 }';
   accepted(`${I} {}`);
   refused(`${I} where p is { k: 2 } {}`);
@@ -263,6 +271,103 @@ test('a clause is read again only while no place it reads can have been written'
   refused('type T = { k: boolean, v: uint8 } where (this.k ? this.v > 5 : this.v < 5) where Math.abs(this.v) < 100 where this.k where this.v < 3;');
 });
 
+test('a store through another name ends what the clauses found of an object', () => {
+  for (const [declared, type, value] of [
+    ['', "{ v: uint8, k: 'a' | 'b' }", "{ v: 3, k: 'a' }"],
+    ["class C { v: uint8 = 3; k: 'a' | 'b' = 'a'; } ", 'C', 'new C()'],
+    ["interface I { v: uint8; k: 'a' | 'b'; } ", 'I', "{ v: 3, k: 'a' }"],
+  ] as const) {
+    // Both parameters lead to the one object.
+    for (const [parameter, place, argument] of [[`x: ${type}`, 'x', 'o'], [`x: { p: ${type} }`, 'x.p', '{ p: o }']] as const) {
+      const f = (clauses: readonly string[]) => `${declared}type Three = ${type} where this is { v: 3 }; function f(${parameter}, y: ${type}) `
+        + `${clauses.map((clause) => `where ${clause.replaceAll('PLACE', place)}`).join(' ')} { return ${place}.v; } const o: ${type} = ${value}; String(f(${argument}, o));`;
+      for (const [found, store, last, result] of [
+        ['PLACE.v < 9', 'y.v = 15', 'PLACE.v >= 9', '15'],
+        ['PLACE is { v: 3 }', 'y.v = 9', 'PLACE.v > 3', '9'],
+        ['(PLACE is Three)', 'y.v = 9', 'PLACE.v !== 3', '9'],
+        ["(PLACE is { v: 3, k: 'a' } || PLACE is { v: 4, k: 'a' })", "y.k = 'b'", "PLACE.k !== 'a'", '3'],
+      ] as const) {
+        expect(evaluated(f([found, `(${store}, true)`, last]))).toBe(result);
+        refused(f([found, last, `(${store}, true)`]));
+      }
+    }
+  }
+});
+
+test('what was found before a store rules out no alternative after it', () => {
+  // The tag tells the two apart only until it is stored to.
+  for (const declared of [
+    "class P { k: 'a' | 'b' = 'b'; v: 1 | 2 = 1; } class Q { k: 'a' | 'b' = 'a'; v: 3 | 4 = 3; } const q = new Q();",
+    "interface P { k: 'a' | 'b'; v: 1 | 2; } interface Q { k: 'a' | 'b'; v: 3 | 4; } const q: any = { k: 'a', v: 3 };",
+  ]) {
+    const f = (clauses: readonly string[]) => `${declared} function f(x: P | Q, o: any) where (x is P && x is { k: 'b' }) || (x is Q && x is { k: 'a' }) `
+      + `${clauses.map((clause) => `where ${clause}`).join(' ')} { return x.v; } String(f(q, q));`;
+    expect(evaluated(f(["(o.k = 'b', true)", "x is { k: 'b' }", 'x.v === 3']))).toBe('3');
+    expect(evaluated(f(["(o.k = 'b', true)", 'x.v !== 4', "x is { k: 'b' }", 'x.v === 3']))).toBe('3');
+    refused(f(["x is { k: 'b' }", 'x.v === 3']));
+  }
+});
+
+test('a store leaves the value of the alternative it was found to be of', () => {
+  for (const tag of ["x.k === 'a'", "x is { k: 'a' }", "x is { k: 'a', v: 3 }"]) {
+    const f = (last: string) => "type A = { k: 'a', v: uint8 }; function f(x: A | { k: 'b', w: string }, y: A) "
+      + `where ${tag} where (y.v = 9, true) where ${last} { return y.v; } const o: A = { k: 'a', v: 3 }; String(f(o, o));`;
+    expect(evaluated(f('x.v > 3'))).toBe('9');
+    refused(f("x.k === 'b'"));
+  }
+  // A tag that more than one of them can hold tells nothing once it may have been written.
+  const loose = "type S0 = { k: 'a', v: 1 | 2 }; type S1 = { k: 'a' | 'b', v: 3 | 4 }; ";
+  accepted(`${loose}function f(x: S0 | S1, o: any) where x is { k: 'b', v: 3 } where (o.v = 1, true) where x.k !== 'a' {}`);
+  accepted(`${loose}function f(x: S0 | S1, o: any) where x is { k: 'b', v: 3 } where (o.k = 'a', true) where x.k !== 'b' {}`);
+  refused(`${loose}function f(x: S0 | S1, o: any) where x is { k: 'b', v: 3 } where x.k !== 'b' {}`);
+});
+
+test('a call is judged after the stores of the clauses between', () => {
+  for (const [declared, value] of [['class S { v: uint8 = 3; }', 'new S()'], ['interface S { v: uint8; }', '{ v: 3 }'], ['type S = { v: uint8 };', '{ v: 3 }']] as const) {
+    const f = (store: string) => `${declared} function f(x: S | null, y: S) where x is { v: 3 } ${store} where x.v > 3 { return y.v; } function g(a: S) { return f(a, a); } const o: S = ${value}; String(g(o));`;
+    expect(evaluated(f('where (y.v = 9, true)'))).toBe('9');
+    refused(f(''));
+  }
+});
+
+test('clauses that pair the members of an object are read together', () => {
+  const P = '{ a: 1 | 2, b: 1 | 2, c: 1 | 2 }';
+  const same = "(PLACE is { a: 1, b: 1 } || PLACE is { a: 2, b: 2 })";
+  const crossed = "(PLACE is { a: 1, b: 2 } || PLACE is { a: 2, b: 1 })";
+  for (const [declared, type] of [['', P], ['class S { a: 1 | 2 = 1; b: 1 | 2 = 1; c: 1 | 2 = 1; } ', 'S'], ['interface S { a: 1 | 2; b: 1 | 2; c: 1 | 2; } ', 'S']] as const) {
+    const f = (clauses: readonly string[]) => `${declared}function f(x: ${type}) ${clauses.map((clause) => `where ${clause.replaceAll('PLACE', 'x')}`).join(' ')} {}`;
+    refused(f([same, crossed]));
+    refused(f([same, 'PLACE.a === 1', 'PLACE.b === 2']));
+    refused(f(['PLACE.a === 1', 'PLACE.b === 2', same]));
+    refused(f([same, '(PLACE is { c: 1 } || PLACE is { a: 1 })', crossed]));
+    accepted(f([same, 'PLACE.a === 1', 'PLACE.c === 1']));
+    accepted(f([same, 'PLACE.a === 1 || PLACE.c === 1', 'PLACE.b === 1']));
+    accepted(f([same, '(PLACE is { c: 1 } || PLACE is { a: 1 })']));
+  }
+});
+
+test('a test for a refinement can fail once a clause may have stored to the object', () => {
+  for (const [declared, base, value] of [
+    ['', '{ n: uint8 }', '{ n: (3 := uint8) }'],
+    ['class C { n: uint8 = 3; } ', 'C', 'new C()'],
+    ['interface I { n: uint8; } ', 'I', '{ n: (3 := uint8) }'],
+  ] as const) {
+    const f = (clauses: readonly string[], type = 'Low | null') => `${declared}type Low = ${base} where this.n < 9; function raise(o: any): boolean { o.n = (200 := uint8); return true; } `
+      + `function f(x: ${type}, o: any) ${clauses.map((clause) => `where ${clause}`).join(' ')} {} const o: any = ${value}; String(f(o, o));`;
+    // Both parameters lead to the one object, which the store leaves outside the refinement.
+    for (const store of ['(o.n = (200 := uint8), true)', 'raise(o)']) {
+      expect(evaluated(f([store, '!(x is Low)', 'x !== null']))).toBe('undefined');
+      expect(evaluated(f([store, 'x === null || !(x is Low)']))).toBe('undefined');
+      expect(evaluated(f(['x !== null', store, '!(x is Low)']))).toBe('undefined');
+      expect(evaluated(f([store, '!(x is Low)'], 'Low'))).toBe('undefined');
+      refused(f(['!(x is Low)', 'x !== null', store]));
+      refused(f([store, '(x is Low)', '!(x is Low)']));
+    }
+  }
+  // A value that cannot change is of the refinement whatever is stored.
+  refused('type Small = uint8 where this < 10; function f(x: Small | null, o: any) where (o.v = 1, true) where !(x is Small) where x !== null {}');
+});
+
 test('a shared slot carries nothing from one clause to the next', () => {
   // #sec-shared-stability: another thread may write it between two reads.
   for (const [base, first, second] of [
@@ -284,6 +389,27 @@ test('the body runs between the entry clauses and the result clauses', () => {
   // A parameter the body does not write is the one the entry clauses read.
   refused('function f(x: uint8): uint8 where if (return > 5) { x > 10 } else { x < 5 } where return > 5 where x < 3 { return 6; }');
   refused('function f(k: boolean): uint8 where (k ? return > 10 : return < 5) where k where return < 3 { return 0; }');
+});
+
+test('a test of a result reads its members as a test of a parameter does', () => {
+  const record = "{ p: { v: int32, k: 'a' | 'b' } }";
+  for (const [first, other, neighbour] of [
+    ["PLACE.p.k === 'b'", "PLACE.p is { k: 'a' }", "PLACE.p is { k: 'b' }"],
+    ["PLACE.p is { k: 'a' }", "PLACE.p.k === 'b'", 'PLACE.p.v === 3'],
+    ["PLACE.p.k === 'b'", "PLACE is { p: { k: 'a' } }", "PLACE is { p: { v: 3 } }"],
+    ['PLACE.p.v > 5', 'PLACE.p is { v: 3 }', 'PLACE.p is { v: 7 }'],
+  ] as const) {
+    const clauses = (last: string, place: string) => `where ${first.replace('PLACE', place)} where ${last.replace('PLACE', place)}`;
+    const forms = [
+      (last: string) => `interface I { m(o: ${record}): void ${clauses(last, 'o')}; }`,
+      (last: string) => `interface I { m(o: uint8): ${record} ${clauses(last, 'return')}; }`,
+      (last: string) => `function f(o: ${record}): ${record} ${clauses(last, 'return')} { return o; }`,
+    ];
+    for (const form of forms) {
+      refused(form(other));
+      accepted(form(neighbour));
+    }
+  }
 });
 
 test('the clauses around a declaration begin its sequence', () => {

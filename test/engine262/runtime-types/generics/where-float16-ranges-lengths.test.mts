@@ -55,3 +55,32 @@ test("a String's length and a value pack's length are places", () => {
   accepted('function f(s: string) where s.length > 3 where s.length < 6 { return s; }');
   expect(evaluated("function f(s: string) where s.length > 3 where s.length < 6 { return s; } String(f('abcd'));")).toBe('abcd');
 });
+
+test("an equality test of a length reads the set that the ordered tests bound", () => {
+  // Every length up to four after every bound, against the lengths the clauses leave.
+  const holds: Record<string, (length: number, constant: number) => boolean> = {
+    '<': (n, c) => n < c, '<=': (n, c) => n <= c, '>': (n, c) => n > c, '>=': (n, c) => n >= c, '===': (n, c) => n === c, '!==': (n, c) => n !== c,
+  };
+  const lengths = Array.from({ length: 12 }, (_, n) => n);
+  let refusals = 0;
+  for (const [type, read] of [['string', 's.length'], ['[].<uint8>', 's.length'], ['{ v: string }', 's.v.length']] as const) {
+    for (const [first, second] of [['<', '==='], ['>=', '!=='], ['===', '<='], ['!==', '>'], ['===', '!==']] as const) {
+      for (const [a, b] of [[2, 1], [2, 2], [1, 3]] as const) {
+        const left = lengths.filter((n) => holds[first]!(n, a));
+        const kept = left.filter((n) => holds[second]!(n, b));
+        const source = `function f(s: ${type}) where ${read} ${first} ${a} where ${read} ${second} ${b} { return 1; }`;
+        if (kept.length > 0 && kept.length < left.length) accepted(source);
+        else {
+          refusals += 1;
+          impossible(source, kept.length === 0 ? 'never succeed' : 'never fail');
+        }
+      }
+    }
+  }
+  expect(refusals).toBeGreaterThan(9);
+  accepted('function f(s: string) where s.length > 2 || s.length === 1 { return s; }');
+  accepted('type Code = string where this.length === 2 || this.length > 4;');
+  impossible('function f(s: string) where s.length > 2 || s.length === 4 where s.length <= 2 { return s; }');
+  accepted('function f(s: string, t: string) where s.length === 2 where t.length === s.length { return s; }');
+  expect(evaluated("function f(s: string) where s.length > 2 || s.length === 1 { return s.length; } let r = ''; for (const s of ['a', 'ab', 'abc']) { try { r += f(s); } catch { r += 'x'; } } r;")).toBe('1x3');
+});

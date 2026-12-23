@@ -13,7 +13,7 @@ import { CreateDecimalValue, ParseDecimalDigits, DecimalFromDouble, RoundDecimal
 import { NumberValue, BigIntValue, isTypedNumber } from '../value.mts';
 import { InstallTypeLayoutProperties } from './layout-properties.mts';
 import { tieAliasKnot } from './resolving-aliases.mts';
-import type { TypeRecord } from './records.mts';
+import type { PropertyTypeRecord, TypeRecord } from './records.mts';
 import { FunctionStorageDeclaration, mentionsTypeParameter, neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
 import { CountTypeConstructionRequest } from './budget.mts';
 import { AreDisjoint, IsSubtype, SameTypeStructural } from './relations.mts';
@@ -102,7 +102,26 @@ export function CanonicalizeType(t: TypeRecord): TypeRecord {
   return canonicalize(t, new Map());
 }
 
+// The canonical forms of object types that tests narrow, each its own. What a
+// narrowing leaves as it was is then one Record in all its alternatives, which
+// tells them apart without reading it again.
+const canonicalObjects = new WeakMap<TypeRecord, TypeRecord>();
+
+/** The canonical form of an object type, the same Record for each time it is narrowed. */
+export function CanonicalObjectOf(t: TypeRecord): TypeRecord {
+  const known = canonicalObjects.get(t);
+  return known ?? RememberCanonicalObject(CanonicalizeType(t), t);
+}
+
+/** Record that a type is in canonical form, and is that of another. */
+export function RememberCanonicalObject(canonical: TypeRecord, of: TypeRecord = canonical): TypeRecord {
+  canonicalObjects.set(canonical, canonical);
+  canonicalObjects.set(of, canonical);
+  return canonical;
+}
+
 function canonicalize(t: TypeRecord, copies: CanonicalCopies): TypeRecord {
+  if (!copies.forInterning && canonicalObjects.get(t) === t) return t;
   const started = copies.get(t);
   if (started !== undefined) {
     if (started !== null) return started;
@@ -236,11 +255,11 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
     if (t.Kind === 'intersection' && members.length > 1 && !separate
       && members.every((m) => m.canonical.Kind === 'object')) {
       type ObjectRecord = Extract<TypeRecord, { Kind: 'object' }> & {
-        Properties: readonly { key: string, type: TypeRecord, optional?: boolean, readonly?: boolean }[],
+        Properties: readonly { key: string, type: TypeRecord, optional?: boolean, readonly?: boolean, declared?: PropertyTypeRecord | null }[],
         IndexSignatures: readonly { Key: TypeRecord, Value: TypeRecord }[],
       };
       const arms = members.map((m) => m.canonical as unknown as ObjectRecord);
-      const Properties: { key: string, type: TypeRecord, optional?: boolean, readonly?: boolean }[] = [];
+      const Properties: { key: string, type: TypeRecord, optional?: boolean, readonly?: boolean, declared?: PropertyTypeRecord | null }[] = [];
       const IndexSignatures: { Key: TypeRecord, Value: TypeRecord }[] = [];
       const operations: OperationSlots = {};
       for (const arm of arms) {
@@ -253,6 +272,7 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
           }
           already.optional = already.optional === true && property.optional === true;
           already.readonly = already.readonly === true || property.readonly === true;
+          if (already.declared === undefined && property.declared !== undefined) already.declared = property.declared;
           // Built as an intersection and handed back to this operation rather
           // than compared here: two identical types deduplicate, a subtype pair
           // subsumes, and a disjoint pair reduces to `never` - the three answers
@@ -310,7 +330,7 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
     if (Elements.some((e) => !e.Rest && isNeverRecord(e.Type))) {
       return neverType;
     }
-    return { Kind: 'tuple', Elements };
+    return { Kind: 'tuple', Elements, ...(!copies.forInterning && t.declared !== undefined && { declared: t.declared }) };
   }
   if (t.Kind === 'deferred') {
     // #sec-canonicalizetype, the ~deferred~ step: for each operand that is a
@@ -433,6 +453,7 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
       t.Properties.map((p) => ({
         key: p.key,
         ...(!copies.forInterning && p.lookupOnly && { lookupOnly: p.lookupOnly }),
+        ...(!copies.forInterning && p.declared !== undefined && { declared: p.declared }),
         type: canonicalize(p.type, copies),
         optional: p.optional,
         readonly: p.readonly,
@@ -546,24 +567,6 @@ function metKey(x: TypeRecord, y: TypeRecord): string {
   const a1 = displayType(x);
   const b1 = displayType(y);
   return a1 < b1 ? `${a1}\u0000${b1}` : `${b1}\u0000${a1}`;
-}
-
-/**
- * A refinement read as its base and its `where` predicates, innermost first,
- * or *undefined* for a type that is not one: a parameterization that carries
- * anything but a `where` is another meta type's business.
- */
-export function WhereChainOf(t: TypeRecord): { root: TypeRecord, predicates: unknown[] } | undefined {
-  const predicates: unknown[] = [];
-  let root = t;
-  while (root.Kind === 'parameterized') {
-    const metadata = (root as unknown as { Metadata: Record<string, unknown> }).Metadata;
-    const keys = Object.keys(metadata);
-    if (keys.length !== 1 || keys[0] !== 'where') break;
-    predicates.unshift(metadata.where);
-    root = (root as unknown as { Base: TypeRecord }).Base;
-  }
-  return predicates.length > 0 && root.Kind !== 'parameterized' ? { root, predicates } : undefined;
 }
 
 /** A meet the checking pass computed, keyed by DISPLAY: a canonical record is computed structurally and is not identity-stable. */

@@ -1159,6 +1159,74 @@ function isTypeDenotationDomain(t: TypeRecord): boolean {
     || (t.Kind === 'nominal' && t.LibraryName === 'Reflect.TypeObject' && t.Arguments.length === 0);
 }
 
+/** The type that a refinement declared by an alias refines, or undefined for any other type (#sec-where-clauses). */
+export function RefinedBaseOf(t: TypeRecord): TypeRecord | undefined {
+  const refined = t as unknown as { Declaration?: { type?: string, WhereClauses?: readonly unknown[] | null } };
+  return refined.Declaration?.type === 'TypeAliasDeclaration' && (refined.Declaration.WhereClauses?.length ?? 0) > 0 ? AliasStructureOf(t) : undefined;
+}
+
+/** Whether the check of a value against a type evaluates a clause, of the value or of a part that the check reads. */
+function EvaluatesClause(t: TypeRecord, within: Set<TypeRecord> = new Set()): boolean {
+  if (RefinedBaseOf(t)) return true;
+  if (within.has(t)) return false;
+  within.add(t);
+  switch (t.Kind) {
+    case 'union': case 'intersection': return t.Members.some((member) => EvaluatesClause(member, within));
+    case 'object': return t.Properties.some(({ type }) => EvaluatesClause(type, within));
+    case 'tuple': return t.Elements.some(({ Type }) => EvaluatesClause(Type, within));
+    case 'array': return EvaluatesClause(t.Element, within);
+    default: return false;
+  }
+}
+
+/**
+ * #sec-where-clauses: whether the type of a value says that every clause its
+ * check against _t_ evaluates holds. It does where it is the refinement, or
+ * refines it; a value of the type that is refined is assignable, by a crossing
+ * that evaluates the clauses, and need not be of the refinement.
+ */
+export function HoldsClauses(s: TypeRecord, t: TypeRecord, pairs: readonly Assumption[] = []): boolean {
+  if (s === t || pairs.some(({ First, Second }) => First === s && Second === t) || !EvaluatesClause(t)) return true;
+  const next = [...pairs, { First: s, Second: t }];
+  if (s.Kind === 'union') return s.Members.every((member) => HoldsClauses(member, t, next));
+  if (t.Kind === 'union') return t.Members.some((member) => IsAssignable(s, member) && HoldsClauses(s, member, next));
+  if (t.Kind === 'intersection') return t.Members.every((member) => HoldsClauses(s, member, next));
+  if (s.Kind === 'intersection' && s.Members.some((member) => HoldsClauses(member, t, next))) return true;
+  for (let refined: TypeRecord | undefined = s; refined; refined = RefinedBaseOf(refined)) {
+    // SameType compares a refinement by its members as well.
+    if (refined.Kind === 'nominal' && t.Kind === 'nominal' && RefinedBaseOf(refined) && refined.Declaration === t.Declaration
+      && SameArgumentList(refined.Arguments, t.Arguments, [])) return true;
+    if (RefinedBaseOf(t) || RefinedBaseOf(refined)) continue;
+    if (t.Kind === 'object' && refined.Kind === 'object') {
+      const { Properties } = refined;
+      return t.Properties.every((wanted) => {
+        const held = Properties.find(({ key }) => key === wanted.key);
+        return held ? HoldsClauses(held.type, wanted.type, next) : !EvaluatesClause(wanted.type);
+      });
+    }
+    if (t.Kind === 'tuple' && refined.Kind === 'tuple') {
+      const { Elements } = refined;
+      return t.Elements.length === Elements.length && t.Elements.every((wanted, index) => HoldsClauses(Elements[index]!.Type, wanted.Type, next));
+    }
+    if (t.Kind === 'array' && refined.Kind === 'array') return HoldsClauses(refined.Element, t.Element, next);
+  }
+  return false;
+}
+
+/**
+ * What of _t_ a value of a refinement is of by the type it refines alone, or
+ * undefined where that is nothing. A value reaches another refinement of that
+ * type only by a crossing that evaluates its predicate (#sec-where-clauses).
+ */
+function ReachedByRefined(refined: TypeRecord, t: TypeRecord): TypeRecord | undefined {
+  if (RefinedBaseOf(refined)) return t;
+  if (RefinedBaseOf(t)) return undefined;
+  if (t.Kind === 'intersection') return t.Members.some((member) => RefinedBaseOf(member)) ? undefined : t;
+  if (t.Kind !== 'union' || !t.Members.some((member) => RefinedBaseOf(member))) return t;
+  const Members = t.Members.filter((member) => !RefinedBaseOf(member));
+  return Members.length ? { ...t, Members } : undefined;
+}
+
 export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly Assumption[]): boolean {
   if (t?.Kind === 'family-pattern') return matchesFamilyPattern(s, t, SameTypeStructural);
   // A family bound (`extends uint`) admits every member of its family.
@@ -1272,6 +1340,16 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
   }
   if (s.Kind === 'union') {
     return s.Members.every((m) => IsSubtype(m, t, next));
+  }
+  // #sec-narrowing-flow: a tuple that a test narrowed is still of the type it is declared with.
+  if (s.Kind === 'tuple' && s.declared && IsSubtype(s.declared, t, next)) {
+    return true;
+  }
+  // #sec-where-clauses: a refinement is a subtype of the type it refines.
+  const refined = RefinedBaseOf(s);
+  const reached = refined && ReachedByRefined(refined, t);
+  if (reached && IsSubtype(refined, reached, next)) {
+    return true;
   }
   if (t.Kind === 'union') {
     return t.Members.some((m) => IsSubtype(s, m, next));
@@ -1879,7 +1957,7 @@ export function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: E
     frozenMember && (key === undefined || typeof key === 'string') ? frozenMember(key, source, target) : IsSubtype(source, target, assumptions);
   if (t.Call && (!s.Call || !IsSubtype(s.Call, t.Call, assumptions))) return false;
   if (t.Construct && (!s.Construct || !IsConstructViewSubtype(s.Construct.Signatures, t.Construct.Signatures, assumptions))) return false;
-  const propsOk = t.Properties.every((tp) => {
+  const holds = (tp: PropertyTypeRecord): boolean => {
     const sp = s.Properties.find((p) => p.key === tp.key);
     if (!sp) {
       // #sec-isobjectsubtype: an index signature constrains values, not presence.
@@ -1915,10 +1993,20 @@ export function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: E
       if (sp.type.Kind === 'any' || tp.type.Kind === 'any') {
         return true;
       }
-      return SameTypeStrict(sp.type, tp.type, assumptions);
+      if (SameTypeStrict(sp.type, tp.type, assumptions)) {
+        return true;
+      }
+      // #sec-narrowing-flow: a member that a test narrowed is still declared as
+      // it was, and what two tests found of one member are facts of its value.
+      const declared = sp.declared?.type;
+      return !!declared && (SameTypeStrict(declared, tp.type, assumptions)
+        || (!!tp.declared && SameTypeStrict(declared, tp.declared.type, assumptions) && read(sp.key, sp.type, tp.type)));
     }
     return read(sp.key, sp.type, tp.type);
-  });
+  };
+  // What tests found tells the alternatives of one object apart, so it is read first.
+  const propsOk = t.Properties.every((tp) => tp.declared === undefined || holds(tp))
+    && t.Properties.every((tp) => tp.declared !== undefined || holds(tp));
   // #sec-isobjectsubtype. A source signature covers only residual keys.
   // Its own named exceptions still need checking unless the target names
   // them too. A source without signatures supplies only its known members.
@@ -2634,17 +2722,12 @@ export function IsAssignable(s: TypeRecord, t: TypeRecord): boolean {
     if (t.Kind === 'union') return t.Members.some((member) => IsAssignable(s, member));
     if (t.Kind === 'intersection') return t.Members.every((member) => IsAssignable(s, member));
   }
-  // A refined primitive type is a subtype of its base (sec-where-clauses: a
-  // value of the refined type is a base value satisfying the predicate), as an
-  // object refinement already is (round 5 follow-up, Q17).
-  if (s.Kind === 'nominal' && s !== t) {
-    const refined = s as unknown as { Declaration?: { type?: string, WhereClauses?: readonly unknown[] | null }, Structure?: TypeRecord };
-    if (refined.Declaration?.type === 'TypeAliasDeclaration' && (refined.Declaration.WhereClauses?.length ?? 0) > 0
-        && refined.Structure?.Kind === 'primitive'
-        && !(t.Kind === 'nominal' && (t as unknown as { Declaration?: unknown }).Declaration === refined.Declaration)
-        && IsAssignable(refined.Structure, t)) {
-      return true;
-    }
+  // #sec-where-clauses: a value of a refinement is a value of the type it
+  // refines, and is accepted wherever that is.
+  const refined = s === t ? undefined : RefinedBaseOf(s);
+  const reached = refined && ReachedByRefined(refined, t);
+  if (reached && IsAssignable(refined, reached)) {
+    return true;
   }
   // The two BOUND types are tops over a predicate rather than over a structure,
   // so they are answered here rather than by the subtype walk. `value` admits
@@ -2693,12 +2776,13 @@ export function IsAssignable(s: TypeRecord, t: TypeRecord): boolean {
  * is ~parameterized~: two parameterizations of ONE base SHARE values, which is
  * what makes `string.<{ brand: 'E' }> & string.<{ pattern: /@/ }>` the layered
  * type of #sec-aredisjoint rather than an empty one. Disjointness is decided on the
- * BASE, never on the metadata. `ConvertValue` already carries the same rule as a
+ * BASE, never on the metadata, and never on a refinement's declaration. `ConvertValue` already carries the same rule as a
  * hand-written guard ("an intersection whose members are ALL parameterizations
  * of ONE base"), and this is that rule stated once.
  */
 function baseOf(t: TypeRecord): TypeRecord {
-  return t.Kind === 'parameterized' ? baseOf(t.Base) : t;
+  const base = t.Kind === 'parameterized' ? t.Base : RefinedBaseOf(t);
+  return base ? baseOf(base) : t;
 }
 
 /** The kinds whose values are objects, and so share none with a ~primitive~. */

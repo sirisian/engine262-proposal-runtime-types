@@ -51,6 +51,26 @@ test('a literal type in a tuple type pattern takes its element\'s type', () => {
   expect(evaluated(`${T}match (t) { when [1, 2]: "yes"; when _: "no"; }; } f([1, 2]);`)).toBe('yes');
 });
 
+test('over a union, a literal takes the type that the members which the pattern leaves give its position', () => {
+  const calls = "String([f({ k: 'a', v: 3 }), f({ k: 'a', v: 4 }), f({ k: 'b', w: 'x' }), f(null)]);";
+  const f = (body: string) => evaluated(`function f(o: { k: 'a', v: uint8 } | { k: 'b', w: string } | null) { ${body} } ${calls}`);
+  for (const pattern of ["{ k: 'a', v: 3 }", "{ v: 3, k: 'a' }", '{ v: 3 }']) {
+    expect(f(`return o is ${pattern};`), pattern).toBe('true,false,false,false');
+    expect(f(`return match (o) { when ${pattern}: "three"; when _: "other"; };`), pattern).toBe('three,other,other,other');
+    expect(f(`if (o is ${pattern}) { return o.v + 1; } return 'other';`), pattern).toBe('4,other,other,other');
+  }
+  expect(f("if (o is { v: 3 } && o.k === 'a') { return o.v + 1; } return 'other';")).toBe('4,other,other,other');
+  expect(f("return match (o) { when { k: 'a', v: 3 or 4, v: let n }: n + 1; when _: 'other'; };")).toBe('4,5,other,other');
+  // A tag settles which of two numeric types it is.
+  const two = "function f(o: { k: 'a', v: uint8 } | { k: 'b', v: uint16 }) { return ";
+  expect(evaluated(`${two}[o is { k: 'a', v: 3 }, o is { k: 'b', v: 3 }]; } String([f({ k: 'a', v: 3 }), f({ k: 'b', v: 3 })]);`)).toBe('true,false,false,true');
+  for (const none of ['null', 'undefined', 'string']) {
+    expect(evaluated(`function f(t: [uint8, string] | ${none}) { return t is [3, string]; } String([f([3, 'a']), f([4, 'a'])]);`), none).toBe('true,false');
+    expect(evaluated(`function f(o: { p: { v: uint8 } | ${none} }) { return o is { p: { v: 3 } }; } String([f({ p: { v: 3 } }), f({ p: { v: 4 } })]);`), none).toBe('true,false');
+  }
+  expect(evaluated("function f(o: { v: decimal64 } | null) { return o is { v: 0.1 }; } const d: { v: decimal64 } = { v: decimal64.parse('0.1') }; String([f(d), f(null)]);")).toBe('true,false');
+});
+
 test('the narrowed member reads as its type', () => {
   expect(evaluated(`${O}(o is { a: 1 }) ? String(o.a + 1) : "no"; } f({ a: 1 });`)).toBe('2');
 });

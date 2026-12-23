@@ -43,6 +43,13 @@ export interface PropertyTypeRecord {
   readonly lookupOnly?: true;
   /** Effective setter contract, when distinct from the readable type. */
   readonly writeType?: TypeRecord;
+  /**
+   * #sec-narrowing-flow: the member as the type of the object declares it,
+   * where a test has found more of its value, or null where that type declares
+   * none. A store takes the declared type, the object is still of the type it
+   * is declared with, and an effect ends what was found.
+   */
+  readonly declared?: PropertyTypeRecord | null;
   readonly optional: boolean;
   readonly readonly: boolean;
   /**
@@ -778,7 +785,15 @@ export type TypeRecord =
   }
   | { readonly Kind: 'union', readonly Members: readonly TypeRecord[] }
   | { readonly Kind: 'intersection', readonly Members: readonly TypeRecord[] }
-  | { readonly Kind: 'tuple', readonly Elements: readonly TupleElementRecord[] }
+  | {
+    readonly Kind: 'tuple', readonly Elements: readonly TupleElementRecord[],
+    /**
+     * #sec-narrowing-flow: the type the value is declared with, where a test
+     * has found more of its elements, as [[declared]] of a member is, or null
+     * where another member of an intersection declares it.
+     */
+    readonly declared?: TypeRecord | null,
+  }
   /**
    * [[Extent]] is a NUMBER, ~dynamic~, or a Type Record for a VALUE PARAMETER
    * that fixes it - `[`_N_`].<uint8>` for an `<`_N_`: uint32>`.
@@ -2408,8 +2423,9 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
   // The plural was missing where the singular was handled - one letter
   // apart - so `type P<T> = [T, string]` read as mentioning no parameter, and
   // the substitution arm keyed on this predicate never ran for it.
-  const withElements = t as { Elements?: readonly { Type?: TypeRecord }[] };
-  if (withElements.Elements?.some((el) => !!el?.Type && mentionsTypeParameter(el.Type, seen))) {
+  const withElements = t as { Elements?: readonly { Type?: TypeRecord }[], declared?: TypeRecord | null };
+  if (withElements.Elements?.some((el) => !!el?.Type && mentionsTypeParameter(el.Type, seen))
+    || (withElements.declared && mentionsTypeParameter(withElements.declared, seen))) {
     return true;
   }
   // An array's EXTENT may be a VALUE PARAMETER - the same omission the
@@ -2463,9 +2479,10 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
     || (!!ix?.Value && mentionsTypeParameter(ix.Value, seen)))) {
     return true;
   }
-  const withProperties = t as { Properties?: readonly { type?: TypeRecord, writeType?: TypeRecord }[] };
+  const withProperties = t as { Properties?: readonly { type?: TypeRecord, writeType?: TypeRecord, declared?: { type: TypeRecord } | null }[] };
   return !!withProperties.Properties?.some((prop) => (!!prop?.type && mentionsTypeParameter(prop.type, seen))
-    || (!!prop?.writeType && mentionsTypeParameter(prop.writeType, seen)));
+    || (!!prop?.writeType && mentionsTypeParameter(prop.writeType, seen))
+    || (!!prop?.declared && mentionsTypeParameter(prop.declared.type, seen)));
 };
 
 /**
@@ -2646,10 +2663,11 @@ const substituteTypeParametersUncached = (t: Known, bindings: ReadonlyMap<string
   //
   // Each element is spread, so a REST or an initial marker rides along
   // untouched and only [[Type]] is replaced.
-  const withElements = t as { Elements?: readonly { Type?: TypeRecord }[] };
+  const withElements = t as { Elements?: readonly { Type?: TypeRecord }[], declared?: TypeRecord | null };
   if (withElements.Elements) {
     return {
       ...t,
+      ...(withElements.declared ? { declared: walk(withElements.declared) } : {}),
       Elements: withElements.Elements.map((el) => (el?.Type
         ? { ...el, Type: walk(el.Type) }
         : el)),
@@ -2768,7 +2786,8 @@ const substituteTypeParametersUncached = (t: Known, bindings: ReadonlyMap<string
       ...(withProperties.Properties ? {
         Properties: withProperties.Properties.map((prop) => (prop?.type
           ? { ...prop, type: walk(prop.type),
-            ...(prop.writeType ? { writeType: walk(prop.writeType) } : {}) }
+            ...(prop.writeType ? { writeType: walk(prop.writeType) } : {}),
+            ...(prop.declared ? { declared: { ...prop.declared, type: walk(prop.declared.type) } } : {}) }
           : prop)),
       } : {}),
       ...(withProperties.IndexSignatures ? {

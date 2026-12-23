@@ -28,6 +28,28 @@ test('a result contract every result satisfies is refused', () => {
   refused('function f(x: uint8): uint8 where return >= 0 { return x; }', 'rt-impossible-test');
 });
 
+test('a clause reads the result as the clauses before it have narrowed it', () => {
+  const accepted = (source: string): void => expect(observeScript(source), source).toMatchObject({ completion: { Type: 'normal' } });
+  for (const [declared, result, first, last, neighbour] of [
+    ['', "{ k: 'a', v: uint8 } | { k: 'b', w: uint8 }", "PLACE.k === 'a'", "PLACE.k === 'b'", 'PLACE.v > 3'],
+    ['', 'uint8 | string', 'PLACE is string', 'PLACE is uint8', 'PLACE.length > 3'],
+    ['', '{ v: uint8, w: uint8 }', 'PLACE is { v: 3 }', 'PLACE.v === 4', 'PLACE.w === 4'],
+    ['', 'uint8', '!Object.is(PLACE, 3)', 'PLACE === 3', 'PLACE === 4'],
+    ['enum E { a, b, c } ', 'E', 'PLACE > E.a', 'PLACE === E.a', 'PLACE === E.b'],
+    ['class C { v: uint8 = 3; } ', 'C', 'PLACE is { v: 3 }', 'PLACE.v === 4', 'PLACE is { v: uint8 }'],
+  ] as const) {
+    const at = (clause: string, place: string) => clause.replaceAll('PLACE', place);
+    for (const [form, place] of [
+      [(clauses: string) => `interface I { m(x: ${result}): void ${clauses}; }`, 'x'],
+      [(clauses: string) => `interface I { m(): ${result} ${clauses}; }`, 'return'],
+      [(clauses: string) => `function f(x: ${result}): ${result} ${clauses} { return x; }`, 'return'],
+    ] as const) {
+      refused(`${declared}${form(`where ${at(first, place)} where ${at(last, place)}`)}`, 'rt-impossible-test');
+      accepted(`${declared}${form(`where ${at(first, place)} where ${at(neighbour, place)}`)}`);
+    }
+  }
+});
+
 test('the effective result is read for methods, generators and async functions', () => {
   refused('class K { m(x: uint8): uint8 where return > 300 { return x; } }', 'rt-numeric-range');
   refused('function* g(x: uint8): Generator.<uint8, uint8, void> where return > 300 { return x; }', 'rt-numeric-range');

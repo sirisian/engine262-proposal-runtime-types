@@ -4530,7 +4530,8 @@ export function SubstituteTypeArguments(
         const type = walk(prop.type);
         const initial = IntegerDefaultValue(prop.InitializerNode, type);
         return { ...prop, type, ...(initial ? { initial } : {}),
-          ...(prop.writeType ? { writeType: walk(prop.writeType) } : {}) };
+          ...(prop.writeType ? { writeType: walk(prop.writeType) } : {}),
+          ...(prop.declared ? { declared: { ...prop.declared, type: walk(prop.declared.type) } } : {}) };
       });
       // [[IndexSignatures]] was copied VERBATIM beside a [[Properties]] that is
       // walked, so a NOMINAL target kept its parameter:
@@ -4566,6 +4567,7 @@ export function SubstituteTypeArguments(
         const Initial = IntegerDefaultValue(el.InitializerNode, Type) ?? el.Initial;
         return { ...el, Type, Initial };
       });
+      if (r.declared) out.declared = walk(r.declared);
       return out;
     }
     // An ARRAY's element, and its EXTENT where that is a Type Record.

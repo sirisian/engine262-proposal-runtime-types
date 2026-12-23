@@ -3382,11 +3382,17 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
   // Reading its fields here can invoke unrelated source getters or mutate the
   // source before its declared conversion is selected. As in IsOfType, class
   // identity goes through nominal admission; interfaces retain this shape path.
-  const isClassType = t.Kind === 'nominal'
-    && (t.Declaration.type === 'ClassDeclaration' || t.Declaration.type === 'ClassExpression');
-  let resolvedShape = t.Kind === 'nominal' && t.Structure && !isClassType
-    ? SubstituteTypeArguments(t.Structure, t.Declaration, t.Arguments) : t;
-  while (resolvedShape.Kind === 'parameterized' && Object.hasOwn(resolvedShape.Metadata, 'where')) resolvedShape = resolvedShape.Base;
+  // A refinement of an interface has the interface's shape
+  // (#sec-where-clauses), as one of an object type has that type's.
+  const isClassType = (type: TypeRecord) => type.Kind === 'nominal'
+    && (type.Declaration.type === 'ClassDeclaration' || type.Declaration.type === 'ClassExpression');
+  let resolvedShape: TypeRecord = t;
+  for (;;) {
+    if (resolvedShape.Kind === 'parameterized' && Object.hasOwn(resolvedShape.Metadata, 'where')) resolvedShape = resolvedShape.Base;
+    else if (resolvedShape.Kind === 'nominal' && resolvedShape.Structure && !isClassType(resolvedShape)) {
+      resolvedShape = SubstituteTypeArguments(resolvedShape.Structure, resolvedShape.Declaration, resolvedShape.Arguments);
+    } else break;
+  }
   const objectShape = resolvedShape.Kind === 'object' ? resolvedShape : null;
   if (objectShape !== null && value instanceof ObjectValue && Q(IsArray(value)) === Value.false) {
     // Membership already failed. A shared composite can never acquire

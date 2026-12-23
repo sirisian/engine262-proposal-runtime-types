@@ -40,3 +40,10 @@ test.each([
   'let s = 0; for (let i = 0; i < 3; i++) { s += i; } String(s);',
   "function f(v: 'a' | 'b') { do { if (v === 'b') {} } while (v === 'a'); } 'ok';",
 ])('a for or do-while body that can go both ways is accepted: %s', (source) => expect(ok(source)).toBe(true));
+
+// -- a test of the whole value after one of its member ------------------------------
+test.each([
+  "function f(x: { v: string | uint8 | null }) { if (x.v !== null) { if (x is { v: string }) { return x.v.length; } } return 0; } String(f({ v: 'abc' }));",
+  "function f(x: { v: string | uint8 | null }) { if (x.v !== null && x is { v: string }) { return x.v.length; } return 0; } String(f({ v: 'abc' }));",
+  'function f(x: { v: string | uint8 | null }) where x.v !== null where (x is { v: string }) where x.v.length > 2 {}',
+])('a type test narrows a member that an earlier test already narrowed: %s', (source) => expect(ok(source)).toBe(true));

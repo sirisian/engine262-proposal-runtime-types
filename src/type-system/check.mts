@@ -92,7 +92,7 @@ import { displayPropertyKey,
   badKindedArgument, restElementType, parameterTypeRecord, validateCompositeShape, validateVectorType, IsFamilyRecord, InjectedClassOf, CanonicalWidthArgument, numericArgumentValue, UnderlyingOf } from './records.mts';
 import type { ObjectRecord, PropertyTypeRecord } from './records.mts';
 import { indexTypeRecord } from './index-type.mts';
-import { CanonicalizeType, isTypeObject, WhereChainOf } from './intern.mts';
+import { CanonicalizeType, isTypeObject } from './intern.mts';
 import { elementTypeOfIterable, widenForBinding } from './unify.mts';
 import { CompileTimeEvaluabilityChecker, ResolveBindingDeclaration as ResolveWrittenBindingDeclaration, ModuleBindingDeclaration, LexicalFreeReferences } from './compile-time-evaluability.mts';
 import { DiscriminatingChainOf } from './DiscriminatingChain.mts';
@@ -120,10 +120,10 @@ import {
   typeArgumentNameOf as typeArgumentNameOfShared,
   assignTypeArguments as assignTypeArgumentsShared,
 } from './type-argument-order.mts';
-import { signatureResult, ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeStructural, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { HoldsClauses, signatureResult, ArrayWithMembers, SameTuplePositions, InterfaceApplicationOf, InterfaceApplicationsOf, OverrideParametersSubtype, IsSubtype, SameType, SameTypeStrict, SameTypeStructural, SameTypeWithAssumptions, ClassImplements, ClassValueFitsInterface, IsAssignable, AreDisjoint, RefinedBaseOf, COLLECTION_LIBRARY_NAMES } from './relations.mts';
 import { NominalAssignmentEvidence } from './nominal-evidence.mts';
 import { isBitLaneType, componentAccessorIndices, isAssignableAccessor, wideMaskTypeFor, maskTypeFor, vectorTypeName, IsMaskReductionReceiver } from './vector-ops.mts';
-import { NarrowTo, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
+import { NarrowTo, NarrowedFrom, RememberNarrowed, WithoutFound, NarrowFrom, nullishType, empty, isClassNominal, libraryClassNames } from './narrowing.mts';
 import { type CapturedTypeContext, ProjectMetadataObjectFromType, ProjectMetadataValueFromType, MetaTypeNamedByArgument, fitsNumericType, KeyTypesOf, IndexedAccessTypeRecord, SubstituteTypeArguments, toNumericArgument, spreadElementsOf, packElementAdmits, packElementTypeOf, packConstraintRefuses, describeValuePack, valuePackDomains } from './runtime.mts';
 import { BinaryFloatWidthOf, isWideIntegerType, LiteralOperandText, LiteralOverflowsBinaryFloat, wrapToType } from './arithmetic.mts';
 import { hasCountedRefinement } from './counted-refinement.mts';
@@ -402,6 +402,8 @@ const NON_PATH = '';
  */
 interface NarrowingFact {
   name: string;
+  /** The place tested, where the fact is judged of a type apart from what is known of the place. */
+  place?: string;
   type: TypeRecord;
   excluded?: TypeRecord;
   branches?: { whenTrue: TypeRecord | typeof empty, whenFalse: TypeRecord | typeof empty };
@@ -2185,7 +2187,7 @@ function ImportedBuilderNode(name: string): ParseNode | undefined {
 // ---- helpers with no checker state ----------------------------------
 
 function widen(t: TypeRecord): TypeRecord {
-  return t.Kind === 'literal' ? t.Base : t;
+  return t.Kind === 'literal' ? t.Base : WithoutFound(t);
 }
 
 /**
@@ -2422,10 +2424,7 @@ function integerLiteral(node: ParseNode, truncate = false, unbounded = false): b
 /** The base a refinement narrows, or null where _t_ is not a refinement. */
 const refinementBaseOf = (t: TypeRecord): TypeRecord | null => {
   if (t.Kind === 'parameterized' && Object.hasOwn(t.Metadata, 'where')) return t.Base;
-  if (t.Kind !== 'nominal') return null;
-  const refined = t as unknown as { Declaration?: { type?: string, WhereClauses?: readonly unknown[] | null }, Structure?: TypeRecord };
-  return refined.Declaration?.type === 'TypeAliasDeclaration' && (refined.Declaration.WhereClauses?.length ?? 0) > 0 && refined.Structure
-    ? refined.Structure : null;
+  return RefinedBaseOf(t) ?? null;
 };
 
 /** The representation an integer type gives a constant's bitwise operators and shifts, or undefined. */
@@ -5836,6 +5835,64 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const list = (binding.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[], Captures?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters;
     return [...(list?.TypeParameterList ?? []), ...(list?.Captures ?? [])].find((candidate) => candidate.BindingIdentifier.name === name) ?? (reference as unknown as ParseNode.TypeParameter);
   };
+  const holdsStatements = (node: ParseNode): boolean => ['StatementList', 'FunctionStatementList', 'ModuleItemList', 'ClassStaticBlockStatementList'].some((key) => Array.isArray(nodeField(node, key)));
+  /**
+   * Whether the walk is at a node or within the statement that writes it, where
+   * the names in scope are known as they are there. At the list that holds the
+   * statement, the constants declared before it are still to come.
+   */
+  const walkIsAt = (node: ParseNode): boolean => {
+    for (let at: ParseNode | undefined = node; at && !holdsStatements(at); at = at.parent) if (at === gateNode) return true;
+    return false;
+  };
+  /** The judgments of types resolved before the walk is where they are written, as the members of an interface are. */
+  const postponedJudgments = new WeakMap<ParseNode, () => void>();
+  const judgePostponed = (type: ParseNode): void => {
+    const judge = postponedJudgments.get(type);
+    if (!judge) return;
+    postponedJudgments.delete(type);
+    const facts = captureFlow();
+    try {
+      // The walk opens no scope for the parameters an interface declares.
+      for (let at = type.parent; at; at = at.type === 'InterfaceDeclaration' ? undefined : at.parent) {
+        const list = (at as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
+        for (const parameter of list) invalidateNarrowing(parameter.BindingIdentifier.name);
+      }
+      judge();
+    } finally {
+      restoreFlow(facts);
+    }
+  };
+  const placeholders = new WeakMap<ParseNode, ParseNode>();
+  /** The declaration that binds a name in the scope that a node opens, or in the nearest around it. */
+  const boundWithin = (at: ParseNode, name: string): ParseNode | undefined => {
+    let inside = placeholders.get(at);
+    if (!inside) placeholders.set(at, inside = { type: 'IdentifierReference', name: '', parent: at } as unknown as ParseNode);
+    return ResolveBindingDeclaration(inside, name)?.node;
+  };
+  const typeParameterNamed = (at: ParseNode, name: string): ParseNode | undefined => {
+    const list = (boundWithin(at, name) as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[], Captures?: readonly ParseNode.TypeParameter[] } | null } | undefined)?.TypeParameters;
+    return [...(list?.TypeParameterList ?? []), ...(list?.Captures ?? [])].find((candidate) => candidate.BindingIdentifier.name === name);
+  };
+  const freeNames = new WeakMap<ParseNode, readonly (ParseNode & { name: string })[]>();
+  /**
+   * Whether the values that a predicate written elsewhere names, but for its
+   * declaration's own parameters, are bound at _site_ and where the walk is as
+   * they are where it is written. A value is read here by its name, so a
+   * predicate that names one a nearer declaration binds says nothing; a type
+   * is resolved where it is written.
+   */
+  const namesHold = (predicate: ParseNode, own: ReadonlySet<ParseNode>, site?: ParseNode): boolean => {
+    if (!freeNames.has(predicate)) freeNames.set(predicate, LexicalFreeReferences(predicate).filter((reference) => (reference as { parent?: ParseNode }).parent?.type !== 'TypeName'));
+    return freeNames.get(predicate)!.every((reference) => {
+      if (own.has(typeParameterDeclarationOf(reference))) return true;
+      const declared = ResolveBindingDeclaration(reference, reference.name)?.node;
+      return [site, gateNode].every((at) => {
+        const here = at && boundWithin(at, reference.name);
+        return !here || here === declared;
+      });
+    });
+  };
   /** Applications already judged: the judgment reads only declarations, so it has one answer. */
   const judgedApplications = new WeakSet<object>();
   /**
@@ -5861,6 +5918,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       owners.add(enclosing.owner);
     }
     if (retained.size === 0) return;
+    if (!walkIsAt(node)) {
+      postponedJudgments.set(node, () => judgeRetainedObligations(node, declaration, clauses, bindings));
+      return;
+    }
     judgedApplications.add(application);
     const enclosingClauses: ParseNode.WhereClause[] = [];
     for (let p = node.parent as ParseNode | undefined; p; p = p.parent as ParseNode | undefined) {
@@ -5884,7 +5945,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // own declaration, where it is judged on its own domain.
       const places = new Map<ParseNode.TypeParameter, string>();
       const constants = new Map<ParseNode.TypeParameter, TypeRecord>();
-      for (const parameter of (declaration as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? []) {
+      const calleeParameters = (declaration as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
+      for (const parameter of calleeParameters) {
         const name = parameter.BindingIdentifier.name;
         const bound = bindings.get(name);
         const kept = retained.get(name);
@@ -5892,9 +5954,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         else if (bound?.Kind === 'literal') constants.set(parameter, bound);
       }
       // A clause that reads no retained parameter is no obligation on one.
-      const obligations = clauses.filter((clause) => LexicalFreeReferences(clause.RefinementPredicate as ParseNode).some((reference) => places.has(typeParameterDeclarationOf(reference))));
-      if (!canHoldAfter(walkPremises(enclosingClauses), obligations, boundTo(places, constants))) {
+      const own = new Set<ParseNode>(calleeParameters);
+      const obligations = clauses.filter((clause) => {
+        const predicate = clause.RefinementPredicate as ParseNode;
+        return !whereClauseNamesThis(predicate) && namesHold(predicate, own, node)
+          && LexicalFreeReferences(predicate).some((reference) => places.has(typeParameterDeclarationOf(reference)));
+      });
+      const premises = walkPremises(enclosingClauses);
+      const reading = boundTo(places, constants);
+      if (!canHoldAfter(premises, obligations, reading)) {
         reportType('rt-where-unsatisfied', node, 'a $1 clause is not satisfied by this application', Value('where'));
+      } else if (declaration.type === 'TypeAliasDeclaration') {
+        // #sec-where-clauses: a refinement none of whose values can satisfy it
+        // under any argument the enclosing clauses admit.
+        const type = openTypeOf(node as unknown as ParseNode.Type);
+        if (type) judgeApplicationOf(node, type, declaration, bindings, { ...premises, clauses: [...premises.clauses, ...obligations.map((clause) => ({ clause, read: reading(clause), places: [] }))] });
       }
     } finally {
       restoreFlow(before);
@@ -5928,6 +6002,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       ?? (declaration as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } }).ClassTail?.WhereClauses
       ?? (InheritedWhereDeclarationOf(declaration as object) as { WhereClauses?: readonly ParseNode.WhereClause[] | null } | undefined)?.WhereClauses
       ?? ownClauses;
+    // An alias with no clauses of its own can name a type that has some.
+    if (!clauses?.length && declaration.type === 'TypeAliasDeclaration') judgeRetainedObligations(application, declaration, [], given);
     if (!clauses?.length) return;
     // #sec-generic-where: "Omitting an argument list where defaults supply all
     // arguments creates the same checking obligation as an explicit empty
@@ -6017,56 +6093,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * `this`; a value failing the refinement is refused where it is written
    * rather than by the boundary at run time (round 5, Gap 5).
    */
-  /** The source clauses of a refinement, innermost first, where every predicate has one and reads no generic binding. */
-  const sourceClausesOf = (type: TypeRecord): { root: TypeRecord, clauses: ParseNode.WhereClause[] } | undefined => {
-    // In the checker a declared refinement is its declaration: a nominal
-    // record that keeps the alias's clauses over its structure.
-    if (type.Kind === 'nominal') {
-      const named = type as unknown as { Declaration?: ParseNode & { WhereClauses?: readonly ParseNode.WhereClause[] | null, TypeParameters?: unknown }, CapturedBindings?: readonly unknown[] };
-      if (named.Declaration?.type !== 'TypeAliasDeclaration' || !named.Declaration.WhereClauses?.length
-        || named.Declaration.TypeParameters || named.CapturedBindings?.length) return undefined;
-      const structure = structureOf(type as Known) as TypeRecord | null;
-      if (!structure) return undefined;
-      const inner = sourceClausesOf(structure);
-      return { root: inner?.root ?? structure, clauses: [...(inner?.clauses ?? []), ...named.Declaration.WhereClauses] };
-    }
-    const chain = WhereChainOf(type);
-    if (!chain) return undefined;
-    const clauses: ParseNode.WhereClause[] = [];
-    for (const predicate of chain.predicates) {
-      const origin = SourceWhereOrigin(predicate);
-      if (!origin || origin.bindings.size > 0) return undefined;
-      clauses.push(origin.clause);
-    }
-    return { root: chain.root, clauses };
-  };
-  /**
-   * Whether two refinements of one base, read as one clause sequence over
-   * `this`, leave some place no value. The walk is the declaration-time
-   * judgment's; nothing it reports is kept.
-   */
-  const refinementsShareNoValue = (first: TypeRecord, second: TypeRecord): boolean => {
-    const a = sourceClausesOf(first);
-    const b = sourceClausesOf(second);
-    if (!a || !b || !SameType(a.root, b.root)) return false;
-    const judged = (clause: ParseNode.WhereClause): boolean => !whereClauseAssigns(clause.RefinementPredicate as ParseNode)
-      && !whereClauseNamesReturn(clause.RefinementPredicate as ParseNode);
-    const before = captureFlow();
-    const mark = errors.length;
-    invalidateNarrowing(THIS_PATH);
-    frames.push(emptyFrame());
-    thisTypeFrames.push(a.root as Known);
-    try {
-      return !canHoldAfter(walkPremises(a.clauses.filter(judged)), b.clauses.filter(judged));
-    } catch {
-      return false;
-    } finally {
-      thisTypeFrames.pop();
-      frames.pop();
-      errors.splice(mark);
-      restoreFlow(before);
-    }
-  };
   const constantRefinementSites: [ParseNode, ParseNode.TypeAnnotation, ParseNode][] = [];
   const constantRefinementThunks: (() => void)[] = [];
   /**
@@ -6080,7 +6106,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const members = target.Kind === 'intersection' ? target.Members as readonly TypeRecord[] : [target];
     for (const member of members) {
       const seen = new Set<TypeRecord>();
-      for (let type: TypeRecord | null = member; type && type.Kind === 'nominal' && !seen.has(type) && refinementBaseOf(type); type = structureOf(type as Known) as TypeRecord | null) {
+      for (let type: TypeRecord | null = member; type && type.Kind === 'nominal' && !seen.has(type) && refinementBaseOf(type); type = declaredStructureOf(type)) {
         seen.add(type);
         const named = type as unknown as { Declaration: ParseNode & { WhereClauses?: readonly ParseNode.WhereClause[] | null, TypeParameters?: unknown, BindingIdentifier?: { name?: string } }, CapturedBindings?: readonly unknown[] };
         if (named.Declaration.TypeParameters || named.CapturedBindings?.length || !named.Declaration.WhereClauses?.length) break;
@@ -6388,6 +6414,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     frames.push(emptyFrame());
     try {
       for (const [name, type] of typed) declare(name, type);
+      // The boundary checks each parameter against its declared type first. What
+      // the argument's own type refines is known only of a value that cannot change.
+      takeAdmissions(sequence, names.flatMap((place, index) => {
+        const { TypeAnnotation } = formals[index] as { TypeAnnotation?: ParseNode.TypeAnnotation | null };
+        const type = TypeAnnotation ? resolveType(TypeAnnotation.Type) : null;
+        return [{ value: { place, type: typed.get(place)!, checked: false } },
+          { ...(written[index] ? {} : { before: () => passParameter(formals[index]!) }), value: type && { place, type, checked: true } }];
+      }), clauses);
       for (const clause of clauses) {
         const predicate = clause.RefinementPredicate as ParseNode;
         if (whereClauseNamesReturn(predicate)) continue;
@@ -6755,6 +6789,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       && containsPropertyRead(child, immediate));
   };
 
+  /** Whether running a subtree can write a member of an object, by a store of its own or in a call. */
+  const mayWriteMember = (node: unknown): boolean => {
+    const stores = (value: unknown): boolean => {
+      if (!value || typeof value !== 'object') return false;
+      if (Array.isArray(value)) return value.some(stores);
+      const part = value as ParseNode & { LeftHandSideExpression?: ParseNode, UnaryExpression?: ParseNode };
+      if (typeof part.type !== 'string' || functionBoundary(part)) return false;
+      const target = ['AssignmentExpression', 'UpdateExpression', 'ForInStatement', 'ForOfStatement'].includes(part.type)
+        ? patternExpression(part.LeftHandSideExpression ?? (part.type === 'UpdateExpression' ? part.UnaryExpression : undefined)) : undefined;
+      if (target && target.type !== 'IdentifierReference') return true;
+      return Object.entries(part).some(([key, child]) => !['parent', 'location', 'strict', 'sourceText'].includes(key) && stores(child));
+    };
+    return containsCall(node, true) || stores(node);
+  };
+
   /** Drop the narrowing of the PLACE an assignment target names, if it names one. */
   const invalidatePlace = (target: ParseNode | null | undefined): void => {
     if (!target) {
@@ -6801,6 +6850,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         assigned.add(name);
       }
     }
+    if (mayWriteMember(node)) dropFoundMembers();
     // The prescribed widening supplies a completed domain at the loop
     // entry, independently of an unfinished first-iteration value.
     for (const name of assigned) {
@@ -7017,7 +7067,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * owner gives it, so that the test which gave the other is ruled out.
    */
   const heldMember = (name: string, held: TypeRecord): TypeRecord => {
-    if (name.includes('\u0000') || !name.includes('.')) return held;
+    if (name.includes('.\u0000') || !name.includes('.')) return held;
     const given = memberOfOwner(name);
     if (!given || given.Kind === 'any' || SameType(given, held)) return held;
     const both = narrowToTested(held, given);
@@ -7027,35 +7077,69 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const memberOfOwner = (name: string): TypeRecord | null => {
     const at = name.lastIndexOf('.');
     if (at < 0) return null;
-    const owner = lookup(name.slice(0, at)) ?? memberOfOwner(name.slice(0, at));
-    const key = name.slice(at + 1);
-    const partOf = (type: TypeRecord): TypeRecord | null => {
-      if (type.Kind === 'intersection') {
-        return (type.Members as TypeRecord[]).map(partOf).reduce((first, second) => {
-          const both = first && second ? narrowToTested(first, second) : first ?? second;
-          return both === empty ? second : both;
-        }, null);
-      }
-      if (type.Kind === 'union') {
-        const parts = (type.Members as TypeRecord[]).map(partOf);
-        return parts.length > 0 && parts.every((part) => part) ? unionOf(parts as TypeRecord[]) as TypeRecord : null;
-      }
-      const shape = structureOf(type as Known);
-      if (shape?.Kind === 'object') return shape.Properties.find((property) => typeof property.key === 'string' && !property.optional && pathPropertyKey(property.key) === key)?.type ?? null;
-      const element = shape?.Kind === 'tuple' && /^\[\d+\]$/.test(key) ? shape.Elements[Number(key.slice(1, -1))] : undefined;
-      return element && !element.Rest ? element.Type : null;
-    };
-    return owner ? partOf(owner) : null;
+    const owner = name.slice(0, at);
+    const held = lookup(owner) ?? memberOfOwner(owner);
+    return held && memberOfPlace(held, name.slice(at + 1), standsAt(owner));
+  };
+  /** The type a type gives the member that a segment of a place's name names, or `null`. */
+  const memberOfPlace = (type: TypeRecord, key: string, stands = false): TypeRecord | null => {
+    const partOf = (part: TypeRecord): TypeRecord | null => memberOfPlace(part, key, stands);
+    if (type.Kind === 'intersection') {
+      return (type.Members as TypeRecord[]).map(partOf).reduce((first, second) => {
+        const both = first && second ? narrowToTested(first, second) : first ?? second;
+        return both === empty ? second : both;
+      }, null);
+    }
+    if (type.Kind === 'union') {
+      const left = alternativesLeft(type, stands);
+      const parts = left ? partsOf(left).map(partOf) : [];
+      return parts.length > 0 && parts.every((part) => part) ? unionOf(parts as TypeRecord[]) as TypeRecord : null;
+    }
+    const shape = structureOf(refinedReceiver(type));
+    if (shape?.Kind === 'object') return shape.Properties.find((property) => typeof property.key === 'string' && !property.optional && pathPropertyKey(property.key) === key)?.type ?? null;
+    const element = shape?.Kind === 'tuple' && /^\[\d+\]$/.test(key) ? shape.Elements[Number(key.slice(1, -1))] : undefined;
+    return element && !element.Rest ? element.Type : null;
+  };
+  /**
+   * The alternatives of a type that what the tests found of its members leaves
+   * a value, or `null` where that is none of several. With a store between
+   * them, two tests can both have held of an object that is never of both at
+   * once, so unless what they found _stands_ each is read by itself.
+   */
+  const alternativesLeft = (type: TypeRecord, stands: boolean): TypeRecord | null => {
+    const alternatives = partsOf(type);
+    const left = alternatives.filter((part) => {
+      if (part.Kind !== 'intersection') return true;
+      if (stands) return byMembers(part) !== empty;
+      const members = part.Members as TypeRecord[];
+      const found = members.filter(({ Kind }) => Kind === 'object' || Kind === 'tuple');
+      const alternative = members.filter((member) => !found.includes(member));
+      return found.every((member) => byMembers({ Kind: 'intersection', Members: [...alternative, member] }) !== empty);
+    });
+    return alternatives.length < 2 || left.length === alternatives.length ? type : left.length > 0 ? unionOf(left) as TypeRecord : null;
+  };
+  /** A test that finds a value to be of a type narrows what is held of its members (#sec-narrowing-flow). */
+  const narrowHeldMembers = (name: string, type: TypeRecord): void => {
+    for (const key of [...captureFlow().get(flowOwner(name))?.keys() ?? []]) {
+      if (!key.startsWith(`${name}.`) || key.includes('.\u0000')) continue;
+      const held = lookup(key);
+      const found = key.slice(name.length + 1).split('.').reduce<TypeRecord | null>((part, segment) => part && memberOfPlace(part, segment, standsAt(name)), type);
+      const both = held && found ? narrowToTested(held, found) : empty;
+      if (both !== empty && !SameType(held!, both)) declareNarrowed(key, both);
+    }
   };
   /**
    * What the clauses walked have narrowed `this` to. A class or an interface
-   * narrows to an intersection, whose members have no type of their own here,
-   * so such a receiver reads as declared, and what a test established of its
-   * members is held of them.
+   * narrows to an intersection with what a test found, which is held of the
+   * members themselves, so such a receiver reads as declared. A primitive has
+   * no members that can change, and is what the test found it to be.
    */
   const narrowedReceiver = (): Known => {
-    const held = whereClauseWalkDepth > 0 ? lookup(THIS_PATH) : null;
-    return held && !(held.Kind === 'union' ? held.Members as TypeRecord[] : [held]).some((part) => part.Kind === 'intersection') ? held : null;
+    const held = whereClauseWalkDepth > 0 ? lookup(testedPlace) : null;
+    const declared = thisTypeFrames.at(-1);
+    if (held && declared && testedPlace !== THIS_PATH && !IsAssignable(held, declared)) return null;
+    const intersected = held && partsOf(held).some((part) => part.Kind === 'intersection' && !cannotBeObject(part));
+    return intersected && declared ? asDeclared(held, declared) : held;
   };
   const lookup = (name: string): Known => {
     for (let i = frames.length - 1; i >= 0; i -= 1) {
@@ -7198,7 +7282,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!frame.bindingKinds.has(name)) frame.bindingKinds.set(name, 'ordinary');
     uninitializedVars.get(frame)?.delete(name);
     if (t) {
-      frame.bindings.set(name, t);
+      // What a test found of an object is known of it under each of its names.
+      const declared = WithoutFound(t);
+      frame.bindings.set(name, declared);
+      if (declared !== t && frame === frames[frames.length - 1]) declareNarrowed(name, t);
     } else {
       frame.bindings.delete(name);
     }
@@ -7822,6 +7909,62 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
   };
+  const MOST_ALTERNATIVES = 8;
+  /**
+   * #sec-narrowing-flow: each of several independent tests of an object can
+   * double the alternatives that a join leaves of it. More than eight of one
+   * member of its declared type give way to the ones they were narrowed from,
+   * those that the most tests in a row have narrowed first.
+   */
+  const fewAlternatives = (type: TypeRecord): TypeRecord => {
+    const parts = partsOf(type);
+    if (parts.length <= MOST_ALTERNATIVES) return type;
+    const chainOf = (part: TypeRecord): readonly TypeRecord[] => {
+      const chain = [part];
+      for (let from = NarrowedFrom(part); from; from = NarrowedFrom(from)) chain.push(from);
+      return chain;
+    };
+    const depth = (part: TypeRecord): number => chainOf(part).length;
+    const root = (part: TypeRecord): TypeRecord => chainOf(part).at(-1)!;
+    const members = new Map<TypeRecord, TypeRecord[]>();
+    for (const part of parts) members.set(root(part), [...members.get(root(part)) ?? [], part]);
+    if ([...members.values()].every((alternatives) => alternatives.length <= MOST_ALTERNATIVES)) return type;
+    return unionOf([...members.values()].flatMap((alternatives) => {
+      let left = new Map(alternatives.map((part) => [part, [part]]));
+      while (left.size > MOST_ALTERNATIVES) {
+        const deepest = Math.max(...[...left.keys()].map(depth));
+        const wider = new Map<TypeRecord, TypeRecord[]>();
+        for (const [part, under] of left) {
+          const to = depth(part) === deepest ? NarrowedFrom(part)! : part;
+          wider.set(to, [...wider.get(to) ?? [], ...under]);
+        }
+        left = wider;
+      }
+      return [...left].map(([part, under]) => (under.length === 1 && under[0] === part ? part : readAsOne(part, under)));
+    })) as TypeRecord;
+  };
+  /** What all of several alternatives narrowed from one say, each member of the object at the union of what they give it. */
+  const readAsOne = (from: TypeRecord, alternatives: readonly TypeRecord[]): TypeRecord => {
+    const own = byMembers(from);
+    const shapes = alternatives.map((part) => byMembers(part)).filter((shape): shape is TypeRecord => shape !== empty);
+    const same = (first: TypeRecord, second: TypeRecord): boolean => SameType(first, second) && SameType(second, first);
+    let common: TypeRecord | null = null;
+    if (own !== empty && own.Kind === 'tuple' && shapes.every((shape) => shape.Kind === 'tuple' && shape.Elements.length === own.Elements.length)) {
+      const Elements = own.Elements.map((element, index) => ({ ...element, Type: unionOf(shapes.map((shape) => (shape as typeof own).Elements[index]!.Type)) }));
+      if (!Elements.every((element, index) => same(element.Type as TypeRecord, own.Elements[index]!.Type))) common = { ...own, Elements } as TypeRecord;
+    } else if (own !== empty && own.Kind === 'object' && shapes.length > 0 && shapes.every((shape) => shape.Kind === 'object')) {
+      const Properties = (shapes[0] as typeof own).Properties.flatMap((property) => {
+        const given = shapes.map((shape) => (shape as typeof own).Properties.find(({ key }) => key === property.key));
+        if (!given.every((held) => held)) return [];
+        const [type, optional] = [unionOf(given.map((held) => held!.type)) as TypeRecord, given.some((held) => held!.optional)];
+        const before = own.Properties.find(({ key }) => key === property.key);
+        return before && before.optional === optional && same(type, before.type) ? [] : [{ key: property.key, type, optional, readonly: false }];
+      });
+      if (Properties.length > 0) common = CanonicalizeType({ Kind: 'object', Properties, IndexSignatures: [] } as TypeRecord);
+    }
+    const found = common && narrowToTested(from, common);
+    return found && found !== empty ? found : from;
+  };
   const joinFlow = (incoming: readonly (FlowFacts | undefined)[]): FlowFacts | undefined => {
     const live = incoming.filter((facts): facts is FlowFacts => facts !== undefined);
     if (!live.length) return undefined;
@@ -7855,6 +7998,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           type = { ...type } as TypeRecord;
           metadataFlowInputs.set(type, types.flatMap((entry) => metadataFlowInputs.get(entry!) ?? [{ type: entry! }]));
         }
+        type = fewAlternatives(type);
         joined.get(owner)!.set(name, type);
       }
     }
@@ -8099,6 +8243,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   /** The adopted `this` types of the literals currently being checked, innermost last. */
   const thisTypeFrames: Known[] = [];
+  /** The place `this` reads as: that of the value under test, while a refinement's clauses are read for it (#sec-refinement-narrowing). */
+  let testedPlace = THIS_PATH;
+  /** Whether the clauses in progress are a refinement's own, which cannot store to the value under test (#sec-where-clauses). */
+  let walkingRefinement = false;
 
   /**
    * The type parameters in scope, innermost last. A generic declaration binds
@@ -9224,9 +9372,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const cannotBeObject = (t: TypeRecord): boolean => (t.Kind === 'primitive' && primitiveValueNames.includes(t.Name))
     || (t.Kind === 'literal' && !!t.Base && cannotBeObject(t.Base as TypeRecord))
     || (isEnumType(t) && !!(t as { Underlying?: TypeRecord }).Underlying && cannotBeObject((t as { Underlying: TypeRecord }).Underlying))
-    || (t.Kind === 'parameterized' && cannotBeObject(t.Base as TypeRecord));
+    || (t.Kind === 'parameterized' && cannotBeObject(t.Base as TypeRecord))
+    // A value of a refinement is a value of the type it refines (#sec-where-clauses).
+    || (t.Kind === 'nominal' && !!RefinedBaseOf(t) && eachMember(RefinedBaseOf(t)!, cannotBeObject))
+    || (t.Kind === 'intersection' && t.Members.some((member) => eachMember(member, cannotBeObject)));
+  const eachMember = (t: TypeRecord, holds: (member: TypeRecord) => boolean): boolean => (t.Kind === 'union' ? (t.Members as TypeRecord[]).every(holds) : holds(t));
   const mustBeObject = (t: TypeRecord): boolean => t.Kind === 'object' || t.Kind === 'array' || t.Kind === 'tuple'
-    || t.Kind === 'function' || (t.Kind === 'nominal' && !isEnumType(t));
+    || t.Kind === 'function' || (refinementBaseOf(t) ? eachMember(refinementBaseOf(t)!, mustBeObject) : t.Kind === 'nominal' && !isEnumType(t))
+    || (t.Kind === 'intersection' && t.Members.some((member) => eachMember(member, mustBeObject)));
   const stablyDisjoint = (a: TypeRecord, b: TypeRecord): boolean => {
     if (a.Kind === 'union') return a.Members.every((m) => stablyDisjoint(m as TypeRecord, b));
     if (b.Kind === 'union') return b.Members.every((m) => stablyDisjoint(a, m as TypeRecord));
@@ -9235,7 +9388,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // with another primitive through that type; two enums may share values.
     const underlying = (t: TypeRecord): TypeRecord | null => (isEnumType(t)
       ? ((t as { Underlying?: TypeRecord | null }).Underlying ?? null)
-      : t.Kind === 'parameterized' ? underlying(t.Base as TypeRecord) : t);
+      : refinementBaseOf(t) || t.Kind === 'parameterized' ? underlying((refinementBaseOf(t) ?? (t as { Base: TypeRecord }).Base)) : t);
     if (isEnumType(a) && isEnumType(b)) return false;
     const ua = underlying(a);
     const ub = underlying(b);
@@ -9246,7 +9399,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   const membershipStable = (t: TypeRecord): boolean => (t.Kind === 'union'
     ? t.Members.every((m) => membershipStable(m as TypeRecord))
-    : t.Kind === 'any' || isImmutableValueType(t) || isClassType(t));
+    : t.Kind === 'any' || isImmutableValueType(t) || isClassType(t) || (t.Kind === 'intersection' && cannotBeObject(t)));
 
   // NarrowTo and NarrowFrom where the tested type may be `any`, as an
   // irrefutable pattern's is: every value is of `any`, so a test of it keeps the
@@ -9316,15 +9469,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // A literal of another base keeps the enumerators whose value it is, since
   // `E.A === 1` is *true* (#sec-arithmetic-never-promotes).
   const enumLiteralSplit = (s: TypeRecord, t: TypeRecord): { match: TypeRecord[], miss: TypeRecord[] } | null => {
-    if (t.Kind !== 'literal' || (t.Base && isEnumType(t.Base as TypeRecord))) return null;
+    if (t.Kind !== 'literal') return null;
+    // The value of an enumerator that a type names has the underlying type once
+    // the enum is evaluated, where the members of the set are as written.
+    const named = t.Base && isEnumType(t.Base as TypeRecord) ? (t.Base as { Declaration?: unknown }).Declaration : undefined;
     const members = s.Kind === 'union' ? s.Members as TypeRecord[] : [s];
-    const isEnumerator = (m: TypeRecord) => m.Kind === 'literal' && !!m.Base && isEnumType(m.Base as TypeRecord);
+    const isEnumerator = (m: TypeRecord) => m.Kind === 'literal' && !!m.Base && isEnumType(m.Base as TypeRecord)
+      && (named === undefined || (m.Base as { Declaration?: unknown }).Declaration === named);
     if (!members.some(isEnumerator)) return null;
     const match: TypeRecord[] = [];
     const miss: TypeRecord[] = [];
     for (const m of members) {
       if (isEnumerator(m)) {
-        (sameLiteralValue((m as { Value?: unknown }).Value, t.Value) ? match : miss).push(m);
+        if (sameLiteralValue((m as { Value?: unknown }).Value, t.Value)) match.push(named === undefined ? m : t);
+        else miss.push(m);
         continue;
       }
       const to = NarrowTo(m, t);
@@ -9333,6 +9491,39 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (from !== empty) miss.push(from as TypeRecord);
     }
     return { match, miss };
+  };
+
+  /** Whether a type refines one whose values cannot change, as an intersection of its refinements does. */
+  const refinesValue = (t: TypeRecord): boolean => {
+    const refined = refinedType(t);
+    return refined !== t && eachMember(refined, isImmutableValueType);
+  };
+  /**
+   * The type a test of a value is judged at (#sec-where-clauses): a value of a
+   * refinement is a value of the type it refines, which says no less of what a
+   * primitive value is.
+   */
+  const unrefinedValue = (t: TypeRecord): TypeRecord => (t.Kind === 'union' && (t.Members as TypeRecord[]).some(refinesValue)
+    ? unionOf((t.Members as TypeRecord[]).map(unrefinedValue)) as TypeRecord : refinesValue(t) ? refinedType(t) : t);
+  /** The type that a place holds a value of now, a refined value's read as the type a test of it is judged at. */
+  const heldValue = (place: string, node: ParseNode): TypeRecord | null => {
+    const type = lookup(place) ?? staticType(node);
+    return type && unrefinedValue(type);
+  };
+  /** A value of a refinement _s_ of _root_ that a test finds to be of _left_, a part of it, stays a value of the refinement. */
+  const amongRefined = (s: TypeRecord, root: TypeRecord, left: TypeRecord | typeof empty): TypeRecord | typeof empty => {
+    if (left === empty || SameType(left, root)) return left === empty ? empty : s;
+    const refinements = s.Kind === 'intersection' ? (s.Members as TypeRecord[]).filter(refinementBaseOf) : [s];
+    const narrowed = unionOf(partsOf(left).map((part) => CanonicalizeType({ Kind: 'intersection', Members: [...refinements, part] } as TypeRecord)));
+    return narrowed === empty ? empty : RememberNarrowed(narrowed as TypeRecord, s);
+  };
+  /** The values of _s_ among the _part_ that a test leaves of the type its values are read at. */
+  const stillOf = (s: TypeRecord, part: TypeRecord | typeof empty): TypeRecord | typeof empty => {
+    if (part === empty) return empty;
+    if (unrefinedValue(s) !== s) return narrowToTested(s, part);
+    const root = refinedType(s);
+    if (root === s || root.Kind !== 'union') return part;
+    return IsSubtype(s, part, []) ? s : amongRefined(s, root, part);
   };
 
   // #sec-metadata-decomposition: an empty range, a descending one included
@@ -9385,6 +9576,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const primitiveBased = (t: TypeRecord): boolean => (t.Kind === 'parameterized' ? primitiveBased(t.Base as TypeRecord)
     : t.Kind === 'union' || t.Kind === 'intersection' ? (t.Members as TypeRecord[]).every(primitiveBased) : cannotBeObject(t));
 
+  /**
+   * The alternatives that a test of an object leaves. An instance of a class or
+   * an interface that declares a member otherwise than the test found it is no
+   * value of the union (#sec-pattern-static-semantics).
+   */
+  const possibleAlternatives = (type: TypeRecord): TypeRecord => (type.Kind === 'union' ? alternativesLeft(type, true) ?? type : type);
+  /** Whether a member of a union is a refinement, or is one that a test has narrowed, and so is narrowed by itself. */
+  const narrowedByItself = (s: TypeRecord): boolean => !!refinementBaseOf(s) || s.Kind === 'intersection';
   // NarrowTo and NarrowFrom where the tested type may be `any`, as an
   // irrefutable pattern's is: every value is of `any`, so a test of it keeps the
   // subject where it succeeds and keeps nothing where it fails. A narrowing
@@ -9393,17 +9592,32 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (t.Kind === 'any') return s;
     // #sec-where-clauses: a refinement narrows its base, so a source that
     // shares the base narrows to the refinement, and one that does not, to
-    // nothing.
+    // nothing. A source that refines a primitive is a value of that primitive.
     const refinedBase = refinementBaseOf(t);
-    if (refinedBase) return narrowToTested(s, refinedBase) === empty ? empty : t;
+    if (refinedBase) return IsSubtype(s, t, []) ? s : narrowToTested(s, refinedBase) === empty ? empty : t;
+    if (s.Kind === 'union' && (s.Members as TypeRecord[]).some(narrowedByItself)) {
+      const kept = (s.Members as TypeRecord[]).map((member) => narrowToTested(member, t)).filter((member): member is TypeRecord => member !== empty);
+      return kept.length === 0 ? empty : possibleAlternatives(unionOf(kept) as TypeRecord);
+    }
+    const root = IsSubtype(s, t, []) ? s : refinedType(s);
+    if (root !== s && (refinesValue(s) || root.Kind === 'union')) return amongRefined(s, root, narrowToTested(root, t));
+    // Object types that intersect are read as one.
+    const read = root === s && s.Kind === 'intersection' ? writtenReceiver(s)! : root;
+    if (read !== s && narrowToTested(read, t) === empty) return empty;
     const x = expandClosed(s);
     const split = enumLiteralSplit(x, t);
     const r = split ? unionOf(split.match) : NarrowTo(x, t);
     if (isUninhabited(r)) return empty;
-    return x !== s && r !== empty && memberCount(r as TypeRecord) === memberCount(x) ? s : r;
+    return r === empty ? empty : x !== s && memberCount(r as TypeRecord) === memberCount(x) ? s : possibleAlternatives(r as TypeRecord);
   };
   const narrowFromTested = (s: TypeRecord, t: TypeRecord): TypeRecord | typeof empty => {
     if (t.Kind === 'any') return empty;
+    if (s.Kind === 'union' && (s.Members as TypeRecord[]).some(narrowedByItself)) {
+      const left = (s.Members as TypeRecord[]).map((member) => narrowFromTested(member, t)).filter((member): member is TypeRecord => member !== empty);
+      return left.length === 0 ? empty : unionOf(left) as TypeRecord;
+    }
+    const root = IsSubtype(s, t, []) ? s : refinedType(s);
+    if (root !== s && (refinesValue(s) || root.Kind === 'union')) return amongRefined(s, root, narrowFromTested(root, t));
     const x = expandClosed(s);
     const split = enumLiteralSplit(x, t);
     const r = split ? unionOf(split.miss) : NarrowFrom(x, t);
@@ -9526,6 +9740,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (!bound) return null;
       s = bound;
     }
+    if (!refinementBaseOf(t)) s = unrefinedValue(s);
     // A DYNAMIC array tested against a TUPLE type is not decidable here, and
     // narrowing answers as though it were: `[].<uint8>` is not assignable to
     // `[uint8, ...string]`, so NarrowTo keeps no member and the test reads as
@@ -9583,8 +9798,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return true;
   };
   const settledTruthiness = (t: TypeRecord): boolean | undefined => {
-    // #table-falsy-and-truthy-parts: an enum contributes its enumerators.
-    const members = (t.Kind === 'union' ? t.Members as TypeRecord[] : [t]).flatMap((m) => enumeratorLiterals(m) ?? [m]);
+    // #table-falsy-and-truthy-parts: an enum contributes its enumerators, and
+    // a refinement the values of the type it refines.
+    const members = (t.Kind === 'union' ? t.Members as TypeRecord[] : [t]).map((m) => refinedType(m))
+      .flatMap((m) => (m.Kind === 'union' ? m.Members as TypeRecord[] : [m])).flatMap((m) => enumeratorLiterals(m) ?? [m]);
     let seen: boolean | undefined;
     for (const m of members) {
       let truthy: boolean;
@@ -10002,8 +10219,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   /** Whether _source_ is a tuple of value types that _target_ would take as a subtype and cannot store (requireAssignable). */
   const valueTupleRefusedAt = (source: TypeRecord, target: TypeRecord): boolean => {
     if (source.Kind !== 'tuple' || target.Kind === 'any' || !IsValueType(source) || !IsAssignable(source, target)) return false;
+    // What a test found of its elements is no part of how it is stored.
+    const stored = WithoutFound(source);
     const stores = (t: TypeRecord): boolean => (t.Kind === 'union' ? t.Members.some(stores)
-      : t.Kind === 'tuple' ? SameTuplePositions(source, t) : IsAssignable(source, t));
+      : t.Kind === 'tuple' && stored.Kind === 'tuple' ? SameTuplePositions(stored, t) : IsAssignable(stored, t));
     return !stores(target);
   };
 
@@ -10110,7 +10329,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // tuple whole, and `a := T` is the widening where it is wanted.
     if (!judgingBound && valueTupleRefusedAt(source as TypeRecord, target as TypeRecord)) {
       reportType('rt-assignability', at, '$1 is not assignable to $2: a tuple of value types is stored as its own positions; convert it with a spread or `:=`',
-        Value(displayType(source as TypeRecord)), Value(displayType(target as TypeRecord)));
+        Value(displayType(WithoutFound(source as TypeRecord))), Value(displayType(target as TypeRecord)));
       return;
     }
     if (target.Kind === 'function') {
@@ -10687,14 +10906,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // reaches `String.prototype`.
     if (typeof key === 'string' && type && !forDelete) {
       const index = Number(key);
-      const members = type.Kind === 'union' ? type.Members as TypeRecord[] : [type];
-      const texts = members.map((m) => (m.Kind === 'literal' ? jsString(m.Value) : null));
+      const texts = partsOf(alternativesAtBase(type)).map((m) => (m.Kind === 'literal' ? jsString(m.Value) : null));
       if (Number.isInteger(index) && index >= 0 && String(index) === key && texts.length > 0
         && texts.every((text) => text !== null && index < text.length)) {
         return unionOf((texts as string[]).map((text) => ({ Kind: 'literal', Value: Value(text[index]), Base: makePrimitive('string') }) as unknown as TypeRecord)) as Known;
       }
     }
-    const receiver = operationalType(type);
+    const receiver = refinedReceiver(operationalType(type));
     const propertyType = (shape: Known): Known => {
       if (shape?.Kind !== 'object') return null;
       const property = shape.Properties.find((candidate) => candidate.key === key);
@@ -10708,9 +10926,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return indexReadType(shape, key, base);
     };
     if (receiver?.Kind === 'union') {
-      const types = receiver.Members.map((arm) => generatorPropertyType(arm, key) ?? sequencePropertyContribution(arm, key)
-        ?? collectionMemberType(arm, key) ?? propertyType(compositeObjectShape(arm) ?? structureOf(arm))
-        ?? (typeof key === 'string' ? vectorAccessorType(arm, key) ?? VectorMaskMethodSignature(arm, key) : null));
+      // An alternative that a test has narrowed is an intersection.
+      const types = receiver.Members.map(writtenReceiver).map((arm) => (arm?.Kind === 'intersection' ? memberReadType(arm, key, forDelete, base)
+        : generatorPropertyType(arm, key) ?? sequencePropertyContribution(arm, key)
+          ?? collectionMemberType(arm, key) ?? propertyType(compositeObjectShape(arm) ?? structureOf(arm))
+          ?? (typeof key === 'string' ? vectorAccessorType(arm, key) ?? VectorMaskMethodSignature(arm, key) : null)));
       if (types.every((type) => type !== null)) {
         return joinMemberReads(types);
       }
@@ -10729,6 +10949,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         reportType('rt-undeclared-member', root, '$1 is not declared by every member of $2; narrow the receiver first, or read it with `?.`', typeof key === 'string' ? Value(key) : key, Value(displayType(receiver)));
       }
       return null;
+    }
+    // A value of an intersection has the members of each part, and one that
+    // several parts declare is of every type they give it.
+    if (receiver?.Kind === 'intersection' && whereClauseWalkDepth > 0) {
+      // What one part does not declare another may.
+      const mark = errors.length;
+      const reads = (receiver.Members as readonly TypeRecord[]).flatMap((part) => memberReadType(part, key, forDelete, base) ?? []);
+      errors.splice(mark);
+      return reads.reduce<Known>((first, second) => {
+        if (!first || SameType(first, second)) return second;
+        const both = first.Kind === 'function' || second.Kind === 'function' ? empty : narrowToTested(first, second);
+        return both === empty ? null : both;
+      }, null);
     }
     const libraryMember = generatorPropertyType(receiver, key) ?? sequencePropertyContribution(receiver, key) ?? collectionMemberType(receiver, key);
     if (libraryMember) return libraryMember;
@@ -10800,11 +11033,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (shape?.Kind !== 'object') return [];
       if (keys) return keys.flatMap((key) => {
         const prop = propertyContract(shape, key);
-        return prop && !prop.mayBeMasked ? [prop.writeType ?? prop.type] : [];
+        return prop && !prop.mayBeMasked ? [prop.writeType ?? prop.declared?.type ?? prop.type] : [];
       });
       return shape.IndexSignatures.filter((ix) => keyType !== null && !AreDisjoint(keyType, ix.Key)).map((ix) => ix.Value);
     };
-    return from(staticType(node.MemberExpression));
+    // An element of a tuple takes what it is declared to hold, as a member does.
+    const { declared } = receiverTypes(node.MemberExpression);
+    const parts = declared ? partsOf(declared) : [];
+    const stored = parts.map((part) => (part.Kind === 'object' ? part : WithoutFound(part)));
+    return from(writtenReceiver(stored.every((part, index) => part === parts[index]) ? declared : unionOf(stored) as TypeRecord));
   };
 
   // #sec-typed-classes permits only the running declaring constructor to
@@ -10871,7 +11108,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // #sec-typed-string-properties: only fixed own String descriptors justify
   // this proof. Other primitive members may reach inherited setters.
-  const fixedStringProperty = (receiver: Known, key: string | SymbolValue, operator = '='): boolean => {
+  const fixedStringProperty = (written: Known, key: string | SymbolValue, operator = '='): boolean => {
+    const receiver = written && refinedType(written);
     if (receiver?.Kind === 'union') return receiver.Members.length > 0
       && receiver.Members.every((arm) => fixedStringProperty(arm, key, operator));
     const literal = receiver?.Kind === 'literal' && receiver.Value instanceof JSStringValue ? receiver.Value.stringValue() : null;
@@ -19793,19 +20031,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               const open = new Map<string, TypeRecord>();
               (genericParameters as readonly ParseNode.TypeParameter[]).forEach((parameter, index) => {
                 const argument = rawArgList[index] as { type?: string, TypeName?: ParseNode.TypeName, TypeArguments?: unknown } | undefined;
-                const name = argument?.type === 'TypeReference' && !argument.TypeArguments && !argument.TypeName?.MemberNames?.length
-                  ? argument.TypeName?.IdentifierReference?.name : undefined;
-                if (name && enclosingValueParameter(node, name)) open.set(parameter.BindingIdentifier.name, { Kind: 'parameter', Name: name } as unknown as TypeRecord);
+                const reference = argument?.type === 'TypeReference' && !argument.TypeArguments && !argument.TypeName?.MemberNames?.length
+                  ? argument.TypeName?.IdentifierReference : undefined;
+                if (reference && enclosingValueParameter(node, reference.name)) {
+                  open.set(parameter.BindingIdentifier.name, { Kind: 'parameter', Name: reference.name, CapturedDeclaration: typeParameterDeclarationOf(reference) });
+                }
               });
-              const aliasClauses = (genericDeclaration as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
-              if (genericDeclaration.type === 'TypeAliasDeclaration' && open.size > 0 && aliasClauses.length > 0) {
-                judgeRetainedObligations(node, genericDeclaration, aliasClauses, new Map([...bindings, ...open]));
+              if (genericDeclaration.type === 'TypeAliasDeclaration' && open.size > 0) {
+                judgeRetainedObligations(node, genericDeclaration, genericDeclaration.WhereClauses ?? [], new Map([...bindings, ...open]));
               }
-              return null;
+              if (!bindingOpenArguments || genericDeclaration.type !== 'TypeAliasDeclaration'
+                || !parameters.every(({ Name }) => bindings.has(Name) || open.has(Name))) return null;
+              for (const [name, argument] of open) bindings.set(name, argument);
             }
             // #sec-generic-where: retain the resolved declaration and bound
             // arguments, including named, defaulted and spread arguments.
-            if (genericDeclaration.type === 'TypeAliasDeclaration') recordWhereCheck(node, genericDeclaration, bindings);
+            if (genericDeclaration.type === 'TypeAliasDeclaration' && !bindingOpenArguments) recordWhereCheck(node, genericDeclaration, bindings);
             // #sec-specialization-lists: a family with CASES selects before either shape
             // is assumed - an alias's right-hand side, an interface's contract.
             // Returning the primary here bypassed case selection entirely.
@@ -19832,23 +20073,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               const scope = new Map(bindings);
               retainTypeArgumentDeclarations(scope, genericParameters, bindings);
               typeParameterScopes.push(scope);
+              let applied: Known;
               try {
                 const body = resolveType(genericDeclaration.Type);
-                checkSpecializedDeclaration(genericDeclaration, bindings);
-                const applied = body && substituteFreeTypeParameters(body, bindings, genericParameters);
+                if (!bindingOpenArguments) checkSpecializedDeclaration(genericDeclaration, bindings);
+                applied = body && substituteFreeTypeParameters(body, bindings, genericParameters) as Known;
                 // #sec-where-clauses: an application of a generic alias whose
                 // clause reads `this` is a generic dependent record type, the
                 // applied body refined by the declaration's predicate, so it
                 // keeps the wrapper the non-generic refinement keeps.
-                const refining = (genericDeclaration.WhereClauses ?? []).some((clause) => whereClauseNamesThis(clause.RefinementPredicate as ParseNode));
-                if (applied && refining) {
-                  return { Kind: 'nominal', Declaration: genericDeclaration, Arguments: parameters.map((parameter) => bindings.get(parameter.Name)!), Structure: applied } as unknown as Known;
+                if (applied && refinesThis(genericDeclaration)) {
+                  applied = { Kind: 'nominal', Declaration: genericDeclaration, Arguments: parameters.map((parameter) => bindings.get(parameter.Name)!), Structure: applied } as TypeRecord;
                 }
-                return applied;
               } finally {
                 typeParameterScopes.pop();
                 resolvingAliases.delete(genericDeclaration);
               }
+              if (applied) judgeWrittenApplication(node, applied, genericDeclaration, bindings);
+              return applied;
             }
             const declared = interfaceTypeOfNode(genericDeclaration, interfaceDeclarations.get(appliedName));
             if (declared?.Kind === 'nominal') return CanonicalizeType({ ...declared,
@@ -20530,6 +20772,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         for (const m of node.Types) {
           const r = resolveType(m);
           if (!r) {
+            judgeOpenIntersection(node);
             return null;
           }
           Members.push(r);
@@ -20580,7 +20823,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // intersection reports once at its own declaration rather than again at
         // every use.
         const isNever = (m: TypeRecord): boolean => m.Kind === 'union' && (m as { Members: readonly TypeRecord[] }).Members.length === 0;
-        if (node.type === 'IntersectionType' && !reportedEmptyIntersections.has(node)
+        if (node.type === 'IntersectionType' && !reportedEmptyIntersections.has(node) && !bindingOpenArguments
             && !Members.some(isNever)) {
           // A member name two ~object~ arms declare with DISJOINT types empties
           // the intersection exactly as two disjoint arms do - canonicalization
@@ -20591,13 +20834,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // Reported before the whole-arm loop below, since the whole-arm test
           // answers *false* for two object types (#sec-aredisjoint leaves them
           // overlapping) and would let this case through to the use site.
+          //
+          // A value of a refinement is a value of the type it refines, so a
+          // refinement is judged by that type here (#sec-where-clauses).
+          const refined = Members.map((m) => refinedType(m));
           const propertiesOf = (m: TypeRecord) => (m.Kind === 'object'
             ? ((m as unknown as { Properties?: readonly { key: string, type: TypeRecord, optional?: boolean }[] }).Properties ?? [])
             : []);
           for (let i = 0; i < Members.length && !reportedEmptyIntersections.has(node); i += 1) {
             for (let j = i + 1; j < Members.length && !reportedEmptyIntersections.has(node); j += 1) {
-              for (const left of propertiesOf(Members[i])) {
-                const right = propertiesOf(Members[j]).find((q) => q.key === left.key);
+              for (const left of propertiesOf(refined[i])) {
+                const right = propertiesOf(refined[j]).find((q) => q.key === left.key);
                 // An OPTIONAL member on either side does not empty the type: a
                 // value omitting it satisfies both arms.
                 if (!right || left.optional === true || right.optional === true) {
@@ -20656,7 +20903,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // number of interfaces, and a class may implement them.
           for (let i = 0; i < Members.length && !reportedEmptyIntersections.has(node); i += 1) {
             for (let j = i + 1; j < Members.length && !reportedEmptyIntersections.has(node); j += 1) {
-              if (classDeclarationOf(Members[i]) === undefined || classDeclarationOf(Members[j]) === undefined) {
+              if (classDeclarationOf(refined[i]) === undefined || classDeclarationOf(refined[j]) === undefined) {
                 continue;
               }
               // A base and its subclass share every value of the subclass, and a
@@ -20664,7 +20911,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               // reported. A written `never` is exempt as it is for the other two
               // rules.
               if (isNever(Members[i]) || isNever(Members[j])
-                || IsSubtype(Members[i], Members[j], []) || IsSubtype(Members[j], Members[i], [])) {
+                || IsSubtype(refined[i], refined[j], []) || IsSubtype(refined[j], refined[i], [])) {
                 continue;
               }
               reportedEmptyIntersections.add(node);
@@ -20690,10 +20937,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           for (let i = 0; i < Members.length && !reportedEmptyIntersections.has(node); i += 1) {
             for (let j = i + 1; j < Members.length; j += 1) {
-              // #sec-where-clauses: two refinements of one base written in
-              // source are judged as one clause sequence, and a pair that
-              // leaves a place no value is a contradiction written in source.
-              if (AreDisjoint(Members[i], Members[j]) || refinementsShareNoValue(Members[i] as TypeRecord, Members[j] as TypeRecord)) {
+              // #sec-where-clauses: the clauses of the refinements an
+              // intersection writes are judged as one sequence, and members
+              // they leave no value in common are a contradiction written in
+              // source.
+              if (AreDisjoint(Members[i], Members[j]) || refinementsShareNoValue([Members[i], Members[j]], node)) {
                 reportedEmptyIntersections.add(node);
                 const completion = CreateTypeDiagnostic('rt-empty-intersection', node, diagnosticPhase, 'no value is of both $1 and $2, so their intersection is never', Value(displayType(Members[i])), Value(displayType(Members[j]))) as ThrowCompletion;
                 errors.push(completion.Value as ObjectValue);
@@ -20701,6 +20949,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 break;
               }
             }
+          }
+          if (Members.length > 2 && !reportedEmptyIntersections.has(node) && refinementsShareNoValue(Members, node)) {
+            reportedEmptyIntersections.add(node);
+            reportType('rt-empty-intersection', node, 'no value is of every member of $1, so it is never', Value(displayType({ Kind: 'intersection', Members } as TypeRecord)));
           }
         }
         // #sec-canonicalizetype merges an all-object intersection: a shared
@@ -21099,9 +21351,216 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const enumUnderlying = (t: Known): Known => (t ? UnderlyingOf(t) : t);
   const operationalType = (t: Known, seen = new Set<TypeRecord>()): Known => {
-    if (t?.Kind !== 'parameter' || !t.Constraint || seen.has(t)) return t;
+    if (!t || seen.has(t)) return t;
     seen.add(t);
-    return operationalType(t.Constraint, seen);
+    if (t.Kind === 'parameter') return t.Constraint ? operationalType(t.Constraint, seen) : t;
+    const refined = refinedReceiver(t);
+    // Arithmetic over a refinement of a primitive has a rule of its own.
+    return refined && refined !== t && refined.Kind !== 'primitive' && refined.Kind !== 'literal' ? operationalType(refined, seen) : t;
+  };
+  /**
+   * The type a refinement refines, at the end of the chain. Refinements of one
+   * base that intersect share it, and one that a test narrowed to some of its
+   * values refines those.
+   */
+  const refinedType = (t: TypeRecord, active: readonly TypeRecord[] = []): TypeRecord => {
+    if (active.includes(t)) return t;
+    const next = [...active, t];
+    if (refinementBaseOf(t)) {
+      const base = t.Kind === 'parameterized' ? t.Base : structureOf(t);
+      return base ? refinedType(base, next) : t;
+    }
+    if (t.Kind !== 'intersection' || t.Members.length === 0) return t;
+    const [base, ...others] = (t.Members as readonly TypeRecord[]).map((member) => refinedType(member, next));
+    if (others.every((other) => SameType(base!, other))) return base!;
+    // A value that cannot change is of what every part says of it. Of a
+    // primitive, an alternative whose values are objects says nothing.
+    const primitive = cannotBeObject(t);
+    if (![base!, ...others].every((part) => eachMember(part, (member) => isImmutableValueType(member) || (primitive && mustBeObject(member))))) return t;
+    const met = others.reduce<TypeRecord | typeof empty>((type, other) => (type === empty ? empty : narrowToTested(type, other)), base!);
+    return met === empty ? t : met;
+  };
+  /**
+   * Whether the check of a value of a type evaluates a clause, of the value or
+   * of a part of it that the check reads: any clause, or only one of a value
+   * that can change, which a check that has passed does not settle.
+   */
+  const checksClause = (type: Known, of: 'any value' | 'a value that can change' = 'any value', seen = new Set<TypeRecord>()): boolean => {
+    if (!type || seen.has(type)) return false;
+    // A type that goes on may hold one further in.
+    if (seen.size > 256) return true;
+    if (refinementBaseOf(type)) return of === 'any value' || !refinesValue(type);
+    seen.add(type);
+    const within = (part: Known): boolean => checksClause(part, of, seen);
+    switch (type.Kind) {
+      case 'union': case 'intersection': return (type.Members as readonly Known[]).some(within);
+      case 'object': return type.Properties.some((property) => within(property.type));
+      case 'tuple': return type.Elements.some((element) => within(element.Type));
+      case 'array': return within(type.Element);
+      case 'parameterized': return within(type.Base);
+      case 'nominal': return !isClassNominal(type) && !isEnumType(type) && within(structureOf(type));
+      default: return within(compositeObjectShape(type));
+    }
+  };
+  /** The type that the clauses of a refinement refine themselves, or `null` for a type that is none. */
+  const directlyRefined = (t: TypeRecord): Known => (!refinementBaseOf(t) ? null : t.Kind === 'parameterized' ? t.Base : declaredStructureOf(t));
+  /** The type of a value, each alternative that a refinement or a test of one leaves read at the type the refinement refines. */
+  const alternativesAtBase = (t: TypeRecord): TypeRecord => (t.Kind === 'union' ? unionOf(partsOf(t).map((part) => refinedType(part))) as TypeRecord : refinedType(t));
+  /**
+   * #sec-where-clauses: a value of a refinement is a value of the type it
+   * refines, and has its members. The refinement that refines an object type
+   * itself holds that structure, and is read under its own name.
+   */
+  const refinedReceiver = (t: Known): Known => {
+    if (!t) return t;
+    const base = refinedType(t);
+    if (t.Kind === 'intersection' || !(base.Kind === 'object' || compositeObjectShape(base))) return base;
+    let holding: TypeRecord = t;
+    for (let inner = directlyRefined(t); inner && refinementBaseOf(inner); inner = directlyRefined(inner)) holding = inner;
+    // One known by its predicate alone has no name to read it under.
+    return holding.Kind === 'parameterized' ? base : holding;
+  };
+  /** The type a receiver written with a type has its members from: object types that intersect are one (#sec-canonicalizetype), and tuple types are position by position. */
+  const writtenReceiver = (t: Known): Known => {
+    const base = refinedReceiver(t);
+    if (base?.Kind !== 'intersection' || base.Members.length === 0) return base;
+    const parts = (base.Members as readonly TypeRecord[]).map((member) => refinedType(member));
+    const merged = parts.every((part) => part.Kind === 'object') ? CanonicalizeType({ Kind: 'intersection', Members: parts } as TypeRecord)
+      : parts.every((part) => part.Kind === 'tuple') ? byMembers(base) : empty;
+    return merged !== empty && (merged.Kind === 'object' || merged.Kind === 'tuple') ? merged : base;
+  };
+  /** The type that a receiver gives a member, or a position of a tuple. */
+  const heldAt = (receiver: Known, key: string | SymbolValue): Known => memberReadType(receiver, key)
+    ?? (receiver?.Kind === 'tuple' && typeof key === 'string' ? memberOfPlace(receiver, `[${key}]`) : null);
+  const partsOf = (type: TypeRecord): readonly TypeRecord[] => (type.Kind === 'union' ? type.Members as TypeRecord[] : [type]);
+  /**
+   * What the receiver of a member is narrowed to, and that type without what a
+   * test found of its members. A test that narrows a class, an interface or a
+   * refinement by the members of its values gives an intersection, or a
+   * refinement of a type whose instances do not keep the types of their
+   * members, as a class's do; and what it found is held of each member and
+   * ends with a store to it (#sec-narrowing-flow). An object type narrowed so
+   * is one object type again, which only a clause tells from the declared one.
+   */
+  const receiverTypes = (receiver: ParseNode, atKnownInvocation = false): { type: Known, declared: Known } => {
+    if (whereClauseWalkDepth === 0) return typesOfReceiver(receiver, atKnownInvocation);
+    // Reading a path reads each receiver in it for both of its types.
+    const known = receiversRead?.get(receiver);
+    if (known?.revision === typeRevision && known.atKnownInvocation === atKnownInvocation) return known.types;
+    const outer = receiversRead;
+    receiversRead ??= new Map();
+    try {
+      const types = typesOfReceiver(receiver, atKnownInvocation);
+      receiversRead.set(receiver, { revision: typeRevision, atKnownInvocation, types });
+      return types;
+    } finally {
+      receiversRead = outer;
+    }
+  };
+  let receiversRead: Map<ParseNode, { revision: number, atKnownInvocation: boolean, types: { type: Known, declared: Known } }> | undefined;
+  const typesOfReceiver = (receiver: ParseNode, atKnownInvocation: boolean): { type: Known, declared: Known } => {
+    const node = unparenthesized(receiver);
+    const tested = whereClauseWalkDepth > 0 && node.type === 'ThisExpression' ? lookup(testedPlace) : null;
+    const known = tested && partsOf(tested).some((part) => part.Kind === 'intersection') ? tested : staticType(receiver, atKnownInvocation);
+    // A clause reads a member of no alternative that the tests have ruled out.
+    const type = known && whereClauseWalkDepth > 0 ? alternativesLeft(known, foundStands(receiver)) : known;
+    const found = (part: TypeRecord): boolean => {
+      if (cannotBeObject(part)) return false;
+      if (part.Kind === 'intersection') return true;
+      if (whereClauseWalkDepth > 0) return ['object', 'tuple'].includes(refinedType(part).Kind);
+      const refined = refinedReceiver(part);
+      return refined !== part && !(refined && nominalClass(refined));
+    };
+    if (!type || !partsOf(type).some(found)) return { type, declared: type };
+    const written = typeAsWritten(node);
+    return { type, declared: written ? asDeclared(type, written) : type };
+  };
+  /** The type that a place is declared with, whatever the tests have found it to be. */
+  const typeAsWritten = (expression: ParseNode): Known => {
+    const node = unparenthesized(expression);
+    const place = narrowableName(node);
+    const key = node.type === 'MemberExpression' && place !== null ? memberKey(node) : undefined;
+    return node.type === 'ThisExpression' ? thisTypeFrames.at(-1) ?? null : node.type === 'ContractReturn' ? contractReturnFrames.at(-1) ?? null
+      : key !== undefined ? lookAhead(() => memberReadType(writtenReceiver(receiverTypes((node as ParseNode.MemberExpression).MemberExpression).declared), key))
+        : node.type === 'IdentifierReference' ? lookupDeclared(place!) : null;
+  };
+  /**
+   * The type a member read finds its member in. A member that a test found to
+   * be of another type than it is declared with is of that type until a store
+   * ends it, so a program may rely on it and none is refused by it: the read
+   * has no type, or its declared one where that is of a primitive and admits
+   * what the found one does. The clauses of a sequence know when a store may
+   * have come since, and read the member as it was found until then.
+   */
+  const receiverTypeOf = (access: ParseNode.MemberExpression, atKnownInvocation = false): Known => {
+    const { type, declared } = receiverTypes(access.MemberExpression, atKnownInvocation);
+    const key = memberKey(access);
+    const mark = errors.length;
+    if (declared === type) {
+      const receiver = writtenReceiver(type);
+      if (receiver?.Kind !== 'union' || type?.Kind === 'union' || key === undefined) return receiver;
+      // A refinement may leave its union only alternatives that have the member.
+      const read = memberReadType(receiver, key);
+      errors.splice(mark);
+      return read && receiver;
+    }
+    if (key === undefined) return null;
+    const [read, found] = [heldAt(writtenReceiver(declared), key), heldAt(writtenReceiver(type), key)];
+    errors.splice(mark);
+    if (read && found && SameType(read, found)) return writtenReceiver(declared);
+    if (whereClauseWalkDepth === 0) return null;
+    // An instance of a class or an interface does not keep the types of its
+    // members, so what a clause found of them is for a second reading.
+    const keeps = readingAgain || walkingRefinement || (!!declared && partsOf(refinedType(declared)).every((part) => ['object', 'tuple'].includes(refinedType(part).Kind)));
+    if (keeps && foundStands(access.MemberExpression)) return writtenReceiver(type);
+    return read && isImmutableValueType(read) ? writtenReceiver(declared) : null;
+  };
+  /** Whether no member of the object at a place can have been written since the clauses read found what it is. */
+  const standsAt = (place: string): boolean => {
+    if (readingAgain || (walkingRefinement && place.split('.')[0] === THIS_PATH) || lookup(foundMark(place))) return true;
+    // Nothing is known of the object itself but what is known of the one it is a member of.
+    const owner = place.includes('.\u0000') ? -1 : place.lastIndexOf('.');
+    return owner > 0 && !captureFlow().get(flowOwner(place))?.has(place) && standsAt(place.slice(0, owner));
+  };
+  const foundStands = (receiver: ParseNode): boolean => {
+    const place = narrowableName(receiver);
+    return readingAgain || (place !== null && standsAt(place));
+  };
+  /** The type a clause knows an object to be of, without what was found of its members where a store may have ended it. */
+  const standingType = (receiver: ParseNode): Known => {
+    const { type, declared } = receiverTypes(receiver);
+    return foundStands(receiver) ? type : declared;
+  };
+  /** The fact that no member of the object a place holds can have been written since the clauses read found it to be of the type it has. */
+  const foundMark = (place: string): string => `${place}.\u0000members.\u0000found`;
+  /** The fact of what the tests of the object a place holds have found it to be, whatever type it is declared with. */
+  const testedMark = (place: string): string => `${place}.\u0000members.\u0000tested`;
+  /** The fact that a test has found the object a place holds to be of a type whose check evaluates clauses. */
+  const passedMark = (place: string, type: TypeRecord): string => {
+    let index = passedTypes.findIndex((entry) => SameType(entry, type));
+    if (index < 0) index = passedTypes.push(type) - 1;
+    return `${place}.\u0000members.\u0000passed${index}`;
+  };
+  const passedTypes: TypeRecord[] = [];
+  /** Give a place the type its value has just been checked against. */
+  const declareChecked = (place: string, type: Known): void => {
+    declareNarrowed(foundMark(place), anyTypeRecord);
+    declareNarrowed(place, type);
+  };
+  /** Narrow a place to what a test found it to be. */
+  const declareFound = (place: string, type: TypeRecord): void => {
+    if (whereClauseWalkDepth > 0 && !captureFlow().get(flowOwner(place))?.has(place)) declareChecked(place, type);
+    else declareNarrowed(place, type);
+  };
+  /** The alternatives of a declared type that tests narrowing it to _type_ leave, without what they say of the members. */
+  const asDeclared = (type: TypeRecord, declared: TypeRecord): TypeRecord => {
+    const narrowed = partsOf(type);
+    // A refinement of a union is declared with the alternatives of the union.
+    const alternatives = partsOf(declared).flatMap((part) => (partsOf(refinedType(part)).length > 1 ? partsOf(refinedType(part)) : [part]));
+    if (narrowed.every((part) => cannotBeObject(part) || [...partsOf(declared), ...alternatives].some((alternative) => SameType(part, alternative)))) return type;
+    const named = alternatives.filter((alternative) => narrowed.some((part) => (part.Kind === 'intersection' ? part.Members as TypeRecord[] : [part]).some((member) => SameType(member, alternative))));
+    const left = named.length > 0 ? named : alternatives.filter((alternative) => narrowed.some((part) => narrowToTested(alternative, part) !== empty));
+    return left.length > 0 ? unionOf(left) as TypeRecord : type;
   };
 
   // A normal String result is a category fact, not a primitive-record spelling
@@ -21264,11 +21723,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       ? refineAncestorFields(merged, body, choice, ancestors ?? new Set()) : merged;
   };
 
-  const structureOf = (t: Known): Known => {
+  /** The type a nominal type is declared with, which for a refinement of a refinement is the inner one. */
+  const declaredStructureOf = (t: Known): Known => {
     const receiver = t && nominalClass(t) && !contributionReceiverTypes.has(t)
       ? memberReceiver(t, selectedClassCase(t, (t.Declaration as ParseNode.ClassDeclaration).TypeParameters ?? undefined))
       : withPartialStructure(t);
     return receiverStructure(receiver);
+  };
+  /** The structure of the values of a type, those of a refinement having the one of the type that it refines (#sec-where-clauses). */
+  const structureOf = (t: Known): Known => {
+    const structure = declaredStructureOf(t);
+    return structure && structure !== t && refinementBaseOf(structure) ? structureOf(structure) : structure;
   };
 
   const receiverStructure = (t: Known): Known => {
@@ -25747,7 +26212,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   /** The integer type _type_ is read at as an operand, an enum at its underlying type; or null. */
   const integerPeerOf = (type: Known): TypeRecord | null => {
-    const raw = erasedKeepingBrand(type);
+    const raw = erasedKeepingBrand(type && unrefinedValue(type));
     const under = raw ? erasedKeepingBrand(UnderlyingOf(raw)) : raw;
     const base = under?.Kind === 'parameterized' ? under.Base : under;
     return isIntegerValueType(base) ? base as TypeRecord : null;
@@ -25838,7 +26303,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const bigIntPeerType: TypeRecord = { Kind: 'primitive', Name: 'bigint', Arguments: [] } as unknown as TypeRecord;
   const isBigIntPeer = (peerType: Known, peer?: ParseNode): boolean => {
-    const raw = erasedKeepingBrand(peerType);
+    const raw = erasedKeepingBrand(peerType && unrefinedValue(peerType));
     return raw?.Kind === 'primitive' && raw.Name === 'bigint' && (peer === undefined || operandParticipates(peer));
   };
   const bigIntLiteralType = (value: bigint): TypeRecord => ({ Kind: 'literal', Value: Value(value), Base: makePrimitive('bigint') } as TypeRecord);
@@ -26158,7 +26623,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // A caller that has already typed the iterable - with a contextual type,
     // as a `for`-`of` head does for a literal - passes that type, so the
     // element is derived by this one implementation rather than a second.
-    const source = typedSource !== undefined ? typedSource : staticType(expr);
+    const source = refinedReceiver(typedSource !== undefined ? typedSource : staticType(expr));
     let rangeNode = expr;
     while (rangeNode.type === 'ParenthesizedExpression') rangeNode = rangeNode.Expression;
     const rangeElement = rangeIterationElements.get(rangeNode);
@@ -27001,12 +27466,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       //
       // Done HERE and not inside `structureOf`, which has nine call sites; this
       // is the one that walks an object literal's members.
-      const rawShape = structureOf(contextual);
-      const shapeArguments = (contextual as { Arguments?: readonly (TypeRecord | number)[] } | null)?.Arguments ?? [];
-      const shape = (rawShape && contextual && (contextual as { Kind?: string }).Kind === 'nominal' && shapeArguments.length > 0)
+      //
+      // A refinement of a refinement is built at the innermost base, whose
+      // structure the last of them holds (#sec-where-clauses).
+      const holder = refinedType(contextual).Kind === 'object' ? refinedReceiver(contextual)! : contextual;
+      const rawShape = structureOf(holder);
+      const shapeArguments = (holder as { Arguments?: readonly (TypeRecord | number)[] } | null)?.Arguments ?? [];
+      const shape = (rawShape && holder && (holder as { Kind?: string }).Kind === 'nominal' && shapeArguments.length > 0)
         ? SubstituteTypeArguments(
           rawShape as TypeRecord,
-          (contextual as { Declaration?: unknown }).Declaration,
+          (holder as { Declaration?: unknown }).Declaration,
           shapeArguments,
         ) as Known
         : rawShape;
@@ -27139,7 +27608,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         for (const { member, key } of literalContributions(inner).entries) {
           if (key === undefined) continue;
           const admitted = unionFreshArms.some((arm) => {
-            const target = arm.Kind === 'nominal' ? arm.Structure : arm;
+            const target = refinementBaseOf(arm) ? structureOf(refinedReceiver(arm)) : arm.Kind === 'nominal' ? arm.Structure : arm;
             return target?.Kind === 'object' && propertyContract(target, key);
           });
           if (!admitted) reportType('rt-undeclared-member', member, '$1 is not declared by $2',
@@ -28171,7 +28640,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // EvaluatePropertyAccessWithExpressionKey selects index accessors only when
   // every supplied index is numeric; strings retain ordinary property access.
-  const indexAccess = (node: ParseNode.MemberExpression, receiver: Known = staticType(node.MemberExpression)) => {
+  const indexAccess = (node: ParseNode.MemberExpression, receiver: Known = refinedReceiver(staticType(node.MemberExpression))) => {
     if (!node.Expression) return null;
     const indices = node.Expression.type === 'CommaOperator' ? node.Expression.ExpressionList : [node.Expression];
     const types = indices.map((index) => staticType(index));
@@ -30173,8 +30642,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'SuperCall':
         return thisTypeFrames.at(-1) ?? null;
       case 'ContractReturn':
-        // #sec-checked-contracts: `return` in a result contract is the result.
-        return contractReturnFrames.at(-1) ?? null;
+        // #sec-checked-contracts: `return` in a result contract is the result,
+        // which a clause narrows as any other place it reads (#sec-narrowing-flow).
+        return lookup(CONTRACT_RETURN_PATH) ?? contractReturnFrames.at(-1) ?? null;
       case 'ThisExpression':
         // #sec-this-adoption: within
         // an adopting literal's body, "`this` has that type". Outside one there
@@ -31306,7 +31776,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           if (!index?.set) checkPrimitiveConversion(m.Expression, 'string');
           const key = memberKey(m);
-          const base = staticType(m.MemberExpression, atKnownInvocation);
+          const base = receiverTypeOf(node as ParseNode.MemberExpression, atKnownInvocation);
           const generatorMember = key === undefined ? null : generatorPropertyType(base, key);
           if (generatorMember) return generatorMember;
           const bound = operationalType(base);
@@ -31372,7 +31842,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return fixedProperty();
             }
           }
-          const wholeReceiver = staticType(m.MemberExpression, atKnownInvocation);
+          const wholeReceiver = receiverTypeOf(node as ParseNode.MemberExpression, atKnownInvocation);
           // A sequence type with members: a named member is read from its
           // member part, and everything else from the array or tuple it is.
           const receiverParts = sequenceWithMembers(wholeReceiver);
@@ -31684,7 +32154,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // hole easy to miss - the asymmetry read as "indexing is checked" when
         // only half of it was.
         if (m.Expression && m.MemberExpression) {
-          const indexedWhole = staticType(m.MemberExpression);
+          const indexedWhole = receiverTypeOf(node as ParseNode.MemberExpression);
           // An index into a sequence type with members reads the sequence.
           const sequence = sequenceWithMembers(indexedWhole)?.sequence ?? indexedWhole;
           // Only numeric element reads use the sequence shape. A frozen
@@ -31721,8 +32191,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // String reads its own fixed character; nothing past the end is claimed.
           const literalIndex = computedKey && computedKey.Kind === 'literal' ? numericValueOf(computedKey.Value) : undefined;
           if (literalIndex !== undefined && receiver && Number.isInteger(literalIndex) && literalIndex >= 0) {
-            const members = receiver.Kind === 'union' ? receiver.Members as TypeRecord[] : [receiver as TypeRecord];
-            const texts = members.map((member) => (member.Kind === 'literal' ? jsString(member.Value) : null));
+            const texts = partsOf(alternativesAtBase(receiver)).map((member) => (member.Kind === 'literal' ? jsString(member.Value) : null));
             if (texts.length > 0 && texts.every((text) => text !== null && literalIndex < text.length)) {
               return unionOf((texts as string[]).map((text) => ({ Kind: 'literal', Value: Value(text[literalIndex]), Base: makePrimitive('string') }) as unknown as TypeRecord)) as Known;
             }
@@ -33950,7 +34419,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       //
       // That left every member of a literal at an interface target unadapted and
       // every METHOD there without the return type its position wants.
-      const propertyOf = (t: TypeRecord): TypeRecord | undefined => {
+      const propertyOf = (wantedType: TypeRecord): TypeRecord | undefined => {
+        // The innermost of nested refinements holds the structure.
+        const t = refinementBaseOf(wantedType) ? refinedReceiver(wantedType)! : wantedType;
         const shape = t.Kind === 'nominal' && t.Structure
           ? t.Arguments.length ? SubstituteTypeArguments(t.Structure, t.Declaration, t.Arguments) : t.Structure
           : t;
@@ -34520,7 +34991,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return narrowableName((e as unknown as { Expression: ParseNode }).Expression);
     }
     if (e.type === 'ThisExpression') {
-      return THIS_PATH;
+      return testedPlace;
     }
     if (e.type === 'ContractReturn') {
       return CONTRACT_RETURN_PATH;
@@ -34572,7 +35043,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (m.Expression) {
       const property = stableStringKey(m.Expression);
       if (property !== null) {
-        const receiver = staticType(m.MemberExpression);
+        const receiver = declaredReceiverOfPath(m.MemberExpression);
         const members = receiver?.Kind === 'union' ? receiver.Members : receiver ? [receiver] : [];
         if (/^(0|[1-9][0-9]*)$/.test(property) && members.some((member) => member.Kind === 'array')) {
           return members.every((member) => member.Kind === 'array' && typeof member.Extent === 'number')
@@ -34583,7 +35054,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const key = stablePathIndex(m.MemberExpression, m.Expression);
       if (key === null) return null;
       // A vector's lane is one place, whether it is read by name or by index.
-      const indexed = staticType(m.MemberExpression);
+      const indexed = declaredReceiverOfPath(m.MemberExpression);
       if (indexed?.Kind === 'primitive' && (indexed as { Name?: string }).Name === 'vector' && /^[0-3]$/.test(key)) return `${base}.${'xyzw'[Number(key)]}`;
       return `${base}.[${key}]`;
     }
@@ -34601,13 +35072,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return value instanceof JSStringValue ? value.stringValue() : null;
   };
 
+  /** The type that a path's receiver has its places from, whatever a test has found of their values. */
+  const declaredReceiverOfPath = (receiver: ParseNode): Known => refinedReceiver(receiverTypes(receiver).declared);
   /**
    * The text of an index that names the same element on every evaluation, or
    * *null*. Only over a FIXED-extent array: a dynamic one can be grown, so an
    * index into it is not a stable place even when the index itself is.
    */
   const stablePathIndex = (receiver: ParseNode, index: ParseNode): string | null => {
-    const receiverType = staticType(receiver);
+    const receiverType = declaredReceiverOfPath(receiver);
     // #sec-narrowing-flow: a tuple's declared positions are fixed by the type
     // as a fixed array's elements are. A position in a tuple's rest is not,
     // and only a literal index proves which it is.
@@ -34650,6 +35123,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const tags = t.Members.map((m) => typeofTagOfType(m as TypeRecord));
       return tags.length > 0 && tags.every((tag) => tag !== null && tag === tags[0]) ? tags[0] : null;
     }
+    if (t.Kind === 'intersection' && refinedType(t) !== t) return typeofTagOfType(refinedType(t));
     // Every value of a function type is callable, so its tag is 'function'.
     if (t.Kind === 'function') return 'function';
     if (mentionsTypeParameter(t)) return null;
@@ -34665,6 +35139,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const underlying = (t as { Underlying?: TypeRecord }).Underlying;
         return underlying ? typeofTagOfType(underlying) : null;
       }
+      const refined = refinementBaseOf(t);
+      if (refined) return typeofTagOfType(refined);
       return typedClassDeclarationOf(t) ? 'object' : null;
     }
     if (t.Kind === 'parameterized') return typeofTagOfType(t.Base as TypeRecord);
@@ -35073,6 +35549,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     match: TypeRecord | typeof empty, miss: TypeRecord | typeof empty, matchStable: boolean, missStable: boolean,
   } | null => {
     if (!p) return null;
+    const read = unrefinedValue(s);
+    if (read !== s && (p.type === 'MatchLiteralPattern' || p.type === 'MatchRangePattern')) {
+      const branches = patternBranches(read, p);
+      return branches && { ...branches, match: stillOf(s, branches.match), miss: stillOf(s, branches.miss) };
+    }
     const union = (x: TypeRecord | typeof empty, y: TypeRecord | typeof empty): TypeRecord | typeof empty => (x === empty ? y
       : y === empty ? x : CanonicalizeType({ Kind: 'union', Members: [x as TypeRecord, y as TypeRecord] }));
     // A form every value of whose PatternType matches.
@@ -35080,7 +35561,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       match: narrowToTested(s, t),
       miss: narrowFromTested(s, t),
       matchStable: stablyDisjoint(expandClosed(s), t) || uninhabitedVerdict(s, t),
-      missStable: t.Kind === 'any' || (membershipStable(expandClosed(s)) && membershipStable(t)),
+      missStable: t.Kind === 'any' || (membershipStable(expandClosed(refinementBaseOf(t) ? s : unrefinedValue(s))) && membershipStable(t)),
     } : null);
     // A form that may miss values of its PatternType.
     const partial = (t: TypeRecord | null) => ({
@@ -35258,7 +35739,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     if (pattern?.type !== 'MatchLiteralPattern') return { values: [], negated };
     const written = lookup(fact.name) ?? fact.subjectType;
-    const source = written ? proofDomain(fact.name, written) : null;
+    const source = written ? proofDomain(fact.name, unrefinedValue(written)) : null;
     const branches = source ? patternBranches(source, pattern) : null;
     return { values: scalarMembers(branches?.match ?? null), negated };
   };
@@ -35336,14 +35817,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (predicateCategories(which) === undefined || call.Arguments.length !== 1) return undefined;
     const argument = call.Arguments[0];
     const name = narrowableName(argument);
-    const written = staticType(argument);
+    const held = staticType(argument);
+    const written = held && unrefinedValue(held);
     const source = written ? judgedType(proofDomain(name ?? NON_PATH, written)) : null;
     if (!source || name === null || !dataValuePlace(argument)
       || !libraryPredicateOrigin(call, undefined, which, false)) return undefined;
     const categories = currentCategories(name, source);
     if (categories === undefined) return undefined;
     const selected = predicateCategories(which)!;
-    return { name, type: source, subjectType: source, negated, numericSelection: selected,
+    return { name, type: source, subjectType: held!, negated, numericSelection: selected,
       branches: { whenTrue: categories & selected ? source : empty, whenFalse: categories & ~selected ? source : empty }, display: `Number.${which}` };
   };
 
@@ -35368,20 +35850,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const written = (fact.name !== NON_PATH ? lookup(fact.name) : null) ?? fact.subjectType ?? anyTypeRecord;
     const source = proofDomain(fact.name, written);
     if (fact.branches) return { source,
-      whenTrue: fact.branches[fact.negated ? 'whenFalse' : 'whenTrue'],
-      whenFalse: fact.branches[fact.negated ? 'whenTrue' : 'whenFalse'] };
+      whenTrue: stillOf(source, fact.branches[fact.negated ? 'whenFalse' : 'whenTrue']),
+      whenFalse: stillOf(source, fact.branches[fact.negated ? 'whenTrue' : 'whenFalse']) };
     if (fact.truthiness) {
-      const expanded = expandClosed(source);
+      const expanded = expandClosed(unrefinedValue(source));
       if (fact.truthEvidence) {
         const truth = scalarTruth(fact.name, expanded);
         if (truth !== undefined) return { source, whenTrue: truth !== fact.negated ? source : empty, whenFalse: truth !== fact.negated ? empty : source };
         if (expanded.Kind === 'primitive' && expanded.Name === 'string') {
-          const falsy = { Kind: 'literal', Base: expanded, Value: Value('') } as TypeRecord;
+          const falsy = stillOf(source, { Kind: 'literal', Base: expanded, Value: Value('') } as TypeRecord);
           return { source, whenTrue: fact.negated ? falsy : source, whenFalse: fact.negated ? source : falsy };
         }
       }
-      return { source, whenTrue: fact.negated ? falsyPartOf(expanded) : truthyPartOf(expanded),
-        whenFalse: fact.negated ? truthyPartOf(expanded) : falsyPartOf(expanded) };
+      return { source, whenTrue: stillOf(source, fact.negated ? falsyPartOf(expanded) : truthyPartOf(expanded)),
+        whenFalse: stillOf(source, fact.negated ? truthyPartOf(expanded) : falsyPartOf(expanded)) };
     }
     if (fact.pattern) {
       const branches = source.Kind === 'any' || mentionsTypeParameter(source) ? null : patternBranches(source, fact.pattern);
@@ -35393,10 +35875,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       };
     }
     const excluded = fact.excluded ?? fact.type;
-    const whenTrue = fact.negated ? narrowFromTested(source, excluded) : narrowToTested(source, fact.type);
-    const whenFalse = fact.negated ? narrowToTested(source, fact.type) : narrowFromTested(source, excluded);
+    const failing = (): TypeRecord | typeof empty => {
+      const left = narrowFromTested(source, excluded);
+      if (!clausesMayFail(fact.place ?? fact.name, excluded)) return left;
+      const kept = partsOf(source).filter((part) => checksClause(part, 'a value that can change') && IsSubtype(part, excluded, []));
+      return kept.length > 0 ? unionOf([...(left === empty ? [] : partsOf(left)), ...kept]) as TypeRecord : left;
+    };
+    const whenTrue = fact.negated ? failing() : narrowToTested(source, fact.type);
+    const whenFalse = fact.negated ? narrowToTested(source, fact.type) : failing();
     return { source, whenTrue, whenFalse };
   };
+  /**
+   * Whether a clause can find that an object is not of a refinement which it is
+   * declared with: a store since the last check, through any name the object
+   * has, can have made a clause of the refinement fail (#sec-elision-stability).
+   */
+  const clausesMayFail = (place: string, type: TypeRecord): boolean => whereClauseWalkDepth > 0 && place !== NON_PATH
+    && [...capturedPlaces].some((origin) => (origin.object === place || origin.object === CHECKED_VALUES) && !placeStillCaptured(origin))
+    && checksClause(type, 'a value that can change') && !lookup(passedMark(place, type));
 
   /**
    * #sec-narrowfrom with #sec-falsy-and-truthy-parts: a test whose value's type
@@ -35648,14 +36144,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!originalSameValueCall(call)) return undefined;
     for (const [argument, constant] of [[call.Arguments[0], call.Arguments[1]], [call.Arguments[1], call.Arguments[0]]] as const) {
       const name = narrowableName(argument);
-      const source = staticType(argument);
-      if (name === null || !source || source.Kind === 'any' || !dataValuePlace(argument)) continue;
+      const held = staticType(argument);
+      const source = held && unrefinedValue(held);
+      if (name === null || !held || !source || source.Kind === 'any' || !dataValuePlace(argument)) continue;
       if (isNaNConstant(constant)) {
         // The written constant is the Number NaN, not another family's NaN.
         const base = source.Kind === 'literal' ? source.Base : source;
         const categories = currentCategories(name, source);
         if (base.Kind === 'primitive' && base.Name === 'number' && categories !== undefined) return {
-          name, type: source, subjectType: source, negated, numericSelection: 4,
+          name, type: source, subjectType: held, negated, numericSelection: 4,
           branches: { whenTrue: categories & 4 ? source : empty, whenFalse: categories & ~4 ? source : empty }, display: 'Object.is',
         };
         continue;
@@ -35665,7 +36162,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const bigIntAdopted = bigIntOperandValue(constant, source, argument);
       if (bigIntAdopted !== null) {
         const literal = bigIntLiteralType(bigIntAdopted);
-        return { name, type: literal, subjectType: source, negated, sameValueExclusion: literal, display: 'Object.is' };
+        return { name, type: literal, subjectType: held, negated, sameValueExclusion: literal, display: 'Object.is' };
       }
       const written = singleValueOperandType(constant) ?? staticType(constant);
       if (written?.Kind !== 'literal' || !strictDomainMembers(written, '===') || !strictDomainMembers(source, '===')) continue;
@@ -35677,18 +36174,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const peerNumeric = sourceBase?.Kind === 'primitive' && sourceBase.Name !== 'number' && (integerLimits(sourceBase) !== null || isFloatTypeName(sourceBase.Name as string))
         && isNumericLiteralNode(constant) && written.Base?.Kind === 'primitive' && written.Base.Name === 'number' && written.Value instanceof NumberValue;
       if (peerNumeric && !literalFitsNumericType(written, sourceBase)) {
-        return { name, type: source, subjectType: source, negated, branches: { whenTrue: empty, whenFalse: source }, display: 'Object.is' };
+        return { name, type: source, subjectType: held, negated, branches: { whenTrue: empty, whenFalse: source }, display: 'Object.is' };
       }
       const literal = peerNumeric ? { ...written, Value: Value(roundedInto(R(written.Value as NumberValue), sourceBase as TypeRecord & { Kind: 'primitive' })), Base: sourceBase } as TypeRecord : written;
       if (!equalityCompatible(literal, source.Kind === 'union' ? source.Members.find((m) => equalityCompatible(literal, m)) ?? source : source)) continue;
-      return { name, type: literal, subjectType: source, negated, sameValueExclusion: literal, display: 'Object.is' };
+      return { name, type: literal, subjectType: held, negated, sameValueExclusion: literal, display: 'Object.is' };
     }
     const [left, right] = call.Arguments;
     const a = staticType(left);
     const b = staticType(right);
-    const as = strictDomainMembers(a, '===');
-    const bs = strictDomainMembers(b, '===');
-    if (!a || !b || !as || !bs || !dataValuePlace(left) || !dataValuePlace(right)) return undefined;
+    if (!a || !b) return undefined;
+    const as = strictDomainMembers(unrefinedValue(a), '===');
+    const bs = strictDomainMembers(unrefinedValue(b), '===');
+    if (!as || !bs || !dataValuePlace(left) || !dataValuePlace(right)) return undefined;
     const project = (expression: ParseNode, source: TypeRecord, members: TypeRecord[], other: TypeRecord[]): NarrowingFact => ({
       name: narrowableName(expression)!, type: source, subjectType: source, negated,
       branches: { whenTrue: commonEqualityDomain(members, other), whenFalse: source }, display: 'Object.is',
@@ -35701,7 +36199,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * `Number` statics declare no BigInt overload, so a BigInt keeps the
    * existing signature there.
    */
-  const predicatePartition = (call: ParseNode): { argument: ParseNode, source: TypeRecord, members: TypeRecord[], answers: (boolean | undefined)[] } | undefined => {
+  const predicatePartition = (call: ParseNode): { argument: ParseNode, held: TypeRecord, source: TypeRecord, members: TypeRecord[], answers: (boolean | undefined)[] } | undefined => {
     const c = call as unknown as { CallExpression?: ParseNode, Arguments?: readonly ParseNode[] | null };
     const args = c.Arguments ?? [];
     if (!c.CallExpression || args.length !== 1 || /Spread|Rest/.test(args[0]?.type ?? '')) return undefined;
@@ -35712,7 +36210,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const which = isArray ? 'isArray'
       : global ?? (statik && ['isNaN', 'isFinite', 'isInteger', 'isSafeInteger'].includes(statik) ? statik : undefined);
     if (!which) return undefined;
-    const argument = staticType(args[0]);
+    const held = staticType(args[0]);
+    const argument = held && unrefinedValue(held);
     const judged = argument && argument.Kind !== 'any' ? judgedType(proofDomain(narrowableName(args[0]) ?? NON_PATH, argument)) : null;
     if (!judged) return undefined;
     const members = judged.Kind === 'union' ? judged.Members as TypeRecord[] : [judged];
@@ -35756,7 +36255,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return undefined;
     });
     return libraryPredicateOrigin(call as ParseNode.CallExpression, global, statik, isArray)
-      ? { argument: args[0], source: judged, members, answers } : undefined;
+      ? { argument: args[0], held: held!, source: judged, members, answers } : undefined;
   };
   const predicateAnswer = (call: ParseNode): boolean | undefined => {
     const partition = predicatePartition(call);
@@ -35946,7 +36445,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   /** Whether a fact is held of some place that `among` admits. */
   const factHeld = (among: (place: string) => boolean): boolean => [...captureFlow().values()]
-    .some((facts) => [...facts.keys()].some((place) => !place.includes('\u0000') && among(place)));
+    .some((facts) => [...facts.keys()].some((place) => !place.includes('.\u0000') && among(place)));
   /**
    * A value as a test of its members reads it: its object types, or its tuple
    * types, as one, with each member at what all of them say of it. `empty`
@@ -35963,11 +36462,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const both = first === empty ? empty : narrowToTested(first, second);
       return both === empty ? empty : nested(both);
     };
-    const shapes = (type.Kind === 'intersection' ? type.Members as TypeRecord[] : [type]).map((part) => structureOf(part));
+    const shapes = (type.Kind === 'intersection' ? type.Members as TypeRecord[] : [type]).map((part) => structureOf(refinedReceiver(part)));
     const [first, ...rest] = shapes;
     if (first?.Kind === 'tuple' && shapes.every((shape) => shape?.Kind === 'tuple' && shape.Elements.length === first.Elements.length && !shape.Elements.some((element) => element.Rest))) {
       const types = first.Elements.map((element, index) => rest.reduce<TypeRecord | typeof empty>((held, shape) => meet(held, (shape as typeof first).Elements[index]!.Type), nested(element.Type)));
-      return types.includes(empty) ? empty : { ...first, Elements: first.Elements.map((element, index) => ({ ...element, Type: types[index] })) } as TypeRecord;
+      const declared = shapes.some((shape) => (shape as typeof first).declared !== undefined) ? WithoutFound(type) : undefined;
+      return types.includes(empty) ? empty : { ...first, declared, Elements: first.Elements.map((element, index) => ({ ...element, Type: types[index] })) } as TypeRecord;
     }
     if (first?.Kind !== 'object' || !shapes.every((shape) => shape?.Kind === 'object')) return type;
     const members = new Map<unknown, (typeof first.Properties)[number]>();
@@ -35976,10 +36476,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const held = members.get(property.key);
       const optional = !!property.optional && (!held || !!held.optional);
       const given = held ? meet(held.type, property.type) : nested(property.type);
-      if (given !== empty) members.set(property.key, { ...(held ?? property), type: given, optional });
+      if (given !== empty) members.set(property.key, given === property.type && !held ? property : { ...(held ?? property), type: given, optional });
       else if (!optional) return empty;
     }
-    return { ...first, Properties: [...members.values()] };
+    const Properties = [...members.values()];
+    return shapes.length === 1 && Properties.length === first.Properties.length && Properties.every((property, index) => property === first.Properties[index]) ? first : { ...first, Properties };
   };
   /**
    * What is known of a value, with each member at what is held of it as well,
@@ -36006,16 +36507,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const given = property.optional ? unionOf([property.type, undefinedType]) as TypeRecord : property.type;
       const held = memberAt(pathPropertyKey(property.key), given);
       // A member that may be absent is read as it is declared.
-      return property.optional && narrowToTested(held, undefinedType) !== empty ? property : { ...property, type: held, optional: false };
+      return held === property.type || (property.optional && narrowToTested(held, undefinedType) !== empty) ? property : { ...property, type: held, optional: false };
     });
-    return CanonicalizeType({ ...shape, Properties } as TypeRecord);
+    return Properties.every((property, index) => property === shape.Properties[index]) ? shape : CanonicalizeType({ ...shape, Properties } as TypeRecord);
   };
   /**
    * #sec-narrowing-flow: no place is written between the clauses of a reading,
    * so what the tests before a test of an object have established of it and of
    * its members settles it there. The declared type of its subject settles
    * nothing, since an object is held to that at its boundary alone
-   * (#sec-narrowfrom).
+   * (#sec-narrowfrom), but the tests by themselves do, and so does the type
+   * of a value that cannot change.
    */
   const leavesNothing = (subject: ParseNode, edge: (type: TypeRecord) => TypeRecord | typeof empty | undefined): boolean => {
     if (!readingAgain) return false;
@@ -36028,13 +36530,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return Members.length > 0 ? CanonicalizeType({ Kind: 'intersection', Members } as TypeRecord) : type;
     };
     const read = (): TypeRecord | null => {
-      const type = (place === THIS_PATH ? lookup(place) : null) ?? staticType(subject);
+      const type = (unparenthesized(subject).type === 'ThisExpression' ? lookup(testedPlace) : null) ?? staticType(subject);
       return type && type.Kind !== 'any' ? tested(type) : null;
     };
     const settles = (type: TypeRecord): boolean => {
       const left = edge(type);
       return left === empty || (!!left && byMembers(left) === empty);
     };
+    const tests = place === null ? null : lookup(testedMark(place));
+    if (tests && settles(tests)) return true;
     const known = read();
     if (!known) return false;
     let reading = (type: TypeRecord): TypeRecord => type;
@@ -36046,7 +36550,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const facts = captureFlow();
     restoreFlow();
     const declared = read();
-    const open = !!declared && !settles(reading(declared));
+    const open = !!declared && (eachMember(declared, cannotBeObject) || !settles(reading(declared)));
     restoreFlow(facts);
     return open;
   };
@@ -36084,7 +36588,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     if (!verdict) {
       const { patternSubject } = fact;
-      const edge = (branch: 'whenTrue' | 'whenFalse') => (type: TypeRecord) => branchTypes({ ...fact, name: NON_PATH, subjectType: type })[branch];
+      const edge = (branch: 'whenTrue' | 'whenFalse') => (type: TypeRecord) => branchTypes({ ...fact, name: NON_PATH, place: fact.name, subjectType: type })[branch];
       if (patternSubject && leavesNothing(patternSubject, edge('whenTrue'))) pushImpossibleTest('never-succeeds', fact.display ?? displayType(fact.type), site);
       else if (patternSubject && leavesNothing(patternSubject, edge('whenFalse'))) pushImpossibleTest('never-fails', fact.display ?? displayType(fact.type), site);
       else if (!fact.pattern && !readingAgain) recordNarrowingMeet(source as TypeRecord, fact.type, fact.display ?? displayType(fact.type), !!fact.negated, site);
@@ -36167,7 +36671,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * edges; a verdict requires every member to give the same known answer.
    */
   const decidedMembersFact = (name: string | null, s: TypeRecord, decide: (m: TypeRecord) => boolean | undefined,
-    display: string, negated: boolean, partial = false): NarrowingFact | undefined => {
+    display: string, negated: boolean, partial = false, held = s): NarrowingFact | undefined => {
     const members = s.Kind === 'union' ? s.Members as TypeRecord[] : [s];
     const answers = members.map(decide);
     if (answers.every((a) => a === undefined) || (!partial && answers.some((a) => a === undefined))) return undefined;
@@ -36175,12 +36679,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const allFalse = answers.every((a) => a === false);
     if (allTrue || allFalse) {
       return {
-        name: name ?? NON_PATH, type: s, subjectType: s, negated,
+        name: name ?? NON_PATH, type: s, subjectType: held, negated,
         verdict: allTrue !== negated ? 'never-fails' as const : 'never-succeeds' as const, display,
       } as NarrowingFact;
     }
     if (name === null) return undefined;
-    return { name, type: s, subjectType: s, negated, display, branches: {
+    return { name, type: s, subjectType: held, negated, display, branches: {
       whenTrue: unionOf(members.filter((_, i) => answers[i] !== false)),
       whenFalse: unionOf(members.filter((_, i) => answers[i] !== true)),
     } };
@@ -36194,13 +36698,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const k = constantNumber(other);
       if (k === null) continue;
       const written = staticType(m.MemberExpression);
-      const subject = written && written.Kind !== 'any' ? judgedType(written) : null;
+      const root = written && alternativesAtBase(written);
+      const subject = root && root.Kind !== 'any' ? judgedType(root) : null;
       if (!subject) return undefined;
       const negated = operator === '!==' || operator === '!=';
       return decidedMembersFact(narrowableName(m.MemberExpression), subject, (t) => {
         const length = fixedLength(t);
         return length === null ? undefined : length === k;
-      }, `length ${operator} ${String(k)}`, negated);
+      }, `length ${operator} ${String(k)}`, negated, false, written!);
     }
     return undefined;
   };
@@ -36239,8 +36744,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const name = narrowableName(operand);
         const source = staticType(operand);
         if (name === null || !source || source.Kind === 'any' || !dataValuePlace(x) || !dataValuePlace(y)) continue;
-        const domain = proofDomain(name, source);
-        const members = domain.Kind === 'union' ? domain.Members : [domain];
+        const members = partsOf(unrefinedValue(proofDomain(name, source)));
         const yes = unionOf(members.filter((member) => {
           const tag = typeofTagOfType(member);
           return tag === null || tags.includes(tag);
@@ -36298,7 +36802,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const m = core as unknown as { MemberExpression?: ParseNode, IdentifierName?: { name?: string } | null };
     if (m.IdentifierName?.name !== 'length' || !m.MemberExpression) return null;
     const written = staticType(m.MemberExpression);
-    const subject = written && written.Kind !== 'any' ? judgedType(written) : null;
+    const subject = written && written.Kind !== 'any' ? judgedType(alternativesAtBase(written)) : null;
     if (!subject) return null;
     const lengths = (subject.Kind === 'union' ? subject.Members as TypeRecord[] : [subject]).map(fixedLength);
     return lengths.length > 0 && lengths.every((l) => l !== null) ? [...new Set(lengths as number[])] : null;
@@ -36337,13 +36841,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const verdict = never ? 'never-succeeds' as const : always ? 'never-fails' as const : null;
       if (verdict) return { name: narrowableName(operand) ?? NON_PATH, type: s, subjectType: s, negated: false, verdict, display: operator } as NarrowingFact;
       // Each enumerator answers by its own position (#sec-narrowing).
-      const closed = expandClosed(s);
+      const closed = expandClosed(unrefinedValue(s));
       if (!orderedMembers(closed, operator)) return undefined;
       return decidedMembersFact(dataValuePlace(operand) ? narrowableName(operand) : null, closed, (member) => {
         const at = enumPositionSpan(member, constant);
         if (!at) return undefined;
         return op === '<' ? at.lo < k : op === '<=' ? at.lo <= k : op === '>' ? at.lo > k : at.lo >= k;
-      }, `${operator} ${(constant as { sourceText?: string }).sourceText ?? k}`, false, true);
+      }, `${operator} ${(constant as { sourceText?: string }).sourceText ?? k}`, false, true, s);
     };
     const direct = judge(left, right, operator);
     return direct !== null ? direct : judge(right, left, mirroredOperator[operator]!) ?? undefined;
@@ -36361,7 +36865,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const written = staticType(operand);
     const subject = written && written.Kind !== 'any' ? judgedType(written) : null;
     if (!subject) return undefined;
-    const closed = expandClosed(subject);
+    const closed = expandClosed(unrefinedValue(subject));
     const limits = (closed.Kind === 'union' ? closed.Members as TypeRecord[] : [closed]).map((m): { lo: string, hi: string | null, forced?: boolean } | null => {
       if (m.Kind === 'primitive' && m.Name === 'string') return { lo: '', hi: null };
       // #sec-narrowing: a nullish member is compared as ToNumeric reads it,
@@ -36387,7 +36891,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return decidedMembersFact(dataValuePlace(operand) ? narrowableName(operand) : null, closed, (member) => {
         const limit = known[members.indexOf(member)];
         return succeedsNever(limit) ? false : failsNever(limit) ? true : undefined;
-      }, `${operator} ${JSON.stringify(c)}`, false, true);
+      }, `${operator} ${JSON.stringify(c)}`, false, true, subject);
     }
     return {
       name: narrowableName(operand) ?? NON_PATH, type: subject, subjectType: subject, negated: false, verdict,
@@ -36518,7 +37022,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!s) return undefined;
     // A closed set is read by its members, so an enum's limits are its
     // least and greatest enumerator values.
-    const closed = expandClosed(s);
+    const closed = expandClosed(unrefinedValue(s));
     // #sec-narrowing: an undefined member fails every ordered comparison, as
     // NaN does, and a null member compares as the value 0, as ToNumeric reads
     // them at run time.
@@ -36541,7 +37045,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return decidedMembersFact(dataValuePlace(operand) ? narrowableName(operand) : null, closed, (member) => {
         const limit = known[members.indexOf(member)];
         return succeedsNever(limit) ? false : failsNever(limit) ? true : undefined;
-      }, `${operator} ${String(c)}`, false, true);
+      }, `${operator} ${String(c)}`, false, true, s);
     }
     return {
       name: narrowableName(operand) ?? NON_PATH, type: s, subjectType: s, negated: false, verdict, display: `${operator} ${String(c)}`,
@@ -36597,7 +37101,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // test whose whole success set they decide.
   const placeCategories = (node: ParseNode): number | undefined => {
     const name = narrowableName(node);
-    const written = name !== null ? lookup(name) ?? staticType(node) : null;
+    const written = name !== null ? heldValue(name, node) : null;
     const t = written && written.Kind !== 'any' ? judgedType(written) : null;
     return name !== null && t ? currentCategories(name, t) : undefined;
   };
@@ -36676,7 +37180,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             for (const [subject, operand] of [[left, right], [right, left]] as const) {
               const place = narrowableName(subject);
               if (place === null || !isNumericConstantExpression(operand)) continue;
-              const type = lookup(place) ?? staticType(subject);
+              const type = heldValue(place, subject);
               if (!type || !mayCompareAsDecimal(type)) continue;
               // An unannotated literal can have no declaration type and an
               // ~any~ remainder after the first exclusion. If its binding
@@ -36741,7 +37245,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // A place is read at its current flow type, as the `v === e` row reads it.
     const typeOf = (node: ParseNode): Known => {
       const place = narrowableName(node);
-      return (place !== null ? lookup(place) : null) ?? staticType(node);
+      return place !== null ? heldValue(place, node) : staticType(node);
     };
     // Two written literals stay with the `v === e` row.
     if (literalExpressionType(a) || literalExpressionType(b)) return undefined;
@@ -36771,12 +37275,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const left = narrowableName(a);
     if (left === null || left === NON_PATH || left !== narrowableName(b)) return undefined;
-    const written = lookup(left) ?? staticType(a);
+    const written = heldValue(left, a);
     const s = written && written.Kind !== 'any' ? judgedType(written) : null;
-    if (!s || !dataValuePlace(a) || !dataValuePlace(b)) return undefined;
+    const held = lookup(left) ?? staticType(a);
+    if (!s || !held || !dataValuePlace(a) || !dataValuePlace(b)) return undefined;
     const categories = currentCategories(left, s);
     if (categories !== undefined && strictDomainMembers(s, operator)) return {
-      name: left, type: s, subjectType: s, negated: !negated, numericSelection: 4,
+      name: left, type: s, subjectType: held, negated: !negated, numericSelection: 4,
       branches: { whenTrue: categories & 4 ? s : empty, whenFalse: categories & ~4 ? s : empty },
       display: `${left} ${operator} ${left}`,
     };
@@ -36785,6 +37290,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       name: left, type: s, subjectType: s, negated,
       verdict: negated ? 'never-succeeds' as const : 'never-fails' as const, display: `${left} ${operator} ${left}`,
     } as NarrowingFact;
+  };
+  /**
+   * The type an `is` test finds its subject at. A member that a test found to
+   * be of another type than its owner declares is read at none
+   * (receiverTypeOf). Where it is an object it is tested at both types, so that
+   * it is still of the declared one after the test.
+   */
+  const testedType = (subject: ParseNode): Known => {
+    const type = staticType(subject);
+    const place = type ? null : narrowableName(subject);
+    const given = place === null ? null : memberOfOwner(place);
+    return given && eachMember(given, mustBeObject) ? given : type;
   };
   const narrowingFactOf = (expr: ParseNode, anyOperand = false): NarrowingFact | undefined => {
     let e = expr;
@@ -36828,7 +37345,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // true branch, which is what union subtraction can represent.
       if (ie.Type) {
         const written = isOperandType(ie);
-        return written ? { name: subject, type: written, patternSubject: ie.Expression, subjectType: staticType(ie.Expression), negated } : undefined;
+        return written ? { name: subject, type: written, patternSubject: ie.Expression, subjectType: testedType(ie.Expression), negated } : undefined;
       }
       if (!ie.Pattern) {
         return undefined;
@@ -36840,7 +37357,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // test's label is: `the "is" test can never succeed` named no test.
       const written = (shown as { sourceText?: string }).sourceText?.replace(/\s+/g, ' ');
       return {
-        name: subject, type: shownType ?? anyTypeRecord, pattern: ie.Pattern, patternSubject: ie.Expression, subjectType: staticType(ie.Expression), negated,
+        name: subject, type: shownType ?? anyTypeRecord, pattern: ie.Pattern, patternSubject: ie.Expression, subjectType: testedType(ie.Expression), negated,
         display: shownType ? undefined : written ? `is ${written}` : 'is',
       };
     }
@@ -36879,11 +37396,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const key = keyValue instanceof JSStringValue ? keyValue.stringValue() : keyNode.type === 'StringLiteral' && typeof written === 'string' ? written
           : keyNode.type === 'NumericLiteral' && typeof written === 'number' ? String(written) : null;
         const objectType = key !== null ? staticType(rel.ShiftExpression) : null;
-        const subject = objectType && objectType.Kind !== 'any' ? judgedType(objectType) : null;
+        const subject = objectType && objectType.Kind !== 'any' ? judgedType(refinedType(objectType)) : null;
         if (key !== null && subject) {
           const receiver = narrowableName(rel.ShiftExpression);
           const constructing = receiver !== null && receiver.split(/[.[]/)[0] === 'this';
-          const fact = decidedMembersFact(receiver, subject, (m) => keyPresence(m, key, constructing), `${JSON.stringify(key)} in`, negated, true);
+          const fact = decidedMembersFact(receiver, subject, (m) => keyPresence(m, key, constructing), `${JSON.stringify(key)} in`, negated, true, objectType!);
           if (fact) return fact;
         }
       }
@@ -37040,8 +37557,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           && ((against as unknown as { operator?: string }).operator === '-'
             || (against as unknown as { operator?: string }).operator === '+')
           && (against as unknown as { UnaryExpression?: { type?: string } }).UnaryExpression?.type === 'NumericLiteral';
-        const named = singleValueOperandType(against, (name !== NON_PATH ? lookup(name) : null) ?? staticType(subject));
-        const source = (name !== NON_PATH ? lookup(name) : null) ?? staticType(subject);
+        const held = (name !== NON_PATH ? lookup(name) : null) ?? staticType(subject);
+        const source = held && unrefinedValue(held);
+        const named = singleValueOperandType(against, source);
         // Question O, O1: a constant expression, or a name of one, is the
         // literal of its value here, as it is as a `case` label: `x === 200 +
         // 100` over a `uint8` is the test `x === 300` is, and can never
@@ -37147,7 +37665,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           // Question AN, AN1: beside a `bigint`, a literal that denotes an
           // integer is that integer, so `b === 3` tests for 3n.
-          const bigIntAdopted = lit?.Kind === 'literal' && lit.Value instanceof NumberValue ? bigIntOperandValue(against, staticType(subject), subject) : null;
+          const bigIntAdopted = lit?.Kind === 'literal' && lit.Value instanceof NumberValue ? bigIntOperandValue(against, source, subject) : null;
           if (bigIntAdopted !== null) lit = bigIntLiteralType(bigIntAdopted);
           if (lit && (!loose || sameEqualityBase(source, lit))) {
             // Either sign of a zero equals the other (#sec-narrowing-flow).
@@ -37178,7 +37696,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (objName === null) {
           return undefined;
         }
-        const objType = lookup(objName) ?? staticType(me.MemberExpression);
+        const held = whereClauseWalkDepth > 0 ? standingType(me.MemberExpression) : lookup(objName) ?? staticType(me.MemberExpression);
+        // A value of a refinement of a union is of one of its alternatives.
+        const objType = held && refinedType(held).Kind === 'union' ? refinedType(held) : held;
         if (!objType || objType.Kind !== 'union') {
           return undefined;
         }
@@ -37188,7 +37708,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return undefined;
         }
         if (loose && !objType.Members.every((member) => {
-          const shape = structureOf(member);
+          const shape = structureOf(refinedReceiver(member));
           const property = shape?.Kind === 'object' ? shape.Properties.find((p) => p.key === key) : undefined;
           return sameEqualityBase(property?.type, discriminant);
         })) return undefined;
@@ -37200,10 +37720,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return both === empty ? unionOf([first!, second!]) as TypeRecord : both;
             });
           }
-          const shape = structureOf(m as Known);
+          const shape = structureOf(refinedReceiver(m as Known));
           const property = shape?.Kind === 'object' ? shape.Properties.find((pp) => pp.key === key) : undefined;
+          // A String and a sequence have members, a `length` among them, that no structure lists.
+          const type = shape?.Kind === 'object' ? property?.type : lookAhead(() => memberReadType(m, key));
+          const value = type && unrefinedValue(type);
           // An optional member reads as `undefined` where it is absent.
-          return property?.optional ? unionOf([property.type, makePrimitive('undefined')]) as TypeRecord : property?.type;
+          return value ? property?.optional ? unionOf([value, makePrimitive('undefined')]) as TypeRecord : value : undefined;
         };
         // A numeric literal is read at the numeric type of the value it is
         // compared with, `undefined` where that type reads it from its digits.
@@ -37216,6 +37739,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const domains = numericDomainsOf(prop);
           return domains.length ? literalAtNumericDomains(discriminant, against, domains) : discriminant;
         };
+        // What a refinement of a union says of a member needs each of them to declare it.
+        if (objType !== held && !objType.Members.every((m) => propertyOf(m as TypeRecord))) return undefined;
         // #sec-narrowing, the `v.p === e` row: the true branch keeps the members
         // whose `p` admits the literal, and the false branch loses only the
         // members whose `p` IS the literal. A member whose `p` is wider than the
@@ -37258,8 +37783,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         // `x.kind` is a place of its own, so the `v === e` row reads it as
         // well: a member whose `kind` is wider than the literal leaves it open.
+        // Whatever that row answers, `x` is of a member that admits the literal.
         const { source } = branchTypes(own);
-        return own.verdict || impossibleVerdict(source, own.type, own.excluded ?? own.type) ? own : { ...whole, additional: [own] };
+        return own.verdict || impossibleVerdict(source, own.type, own.excluded ?? own.type) ? { ...own, additional: [whole] } : { ...whole, additional: [own] };
       }
     }
     // #sec-declared-narrowing: a
@@ -37279,7 +37805,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const partition = predicatePartition(e);
       const name = partition ? narrowableName(partition.argument) : null;
       if (partition && name !== null && dataValuePlace(partition.argument)) {
-        const fact = decidedMembersFact(name, partition.source, (member) => partition.answers[partition.members.indexOf(member)], 'library predicate', negated, true);
+        const fact = decidedMembersFact(name, partition.source, (member) => partition.answers[partition.members.indexOf(member)], 'library predicate', negated, true, partition.held);
         if (fact) return fact;
       }
     }
@@ -37487,12 +38013,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const dataValuePlace = (expression: ParseNode): boolean => {
     const node = unparenthesized(expression);
     if (node.type === 'IdentifierReference') return !referenceReadMayInvoke(node);
-    if (node.type === 'TopicReference' || node.type === 'ThisExpression') return true;
+    if (node.type === 'TopicReference' || node.type === 'ThisExpression' || node.type === 'ContractReturn') return true;
     if (node.type !== 'MemberExpression' || !dataValuePlace(node.MemberExpression)) return false;
     const type = staticType(node.MemberExpression);
     if (!type) return false;
     const key = node.IdentifierName?.name ?? (node.Expression ? stableStringKey(node.Expression) : null);
-    return (type.Kind === 'union' ? type.Members : [type]).every((member) => {
+    return partsOf(type).map((part) => refinedReceiver(part)!).every((member) => {
       if (member.Kind === 'array' && typeof member.Extent === 'number' && node.Expression) {
         return stablePathIndex(node.MemberExpression, node.Expression) !== null
           || key !== null && /^(0|[1-9][0-9]*)$/.test(key);
@@ -37530,9 +38056,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     capturedPlaces.add(origin);
     return origin;
   };
+  /** Stands for the members of every value a declaration checks, from the first clause judged on. */
+  const CHECKED_VALUES = '\u0000checked';
+  const captureChecked = (): CapturedPlace => {
+    const name = `${CHECKED_VALUES}.\u0000members`;
+    const origin = { name, owner: flowOwner(name), marker: `${name}.\u0000capture${capturedPlaceSerial++}`, data: false, object: CHECKED_VALUES };
+    declareNarrowed(origin.marker, anyTypeRecord);
+    capturedPlaces.add(origin);
+    return origin;
+  };
   /** A store may have written a member of any object. */
   const invalidateCapturedMembers = (): void => {
     for (const origin of capturedPlaces) if (origin.object !== undefined) invalidateNarrowing(origin.name);
+    dropFoundMembers();
   };
   const placeStillCaptured = (origin: CapturedPlace | undefined): origin is CapturedPlace => !!origin
     && flowOwner(origin.name) === origin.owner && !!captureFlow().get(origin.owner)?.has(origin.marker);
@@ -37578,6 +38114,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
   };
+  /** An effect may have written a member of any object, which ends what a test found of it (#sec-narrowing-flow). */
+  const dropFoundMembers = (): void => {
+    if (whereClauseWalkDepth > 0 || [...capturedPlaces].some(({ object }) => object === CHECKED_VALUES)) {
+      // The clauses of a sequence mark what they have found since the last write.
+      for (const entries of captureFlow().values()) for (const [name, type] of entries) {
+        if (name.includes('.') || partsOf(type).every(cannotBeObject)) continue;
+        invalidateNarrowing(`${name}.\u0000members`);
+        declareChecked(name, WithoutFound(type));
+      }
+      return;
+    }
+    for (const frame of frames as (Frame & { narrowed?: Set<string> })[]) for (const name of frame.narrowed ?? []) {
+      const type = frame.bindings.get(name);
+      const declared = type && WithoutFound(type);
+      if (!declared || declared === type) continue;
+      typeRevision += 1;
+      frame.bindings.set(name, declared);
+    }
+  };
   const invalidateCapturedAliases = (): void => {
     invalidateAggregateValues();
     invalidateCapturedReferenceOrigins();
@@ -37591,6 +38146,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const rootName = origin.name.split('.')[0];
       if (origin.name.includes('.') || bindingKindOf(rootName)?.endsWith('-ref')) invalidateNarrowing(origin.name);
     }
+    dropFoundMembers();
   };
   type ValueCopy = { source: CapturedPlace, target: CapturedPlace, strict?: boolean };
   const valueCopies: ValueCopy[] = [];
@@ -37944,9 +38500,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
             for (const clause of (declaration.WhereClauses ?? []).filter((entry) => !judgedClauses.has(entry))) clauses.push({ predicate: clause.RefinementPredicate, bindings,
               declarations: [...parameters, ...(type.CapturedBindings ?? []).map((capture) => capture.Declaration)], constants });
-            type = structureOf(type);
+            type = declaredStructureOf(type);
           } else break;
         }
+        clauses.splice(0, clauses.length, ...clauses.filter(({ predicate, declarations }) => namesHold(predicate, new Set(declarations))));
         // Within a clause sequence a primitive value is itself a stable
         // observation, since nothing can change it between clauses.
         const primitiveSubject = whereClauseWalkDepth > 0 && baseOf(written).Kind === 'primitive';
@@ -38170,7 +38727,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (const entry of [fact, ...(fact.additional ?? [])]) {
       const rootName = entry.name.split('.')[0];
       if (referenceNameMayInvoke(rootName)) continue;
-      const narrowed = branchTypes(entry)[sense ? 'whenTrue' : 'whenFalse'];
+      const edge = sense ? 'whenTrue' : 'whenFalse';
+      let narrowed = branchTypes(entry)[edge];
+      if (narrowed === empty && entry.name !== NON_PATH && !entry.verdict) {
+        // The tests before this one contradict it by what they found of the
+        // members. A clause that may have written them since leaves the
+        // declared type to narrow; otherwise the alternatives whose declared
+        // type passes are left, as they were found.
+        const held = lookup(entry.name) ?? entry.subjectType;
+        const declaredEdge = (type: TypeRecord) => branchTypes({ ...entry, name: NON_PATH, place: entry.name, subjectType: WithoutFound(type) })[edge];
+        if (held && whereClauseWalkDepth > 0 && !standsAt(entry.name)) narrowed = declaredEdge(held);
+        else if (held?.Kind === 'union') narrowed = unionOf(partsOf(held).filter((part) => declaredEdge(part) !== empty));
+      }
       recordScalarExclusion(entry, sense);
       if (entry.numericSelection !== undefined) recordCategories(entry.name, sense !== entry.negated ? entry.numericSelection : allCategories & ~entry.numericSelection);
       if (entry.truthEvidence && entry.name !== NON_PATH) {
@@ -38190,7 +38758,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const written = lookup(entry.name) ?? entry.subjectType;
         if (written && mentionsTypeParameter(written)) {
           if (!mentionsTypeParameter(narrowed)) declareNarrowed(`${entry.name}.\u0000domain`, narrowed);
-        } else declareNarrowed(entry.name, narrowed as Known);
+        } else declareFound(entry.name, narrowed);
+        if (sense !== entry.negated && !entry.branches && !entry.pattern && !entry.truthiness) narrowHeldMembers(entry.name, entry.type);
+        // The members are those of the alternatives left, which a clause can know from what a check has read.
+        if (whereClauseWalkDepth > 0) narrowHeldMembers(entry.name, narrowed);
+      }
+      if (whereClauseWalkDepth > 0 && entry.name !== NON_PATH && sense !== entry.negated && !entry.pattern && entry.type) {
+        if (['object', 'tuple'].includes(entry.type.Kind)) {
+          const tested = lookup(testedMark(entry.name));
+          const both = tested ? narrowToTested(tested, entry.type) : entry.type;
+          if (both !== empty) declareNarrowed(testedMark(entry.name), both);
+        }
+        for (let passed: Known = entry.type; passed && checksClause(passed, 'a value that can change'); passed = directlyRefined(passed)) {
+          declareNarrowed(passedMark(entry.name, passed), anyTypeRecord);
+        }
       }
     }
     propagateCopies([fact, ...(fact.additional ?? [])].map((entry) => entry.name));
@@ -38766,6 +39347,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     readonly valueParameters: ReadonlySet<string>;
     readonly thisType?: Known;
     readonly returnType?: Known | null;
+    /** The parameters, whose checks run in order before the entry clauses. */
+    readonly parameters?: readonly ParseNode[];
+    /** The type a refinement refines, whose check runs before its clauses. */
+    readonly refines?: Known;
+    /** The type a declaration writes for its result, whose check runs before the clauses that name `return`. */
+    readonly declaredResult?: Known;
   }
   /**
    * #sec-narrowing-flow: the clauses judged as one sequence so far, each with
@@ -38781,6 +39368,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     readonly clause: ParseNode.WhereClause;
     readonly read: () => TestFlow | undefined;
     readonly places: readonly CapturedPlace[];
+    /** The clauses of refinements it reads, where it is what a check has read. */
+    readonly admitted?: number;
   }
   const emptySequence = (): ClauseSequence => ({ clauses: [], captured: [], refused: false });
   const releaseSequence = (sequence: ClauseSequence): void => sequence.captured.forEach((place) => capturedPlaces.delete(place));
@@ -38837,17 +39426,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       seen.add(type);
       if (type.Kind === 'shared') return true;
       if (type.Kind === 'union' || type.Kind === 'intersection') return (type.Members as TypeRecord[]).some((member) => shared(member, seen));
-      const shape = structureOf(type);
+      const shape = structureOf(refinedReceiver(type));
       if (shape?.Kind === 'object') return shape.Properties.some((property) => property.type.Kind !== 'function' && shared(property.type, seen));
       if (shape?.Kind === 'tuple') return shape.Elements.some((element) => shared(element.Type, seen));
       return shape?.Kind === 'array' && shared(shape.Element, seen);
     };
-    const { places, tested } = placesRead(predicate);
-    const facts = captureFlow();
-    restoreFlow();
-    const found = places.some((place) => staticType(place)?.Kind === 'shared') || tested.some((object) => shared(staticType(object), new Set()));
-    restoreFlow(facts);
-    return found;
+    return lookAhead(() => {
+      const { places, tested } = placesRead(predicate);
+      const facts = captureFlow();
+      restoreFlow();
+      const found = places.some((place) => staticType(place)?.Kind === 'shared') || tested.some((object) => shared(staticType(object), new Set()));
+      restoreFlow(facts);
+      return found;
+    });
   };
   /**
    * #sec-narrowing-flow: read the clauses of a sequence again in order, each
@@ -38864,7 +39455,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const failed = readAgain(() => {
       forgetWrittenObjects(written);
       let held = captureFlow();
-      for (let pass = 0; pass < sequence.length; pass += 1) {
+      const readings = sequence.reduce((total, { admitted = 1 }) => total + admitted, 0);
+      for (let pass = 0; pass < readings; pass += 1) {
         for (const { clause, read } of current) {
           const facts = captureFlow();
           const outcome = read();
@@ -38877,7 +39469,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       return undefined;
     });
-    const stable = failed ? among.filter(({ clause }) => !readsSharedSlot(clause.RefinementPredicate as ParseNode)) : among;
+    const stable = failed ? among.filter(({ clause, admitted }) => admitted !== undefined || !readsSharedSlot(clause.RefinementPredicate as ParseNode)) : among;
     return stable.length === among.length ? failed : clauseRuledOut(sequence, stable);
   };
   /** An object is no longer known to be what a test found it to be where one of its members can have been written since. */
@@ -38900,6 +39492,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       if (frame.declaredNames.has(name)) break;
     }
+  };
+  /**
+   * Read code before the facts that guard one part of it from another are
+   * known. What is wrong in it is reported where it is judged.
+   */
+  const lookAhead = <T,>(look: () => T): T => {
+    const mark = errors.length;
+    const found = look();
+    errors.splice(mark);
+    return found;
   };
   /**
    * The parts of a predicate that name a place, whose values its tests read,
@@ -38949,6 +39551,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (const facts of captureFlow().values()) {
       for (const key of facts.keys()) {
         const place = key.split('.\u0000')[0]!;
+        invalidateNarrowing(`${place}.\u0000members`);
         if (place.includes('.') || lexicalMutations.exposedParameters.has(place) || !(lexicalUnassigned(site, place) ?? !assignedNames.has(place))) {
           invalidateNarrowing(place);
         }
@@ -38959,7 +39562,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   /** Take the effects of a clause that is not judged, since it runs between the others. */
   const passClause = (predicate: ParseNode): void => {
     previewFlowEffects(predicate);
-    if (whereClauseAssigns(predicate)) invalidateCapturedMembers();
+    if (whereClauseAssigns(predicate)) passStores();
+  };
+  /** Code that is not read may have written a member of any object. */
+  const passStores = (): void => {
+    invalidateCapturedReads();
+    invalidateCapturedAliases();
+    invalidateCapturedMembers();
   };
   /**
    * Read one more clause of a sequence under the facts held, and keep the
@@ -38968,17 +39577,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const takeClause = (sequence: ClauseSequence, clause: ParseNode.WhereClause, read: () => TestFlow | undefined, evaluable: boolean): TestFlow | undefined => {
     const predicate = clause.RefinementPredicate as ParseNode;
-    const reads = evaluable ? null : placesRead(predicate);
-    const places = reads ? [...reads.places.map(capturePlace), ...reads.objects.map(captureMembers)].flatMap((place) => place ?? []) : [];
+    const places = evaluable ? [] : lookAhead(() => {
+      const reads = placesRead(predicate);
+      return [...reads.places.map(capturePlace), ...reads.objects.map(captureMembers)].flatMap((place) => place ?? []);
+    });
     sequence.captured.push(...places);
     const outcome = read();
-    if (whereClauseAssigns(predicate)) invalidateCapturedMembers();
+    const assigns = whereClauseAssigns(predicate);
     // One that explicit constants keep from holding, such as `where false`,
     // keeps its written meaning and is no part of the sequence.
     if (outcome?.whenTrue) {
       resumeFlow(outcome.whenTrue);
-      if (!whereClauseAssigns(predicate)) sequence.clauses.push({ clause, read, places });
+      if (!assigns) sequence.clauses.push({ clause, read, places });
     }
+    if (assigns) invalidateCapturedMembers();
     return outcome;
   };
   /**
@@ -39178,13 +39790,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         formals.add(name);
       }
       const resultAnnotation = (signature as { TypeAnnotation?: ParseNode.TypeAnnotation | null }).TypeAnnotation;
-      const result = resultAnnotation ? resolveType(resultAnnotation.Type) as Known | null : null;
+      const result = resultAnnotation ? openTypeOf(resultAnnotation.Type) : null;
       // The interface or generic object type that declares the signature is
       // an enclosing generic declaration: its value parameters are subjects
       // at their domains, and its clauses are premises.
       const enclosing = enclosingGenericPremises(signature, clauses[0]!.RefinementPredicate as ParseNode);
       const premises = walkPremises(enclosing.clauses);
-      walkDeclarationClauses(signature, clauses, { formals, valueParameters: new Set([...valueTypeParameterNames(signature), ...enclosing.valueParameters]), returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result : null, thisType: declaredReceiverOf(signature) }, premises);
+      walkDeclarationClauses(signature, clauses, { formals, valueParameters: new Set([...valueTypeParameterNames(signature), ...enclosing.valueParameters]), returnType: result && result.Kind !== 'void' && !isNeverType(result) ? withoutOpenRefinements(result) : null, thisType: declaredReceiverOf(signature), parameters, declaredResult: result }, premises);
       // Only the real constructor runs its defaults. A view's initializer
       // grants omission and cannot supply a known argument to its predicate.
       if (signature.type === 'MethodSignature' && !construct) recordDefaultWhereChecks(signature, clauses, parameters);
@@ -39594,6 +40206,527 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return disjoint;
   };
+  /** The clauses one declaration states of a value, and what each of its parameters is bound to where a type applies it. */
+  interface StatedClauses {
+    readonly declaration: ParseNode;
+    readonly base: TypeRecord;
+    readonly clauses: readonly ParseNode.WhereClause[];
+    readonly parameters: readonly (ParseNode.TypeParameter | ParseNode.CaptureBinding)[];
+    readonly bindings: ReadonlyMap<string, TypeRecord>;
+    readonly places: Map<ParseNode.TypeParameter, string>;
+    readonly constants: Map<ParseNode.TypeParameter, TypeRecord>;
+  }
+  /** What a refinement states of its values itself, or `null` for a type that is none. */
+  const statedClausesOf = (type: TypeRecord): StatedClauses | null => {
+    const base = directlyRefined(type);
+    if (!base) return null;
+    const bindings = new Map<string, TypeRecord>();
+    const places = new Map<ParseNode.TypeParameter, string>();
+    const constants = new Map<ParseNode.TypeParameter, TypeRecord>();
+    const bind = (parameter: ParseNode.TypeParameter | ParseNode.CaptureBinding, argument: unknown): void => {
+      const name = parameter.BindingIdentifier.name;
+      if (typeof argument === 'number' || typeof argument === 'bigint') {
+        const domain = (parameter as { TypeParameterConstraint?: ParseNode | null }).TypeParameterConstraint;
+        const written = domain ? resolveType(domain as ParseNode.Type) : null;
+        constants.set(parameter as ParseNode.TypeParameter, { Kind: 'literal', Value: argument, ...(written ? { Base: written } : {}) } as unknown as TypeRecord);
+        return;
+      }
+      if (!argument || typeof argument !== 'object') return;
+      const bound = argument as TypeRecord;
+      bindings.set(name, bound);
+      if (!(parameter as { IsValueParameter?: boolean }).IsValueParameter) return;
+      if (bound.Kind === 'literal') constants.set(parameter as ParseNode.TypeParameter, bound);
+      else if (bound.Kind === 'parameter') places.set(parameter as ParseNode.TypeParameter, bound.Name);
+    };
+    if (type.Kind === 'nominal') {
+      const declaration = type.Declaration as ParseNode.TypeAliasDeclaration;
+      const parameters = declaration.TypeParameters?.TypeParameterList ?? [];
+      parameters.forEach((parameter, index) => bind(parameter, type.Arguments[index]));
+      const captured = type.CapturedBindings ?? [];
+      captured.forEach((capture) => bind(capture.Declaration as ParseNode.TypeParameter, capture.Type));
+      return { declaration, base, clauses: declaration.WhereClauses ?? [], bindings, places, constants,
+        parameters: [...parameters, ...captured.map((capture) => capture.Declaration as ParseNode.TypeParameter)] };
+    }
+    const origin = type.Kind === 'parameterized' ? SourceWhereOrigin(type.Metadata.where) : undefined;
+    let declaration: ParseNode | undefined = origin?.clause;
+    while (declaration && declaration.type !== 'TypeAliasDeclaration') declaration = declaration.parent;
+    // A predicate that no clause of a source text states is opaque.
+    if (!origin || declaration?.type !== 'TypeAliasDeclaration') return { declaration: undefined!, base, clauses: [], parameters: [], bindings, places, constants };
+    const parameters = declaration.TypeParameters?.TypeParameterList ?? [];
+    parameters.forEach((parameter) => bind(parameter, origin.bindings.get(parameter.BindingIdentifier.name)));
+    return { declaration, base, clauses: [origin.clause], parameters, bindings, places, constants };
+  };
+  /** Read `this` as the value a place holds, and each parameter of a refinement as what it is bound to. */
+  const underTest = <T,>(place: string, type: TypeRecord, stated: StatedClauses, work: () => T): T => {
+    const prior = { place: testedPlace, places: retainedParameterPlaces, constants: retainedParameterConstants, projecting: projectingRefinements };
+    const scope = new Map<string, Known>(stated.bindings);
+    retainTypeArgumentDeclarations(scope, stated.parameters, stated.bindings);
+    typeParameterScopes.push(scope);
+    thisTypeFrames.push(type);
+    testedPlace = place;
+    // The clauses of the type are read one by one, in their order.
+    projectingRefinements = true;
+    retainedParameterPlaces = stated.places;
+    retainedParameterConstants = stated.constants;
+    typeRevision += 1;
+    try {
+      for (const [parameter, name] of stated.places) {
+        const bound = stated.bindings.get(parameter.BindingIdentifier.name);
+        const named = (bound?.Kind === 'parameter' && bound.CapturedDeclaration) || parameter;
+        const domain = (named as { TypeParameterConstraint?: ParseNode.Type | null }).TypeParameterConstraint;
+        const known = domain && !lookup(name) ? resolveType(domain) : null;
+        if (known) declareNarrowed(name, known);
+      }
+      return work();
+    } finally {
+      testedPlace = prior.place;
+      projectingRefinements = prior.projecting;
+      retainedParameterPlaces = prior.places;
+      retainedParameterConstants = prior.constants;
+      thisTypeFrames.pop();
+      typeParameterScopes.pop();
+      typeRevision += 1;
+    }
+  };
+  /**
+   * #sec-refinement-narrowing: a value that a check has admitted before the
+   * clauses of a sequence run. The check read its members, or the place that
+   * stores the value holds it to its type.
+   */
+  interface AdmittedValue {
+    readonly place: string;
+    readonly type: TypeRecord;
+    readonly checked: boolean;
+  }
+  /** What a check has read of a value, one clause of a refinement or the alternatives of a union, with the places it reads. */
+  interface Admission {
+    readonly clause: ParseNode.WhereClause;
+    readonly size: number;
+    readonly names: ReadonlySet<string>;
+    readonly objects: ReadonlySet<string>;
+    readonly read: () => TestFlow | undefined;
+  }
+  /** The places that clauses read, the objects whose members they read, and those of the objects that a test reads whole. */
+  interface ReadPlaces {
+    readonly names: ReadonlySet<string>;
+    readonly objects: ReadonlySet<string>;
+    readonly tested: ReadonlySet<string>;
+    /** The refinements through which these reads were reached. */
+    readonly through: readonly ParseNode[];
+  }
+  const readPlacesOf = (predicates: readonly ParseNode[], through: readonly ParseNode[] = []): ReadPlaces => lookAhead(() => {
+    const read = predicates.map(placesRead);
+    const named = (nodes: readonly ParseNode[]): Set<string> => new Set(nodes.flatMap((node) => narrowableName(node) ?? []));
+    return { names: named(read.flatMap(({ places }) => places)), objects: named(read.flatMap(({ objects }) => objects)), tested: named(read.flatMap(({ tested }) => tested)), through };
+  });
+  /**
+   * #sec-refinement-narrowing: what the check of a value has read of the
+   * places that `reads` name, in the order it read it: the members first, then
+   * the clauses of the refinements of the value itself, innermost first. A
+   * refinement's clause brings in what the check has read of the places it
+   * reads in turn, no declaration twice in such a chain, so that a recursive
+   * type ends. `site` is where the clauses that follow are written: a name
+   * that means something else there says nothing here.
+   */
+  const admissionsOf = (value: AdmittedValue, reads: readonly ReadPlaces[], site: ParseNode): Admission[] => {
+    const needs = [...reads];
+    const known = new Map<ParseNode.WhereClause, Map<string, (readonly ParseNode[])[]>>();
+    const usable = new Map<ParseNode.WhereClause, boolean>();
+    const readableHere = (clause: ParseNode.WhereClause, stated: StatedClauses): boolean => {
+      const predicate = clause.RefinementPredicate as ParseNode;
+      const own = new Set<ParseNode>(stated.parameters);
+      return whereClauseNamesThis(predicate) && !whereClauseAssigns(predicate) && namesHold(predicate, own, site)
+        && LexicalFreeReferences(predicate).map(typeParameterDeclarationOf).every((parameter) => {
+          if (!own.has(parameter)) return true;
+          const bound = stated.bindings.get(parameter.BindingIdentifier.name);
+          // An argument that names an enclosing parameter reads as its place, which a nearer one of that name takes.
+          return stated.constants.has(parameter) || (!!bound && !(bound.Kind === 'parameter' && bound.CapturedDeclaration
+            && typeParameterNamed(site, bound.Name) !== bound.CapturedDeclaration));
+        });
+    };
+    const touches = (need: ReadPlaces, place: string): 'by name' | 'within a test' | null => {
+      const under = `${place}.`;
+      if ([...need.names].some((name) => name === place || name.startsWith(under))) return 'by name';
+      return [...need.tested].some((object) => object === place || place.startsWith(`${object}.`)) ? 'within a test' : null;
+    };
+    let grown = false;
+    const readsAt = (clause: ParseNode.WhereClause, place: string, type: TypeRecord, stated: StatedClauses): Pick<ReadPlaces, 'names' | 'objects' | 'tested'> => {
+      const facts = captureFlow();
+      declareNarrowed(place, type);
+      whereClauseWalkDepth += 1;
+      try {
+        return underTest(place, type, stated, () => readPlacesOf([clause.RefinementPredicate as ParseNode]));
+      } finally {
+        whereClauseWalkDepth -= 1;
+        restoreFlow(facts);
+      }
+    };
+    const need = (clause: ParseNode.WhereClause, place: string, whole: TypeRecord, stated: StatedClauses, through: readonly ParseNode[]): void => {
+      if (!known.has(clause)) known.set(clause, new Map());
+      const chains = known.get(clause)!.get(place) ?? [];
+      if (chains.some((chain) => chain.every((declaration) => through.includes(declaration)))) return;
+      known.get(clause)!.set(place, [...chains, through]);
+      needs.push({ ...readsAt(clause, place, whole, stated), through: [...through, stated.declaration] });
+      grown = true;
+    };
+    // `whole` is the type of the value the place holds, of which `type` is a part.
+    const visit = (type: TypeRecord, place: string, checked: boolean, within: readonly TypeRecord[], whole = withoutOpenRefinements(type)): Admission[] => {
+      const wanting = needs.filter((entry) => touches(entry, place) !== null);
+      if (wanting.length === 0 || (within.includes(type) && !wanting.some((entry) => touches(entry, place) === 'by name'))) return [];
+      const inner = [...within, type];
+      const stated = statedClausesOf(type);
+      if (stated) {
+        const held = visit(stated.base, place, checked, inner, whole);
+        const root = refinedType(type);
+        if (!checked && !(root.Kind === 'union' ? root.Members as TypeRecord[] : [root]).every(isImmutableValueType)) return held;
+        const clauses = stated.clauses.filter((clause) => {
+          if (!usable.has(clause)) usable.set(clause, readableHere(clause, stated));
+          if (!usable.get(clause) || judgedClauses.has(clause)) return false;
+          const from = wanting.filter(({ through }) => !through.includes(stated.declaration));
+          for (const { through } of from) need(clause, place, whole, stated, through);
+          return from.length > 0;
+        });
+        return [...held, ...clauses.map((clause): Admission => {
+          const predicate = clause.RefinementPredicate as ParseNode;
+          const { names, objects } = readsAt(clause, place, whole, stated);
+          return { clause, size: 1, names, objects, read: () => underTest(place, whole, stated, () => {
+            judgedClauses.add(clause);
+            try {
+              return walkRefinementPredicate(predicate);
+            } finally {
+              judgedClauses.delete(clause);
+            }
+          }) };
+        })];
+      }
+      const member = (key: string, held: TypeRecord, read = checked): Admission[] => visit(held, `${place}.${key}`, read, inner);
+      const members = (shape: Known, read = checked): Admission[] => (shape?.Kind === 'object' ? shape.Properties.flatMap((property) => (typeof property.key === 'string' && property.type && property.type.Kind !== 'function'
+        ? member(pathPropertyKey(property.key), property.optional ? unionOf([property.type, undefinedType]) as TypeRecord : property.type, read) : [])) : []);
+      switch (type.Kind) {
+        case 'union':
+          return alternativesOf(place, type, (type.Members as TypeRecord[]).map((alternative) => ({ type: alternative, admissions: visit(alternative, place, checked, inner) })));
+        case 'intersection':
+          return (type.Members as TypeRecord[]).flatMap((part) => visit(part, place, checked, inner, whole));
+        case 'object':
+          return members(type);
+        case 'tuple': {
+          const rest = type.Elements.findIndex((element) => element.Rest);
+          return type.Elements.slice(0, rest < 0 ? type.Elements.length : rest).flatMap((element, index) => member(`[${index}]`, element.Type));
+        }
+        case 'array': {
+          // An array of fixed extent, at the indexes the clauses name.
+          const start = `${place}.[`;
+          const named = new Set(typeof type.Extent === 'number' ? wanting.flatMap(({ names }) => [...names]).filter((name) => name.startsWith(start)).map((name) => name.slice(start.length).split(']')[0]!) : []);
+          return [...named].sort((a, b) => Number(a) - Number(b)).flatMap((index) => member(`[${index}]`, type.Element));
+        }
+        case 'parameterized':
+          return visit(type.Base, place, checked, inner, whole);
+        // The check of a class or an interface reads no member of a value of it.
+        case 'nominal':
+          return isEnumType(type) ? [] : members(structureOf(type), false);
+        default:
+          return members(compositeObjectShape(type));
+      }
+    };
+    let found: Admission[] = [];
+    do {
+      grown = false;
+      found = visit(value.type, value.place, value.checked, []);
+    } while (grown);
+    return found;
+  };
+  /** A value of a union is of one of its alternatives: those the facts held admit are read, and their facts joined. */
+  const alternativesOf = (place: string, union: TypeRecord, alternatives: readonly { type: TypeRecord, admissions: readonly Admission[] }[]): Admission[] => {
+    const read = alternatives.flatMap(({ admissions }) => admissions);
+    if (read.length === 0) return [];
+    const all = (of: (admission: Admission) => ReadonlySet<string>): Set<string> => new Set(read.flatMap((admission) => [...of(admission)]));
+    return [{ clause: read[0]!.clause, size: read.reduce((total, { size }) => total + size, 0),
+      names: all(({ names }) => names).add(place), objects: all(({ objects }) => objects),
+      read: () => {
+        const entry = captureFlow();
+        const held = lookup(place) ?? union;
+        const known = readingAgain ? withHeldMembers(place, held) : held;
+        const left: TypeRecord[] = [];
+        const edges: FlowFacts[] = [];
+        for (const { type, admissions } of alternatives) {
+          const both = narrowToTested(held, type);
+          const possible = narrowToTested(known, type);
+          if (both === empty || possible === empty || byMembers(possible) === empty) continue;
+          resumeFlow(entry);
+          declareNarrowed(place, both);
+          if (!admissions.every((admission) => {
+            const before = captureFlow();
+            const outcome = admission.read();
+            if (outcome && !outcome.whenTrue) return false;
+            resumeFlow(outcome?.whenTrue ?? before);
+            return true;
+          })) continue;
+          left.push(both);
+          edges.push(captureFlow());
+        }
+        resumeFlow(joinFlow(edges) ?? entry);
+        if (left.length === alternatives.length) {
+          if (entry.get(flowOwner(place))?.has(place)) declareNarrowed(place, held);
+          else dropPlaceType(place);
+        }
+        const whenTrue = left.length > 0 ? captureFlow() : undefined;
+        restoreFlow(entry);
+        return { whenTrue, whenFalse: undefined };
+      } }];
+  };
+  /** The places the clauses of the sequence in progress read. */
+  let sequenceReads: readonly ReadPlaces[] = [];
+  /**
+   * #sec-refinement-narrowing: a test that finds a value to be of a type has
+   * read its refinements, as a check does. Where they cannot hold, only a
+   * reading of the sequence says so, since the test is judged by its type.
+   */
+  const admittedByTest = (test: ParseNode, fact: NarrowingFact, outcome: boolean, facts: FlowFacts): FlowFacts | undefined => {
+    if (whereClauseWalkDepth === 0 || outcome === fact.negated || fact.name === NON_PATH || test.type !== 'IsExpression' || sequenceReads.length === 0) return facts;
+    const pattern = fact.pattern as ParseNode.MatchPattern | undefined;
+    const type = !pattern ? fact.type : pattern.type === 'MatchTypePattern' ? resolveType(pattern.Type) : null;
+    if (!type || type.Kind === 'any') return facts;
+    // What an earlier clause found of an object that may have been written since says nothing of it now.
+    const written = readingAgain ? [] : [...capturedPlaces].filter((place) => place.object !== undefined && !placeStillCaptured(place));
+    const admitted = readAgain(() => {
+      resumeFlow(facts);
+      forgetWrittenObjects(written);
+      for (const { read } of admissionsOf({ place: fact.name, type, checked: true }, sequenceReads, test)) {
+        const before = captureFlow();
+        const reading = read();
+        if (reading && !reading.whenTrue) return undefined;
+        resumeFlow(reading?.whenTrue ?? before);
+      }
+      for (const { object } of written) {
+        const held = facts.get(flowOwner(object!))?.get(object!);
+        if (held) declareNarrowed(object!, held);
+      }
+      return captureFlow();
+    });
+    return admitted ?? (readingAgain ? undefined : facts);
+  };
+  const captureNamed = (name: string, object?: string): CapturedPlace => {
+    const origin = { name, owner: flowOwner(name), marker: `${name}.\u0000capture${capturedPlaceSerial++}`, data: false, ...(object === undefined ? {} : { object }) };
+    declareNarrowed(origin.marker, anyTypeRecord);
+    capturedPlaces.add(origin);
+    return origin;
+  };
+  /**
+   * #sec-refinement-narrowing: begin a sequence with what the checks before
+   * it have read, each value after what runs before its own check. Where they
+   * leave no value the contradiction is written elsewhere, and says nothing here.
+   */
+  const takeAdmissions = (sequence: ClauseSequence, values: readonly { before?: () => void, value: AdmittedValue | null }[], clauses: readonly ParseNode.WhereClause[],
+    subjects: Pick<ClauseSubjects, 'thisType' | 'returnType' | 'valueParameters'> = { valueParameters: new Set() }): void => {
+    const site = clauses[0]!.RefinementPredicate as ParseNode;
+    const named = withSubjects(subjects, () => readPlacesOf(clauses.map((clause) => clause.RefinementPredicate as ParseNode)));
+    // What a check has read can name any of the generic parameters.
+    const reads = [{ ...named, names: new Set([...named.names, ...subjects.valueParameters]) }];
+    sequenceReads = reads;
+    const start = captureFlow();
+    const first = sequence.clauses.length;
+    for (const { before, value } of values) {
+      before?.();
+      const known = value && withoutOpenRefinements(value.type);
+      if (known && known !== value!.type) declareChecked(value!.place, known);
+      for (const { clause, size, names, objects, read } of value ? admissionsOf(value, reads, site) : []) {
+        const places = [...[...names].map((name) => captureNamed(name)), ...[...objects].map((object) => captureNamed(`${object}.\u0000members`, object))];
+        sequence.captured.push(...places);
+        const facts = readAgain(() => {
+          const outcome = read();
+          return outcome ? outcome.whenTrue : captureFlow();
+        });
+        if (!facts) {
+          sequence.clauses.length = first;
+          restoreFlow(start);
+          return;
+        }
+        restoreFlow(facts);
+        sequence.clauses.push({ clause, read, places, admitted: size });
+      }
+    }
+    if (sequence.clauses.length > first && withSubjects(subjects, () => clauseRuledOut(sequence.clauses))) {
+      sequence.clauses.length = first;
+      restoreFlow(start);
+    }
+  };
+  /** A parameter's default, and what its pattern reads, run between the check of the parameters before it and its own. */
+  const passParameter = (parameter: ParseNode): void => {
+    const { Initializer, BindingPattern } = parameter as { Initializer?: ParseNode | null, BindingPattern?: ParseNode | null };
+    if (Initializer) passClause(Initializer);
+    if (BindingPattern) passStores();
+  };
+  /** The values whose checks run before the clauses of a declaration, in order, each after what runs before its own check. */
+  const admittedBefore = (declaration: ParseNode, subjects: ClauseSubjects, results: boolean): { before?: () => void, value: AdmittedValue | null }[] => {
+    const values: { before?: () => void, value: AdmittedValue | null }[] = [];
+    const named = new Set<string>();
+    for (let owner: ParseNode | undefined = declaration; owner; owner = owner.parent) {
+      for (const parameter of (owner as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? []) {
+        const name = parameter.BindingIdentifier.name;
+        const domain = (parameter as { TypeParameterConstraint?: ParseNode.Type | null }).TypeParameterConstraint;
+        if (named.has(name) || !subjects.valueParameters.has(name) || !(parameter as { IsValueParameter?: boolean }).IsValueParameter) continue;
+        named.add(name);
+        const type = domain ? resolveType(domain) : null;
+        if (type) values.push({ value: { place: name, type, checked: true } });
+      }
+    }
+    if (subjects.refines) values.push({ value: { place: THIS_PATH, type: subjects.refines, checked: true } });
+    else if (subjects.thisType) values.push({ value: { place: THIS_PATH, type: subjects.thisType, checked: false } });
+    for (const parameter of subjects.parameters ?? []) {
+      const { BindingIdentifier, TypeAnnotation, Type, Optional } = parameter as { BindingIdentifier?: { name?: string } | null, TypeAnnotation?: ParseNode.TypeAnnotation | null, Type?: ParseNode.Type | null, Optional?: boolean };
+      const written = TypeAnnotation?.Type ?? Type;
+      const type = BindingIdentifier?.name && written ? openTypeOf(written) : null;
+      // The body runs before a result clause, and a store may follow the check.
+      values.push({ ...(results ? {} : { before: () => passParameter(parameter) }),
+        value: type ? { place: BindingIdentifier!.name!, type: Optional ? unionOf([type, undefinedType]) as TypeRecord : type, checked: !results } : null });
+    }
+    const result = subjects.declaredResult ?? subjects.returnType;
+    if (results && result) values.push({ value: { place: CONTRACT_RETURN_PATH, type: result, checked: !!subjects.declaredResult } });
+    return values;
+  };
+  /** While a written type is read with the arguments that name enclosing value parameters bound to those parameters. */
+  let bindingOpenArguments = false;
+  /**
+   * #sec-generic-where: the type a declaration writes, where an argument that
+   * names an enclosing value parameter reads as that parameter. Nothing else
+   * resolves it so: such an application waits for the parameter's value.
+   */
+  const openTypeOf = (written: ParseNode.Type): Known => {
+    if (bindingOpenArguments || !LexicalFreeReferences(written).some((reference) => (typeParameterDeclarationOf(reference) as { IsValueParameter?: boolean }).IsValueParameter)) return resolveType(written);
+    const mark = errors.length;
+    let type: Known = null;
+    bindingOpenArguments = true;
+    try {
+      speculate(() => {
+        type = resolveType(written);
+        return false;
+      });
+    } finally {
+      bindingOpenArguments = false;
+      errors.splice(mark);
+    }
+    return type;
+  };
+  /** A type with each refinement applied to an enclosing parameter read as the type it refines, which its place is known to be of. */
+  const withoutOpenRefinements = (type: TypeRecord): TypeRecord => {
+    if (!mentionsTypeParameter(type)) return type;
+    const root = refinedType(type);
+    if (root !== type) return withoutOpenRefinements(root);
+    switch (type.Kind) {
+      case 'union': return unionOf((type.Members as TypeRecord[]).map(withoutOpenRefinements)) as TypeRecord;
+      case 'object': return { ...type, Properties: type.Properties.map((property) => (property.type ? { ...property, type: withoutOpenRefinements(property.type) } : property)) };
+      case 'array': return { ...type, Element: withoutOpenRefinements(type.Element) };
+      case 'tuple': return { ...type, Elements: type.Elements.map((element) => ({ ...element, Type: withoutOpenRefinements(element.Type) })) };
+      default: return type;
+    }
+  };
+  /**
+   * #sec-generic-where: the clause of a type that can hold of no value
+   * together with the others, all of them read as one sequence over `this`
+   * after `premises`, or undefined where some value may be left.
+   */
+  const leavesNoValue = (type: TypeRecord, site: ParseNode, premises: ClauseSequence = emptySequence()): { clause: ParseNode.WhereClause, alone: boolean } | undefined => {
+    const before = captureFlow();
+    const mark = errors.length;
+    const prior = testedPlace;
+    invalidateNarrowing(THIS_PATH);
+    frames.push(emptyFrame());
+    thisTypeFrames.push(withoutOpenRefinements(type));
+    testedPlace = THIS_PATH;
+    try {
+      const reads: ReadPlaces = { names: new Set([THIS_PATH]), objects: new Set(), tested: new Set([THIS_PATH]), through: [] };
+      const own = admissionsOf({ place: THIS_PATH, type, checked: true }, [reads], site).map(({ clause, read, size }) => ({ clause, read, places: [], admitted: size }));
+      const clause = premises.refused || own.length === 0 ? undefined : clauseRuledOut([...premises.clauses, ...own]);
+      return clause && { clause, alone: own.some((entry) => entry.clause === clause && clauseRuledOut([entry]) !== undefined) };
+    } finally {
+      testedPlace = prior;
+      thisTypeFrames.pop();
+      frames.pop();
+      errors.splice(mark);
+      restoreFlow(before);
+    }
+  };
+  /**
+   * Whether the clauses of the members of a written intersection, read as one
+   * sequence over `this`, leave no value. A member that leaves none by itself
+   * is refused where it is written.
+   */
+  const refinementsShareNoValue = (members: readonly TypeRecord[], site: ParseNode): boolean => members.some((member) => checksClause(member))
+    && !members.some((member) => leavesNoValue(member, site))
+    && leavesNoValue({ Kind: 'intersection', Members: members } as TypeRecord, site) !== undefined;
+  /** #sec-where-clauses: a written intersection of refinements applied to enclosing parameters, whose members share no value whatever those are. */
+  const judgeOpenIntersection = (node: ParseNode.UnionType | ParseNode.IntersectionType): void => {
+    if (node.type !== 'IntersectionType' || bindingOpenArguments || readingAgain || reportedEmptyIntersections.has(node)) return;
+    if (!walkIsAt(node)) {
+      postponedJudgments.set(node, () => judgeOpenIntersection(node));
+      return;
+    }
+    const members = node.Types.map(openTypeOf);
+    if (!members.every((member): member is TypeRecord => member !== null)) return;
+    const pair = members.flatMap((a, i) => members.slice(i + 1).map((b) => [a, b] as const)).find((two) => refinementsShareNoValue(two, node));
+    if (!pair && !(members.length > 2 && refinementsShareNoValue(members, node))) return;
+    reportedEmptyIntersections.add(node);
+    if (pair) reportType('rt-empty-intersection', node, 'no value is of both $1 and $2, so their intersection is never', Value(displayType(pair[0])), Value(displayType(pair[1])));
+    else reportType('rt-empty-intersection', node, 'no value is of every member of $1, so it is never', Value(displayType({ Kind: 'intersection', Members: members })));
+  };
+  /** The error of each application already judged where it is written, or `null` where some value may be of it. */
+  const applicationErrors = new WeakMap<ParseNode, ObjectValue | null>();
+  /** Whether an alias refines the values of the type it names by clauses that read `this`. */
+  const refinesThis = (declaration: ParseNode.TypeAliasDeclaration): boolean => (declaration.WhereClauses ?? []).some((clause) => whereClauseNamesThis(clause.RefinementPredicate as ParseNode));
+  /** What an alias declares, its value parameters left open and its type parameters bound as an application binds them. */
+  const declaredOpen = (declaration: ParseNode.TypeAliasDeclaration, bindings: ReadonlyMap<string, TypeRecord>): Known => {
+    const parameters = declaration.TypeParameters!.TypeParameterList;
+    const isValue = (parameter: ParseNode.TypeParameter): boolean => !!(parameter as { IsValueParameter?: boolean }).IsValueParameter;
+    const types = new Map([...bindings].filter(([name]) => !parameters.some((parameter) => isValue(parameter) && parameter.BindingIdentifier.name === name)));
+    const body = openTypeOf(declaration.Type);
+    const declared = body && substituteFreeTypeParameters(body, types, parameters) as Known;
+    return declared && refinesThis(declaration) ? { Kind: 'nominal', Declaration: declaration, Structure: declared,
+      Arguments: parameters.map((parameter) => (isValue(parameter) ? { Kind: 'parameter', Name: parameter.BindingIdentifier.name, CapturedDeclaration: parameter } : types.get(parameter.BindingIdentifier.name)!)) } as TypeRecord : declared;
+  };
+  /**
+   * #sec-generic-where: an application of an alias no value can be of is
+   * refused where it is written, unless its declaration already is, which no
+   * argument helps.
+   */
+  const judgeApplicationOf = (application: ParseNode, type: TypeRecord, declaration: ParseNode.TypeAliasDeclaration, bindings: ReadonlyMap<string, TypeRecord>, premises?: ClauseSequence): void => {
+    let error = applicationErrors.get(application);
+    if (error === undefined) {
+      applicationErrors.set(application, null);
+      const failed = checksClause(type) ? leavesNoValue(type, application, premises) : undefined;
+      if (!failed) return;
+      const facts = captureFlow();
+      try {
+        // A parameter of the declaration can have the name of an enclosing one.
+        for (const parameter of declaration.TypeParameters!.TypeParameterList) invalidateNarrowing(parameter.BindingIdentifier.name);
+        const declared = declaredOpen(declaration, bindings);
+        if (declared && leavesNoValue(declared, declaration.Type)) return;
+      } finally {
+        restoreFlow(facts);
+      }
+      const mark = errors.length;
+      ReportTypeDiagnostic(errors, 'rt-where-unsatisfied', { owner: application, site: application, origin: failed.clause }, diagnosticPhase,
+        failed.alone ? 'a $1 clause is not satisfied by this application: no value satisfies $2' : 'a $1 clause is not satisfied by this application: no value satisfies $2 together with the other clauses',
+        Value('where'), Value((failed.clause as { sourceText?: string }).sourceText ?? 'the clause'));
+      error = errors[mark] ?? null;
+      applicationErrors.set(application, error);
+    } else if (error && !errors.includes(error)) errors.push(error);
+  };
+  /**
+   * An application written with constants is one type, judged where it is
+   * written. One that a specialization computes is left to the checks of the
+   * values that reach it.
+   */
+  const judgeWrittenApplication = (application: ParseNode.TypeReference, type: TypeRecord, declaration: ParseNode.TypeAliasDeclaration, bindings: ReadonlyMap<string, TypeRecord>): void => {
+    if (bindingOpenArguments || readingAgain) return;
+    const own = new Set<ParseNode>(declaration.TypeParameters!.TypeParameterList);
+    const written = [...(application.TypeArguments?.TypeArgumentList ?? []), ...[...own].flatMap((parameter) => (parameter as { TypeParameterDefault?: ParseNode | null }).TypeParameterDefault ?? [])];
+    if (mentionsTypeParameter(type) || written.some((argument) => LexicalFreeReferences(argument).some((reference) => {
+      const parameter = typeParameterDeclarationOf(reference);
+      return (parameter as ParseNode) !== reference && !own.has(parameter);
+    }))) return;
+    if (walkIsAt(application) || applicationErrors.has(application)) judgeApplicationOf(application, type, declaration, bindings);
+    else postponedJudgments.set(application, () => judgeWrittenApplication(application, type, declaration, bindings));
+  };
   const asWritten = (clause: ParseNode.WhereClause) => (): TestFlow | undefined => walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
   /** Establish premises as facts, in order; their own judgments are reported at their declarations. */
   const walkPremises = (premises: readonly ParseNode.WhereClause[], sequence = emptySequence(),
@@ -39622,10 +40755,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   const walkDeclarationClauses = (declaration: ParseNode, clauses: readonly ParseNode.WhereClause[], subjects: ClauseSubjects,
     sequence = emptySequence()): void => {
+    const outer = { reads: sequenceReads, refinement: walkingRefinement };
+    walkingRefinement = declaration.type === 'TypeAliasDeclaration';
     try {
       judgeDeclarationClauses(declaration, clauses, subjects, sequence);
     } finally {
+      sequenceReads = outer.reads;
+      walkingRefinement = outer.refinement;
       releaseSequence(sequence);
+    }
+  };
+  /** Read `this` and `return` as a declaration's clauses do. */
+  const withSubjects = <T,>(subjects: Pick<ClauseSubjects, 'thisType' | 'returnType'>, work: () => T): T => {
+    if (subjects.thisType) thisTypeFrames.push(subjects.thisType);
+    if (subjects.returnType) contractReturnFrames.push(subjects.returnType);
+    try {
+      return work();
+    } finally {
+      if (subjects.returnType) contractReturnFrames.pop();
+      if (subjects.thisType) thisTypeFrames.pop();
     }
   };
   const judgeDeclarationClauses = (declaration: ParseNode, clauses: readonly ParseNode.WhereClause[], subjects: ClauseSubjects, sequence: ClauseSequence): void => {
@@ -39649,6 +40797,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       return;
     }
+    if (clauses.length > 0) {
+      if (!sequence.captured.some(({ object }) => object === CHECKED_VALUES)) sequence.captured.push(captureChecked());
+      const results = clauses.every((clause) => whereClauseNamesReturn(clause.RefinementPredicate as ParseNode));
+      if (results && subjects.returnType && !lookup(CONTRACT_RETURN_PATH)) declareChecked(CONTRACT_RETURN_PATH, subjects.returnType);
+      takeAdmissions(sequence, admittedBefore(declaration, subjects, results), clauses, subjects);
+    }
     for (const clause of clauses) {
       const predicate = clause.RefinementPredicate as ParseNode;
       const references = LexicalFreeReferences(predicate);
@@ -39664,17 +40818,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const readsSubject = readsFormal || readsValueParameter || readsThis || readsReturn;
       // A clause over a type parameter alone is decided where an application binds it.
       if (!readsSubject && readsTypeParameter) continue;
-      const withSubjects = <T,>(work: () => T): T => {
-        if (subjects.thisType) thisTypeFrames.push(subjects.thisType);
-        if (readsReturn) contractReturnFrames.push(subjects.returnType!);
-        try {
-          return work();
-        } finally {
-          if (readsReturn) contractReturnFrames.pop();
-          if (subjects.thisType) thisTypeFrames.pop();
-        }
-      };
-      const read = (): TestFlow | undefined => withSubjects(() => {
+      const read = (): TestFlow | undefined => withSubjects(subjects, () => {
         judgedClauses.add(clause);
         try {
           return walkRefinementPredicate(predicate);
@@ -39684,11 +40828,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       });
       const mark = errors.length;
       // A contract's `return` is a place its clauses narrow in sequence.
-      if (readsReturn && !lookup(CONTRACT_RETURN_PATH)) declareNarrowed(CONTRACT_RETURN_PATH, subjects.returnType!);
+      if (readsReturn && !lookup(CONTRACT_RETURN_PATH)) declareChecked(CONTRACT_RETURN_PATH, subjects.returnType!);
       takeClause(sequence, clause, read, declaration.type === 'TypeAliasDeclaration');
       if (errors.length > mark) sequence.refused = true;
       if (!sequence.refused) {
-        const failed = withSubjects(() => clauseRuledOut(sequence.clauses));
+        const failed = withSubjects(subjects, () => clauseRuledOut(sequence.clauses));
         if (failed) {
           sequence.refused = true;
           reportRuledOut(clause, failed);
@@ -39824,7 +40968,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (base.Kind === 'parameterized') base = base.Base as TypeRecord;
       else if (base.Kind === 'nominal' && refinementBaseOf(base)) base = structureOf(base)!;
       // Refinements that intersect are ordered as the base they share.
-      else if (base.Kind === 'intersection' && base.Members.length > 0 && base.Members.every((member) => refinementBaseOf(member as TypeRecord) !== null)) base = base.Members[0] as TypeRecord;
+      else if (base.Kind === 'intersection') base = refinedType(base);
       // #sec-narrowing-flow: a place that may be `null` is ordered as its
       // other member. A comparison reads `null` as 0, which every numeric
       // domain holds, so the member's interval set is the place's numeric
@@ -39886,6 +41030,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const magnitude = bits & 0x7fffffffffffffffn;
     return bits >> 63n ? -magnitude - 1n : magnitude;
   };
+  /**
+   * A String's `length` and a value pack's are places as an array's is, at an
+   * array's length type (#sec-narrowing, the path rule).
+   */
+  const lengthType = (node: ParseNode): TypeRecord | null => {
+    if (node.type !== 'MemberExpression') return null;
+    const m = node as unknown as { MemberExpression?: ParseNode, IdentifierName?: { name?: string } | null };
+    if (m.IdentifierName?.name !== 'length' || !m.MemberExpression) return null;
+    const receiver = unparenthesized(m.MemberExpression);
+    const received = staticType(receiver) as TypeRecord | null;
+    const base = received ? orderedBaseOf(received) : null;
+    if (base?.Kind === 'primitive' && base.Name === 'string') return makePrimitive('uint', [64]);
+    if (receiver.type !== 'IdentifierReference') return null;
+    const binding = ResolveBindingDeclaration(receiver, (receiver as ParseNode.IdentifierReference).name);
+    if (binding?.kind !== 'type-parameter') return null;
+    const list = (binding.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
+    const parameter = list.find((candidate) => candidate.BindingIdentifier.name === (receiver as ParseNode.IdentifierReference).name) as { IsValueParameter?: boolean, IsVariadic?: boolean, IsRest?: boolean } | undefined;
+    return parameter?.IsValueParameter && (parameter.IsVariadic || parameter.IsRest || (parameter as { Ellipsis?: boolean }).Ellipsis) ? makePrimitive('uint', [64]) : null;
+  };
   const orderedComparison = (test: ParseNode): OrderedComparison | null => {
     const t = unparenthesized(test);
     // A range pattern with constant endpoints bounds its place as the
@@ -39912,23 +41075,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // A parameter a retained obligation binds to a constant is that constant, not a place.
     const placeOf = (node: ParseNode): string | null => (node.type === 'IdentifierReference' && retainedParameterConstants?.has(typeParameterDeclarationOf(node)) ? null
       : narrowableName(node) ?? (valueParameterConstraint(node) ? (node as ParseNode.IdentifierReference).name : null));
-    // A String's `length` and a value pack's are places as an array's is, at
-    // an array's length type (#sec-narrowing, the path rule).
-    const lengthType = (node: ParseNode): TypeRecord | null => {
-      if (node.type !== 'MemberExpression') return null;
-      const m = node as unknown as { MemberExpression?: ParseNode, IdentifierName?: { name?: string } | null };
-      if (m.IdentifierName?.name !== 'length' || !m.MemberExpression) return null;
-      const receiver = unparenthesized(m.MemberExpression);
-      const received = staticType(receiver) as TypeRecord | null;
-      const base = received ? orderedBaseOf(received) : null;
-      if (base?.Kind === 'primitive' && base.Name === 'string') return makePrimitive('uint', [64]);
-      if (receiver.type !== 'IdentifierReference') return null;
-      const binding = ResolveBindingDeclaration(receiver, (receiver as ParseNode.IdentifierReference).name);
-      if (binding?.kind !== 'type-parameter') return null;
-      const list = (binding.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
-      const parameter = list.find((candidate) => candidate.BindingIdentifier.name === (receiver as ParseNode.IdentifierReference).name) as { IsValueParameter?: boolean, IsVariadic?: boolean, IsRest?: boolean } | undefined;
-      return parameter?.IsValueParameter && (parameter.IsVariadic || parameter.IsRest || (parameter as { Ellipsis?: boolean }).Ellipsis) ? makePrimitive('uint', [64]) : null;
-    };
     let subject = unparenthesized((rangeTest ? rangeTest.Expression : rel.RelationalExpression) as ParseNode);
     let constant = rangeTest ? subject : unparenthesized(rel.ShiftExpression as ParseNode);
     let op = rangeTest ? 'is' : rel.operator as string;
@@ -39938,7 +41084,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const place = placeOf(subject);
     if (place === null || changesPlace(t, place)) return null;
-    const typed = (lookup(place) ?? valueParameterConstraint(subject) ?? staticType(subject)) as TypeRecord | null;
+    const held = (lookup(place) ?? valueParameterConstraint(subject) ?? staticType(subject)) as TypeRecord | null;
+    const typed = held && unrefinedValue(held);
     // A length's static type is `number`, its representation, while the values
     // it can take, the place's domain here, are an index's.
     const length = lengthType(subject);
@@ -40120,7 +41267,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const subject = unparenthesized(is.Expression as ParseNode);
       const place = narrowableName(subject);
       if (place === null || changesPlace(t, place)) return null;
-      const declared = (lookup(place) ?? staticType(subject)) as TypeRecord | null;
+      const declared = heldValue(place, subject);
       if (!declared || !orderedAsString(declared)) return null;
       const range = (is.Pattern as ParseNode.MatchRangePattern).Range as unknown as { RangeStart?: ParseNode | null, RangeEnd?: ParseNode | null, RangeStartBound?: string | null, RangeEndBound?: string | null };
       const start = range.RangeStart ? stringConstantOf(unparenthesized(range.RangeStart)) : null;
@@ -40143,7 +41290,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const place = narrowableName(subject);
     if (place === null || changesPlace(t, place)) return null;
     const text = stringConstantOf(constant);
-    const declared = text === undefined ? null : (lookup(place) ?? staticType(subject)) as TypeRecord | null;
+    const declared = text === undefined ? null : heldValue(place, subject);
     // A nullish member compares as 0 against the String's Number value, so
     // against a String that is not numeric it only fails, and the Strings
     // alone are bounded (#sec-narrowing).
@@ -40242,7 +41389,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const subject = unparenthesized(is.Expression as ParseNode);
       const place = narrowableName(subject);
       if (place === null || changesPlace(t, place)) return null;
-      const declared = (lookup(place) ?? staticType(subject)) as TypeRecord | null;
+      const declared = heldValue(place, subject);
       const base = declared ? orderedBaseOf(declared) : null;
       const precision = base?.Kind === 'primitive' ? decimalPrecision[base.Name] : undefined;
       if (!precision) return null;
@@ -40267,7 +41414,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const place = narrowableName(subject);
     if (place === null || changesPlace(t, place)) return null;
-    const declared = (lookup(place) ?? staticType(subject)) as TypeRecord | null;
+    const declared = heldValue(place, subject);
     const base = declared ? orderedBaseOf(declared) : null;
     const precision = base?.Kind === 'primitive' ? decimalPrecision[base.Name] : undefined;
     const value = precision ? exactDecimalOf(constant) : null;
@@ -40444,7 +41591,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (narrowableName(subject) === null && narrowableName(constant) !== null) [subject, constant] = [constant, subject];
     const place = narrowableName(subject);
     if (place === null || changesPlace(t, place)) return null;
-    const declared = (lookup(place) ?? staticType(subject)) as TypeRecord | null;
+    // Keyed as the ordered tests of the same place are.
+    const declared = lengthType(subject) ?? heldValue(place, subject);
     if (!declared) return null;
     const point = orderedFromParts(place, declared, '>=', constant, null);
     if (!point || point.range) return null;
@@ -40567,7 +41715,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const place = narrowableName(subject);
     if (place === null) return null;
     const declared = (lookup(place) ?? constraint ?? staticType(subject)) as TypeRecord | null;
-    const domain = declared ? orderDomainOf(declared) : null;
+    const domain = declared ? orderDomainOf(unrefinedValue(declared)) : null;
     return domain ? { place, domain } : null;
   };
   const placeRelation = (test: ParseNode): PlaceRelation | null => {
@@ -41148,9 +42296,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return { whenTrue: branch('whenTrue'), whenFalse: branch('whenFalse') };
     }
     if (fact) {
-      const whenTrue = factFlow(fact, true);
+      const whenTrue = admittedByTest(test, fact, true, factFlow(fact, true));
       restoreFlow(entry);
-      const whenFalse = factFlow(fact, false);
+      const whenFalse = admittedByTest(test, fact, false, factFlow(fact, false));
       return { whenTrue, whenFalse };
     }
     // Before type evaluation only an unresolved written annotation can supply
@@ -41286,12 +42434,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     } else if (target.type !== 'IdentifierReference') {
       invalidateCapturedReferenceOrigins();
       for (const [owner, entries] of captureFlow()) {
-        for (const name of entries.keys()) {
-          if ((name.includes('.') && !name.includes('\u0000')) || owner.bindingKinds.get(name)?.endsWith('-ref')) invalidateNarrowing(name);
+        for (const key of entries.keys()) {
+          const name = key.split('.\u0000')[0]!;
+          if (name.includes('.') || owner.bindingKinds.get(name)?.endsWith('-ref')) invalidateNarrowing(name);
         }
       }
-      for (const origin of capturedPlaces) if (origin.name.includes('.')) invalidateNarrowing(origin.marker);
+      for (const origin of capturedPlaces) if (origin.name.includes('.')) invalidateNarrowing(origin.object === undefined ? origin.marker : origin.name);
       for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
+      dropFoundMembers();
     } else if (locationWriteTypes(target).some((type) => type.Kind === 'parameterized' || conversionHasEffect(type))) {
       for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
     }
@@ -41364,7 +42514,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       case 'MatchBindingPattern': {
         const annotation = pattern.TypeAnnotation ? resolveType(pattern.TypeAnnotation) : null;
-        return annotation ? IsSubtype(atom, annotation, []) : !pattern.TypeAnnotation;
+        return annotation ? IsSubtype(atom, annotation, []) && HoldsClauses(atom, annotation) : !pattern.TypeAnnotation;
       }
       case 'MatchAndPattern': return structuralPatternCovers(pattern.Left, atom) && structuralPatternCovers(pattern.Right, atom);
       case 'MatchOrPattern': return structuralPatternCovers(pattern.Left, atom) || structuralPatternCovers(pattern.Right, atom);
@@ -41444,7 +42594,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return false;
     }
     const patternType = resolveType(p.Type);
-    return patternType ? IsSubtype(atom, patternType, []) : false;
+    return patternType ? IsSubtype(atom, patternType, []) && HoldsClauses(atom, patternType) : false;
   };
 
   /** #sec-pattern-static-semantics: annotations test and narrow; other bindings inherit their position's known type. */
@@ -41489,6 +42639,32 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     });
   };
 
+  /** The distinct numeric types that a numeric literal can take at a position. */
+  const numericOperandsAt = (position: TypeRecord): (TypeRecord & { Kind: 'primitive' })[] => {
+    const types: (TypeRecord & { Kind: 'primitive' })[] = [];
+    for (const member of partsOf(unrefinedValue(position))) {
+      const base = eraseMetadata(member.Kind === 'literal' ? member.Base : member);
+      if (base.Kind === 'primitive' && isNumericOperandName(base.Name) && !types.some((seen) => SameType(seen, base))) types.push(base);
+    }
+    return types;
+  };
+  /**
+   * #sec-pattern-static-semantics: a property of an object pattern, or an
+   * element of a tuple, takes its type from the members of its position that
+   * the pattern has not eliminated: by its form one that is no Object, and by
+   * another part one whose own primitive value there is none that part asks
+   * for. A numeric literal takes the numeric type of its position, so it says
+   * nothing of a member that has one there.
+   */
+  const leavesMember = (parts: readonly (TypeRecord | null)[], fails: (held: TypeRecord, index: number) => boolean): boolean => !parts.some((held, index) => held
+    && eachMember(held, isImmutableValueType) && numericOperandsAt(held).every(({ Name }) => Name === 'number') && fails(held, index));
+  /** What the members of a position give one of its parts: `null` where one of them does not declare it, or where none does. */
+  const givenBy = (members: readonly (readonly (TypeRecord | null)[])[], index: number, by: 'every member' | 'those that declare it'): Known => {
+    const types = members.map((parts) => parts[index]!);
+    const given = by === 'every member' ? types : types.filter((type) => type);
+    return given.length > 0 && given.every((type) => type) ? CanonicalizeType({ Kind: 'union', Members: given as TypeRecord[] }) : null;
+  };
+
   /**
    * A brace or bracket shape every one of whose elements is a type is read as
    * the type, "the two readings agreeing there", and a literal pattern and a
@@ -41503,7 +42679,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * literal keeps its reading and is judged as before: a literal the type
    * cannot hold, a `number` position, and a position of two numeric types.
    */
-  const recordTypePatternLiterals = (node: ParseNode.Type | null | undefined, position: Known): void => {
+  const recordTypePatternLiterals = (node: ParseNode.Type | null | undefined, position: Known, declared: Known = null): void => {
     if (readingAgain || !node || !position || position.Kind === 'any' || mentionsTypeParameter(position)) return;
     // A class or an interface that a test has narrowed is an intersection, and
     // a position within it is of the type each part gives it.
@@ -41511,6 +42687,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (arm.Kind !== 'intersection') return partOf(arm);
       const given = (arm.Members as TypeRecord[]).flatMap((part) => within(part, partOf) ?? []);
       return given.length ? CanonicalizeType({ Kind: 'intersection', Members: given } as TypeRecord) : null;
+    };
+    const recordParts = (parts: readonly { written: ParseNode.Type, required: boolean, partOf: (part: TypeRecord) => TypeRecord | null }[]): void => {
+      const armsOf = (type: TypeRecord) => partsOf(refinedType(type)).filter((arm) => !cannotBeObject(arm)).map((arm) => parts.map(({ partOf }) => within(arm, partOf)));
+      const arms = armsOf(position);
+      const declaredArms = declared && !SameType(declared, position) ? armsOf(declared) : [];
+      const mark = errors.length;
+      const asked = parts.map(({ written, required }) => (required && (arms.length > 1 || declaredArms.length > 0) ? resolveType(written) : null));
+      errors.splice(mark);
+      // Where the tests before have left no member for the pattern, the type
+      // that the place is declared with gives its literals their types.
+      const left = [arms, declaredArms].map((members) => members.filter((held) => leavesMember(held, (type, index) => !!asked[index] && AreDisjoint(type, asked[index]!))))
+        .find((members) => members.length > 0) ?? arms;
+      parts.forEach(({ written }, index) => recordTypePatternLiterals(written, givenBy(left, index, 'those that declare it')));
     };
     switch (node.type) {
       case 'ParenthesizedType':
@@ -41524,13 +42713,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const raw = node.negated ? -node.value : node.value;
         // The one numeric type among the position's members that a literal
         // pattern takes there, `number` excepted, which needs no record.
-        const domains: TypeRecord[] = [];
-        for (const member of position.Kind === 'union' ? position.Members : [position]) {
-          const base = eraseMetadata(member.Kind === 'literal' ? member.Base : member);
-          if (base.Kind === 'primitive' && isNumericOperandName(base.Name) && !domains.some((seen) => SameType(seen, base))) domains.push(base);
-        }
-        const at = domains.length === 1 ? domains[0] : null;
-        if (at?.Kind !== 'primitive' || at.Name === 'number') return;
+        const domains = numericOperandsAt(position);
+        const at = domains.length === 1 ? domains[0]! : null;
+        if (!at || at.Name === 'number') return;
         if (['uint', 'int', 'float16', 'float32', 'float64'].includes(at.Name)) {
           if (!fitsNumericType(raw, at.Name, at.Arguments)) return;
           const held = isWideIntegerType(at) ? wrapToType(BigInt(raw), at) : wrapToType(raw, at);
@@ -41554,40 +42739,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       }
       case 'ObjectType': {
-        const arms = position.Kind === 'union' ? position.Members : [position];
-        for (const member of node.TypeMemberList) {
-          if (member.type !== 'TypeMember' || !member.TypeAnnotation || !member.PropertyName) continue;
+        recordParts(node.TypeMemberList.flatMap((member) => {
+          if (member.type !== 'TypeMember' || !member.TypeAnnotation || !member.PropertyName) return [];
           const name = member.PropertyName as { name?: string, value?: unknown };
           const raw = name.name ?? name.value;
           const key = typeof raw === 'string' ? raw : typeof raw === 'number' || typeof raw === 'bigint' ? String(raw) : undefined;
-          if (key === undefined) continue;
-          const types = arms.map((arm) => within(arm, (part) => {
-            const shape = compositeObjectShape(part) ?? structureOf(part);
+          return key === undefined ? [] : [{ written: member.TypeAnnotation.Type, required: !member.Optional, partOf: (part: TypeRecord) => {
+            const shape = compositeObjectShape(part) ?? structureOf(refinedReceiver(part));
             return shape?.Kind === 'object' ? shape.Properties.find((property) => property.key === key)?.type ?? null : null;
-          }));
-          if (types.length && types.every((type) => type)) {
-            recordTypePatternLiterals(member.TypeAnnotation.Type, CanonicalizeType({ Kind: 'union', Members: types as TypeRecord[] }));
-          }
-        }
+          } }];
+        }));
         return;
       }
       case 'TupleType': {
         // A tuple type is tested element by element (IsOfType), so a literal's
         // position is the element type, not what iteration would produce.
-        const arms = position.Kind === 'union' ? position.Members : [position];
-        node.TupleElementList.forEach((element, index) => {
-          if (element.Rest) return;
-          const types = arms.map((arm) => within(arm, (part) => {
-            const shape = structureOf(part) ?? part;
-            if (shape.Kind === 'array') return shape.Element;
-            if (shape.Kind !== 'tuple') return null;
-            const elements = shape.Elements;
-            return index < elements.length && !elements.slice(0, index + 1).some((prior) => prior.Rest) ? elements[index].Type : null;
-          }));
-          if (types.length && types.every((type) => type)) {
-            recordTypePatternLiterals(element.Type, CanonicalizeType({ Kind: 'union', Members: types as TypeRecord[] }));
-          }
-        });
+        recordParts(node.TupleElementList.flatMap((element, index) => (element.Rest ? [] : [{ written: element.Type, required: true, partOf: (part: TypeRecord) => {
+          const shape = structureOf(refinedReceiver(part)) ?? part;
+          if (shape.Kind === 'array') return shape.Element;
+          if (shape.Kind !== 'tuple') return null;
+          const elements = shape.Elements;
+          return index < elements.length && !elements.slice(0, index + 1).some((prior) => prior.Rest) ? elements[index].Type : null;
+        } }])));
         return;
       }
       default:
@@ -41603,12 +42776,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const isOperandType = (ie: { Expression: ParseNode, Type?: ParseNode | null }): Known => {
     if (!ie.Type) return null;
     const place = narrowableName(ie.Expression);
-    recordTypePatternLiterals(ie.Type as ParseNode.Type, staticType(ie.Expression) ?? (place === null ? null : memberOfOwner(place)));
+    recordTypePatternLiterals(ie.Type as ParseNode.Type, staticType(ie.Expression) ?? (place === null ? null : memberOfOwner(place)),
+      whereClauseWalkDepth > 0 ? typeAsWritten(ie.Expression) : null);
     return resolveType(ie.Type as ParseNode.Type);
   };
 
   const declareMatchPatternBindings = (pattern: ParseNode.MatchPattern | null, positionType: Known = null, subPattern = false): Known => {
     if (!pattern) return positionType;
+    const read = positionType && unrefinedValue(positionType);
+    if (read !== positionType && (pattern.type === 'MatchLiteralPattern' || pattern.type === 'MatchRangePattern')) {
+      return declareMatchPatternBindings(pattern, read, subPattern) === neverType ? neverType : positionType;
+    }
     if ((pattern.type === 'MatchObjectPattern' || pattern.type === 'MatchArrayPattern') && structurallyUnmatchable(pattern, positionType)) {
       reportType('rt-pattern-domain', pattern, 'the pattern cannot match a position of type $1', Value(displayType(positionType as TypeRecord)));
       // The sub-patterns still declare their bindings, at a position no value
@@ -41854,19 +43032,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         declareMatchPatternBindings(pattern.Shape as ParseNode.MatchPattern, headType ?? positionType, subPattern);
         break;
       }
-      case 'MatchObjectPattern':
-        pattern.Properties.forEach((prop) => {
-          const members = positionType?.Kind === 'union' ? positionType.Members : [positionType];
-          const types = members.map((member) => {
-            const shape = compositeObjectShape(member) ?? structureOf(member);
-            return shape?.Kind === 'object' ? shape.Properties.find((property) => property.key === prop.Key)?.type ?? null : null;
-          });
-          const memberType = types.length && types.every((type) => type)
-            ? CanonicalizeType({ Kind: 'union', Members: types as TypeRecord[] }) : null;
-          declareMatchPatternBindings(prop.Pattern, memberType, true);
+      case 'MatchObjectPattern': {
+        const members = (positionType ? partsOf(refinedType(positionType)) : []).filter((member) => !cannotBeObject(member)).map((member) => {
+          const shape = compositeObjectShape(member) ?? structureOf(refinedReceiver(member));
+          return pattern.Properties.map(({ Key }) => (shape?.Kind === 'object' ? shape.Properties.find((property) => property.key === Key)?.type ?? null : null));
+        });
+        const left = (count: number) => members.filter((held) => leavesMember(held.slice(0, count), (type, index) => patternBranches(type, pattern.Properties[index]!.Pattern)?.match === empty));
+        pattern.Properties.forEach(({ Pattern }, index) => {
+          // What a property binds is of whatever type the value has there, and
+          // can be read before the properties after it are matched. One that
+          // binds nothing only decides with them, and a literal in it takes the
+          // type that a member declares.
+          const type = givenBy(left(index), index, 'every member')
+            ?? (PatternBindingNames(Pattern).length === 0 ? givenBy(left(pattern.Properties.length), index, 'those that declare it') : null);
+          declareMatchPatternBindings(Pattern, type, true);
         });
         declareMatchPatternBindings(pattern.Rest ?? null, null, true);
         break;
+      }
       case 'MatchArrayPattern': {
         // #sec-static-iteration-contribution: matching consumes the selected
         // iterator, whose output need not have the indexed storage's type.
@@ -47499,7 +48682,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // Not `any`, not a literal, and assignable: the value is already of the
         // target type, so the boundary has nothing to do.
         if (source && source.Kind !== 'any' && source.Kind !== 'literal'
-            && !conversionHasEffect(declared) && IsAssignable(source, declared)
+            && !conversionHasEffect(declared) && !checksClause(declared, 'a value that can change') && IsAssignable(source, declared)
             && derivationIsStable(b.Initializer)) {
           journalMembership(elidableAnnotations, b.TypeAnnotation, true);
         }
@@ -47688,8 +48871,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const outerLive = flowLive;
     const outerExits = flowExits;
     // A captured reference may have been rebound before this invocation.
-    // Its declaration-time location is not an input to the function body.
+    // Its declaration-time location is not an input to the function body, and
+    // neither is what a test found of an object by then.
     referenceOrigins = new Map();
+    dropFoundMembers();
     flowLive = true;
     flowExits = [];
     frames.push(emptyFrame());
@@ -47879,6 +49064,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // #sec-checked-contracts: `return` is read at the effective result,
           // which a `void` function does not have.
           let result = hasDeclaredReturn ? returnTypes[returnTypes.length - 1] as Known | null : null;
+          const declaredResult = !hasDeclaredReturn ? null : result ?? (returnAnnotation && !/Generator|Async/.test(owner.type) ? openTypeOf(returnAnnotation.Type) : null);
+          if (declaredResult) result = withoutOpenRefinements(declaredResult);
           if (!hasDeclaredReturn && clauses.some((clause) => whereClauseNamesReturn(clause.RefinementPredicate as ParseNode))) {
             // An unannotated function's contract reads its published inferred result.
             const parameterTypes = (params ?? []).map((formal) => {
@@ -47897,7 +49084,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // class the nearest, establish the facts this clause is judged
             // under; their own judgments are reported where they are written.
             const premises = walkPremises(enclosing.clauses);
-            walkDeclarationClauses(owner, clauses, { formals, valueParameters, returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result as Known : null, thisType: declaredReceiverOf(owner) }, premises);
+            walkDeclarationClauses(owner, clauses, { formals, valueParameters, returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result as Known : null, thisType: declaredReceiverOf(owner), parameters: params ?? [], declaredResult }, premises);
             recordDefaultWhereChecks(owner, clauses, params ?? []);
           } finally {
             if (captures.size > 0) frames.pop();
@@ -47912,7 +49099,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // This arm marks a WRITTEN annotation elidable, so it keeps testing
     // `returnAnnotation` - a contextual return has no annotation to elide.
     if (checkReturns && !rawOperatorResult && returnAnnotation && declaredReturn && proven
-        && !conversionHasEffect(declaredReturn) && endsWithReturn(body)) {
+        && !conversionHasEffect(declaredReturn) && !checksClause(declaredReturn, 'a value that can change') && endsWithReturn(body)) {
       journalMembership(elidableAnnotations, returnAnnotation, true);
     }
     // sec-check-elision applies to the effective body result: ordinary T,
@@ -50554,7 +51741,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return {
                 Kind: 'tuple',
                 Elements: supplied.map((t) => ({
-                  Type: (packConstrained ? t! : widenForBinding(t!)),
+                  Type: (packConstrained ? WithoutFound(t!) : widenForBinding(t!)),
                   Rest: false,
                   Initial: 'none' as const,
                 })),
@@ -52287,6 +53474,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (single?.type === 'AssignmentExpression') handledStoreEffects.delete(single);
     const gateSaved = gateNode;
     if (single?.location) gateNode = single;
+    if (single?.type === 'TypeReference' || single?.type === 'IntersectionType') judgePostponed(single);
     const deferredStore = single && (single.type === 'AssignmentExpression' || single.type === 'LexicalBinding'
       || single.type === 'VariableDeclaration') ? prepareDeferredStore(single) : undefined;
     const inputs = single && ['LexicalBinding', 'VariableDeclaration', 'AssignmentExpression'].includes(single.type)
@@ -53504,7 +54692,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           try {
             const enclosing = enclosingGenericPremises(n, aliasClauses[0]!.RefinementPredicate as ParseNode);
             const premises = walkPremises(enclosing.clauses);
-            walkDeclarationClauses(n, aliasClauses, { formals: new Set(), valueParameters: enclosing.valueParameters, thisType: base as Known }, premises);
+            walkDeclarationClauses(n, aliasClauses, { formals: new Set(), valueParameters: enclosing.valueParameters, thisType: base as Known, refines: resolved }, premises);
           } finally {
             restoreFlow(beforeClauses);
           }
@@ -53519,10 +54707,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // #sec-where-clauses: a clause that reads `this` declares a generic
             // dependent record type, judged once here with `this` read at the
             // base and each type parameter through its bound.
-            const genericBase = resolved && resolved.Kind === 'parameterized' ? ((resolved as { Base?: TypeRecord }).Base ?? resolved) : resolved;
+            const refines = resolved ?? openTypeOf(n.Type);
+            const genericBase = refines && refines.Kind === 'parameterized' ? ((refines as { Base?: TypeRecord }).Base ?? refines) : refines;
             const enclosing = enclosingGenericPremises(n, aliasClauses[0]!.RefinementPredicate as ParseNode);
             const premises = walkPremises(enclosing.clauses);
-            walkDeclarationClauses(n, aliasClauses, { formals: new Set(), valueParameters: new Set([...valueTypeParameterNames(n), ...enclosing.valueParameters]), thisType: (genericBase ?? undefined) as Known | undefined }, premises);
+            walkDeclarationClauses(n, aliasClauses, { formals: new Set(), valueParameters: new Set([...valueTypeParameterNames(n), ...enclosing.valueParameters]), thisType: genericBase ? withoutOpenRefinements(genericBase) : undefined, refines }, premises);
             recordDefaultWhereChecks(n, aliasClauses, []);
           } finally {
             if (pushedAliasScope) typeParameterScopes.pop();
@@ -53781,6 +54970,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         widenReferenceRebindings(n.Block);
         if (containsCall(n.Block)) for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
         if (containsPropertyRead(n.Block, true)) invalidateCapturedReads();
+        if (mayWriteMember(n.Block)) dropFoundMembers();
         const exceptional = captureFlow();
         const thrown = flowExits.filter((exit) => exit.kind === 'throw');
         if (handlers.some((clause) => !clause.TypeAnnotation)) flowExits = flowExits.filter((exit) => exit.kind !== 'throw');
@@ -53825,6 +55015,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           widenReferenceRebindings(n.Finally);
           if (containsCall(n.Finally)) for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
           if (containsPropertyRead(n.Finally, true)) invalidateCapturedReads();
+          if (mayWriteMember(n.Finally)) dropFoundMembers();
           const result = captureFlow();
           // Only the finalizer's changes transfer to each incoming completion.
           // Its joined entry must not replace an unchanged normal predecessor
@@ -53975,7 +55166,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
         }
         const namedDiscriminant = singleValueOperandType(expression);
-        const subject = booleanType(namedDiscriminant) ? namedDiscriminant : staticType(expression);
+        const discriminantType = staticType(expression);
+        const subject = booleanType(namedDiscriminant) ? namedDiscriminant : discriminantType && unrefinedValue(discriminantType);
         if (subject && subject.Kind !== 'any' && !mentionsTypeParameter(subject)) {
           for (const label of caseLabels) {
             if (!label) continue;
@@ -54458,7 +55650,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (n.TypeAnnotation && declared && n.Initializer) {
             const src = staticType(n.Initializer);
             if (src && src.Kind !== 'any' && src.Kind !== 'literal'
-                && !conversionHasEffect(declared) && IsAssignable(src, declared)
+                && !conversionHasEffect(declared) && !checksClause(declared, 'a value that can change') && IsAssignable(src, declared)
                 && derivationIsStable(n.Initializer)) {
               journalMembership(elidableAnnotations, n.TypeAnnotation, true);
             }
