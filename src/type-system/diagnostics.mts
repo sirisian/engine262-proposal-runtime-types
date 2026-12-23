@@ -40,8 +40,9 @@ export function TypeDiagnosticApplies(rule: TypeDiagnosticRule, node: ParseNode)
   return entry.applicability === 'always' || IsCheckedCode(node);
 }
 
-/** A more precise source span retains the owner's checked unit and declaration. */
-export function CreateTypeDiagnostic(rule: TypeDiagnosticRule, source: ParseNode | { owner: ParseNode, site: ParseNode }, phase: TypeDiagnosticPhase,
+/** A more precise source span retains the owner's checked unit and declaration. An origin is another part of the source the diagnostic depends on. */
+export type TypeDiagnosticSource = ParseNode | { readonly owner: ParseNode, readonly site: ParseNode, readonly origin?: ParseNode };
+export function CreateTypeDiagnostic(rule: TypeDiagnosticRule, source: TypeDiagnosticSource, phase: TypeDiagnosticPhase,
   message: string, ...args: readonly Formattable[]): ThrowCompletion {
   const entry = byRule.get(rule);
   if (!entry) throw new Error(`Unregistered type diagnostic rule: ${rule}`);
@@ -55,18 +56,22 @@ export function CreateTypeDiagnostic(rule: TypeDiagnosticRule, source: ParseNode
     : node.type === 'NewExpression' ? node.MemberExpression : node;
   const declaration = subject?.type === 'IdentifierReference'
     ? locate(ResolveBindingDeclaration(subject, subject.name)?.node) : undefined;
+  const origin = 'type' in source ? undefined : locate(source.origin);
   records.set(completion.Value, Object.freeze({
     code: entry.code, rule, phase, errorClass: 'StaticTypeError', checked: IsCheckedCode(node),
     applicability: entry.applicability, unit: locate(CheckedCodeOwner(node)), location: locate(site) ?? locate(node),
     arguments: Object.freeze(args.map((arg) => format(arg))),
-    related: Object.freeze(declaration ? [Object.freeze({ ...declaration, role: 'declaration' as const })] : []),
+    related: Object.freeze([
+      ...(declaration ? [Object.freeze({ ...declaration, role: 'declaration' as const })] : []),
+      ...(origin ? [Object.freeze({ ...origin, role: 'origin' as const })] : []),
+    ]),
   }));
   return completion;
 }
 
 /** Applicability is decided before allocating or formatting an error. Facts are not changed here. */
-export function ReportTypeDiagnostic(errors: ObjectValue[], rule: TypeDiagnosticRule, node: ParseNode,
+export function ReportTypeDiagnostic(errors: ObjectValue[], rule: TypeDiagnosticRule, source: TypeDiagnosticSource,
   phase: TypeDiagnosticPhase, message: string, ...args: readonly Formattable[]): void {
-  if (!TypeDiagnosticApplies(rule, node)) return;
-  errors.push(CreateTypeDiagnostic(rule, node, phase, message, ...args).Value as ObjectValue);
+  if (!TypeDiagnosticApplies(rule, 'type' in source ? source : source.owner)) return;
+  errors.push(CreateTypeDiagnostic(rule, source, phase, message, ...args).Value as ObjectValue);
 }

@@ -25,6 +25,14 @@ test('a literal type in an object type pattern takes its member\'s type', () => 
   expect(evaluated('class P { a: uint8 = 1; } function f(p: P) { return p is { a: 1 }; } String(f(new P()));')).toBe('true');
 });
 
+test('a member of a class or an interface that a test has narrowed keeps its type', () => {
+  const C = 'class C { a: uint8 = 1; b: uint8 = 2; } ';
+  expect(evaluated(`${C}function f(p: C) { if (p is { a: 1 }) { return p is { b: 2 }; } return 'neither'; } String(f(new C()));`)).toBe('true');
+  expect(evaluated(`${C}interface I { a: uint8; b: uint8; } function f(p: I) { if (p is { a: 1 }) { return match (p) { when { b: 2 }: "two"; when _: "other"; }; } return "neither"; } f(new C());`)).toBe('two');
+  expect(evaluated(`${C}function f(p: C) where p is { a: 1 } where p is { b: 2 } { return "both"; } f(new C());`)).toBe('both');
+  expect(evaluated(`${C}class D { q: C = new C(); } function f(p: D) where p is { q: { a: 1 } } where p.q is { b: 2 } { return "both"; } f(new D());`)).toBe('both');
+});
+
 test('at a decimal or a float128 member, the literal is read at the type from its digits', () => {
   const D = 'function f(o: { a: decimal64 }) { return ';
   expect(evaluated(`${D}o is { a: 1 }; } String(f({ a: 1 })) + String(f({ a: 2 }));`)).toBe('truefalse');

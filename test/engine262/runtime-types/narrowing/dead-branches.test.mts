@@ -182,6 +182,18 @@ test('NarrowTo takes a union target member by member', () => {
   expect(evaluated(`${classes} function f(c: A | C) { if (c is U) {} } "ok";`)).toBe('ok');
 });
 
+test('NarrowTo narrows each member of a union source as it would alone', () => {
+  // `A` neither lies in the tested type nor contains it, and shares values with it.
+  const shapes = "type A = { k: 'a' | 'b', y: string }; type B = { k: 'a', x: uint8 };";
+  expectStaticTypeError(`${shapes} function f(o: A | B) { if (o is { k: 'a' }) { let n: uint8 = o.x; } }`);
+  expect(evaluated(`${shapes} function f(o: A | B) { if (o is { k: 'a' }) { if ('x' in o) { return 'B'; } return 'A'; } return 'neither'; } f({ k: 'a', y: 't' });`)).toBe('A');
+  expect(evaluated("type P = { b: string }; function f(o: { a: uint8 } | { c: uint8 }) { if (o is P) { let p: P = o; return p.b; } return ''; } const o: { c: uint8, b: string } = { c: 1, b: 't' }; f(o);")).toBe('t');
+  expect(evaluated("type L = 'a' | uint8; function f(x: string | uint8) { if (x is L) { if (typeof x === 'string') { let a: 'a' = x; return a; } } return ''; } f('a');")).toBe('a');
+  // A member that shares none is left out.
+  expect(evaluated("type A = { k: 'b', y: string }; type B = { k: 'a', x: uint8 }; function f(o: A | B) { if (o is { k: 'a' }) { let n: uint8 = o.x; return String(n); } return ''; } f({ k: 'a', x: 3 });")).toBe('3');
+  expect(evaluated('class A { a: uint8 = 1; } class B { b: uint8 = 2; } function f(o: A | B) { if (o is B) { let n: uint8 = o.b; return String(n); } return ""; } f(new B());')).toBe('2');
+});
+
 test('a match guard decides its arm and narrows it', () => {
   expectStaticTypeError('function f(x: uint8 | string) { return match (x) { when uint8 if (x is string): 1; default: 2; }; }');
   expectStaticTypeError('function f(x: uint8 | string) { return match (x) { when uint8 if (x is uint8): 1; default: 2; }; }');

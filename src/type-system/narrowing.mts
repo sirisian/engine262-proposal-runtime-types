@@ -133,11 +133,11 @@ function categoryOverlap(m: TypeRecord, t: TypeRecord): boolean {
  *
  * #sec-narrowto, step for step. This was a member FILTER before: it kept every
  * member of _s_ that overlapped _t_ and never replaced one with the narrower
- * _t_, so three of the clause's answers were missing.
+ * _t_, so four of the clause's answers were missing.
  *
  *   - An ~any~ source stayed `any` where step 1 returns _t_, so a checked value
  *     learned nothing from the check.
- *   - A union member WIDER than _t_ was kept whole where step 2 keeps _t_:
+ *   - A union member WIDER than _t_ was kept whole where the third step keeps _t_:
  *     `if (s === "a")` over a `string | uint8` left `s` at `string`, and
  *     `let x: "a" = s` inside the branch was refused on the strength of the
  *     narrowing that had just succeeded.
@@ -146,6 +146,10 @@ function categoryOverlap(m: TypeRecord, t: TypeRecord): boolean {
  *     `o is { b: string }` over an `o: { a: uint8 }` was reported as a test that
  *     can never succeed - dead-code diagnosis of live code, the same fault the
  *     nullish rows carried before.
+ *   - A union member overlapping _t_ in the same way was dropped, where it
+ *     keeps the values it shares with _t_ as it does alone: `o is { k: 'a' }`
+ *     over `{ k: 'a' | 'b', y: string } | { k: 'a', x: uint8 }` left the second
+ *     member, and `o.x` was read of a value that has none.
  *
  * The `typeof` category is carried through as a fourth way to keep a member.
  * It has to be: the clause's own example narrows `uint8 | string` by
@@ -157,38 +161,30 @@ export function NarrowTo(s: TypeRecord, t: TypeRecord): NarrowResult {
   if (isAny(s)) {
     return t;
   }
-  // Not a step of its own: IsSubtype(_s_, ~any~) holds, so the third step would
+  // Not a step of its own: IsSubtype(_s_, ~any~) holds, so the second step would
   // return _s_ anyway. Written out because it is reached far more often than it
   // is derived.
   if (isAny(t)) {
     return s;
   }
-  if (s.Kind === 'union') {
-    const kept: TypeRecord[] = [];
-    let tKept = false;
-    for (const m of (s as { Members: readonly TypeRecord[] }).Members) {
-      if (IsSubtype(m, t, [])) {
-        kept.push(m);
-      } else if (IsSubtype(t, m, [])) {
-        // The narrower of the two, and once however many members admit it.
-        if (!tKept) {
-          kept.push(t);
-          tKept = true;
-        }
-      } else if (categoryOverlap(m, t)) {
-        kept.push(m);
-      }
-    }
-    if (kept.length === 0) {
-      return empty;
-    }
-    return fromMembers(kept);
-  }
   if (IsSubtype(s, t, [])) {
     return s;
   }
-  if (IsSubtype(t, s, [])) {
+  // A union is read by its members where one of them overlaps _t_ only through
+  // the `typeof` category, which the subtype relation does not see.
+  if (IsSubtype(t, s, []) && !(s.Kind === 'union' && membersOf(s).some((m) => categoryOverlap(m, t)))) {
     return t;
+  }
+  if (s.Kind === 'union') {
+    const kept: TypeRecord[] = [];
+    let met = false;
+    for (const m of membersOf(s)) {
+      const part = NarrowTo(m, t);
+      if (part === empty || membersOf(part).length === 0) continue;
+      kept.push(...membersOf(part));
+      met ||= part !== m;
+    }
+    return met && kept.length > 1 ? CanonicalizeType({ Kind: 'union', Members: kept } as TypeRecord) : fromMembers(kept);
   }
   // #sec-narrowto: a union target is taken member by member, since
   // CanonicalizeType does not distribute an intersection over a union and

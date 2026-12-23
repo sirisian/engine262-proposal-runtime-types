@@ -4979,6 +4979,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const diagnosticPhase = afterTypeEvaluation ? 'pre-evaluation' : 'static';
   /** The verdicts of the impossible-test judgment, in order, for a walk that asks what was concluded and keeps no error. */
   const impossibleTestVerdicts: { node: ParseNode, fails: boolean }[] = [];
+  /**
+   * #sec-narrowing-flow: set while clauses are read again. Every test in them
+   * is then judged, an outcome the facts held rule out contributes no
+   * predecessor to a join, and nothing is evaluated, reported or recorded.
+   */
+  let readingAgain = false;
   const predicateCannotHold = (predicate: ParseNode, from: number): boolean => {
     const failed = new Set(impossibleTestVerdicts.slice(from).filter((verdict) => verdict.fails).map((verdict) => verdict.node));
     const impossible = (node: ParseNode): boolean => {
@@ -5827,8 +5833,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const name = (reference as unknown as { name: string }).name;
     const binding = ResolveBindingDeclaration(reference, name);
     if (binding?.kind !== 'type-parameter') return reference as unknown as ParseNode.TypeParameter;
-    const list = (binding.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
-    return list.find((candidate) => candidate.BindingIdentifier.name === name) ?? (reference as unknown as ParseNode.TypeParameter);
+    const list = (binding.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[], Captures?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters;
+    return [...(list?.TypeParameterList ?? []), ...(list?.Captures ?? [])].find((candidate) => candidate.BindingIdentifier.name === name) ?? (reference as unknown as ParseNode.TypeParameter);
   };
   /** Applications already judged: the judgment reads only declarations, so it has one answer. */
   const judgedApplications = new WeakSet<object>();
@@ -5860,59 +5866,34 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (let p = node.parent as ParseNode | undefined; p; p = p.parent as ParseNode | undefined) {
       const own = (p as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses
         ?? (p as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } }).ClassTail?.WhereClauses ?? [];
-      enclosingClauses.unshift(...own);
+      enclosingClauses.unshift(...own.filter((clause) => {
+        const predicate = clause.RefinementPredicate as ParseNode;
+        if (whereClauseNamesReturn(predicate) || whereClauseNamesThis(predicate) || whereClauseAssigns(predicate)) return false;
+        // A name a nearer declaration rebinds is another binding here.
+        return LexicalFreeReferences(predicate).every((reference) => (
+          ResolveBindingDeclaration(reference, reference.name)?.node === ResolveBindingDeclaration(node, reference.name)?.node));
+      }));
     }
     judgingRetainedObligations = true;
     const before = captureFlow();
     try {
-      const mark = errors.length;
+      dropBodyWrites(node);
       for (const { place, domain } of retained.values()) if (!lookup(place)) declareNarrowed(place, domain);
-      for (const clause of enclosingClauses) {
-        const predicate = clause.RefinementPredicate as ParseNode;
-        if (whereClauseNamesReturn(predicate) || whereClauseNamesThis(predicate) || whereClauseAssigns(predicate)) continue;
-        if (predicate.type === 'ConditionalRefinement') {
-          // A conditional clause holds the join of its branches under their
-          // test, over every place they read (#sec-where-clauses); a branch
-          // with no outcome leaves the one-place projection.
-          const joined = walkRefinementPredicate(predicate);
-          if (joined) {
-            if (joined.whenTrue) restoreFlow(joined.whenTrue);
-            continue;
-          }
-          const projected = predicatePieces(predicate, (n) => orderedComparison(n) ?? equalityPoint(n));
-          if (projected) declarePieces(projected.place, intersectPieces(currentPieces(projected.domain)[0], projected.pieces));
-          continue;
-        }
-        const outcome = walkWhereClause(predicate);
-        if (outcome.whenTrue) restoreFlow(outcome.whenTrue);
-      }
-      errors.splice(mark);
-      // The callee's clauses are walked as tests under the enclosing facts,
-      // each callee parameter reading as the place or constant it is bound
-      // to; an obligation that leaves a retained place no value can never
-      // hold (#sec-generic-where). Whatever the walk reports belongs to the
-      // callee's own declaration, where it is judged on its own domain.
-      const parameters = ((declaration as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? []);
-      retainedParameterPlaces = new Map();
-      retainedParameterConstants = new Map();
-      for (const parameter of parameters) {
+      // Each parameter of the callee reads as the place or the constant it is
+      // bound to. What the walk of a clause reports belongs to the callee's
+      // own declaration, where it is judged on its own domain.
+      const places = new Map<ParseNode.TypeParameter, string>();
+      const constants = new Map<ParseNode.TypeParameter, TypeRecord>();
+      for (const parameter of (declaration as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? []) {
         const name = parameter.BindingIdentifier.name;
         const bound = bindings.get(name);
         const kept = retained.get(name);
-        if (kept) retainedParameterPlaces.set(parameter, kept.place);
-        else if (bound?.Kind === 'literal') retainedParameterConstants.set(parameter, bound);
+        if (kept) places.set(parameter, kept.place);
+        else if (bound?.Kind === 'literal') constants.set(parameter, bound);
       }
-      try {
-        for (const clause of clauses) {
-          const outcome = walkWhereClause(clause.RefinementPredicate as ParseNode);
-          if (outcome.whenTrue) restoreFlow(outcome.whenTrue);
-        }
-      } finally {
-        retainedParameterPlaces = null;
-        retainedParameterConstants = null;
-        errors.splice(mark);
-      }
-      if ([...retained.values()].some(({ place }) => piecesFact(place)?.length === 0)) {
+      // A clause that reads no retained parameter is no obligation on one.
+      const obligations = clauses.filter((clause) => LexicalFreeReferences(clause.RefinementPredicate as ParseNode).some((reference) => places.has(typeParameterDeclarationOf(reference))));
+      if (!canHoldAfter(walkPremises(enclosingClauses), obligations, boundTo(places, constants))) {
         reportType('rt-where-unsatisfied', node, 'a $1 clause is not satisfied by this application', Value('where'));
       }
     } finally {
@@ -6068,32 +6049,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const a = sourceClausesOf(first);
     const b = sourceClausesOf(second);
     if (!a || !b || !SameType(a.root, b.root)) return false;
+    const judged = (clause: ParseNode.WhereClause): boolean => !whereClauseAssigns(clause.RefinementPredicate as ParseNode)
+      && !whereClauseNamesReturn(clause.RefinementPredicate as ParseNode);
     const before = captureFlow();
-    const wasJudging = judgingRetainedObligations;
     const mark = errors.length;
+    invalidateNarrowing(THIS_PATH);
     frames.push(emptyFrame());
     thisTypeFrames.push(a.root as Known);
     try {
-      judgingRetainedObligations = true;
-      for (const clause of [...a.clauses, ...b.clauses]) {
-        const predicate = clause.RefinementPredicate as ParseNode;
-        if (whereClauseAssigns(predicate) || whereClauseNamesReturn(predicate)) continue;
-        const outcome = walkRefinementPredicate(predicate);
-        if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
-      }
-      const suffix = piecesKey('');
-      for (const frame of frames) {
-        for (const name of (frame as { narrowed?: Set<string> }).narrowed ?? []) {
-          if (name.endsWith(suffix) && piecesFact(name.slice(0, -suffix.length))?.length === 0) return true;
-        }
-      }
-      return false;
+      return !canHoldAfter(walkPremises(a.clauses.filter(judged)), b.clauses.filter(judged));
     } catch {
       return false;
     } finally {
       thisTypeFrames.pop();
       frames.pop();
-      judgingRetainedObligations = wasJudging;
       errors.splice(mark);
       restoreFlow(before);
     }
@@ -6413,36 +6382,41 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const before = captureFlow();
     const mark = errors.length;
     const logged = impossibleTestVerdicts.length;
+    const sequence = emptySequence();
     let refused: ParseNode.WhereClause | undefined;
+    let alone = false;
     frames.push(emptyFrame());
     try {
       for (const [name, type] of typed) declare(name, type);
       for (const clause of clauses) {
         const predicate = clause.RefinementPredicate as ParseNode;
-        if (whereClauseNamesReturn(predicate) || whereClauseNamesThis(predicate) || whereClauseAssigns(predicate)) continue;
+        if (whereClauseNamesReturn(predicate)) continue;
         // Only a clause over the parameters alone: any other name would be
         // read in the caller's scope here, not the callee's.
-        if (!LexicalFreeReferences(predicate).every((reference) => names.includes(reference.name)
-          && ResolveBindingDeclaration(reference, reference.name)?.kind === 'parameter')) continue;
-        const from = impossibleTestVerdicts.length;
-        const outcome = walkRefinementPredicate(predicate);
-        if (predicateCannotHold(predicate, from)) {
-          refused = clause;
-          break;
+        if (whereClauseNamesThis(predicate) || whereClauseAssigns(predicate) || !LexicalFreeReferences(predicate).every((reference) => names.includes(reference.name)
+          && ResolveBindingDeclaration(reference, reference.name)?.kind === 'parameter')) {
+          passClause(predicate);
+          continue;
         }
-        if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
+        const from = impossibleTestVerdicts.length;
+        takeClause(sequence, clause, asWritten(clause), false);
+        alone = predicateCannotHold(predicate, from);
+        refused = alone ? clause : clauseRuledOut(sequence.clauses);
+        if (refused) break;
       }
     } catch {
       refused = undefined;
     } finally {
+      releaseSequence(sequence);
       frames.pop();
       errors.splice(mark);
       impossibleTestVerdicts.length = logged;
       restoreFlow(before);
     }
     if (refused) {
-      reportType('rt-where-unsatisfied', call, 'a $1 clause is not satisfied by this call: no value its arguments can hold satisfies $2',
-        Value('where'), Value((refused as { sourceText?: string }).sourceText ?? 'the contract'));
+      reportType('rt-where-unsatisfied', call, alone ? 'a $1 clause is not satisfied by this call: no value its arguments can hold satisfies $2'
+        : 'a $1 clause is not satisfied by this call: no value its arguments can hold satisfies $2 together with the other clauses',
+      Value('where'), Value((refused as { sourceText?: string }).sourceText ?? 'the contract'));
     }
   };
   const recordRuntimeSubjectWhereCheck = (call: ParseNode.CallExpression): void => {
@@ -7036,6 +7010,53 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return undefined;
   };
 
+  /**
+   * #sec-narrowing-flow: a member holds what is known of it, _held_, and what
+   * is known of the value it is a member of. After `p.v === 4` and
+   * `p is { v: 3 }`, in either order, `p.v` has no value; it then reads as its
+   * owner gives it, so that the test which gave the other is ruled out.
+   */
+  const heldMember = (name: string, held: TypeRecord): TypeRecord => {
+    if (name.includes('\u0000') || !name.includes('.')) return held;
+    const given = memberOfOwner(name);
+    if (!given || given.Kind === 'any' || SameType(given, held)) return held;
+    const both = narrowToTested(held, given);
+    return both === empty ? given : both;
+  };
+  /** The type the facts held of a place's owner give that member, or `null` where they give none. */
+  const memberOfOwner = (name: string): TypeRecord | null => {
+    const at = name.lastIndexOf('.');
+    if (at < 0) return null;
+    const owner = lookup(name.slice(0, at)) ?? memberOfOwner(name.slice(0, at));
+    const key = name.slice(at + 1);
+    const partOf = (type: TypeRecord): TypeRecord | null => {
+      if (type.Kind === 'intersection') {
+        return (type.Members as TypeRecord[]).map(partOf).reduce((first, second) => {
+          const both = first && second ? narrowToTested(first, second) : first ?? second;
+          return both === empty ? second : both;
+        }, null);
+      }
+      if (type.Kind === 'union') {
+        const parts = (type.Members as TypeRecord[]).map(partOf);
+        return parts.length > 0 && parts.every((part) => part) ? unionOf(parts as TypeRecord[]) as TypeRecord : null;
+      }
+      const shape = structureOf(type as Known);
+      if (shape?.Kind === 'object') return shape.Properties.find((property) => typeof property.key === 'string' && !property.optional && pathPropertyKey(property.key) === key)?.type ?? null;
+      const element = shape?.Kind === 'tuple' && /^\[\d+\]$/.test(key) ? shape.Elements[Number(key.slice(1, -1))] : undefined;
+      return element && !element.Rest ? element.Type : null;
+    };
+    return owner ? partOf(owner) : null;
+  };
+  /**
+   * What the clauses walked have narrowed `this` to. A class or an interface
+   * narrows to an intersection, whose members have no type of their own here,
+   * so such a receiver reads as declared, and what a test established of its
+   * members is held of them.
+   */
+  const narrowedReceiver = (): Known => {
+    const held = whereClauseWalkDepth > 0 ? lookup(THIS_PATH) : null;
+    return held && !(held.Kind === 'union' ? held.Members as TypeRecord[] : [held]).some((part) => part.Kind === 'intersection') ? held : null;
+  };
   const lookup = (name: string): Known => {
     for (let i = frames.length - 1; i >= 0; i -= 1) {
       if (inferenceDepth === 0 && frames[i] === varFrames[varFrames.length - 1] && uninitializedVars.get(frames[i])?.has(name)) {
@@ -7062,7 +7083,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         if (prepared && (!prepared.contribution || inferenceDepth === 0
           || !inferenceBindingAnchors.get(frames[i])?.has(name))) observeBindingInput(prepared);
-        return t;
+        return readingAgain ? heldMember(name, t) : t;
       }
       // AN UNTYPED DECLARATION STILL SHADOWS. `declare` records every name in
       // [[declaredNames]] and only records a TYPE where there is one, so an
@@ -9474,8 +9495,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const valueLimits = (m: TypeRecord): { lo: number | bigint, hi: number | bigint, nan: boolean } | null => {
     if (m.Kind === 'parameterized') return null;
     if (m.Kind === 'literal') {
-      const n = numericValueOf(m.Value);
-      return n === undefined ? null : { lo: n, hi: n, nan: Number.isNaN(n) };
+      const n = numericValueOf(m.Value) ?? (m.Value as { value?: unknown } | undefined)?.value;
+      return typeof n === 'number' || typeof n === 'bigint' ? { lo: n, hi: n, nan: Number.isNaN(n) } : null;
     }
     const integer = integerLimits(m);
     if (integer) return { ...integer, nan: false };
@@ -9527,6 +9548,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (narrowFromTested(s, excluded) === empty && membershipStable(expandClosed(s)) && membershipStable(excluded)) return 'never-fails';
     return null;
   };
+  /** Whether a literal's value is a zero, of either sign, of any numeric type. */
+  const isNumericZero = (v: unknown): boolean => {
+    const n = numericValueOf(v);
+    if (n !== undefined) return n === 0;
+    const at = v as {
+      value?: unknown, RationalNumerator?: bigint, DecimalSignificand?: bigint, DecimalSpecial?: string,
+      Float128Significand?: bigint, Float128Class?: string, ComplexReal?: number, ComplexImaginary?: number,
+    } | null | undefined;
+    return !!at && (at.value === 0n || at.RationalNumerator === 0n || (at.DecimalSignificand === 0n && at.DecimalSpecial === undefined)
+      || (at.Float128Significand === 0n && at.Float128Class === 'finite') || (at.ComplexReal === 0 && at.ComplexImaginary === 0));
+  };
   /**
    * #sec-falsy-and-truthy-parts: *true* where every value of _t_ is truthy,
    * *false* where every value is falsy, and *undefined* where the type does not
@@ -9544,6 +9576,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (n !== undefined) return n !== 0 && !Number.isNaN(n);
     if (typeof x?.stringValue === 'function') return x.stringValue().length > 0;
     if (typeof x?.value === 'bigint') return x.value !== 0n;
+    // Of the numbers that are Objects, the complex zero alone is falsy.
+    if (x && typeof x === 'object' && 'ComplexReal' in x) return !isNumericZero(x);
     if (x && typeof x === 'object' && 'value' in x) return Boolean(x.value);
     // An enumerator that is an Object, a function or a Symbol.
     return true;
@@ -9620,7 +9654,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const pushImpossibleTest = (verdict: 'never-succeeds' | 'never-fails', form: string, site: ParseNode): void => {
-    if (verdict === 'never-fails' && sparedCertainTests.has(site)) return;
+    if (verdict === 'never-fails' && sparedCertainTests.has(site)) {
+      // Certain by construction, so no error, but it still cannot fail.
+      impossibleTestVerdicts.push({ node: site, fails: false });
+      return;
+    }
     reportType('rt-impossible-test', site, verdict === 'never-succeeds'
       ? 'the $1 test can never succeed, so the branch it guards is dead code'
       : 'the $1 test can never fail, so the branch it guards is dead code', Value(form));
@@ -19761,7 +19799,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               });
               const aliasClauses = (genericDeclaration as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
               if (genericDeclaration.type === 'TypeAliasDeclaration' && open.size > 0 && aliasClauses.length > 0) {
-                judgeRetainedObligations(node, genericDeclaration, aliasClauses, open);
+                judgeRetainedObligations(node, genericDeclaration, aliasClauses, new Map([...bindings, ...open]));
               }
               return null;
             }
@@ -30003,6 +30041,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (chosen) return { Kind: 'function', Signatures: [chosen] } as Known;
           }
         }
+        // While a clause is read for an application, a value parameter of its
+        // declaration is the place or the constant it is bound to
+        // (#sec-generic-where).
+        if (retainedParameterPlaces || retainedParameterConstants) {
+          const parameter = typeParameterDeclarationOf(node);
+          const place = retainedParameterPlaces?.get(parameter);
+          const read = place === undefined ? retainedParameterConstants?.get(parameter) : lookup(place);
+          if (read) return read;
+        }
         // `undefined` is a VALUE with a type, not an absent one. `lookup` finds
         // no binding for it and answers null, and `requireAssignable` returns
         // early on a null source, so without this arm `let n: uint8 =
@@ -30133,8 +30180,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // an adopting literal's body, "`this` has that type". Outside one there
         // is no frame and `this` keeps the type it had - which for a class body
         // is the receiver rule that clause leaves alone, and elsewhere is
-        // nothing to say rather than a claimed ~any~.
-        return thisTypeFrames.length > 0 ? thisTypeFrames[thisTypeFrames.length - 1]! : null;
+        // nothing to say rather than a claimed ~any~. A clause narrows `this`
+        // as it narrows any other place it reads (#sec-narrowing-flow).
+        return narrowedReceiver() ?? thisTypeFrames.at(-1) ?? null;
       case 'ParenthesizedExpression':
         return staticType(node.Expression, atKnownInvocation);
       case 'DecoratedExpression': {
@@ -32344,8 +32392,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           && checkBinaryConversion(node, strictOperator, operandNodes[0], operandNodes[1])) return neverType;
         if (strictOperator && ['<', '>', '<=', '>='].includes(strictOperator)
           && selectedMixes.some((index) => reportProducedMismatch(operandNodes[index], operandTypes[1 - index], node, strictOperator, index === 1))) return neverType;
+        // A place an equality has narrowed to literals keeps the numeric type
+        // they share, and a literal written beside it takes that type
+        // (#sec-literal-propagation).
+        const adopting = [0, 1].map((index) => (literalBaseOf(operandTypes[1 - index]) ? literalOperand(operandNodes[index]) ?? null : null));
         if (strictOperator && ['<', '>', '<=', '>='].includes(strictOperator)
-          && reportNumericUnion(strictOperator, operandTypes[0], operandTypes[1])) return neverType;
+          && reportNumericUnion(strictOperator, adopting[0] ? null : operandTypes[0], adopting[1] ? null : operandTypes[1], adopting[0], adopting[1])) return neverType;
         if (!operandTypes.some((type) => erasedKeepingBrand(type)?.Kind === 'union')) {
           for (const operand of operandTypes) checkNumericOperation(strictOperator, operand);
         }
@@ -34966,6 +35018,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return domains;
   };
+  /** The one type a literal, or every member of a set of literals, has; `undefined` for any other type. */
+  const literalBaseOf = (type: Known): TypeRecord | undefined => {
+    const members = (type?.Kind === 'union' ? type.Members : [type]) as readonly Known[];
+    const base = members[0]?.Kind === 'literal' ? members[0].Base as TypeRecord : undefined;
+    return base && members.every((member) => member?.Kind === 'literal' && SameType(member.Base as TypeRecord, base)) ? base : undefined;
+  };
   const singleNumericDomain = (type: TypeRecord): TypeRecord | null => {
     const domains = numericDomainsOf(type);
     return domains.length === 1 ? domains[0] : null;
@@ -35825,11 +35883,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const judgeTruthiness = (test: ParseNode): void => {
     const core = stripTest(test);
+    const reportSettled = (what: string, truthy: boolean): void => {
+      impossibleTestVerdicts.push({ node: core, fails: !truthy });
+      reportType('rt-constant-condition', test, 'a value of $1 is always $2, so the branch it guards is dead code', Value(what), Value(truthy ? 'truthy' : 'falsy'));
+    };
     {
       const enumLiteral = staticType(core) ? null : enumeratorLiteralOf(core);
       const settled = enumLiteral ? settledTruthiness(enumLiteral) : undefined;
       if (enumLiteral && settled !== undefined) {
-        reportType('rt-constant-condition', test, 'a value of $1 is always $2, so the branch it guards is dead code', Value(displayType(enumLiteral)), Value(settled ? 'truthy' : 'falsy'));
+        reportSettled(displayType(enumLiteral), settled);
         return;
       }
     }
@@ -35849,7 +35911,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // it is always truthy, even where #sec-static-iteration-contribution gives
     // it no Static Type.
     if (!t && core.type === 'ArrayLiteral') {
-      reportType('rt-constant-condition', test, 'a value of $1 is always $2, so the branch it guards is dead code', Value('an array literal'), Value('truthy'));
+      reportSettled('an array literal', true);
       return;
     }
     // #sec-narrowfrom: an untagged template literal with non-empty text is a
@@ -35858,12 +35920,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // length is non-zero and falsy where every one is zero.
     const lengths = exactLengthsOf(core);
     if (lengths && (lengths.every((l) => l !== 0) || lengths.every((l) => l === 0))) {
-      const truthy = lengths[0] !== 0;
-      reportType('rt-constant-condition', test, 'a value of $1 is always $2, so the branch it guards is dead code', Value(`a length of ${lengths.join(' or ')}`), Value(truthy ? 'truthy' : 'falsy'));
+      reportSettled(`a length of ${lengths.join(' or ')}`, lengths[0] !== 0);
       return;
     }
     if (core.type === 'TemplateLiteral' && templateAlwaysTruthy(core)) {
-      reportType('rt-constant-condition', test, 'a value of $1 is always $2, so the branch it guards is dead code', Value('a template with text'), Value('truthy'));
+      reportSettled('a template with text', true);
       return;
     }
     // #sec-narrowfrom: a class binding that no assignment in the program
@@ -35872,7 +35933,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!t && core.type === 'IdentifierReference' && classNodes.has(core.name)
         && ResolveBindingDeclaration(core, core.name)?.kind === 'class'
         && !assignedNames.has(core.name) && !assignedGlobalProperties.has(core.name) && !hasDirectEval) {
-      reportType('rt-constant-condition', test, 'a value of $1 is always $2, so the branch it guards is dead code', Value(`the class ${core.name}`), Value('truthy'));
+      reportSettled(`the class ${core.name}`, true);
       return;
     }
     if (!t || t.Kind === 'any') return;
@@ -35880,9 +35941,115 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!judged) return;
     const settled = scalarTruth(narrowableName(core) ?? NON_PATH, judged);
     if (settled === undefined) return;
-    reportType('rt-constant-condition', test, 'a value of $1 is always $2, so the branch it guards is dead code', Value(displayType(t)), Value(settled ? 'truthy' : 'falsy'));
+    reportSettled(displayType(t), settled);
   };
 
+  /** Whether a fact is held of some place that `among` admits. */
+  const factHeld = (among: (place: string) => boolean): boolean => [...captureFlow().values()]
+    .some((facts) => [...facts.keys()].some((place) => !place.includes('\u0000') && among(place)));
+  /**
+   * A value as a test of its members reads it: its object types, or its tuple
+   * types, as one, with each member at what all of them say of it. `empty`
+   * where they leave a member no value, and the type as it is where it has no
+   * such reading. A method is left out, which only says less.
+   */
+  const byMembers = (type: TypeRecord, within: readonly TypeRecord[] = []): TypeRecord | typeof empty => {
+    if (type.Kind === 'union') return unionOf((type.Members as TypeRecord[]).map((member) => byMembers(member, within)).filter((member): member is TypeRecord => member !== empty));
+    if (within.includes(type)) return type;
+    // A member that tests have narrowed is read by its own members.
+    const nested = (member: TypeRecord): TypeRecord | typeof empty => ((member.Kind === 'union' ? member.Members as TypeRecord[] : [member]).some((part) => part.Kind === 'intersection')
+      ? byMembers(member, [...within, type]) : member);
+    const meet = (first: TypeRecord | typeof empty, second: TypeRecord): TypeRecord | typeof empty => {
+      const both = first === empty ? empty : narrowToTested(first, second);
+      return both === empty ? empty : nested(both);
+    };
+    const shapes = (type.Kind === 'intersection' ? type.Members as TypeRecord[] : [type]).map((part) => structureOf(part));
+    const [first, ...rest] = shapes;
+    if (first?.Kind === 'tuple' && shapes.every((shape) => shape?.Kind === 'tuple' && shape.Elements.length === first.Elements.length && !shape.Elements.some((element) => element.Rest))) {
+      const types = first.Elements.map((element, index) => rest.reduce<TypeRecord | typeof empty>((held, shape) => meet(held, (shape as typeof first).Elements[index]!.Type), nested(element.Type)));
+      return types.includes(empty) ? empty : { ...first, Elements: first.Elements.map((element, index) => ({ ...element, Type: types[index] })) } as TypeRecord;
+    }
+    if (first?.Kind !== 'object' || !shapes.every((shape) => shape?.Kind === 'object')) return type;
+    const members = new Map<unknown, (typeof first.Properties)[number]>();
+    for (const property of shapes.flatMap((shape) => (shape as typeof first).Properties)) {
+      if (property.type.Kind === 'function') continue;
+      const held = members.get(property.key);
+      const optional = !!property.optional && (!held || !!held.optional);
+      const given = held ? meet(held.type, property.type) : nested(property.type);
+      if (given !== empty) members.set(property.key, { ...(held ?? property), type: given, optional });
+      else if (!optional) return empty;
+    }
+    return { ...first, Properties: [...members.values()] };
+  };
+  /**
+   * What is known of a value, with each member at what is held of it as well,
+   * so that `p.v === 3` says of `p` what `p is { v: 3 }` does.
+   */
+  const withHeldMembers = (place: string, type: TypeRecord): TypeRecord => {
+    if (type.Kind === 'union') return unionOf((type.Members as TypeRecord[]).map((member) => withHeldMembers(place, member))) as TypeRecord;
+    const memberAt = (key: string, given: TypeRecord): TypeRecord => {
+      const member = `${place}.${key}`;
+      const held = lookup(member);
+      const both = held && held.Kind !== 'any' ? narrowToTested(given, held) : given;
+      if (both === empty) return given;
+      return factHeld((name) => name.startsWith(`${member}.`)) ? withHeldMembers(member, both) : both;
+    };
+    const shape = byMembers(type);
+    if (shape === empty) return type;
+    if (shape.Kind === 'tuple') {
+      const Elements = shape.Elements.map((element, index) => (element.Rest ? element : { ...element, Type: memberAt(`[${index}]`, element.Type) }));
+      return CanonicalizeType({ ...shape, Elements } as TypeRecord);
+    }
+    if (shape.Kind !== 'object') return type;
+    const Properties = shape.Properties.map((property) => {
+      if (typeof property.key !== 'string') return property;
+      const given = property.optional ? unionOf([property.type, undefinedType]) as TypeRecord : property.type;
+      const held = memberAt(pathPropertyKey(property.key), given);
+      // A member that may be absent is read as it is declared.
+      return property.optional && narrowToTested(held, undefinedType) !== empty ? property : { ...property, type: held, optional: false };
+    });
+    return CanonicalizeType({ ...shape, Properties } as TypeRecord);
+  };
+  /**
+   * #sec-narrowing-flow: no place is written between the clauses of a reading,
+   * so what the tests before a test of an object have established of it and of
+   * its members settles it there. The declared type of its subject settles
+   * nothing, since an object is held to that at its boundary alone
+   * (#sec-narrowfrom).
+   */
+  const leavesNothing = (subject: ParseNode, edge: (type: TypeRecord) => TypeRecord | typeof empty | undefined): boolean => {
+    if (!readingAgain) return false;
+    const place = narrowableName(subject);
+    // Where the tests contradict the declared type, what they say is known.
+    const tested = (type: TypeRecord): TypeRecord => {
+      if (type.Kind === 'union') return unionOf((type.Members as TypeRecord[]).map(tested)) as TypeRecord;
+      if (type.Kind !== 'intersection' || byMembers(type) !== empty) return type;
+      const Members = (type.Members as TypeRecord[]).filter((part) => part.Kind !== 'nominal');
+      return Members.length > 0 ? CanonicalizeType({ Kind: 'intersection', Members } as TypeRecord) : type;
+    };
+    const read = (): TypeRecord | null => {
+      const type = (place === THIS_PATH ? lookup(place) : null) ?? staticType(subject);
+      return type && type.Kind !== 'any' ? tested(type) : null;
+    };
+    const settles = (type: TypeRecord): boolean => {
+      const left = edge(type);
+      return left === empty || (!!left && byMembers(left) === empty);
+    };
+    const known = read();
+    if (!known) return false;
+    let reading = (type: TypeRecord): TypeRecord => type;
+    if (!settles(known)) {
+      if (place === null || !factHeld((name) => `${name}.`.startsWith(`${place}.`) || place.startsWith(`${name}.`))) return false;
+      reading = (type) => withHeldMembers(place, type);
+      if (!settles(reading(known))) return false;
+    }
+    const facts = captureFlow();
+    restoreFlow();
+    const declared = read();
+    const open = !!declared && !settles(reading(declared));
+    restoreFlow(facts);
+    return open;
+  };
   /**
    * #sec-narrowfrom: report a narrowing form that decides a branch and whose
    * test can never succeed or can never fail. Compound tests judge their
@@ -35916,7 +36083,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       verdict = impossibleVerdict(source, fact.type, fact.excluded ?? fact.type);
     }
     if (!verdict) {
-      if (!fact.pattern) recordNarrowingMeet(source as TypeRecord, fact.type, fact.display ?? displayType(fact.type), !!fact.negated, site);
+      const { patternSubject } = fact;
+      const edge = (branch: 'whenTrue' | 'whenFalse') => (type: TypeRecord) => branchTypes({ ...fact, name: NON_PATH, subjectType: type })[branch];
+      if (patternSubject && leavesNothing(patternSubject, edge('whenTrue'))) pushImpossibleTest('never-succeeds', fact.display ?? displayType(fact.type), site);
+      else if (patternSubject && leavesNothing(patternSubject, edge('whenFalse'))) pushImpossibleTest('never-fails', fact.display ?? displayType(fact.type), site);
+      else if (!fact.pattern && !readingAgain) recordNarrowingMeet(source as TypeRecord, fact.type, fact.display ?? displayType(fact.type), !!fact.negated, site);
       return;
     }
     // The verdict is about the test as written: `!` and `!==` swap which
@@ -36765,7 +36936,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         [unparenthesized(eq.EqualityExpression), unparenthesized(eq.RelationalExpression)],
         [unparenthesized(eq.RelationalExpression), unparenthesized(eq.EqualityExpression)],
       ];
-      for (const [subject, against] of sides) {
+      const placeFact = (subject: ParseNode, against: ParseNode): NarrowingFact | undefined => {
         // `typeof x === "string"`: the string names the type.
         const tagOrigin = savedTypeofOperand(subject);
         if (tagOrigin || subject.type === 'UnaryExpression' && subject.operator === 'typeof') {
@@ -36778,7 +36949,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const operandName = subjectOf(operand);
           const tagValue = operandName === null ? undefined : literalValueOf(singleValueOperandType(against));
           if (operandName === null || !(tagValue instanceof JSStringValue)) {
-            continue;
+            return undefined;
           }
           const operandType = staticType(operand);
           const tag = tagValue.stringValue();
@@ -36830,31 +37001,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (t) {
             return { name: operandName, type: t, subjectType: operandType, negated: writtenNegated };
           }
-          continue;
+          return undefined;
         }
         // Through `narrowableName`, as the `is` and `typeof` forms already are,
         // so a member path narrows here too. It declines anything that could
         // name a different place on a second evaluation.
         //
-        // A DISCRIMINANT test is left alone. `s.kind === "circle"` over a union
-        // `s` narrows `s` to the arm, which is a different and older rule, and a
-        // fact keyed on `s.kind` displaces it - the whole record stops being
-        // narrowed and `s.r` is refused. Narrowing the discriminant itself would
-        // be correct in isolation and is worth strictly less than narrowing the
-        // record, so where the base is a union this arm declines and the
-        // discriminant rule runs.
+        // A DISCRIMINANT test, `s.kind === "circle"` over a union `s`, narrows
+        // `s` to the arm by a different and older rule, `recordFact` below. A
+        // fact about `s.kind` alone would displace it - the whole record would
+        // stop being narrowed and `s.r` be refused - so the two are returned
+        // together.
         const name = subjectOf(subject);
         // Two literals compared with each other are a constant expression, not
         // a test of a value, and so are two constants (Question O, O1).
         if (name === null || (name === NON_PATH && (isLiteralOperand(subject) || constantOperandCore(subject)))) {
-          continue;
-        }
-        if (subject.type === 'MemberExpression') {
-          const receiver = (subject as unknown as { MemberExpression?: ParseNode }).MemberExpression;
-          const receiverType = receiver ? staticType(receiver) : null;
-          if (receiverType?.Kind === 'union') {
-            continue;
-          }
+          return undefined;
         }
         // `x === null` and `x === undefined`, and the LOOSE forms, which test
         // for either: `x == null` is the idiom for "nullish" and narrows to
@@ -36898,7 +37060,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
         } else if (signedLiteral || named || constant) {
           let lit: Known = named ?? (constant ? { Kind: 'literal', Base: makePrimitive('number'), Value: Value(constant.value) } as TypeRecord : staticType(against));
-          const numericSource = source ? eraseMetadata(singleNumericDomain(source) ?? source) : null;
+          // A place an equality has narrowed to literals still reads the
+          // digits written beside it in the type those literals have.
+          const literalBase = literalBaseOf(source);
+          const numericSource = source ? eraseMetadata(singleNumericDomain(source) ?? literalBase ?? source) : null;
           // A literal beside a union of several numeric types takes the type
           // of the value it is compared with when the comparison runs
           // (#sec-literal-propagation), so it is read at each of them: `x ===
@@ -36927,7 +37092,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const digits = foldDecimal(against);
             // Equality admits both signs of zero. Without an exact constant,
             // retain the subject type rather than assert a Number refinement.
-            if (!digits || digits.sig === 0n) return undefined;
+            if (!digits || digits.sig === 0n) {
+              const zero = digits && literalBase && source ? (source.Kind === 'union' ? source.Members : [source])
+                .map((member) => isNumericZero((member as { Value?: unknown }).Value)) : [];
+              if (!zero.length || (zero.includes(true) && zero.includes(false))) return undefined;
+              const sense = negated !== inverted;
+              return { name, type: lit as TypeRecord, subjectType: staticType(subject), negated: sense,
+                verdict: zero[0] !== sense ? 'never-fails' : 'never-succeeds', display: LiteralOperandText(against) };
+            }
             // Question BK: a literal the type cannot hold is equal to none of
             // its values, so the test can never succeed, as `x === 300` for a
             // `uint8` cannot; `if (d === 1e400)` was refused as out of range,
@@ -36978,47 +37150,71 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const bigIntAdopted = lit?.Kind === 'literal' && lit.Value instanceof NumberValue ? bigIntOperandValue(against, staticType(subject), subject) : null;
           if (bigIntAdopted !== null) lit = bigIntLiteralType(bigIntAdopted);
           if (lit && (!loose || sameEqualityBase(source, lit))) {
-            return { name, type: lit as TypeRecord, subjectType: staticType(subject), negated: negated !== inverted,
+            // Either sign of a zero equals the other (#sec-narrowing-flow).
+            const type = strictEvidenceType(lit);
+            return { name, type, subjectType: staticType(subject), negated: negated !== inverted,
+              ...(type === lit ? {} : { display: displayType(lit) }),
               ...(name !== NON_PATH && dataValuePlace(subject) && !changesPlace(against, name)
                 ? { scalarExclusion: lit as TypeRecord } : {}) };
           }
         }
-      }
+        return undefined;
+      };
       // A DISCRIMINANT: `x.kind === 'a'` over a union of object types keeps the
       // members whose `kind` admits that literal. The subject is a property
       // access rather than a binding, and what narrows is the OBJECT, which is
       // what makes a tagged union usable.
-      for (const [subject, against] of sides) {
+      const recordFact = (subject: ParseNode, against: ParseNode): NarrowingFact | undefined => {
         if (subject.type !== 'MemberExpression') {
-          continue;
+          return undefined;
         }
         const me = subject as ParseNode.MemberExpression;
         const key = me.IdentifierName?.name ?? (me.Expression ? stableStringKey(me.Expression) : null);
         if (!me.MemberExpression || key === null) {
-          continue;
+          return undefined;
         }
         // The record is any path, `this.shape.kind` as much as `s.kind`.
         const objName = narrowableName(me.MemberExpression);
         if (objName === null) {
-          continue;
+          return undefined;
         }
         const objType = lookup(objName) ?? staticType(me.MemberExpression);
         if (!objType || objType.Kind !== 'union') {
-          continue;
+          return undefined;
         }
         const discriminant = singleValueOperandType(against) ?? staticType(against);
         if (!discriminant || (discriminant.Kind !== 'literal'
           && !(discriminant.Kind === 'primitive' && ['null', 'undefined'].includes(discriminant.Name)))) {
-          continue;
+          return undefined;
         }
         if (loose && !objType.Members.every((member) => {
           const shape = structureOf(member);
           const property = shape?.Kind === 'object' ? shape.Properties.find((p) => p.key === key) : undefined;
           return sameEqualityBase(property?.type, discriminant);
-        })) continue;
+        })) return undefined;
         const propertyOf = (m: TypeRecord): TypeRecord | undefined => {
+          // A class or an interface that a test has narrowed is an intersection.
+          if (m.Kind === 'intersection') {
+            return (m.Members as TypeRecord[]).map(propertyOf).reduce((first, second) => {
+              const both = first && second ? narrowToTested(first, second) : first ?? second;
+              return both === empty ? unionOf([first!, second!]) as TypeRecord : both;
+            });
+          }
           const shape = structureOf(m as Known);
-          return shape?.Kind === 'object' ? shape.Properties.find((pp) => pp.key === key)?.type : undefined;
+          const property = shape?.Kind === 'object' ? shape.Properties.find((pp) => pp.key === key) : undefined;
+          // An optional member reads as `undefined` where it is absent.
+          return property?.optional ? unionOf([property.type, makePrimitive('undefined')]) as TypeRecord : property?.type;
+        };
+        // A numeric literal is read at the numeric type of the value it is
+        // compared with, `undefined` where that type reads it from its digits.
+        const discriminantAt = (prop: TypeRecord): TypeRecord | null | undefined => {
+          if (discriminant.Kind !== 'literal' || !(discriminant.Value instanceof NumberValue)) return discriminant;
+          for (const member of (prop.Kind === 'union' ? prop.Members : [prop]) as TypeRecord[]) {
+            const type = eraseMetadata((member.Kind === 'literal' && member.Base ? member.Base : member) as TypeRecord);
+            if (type.Kind === 'primitive' && ['bigint', 'rational', 'complex'].includes(type.Name)) return undefined;
+          }
+          const domains = numericDomainsOf(prop);
+          return domains.length ? literalAtNumericDomains(discriminant, against, domains) : discriminant;
         };
         // #sec-narrowing, the `v.p === e` row: the true branch keeps the members
         // whose `p` admits the literal, and the false branch loses only the
@@ -37026,11 +37222,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // literal can reach either branch.
         const kept = objType.Members.filter((m) => {
           const prop = propertyOf(m as TypeRecord);
-          return prop ? IsAssignable(discriminant as TypeRecord, prop) : false;
+          const literal = prop && discriminantAt(prop);
+          return !!prop && literal !== null && (!literal || IsAssignable(literal, prop));
         });
         const exact = objType.Members.filter((m) => {
           const prop = propertyOf(m as TypeRecord);
-          return !!prop && IsSubtype(prop, discriminant as TypeRecord, []);
+          const literal = prop && discriminantAt(prop);
+          return !!prop && !!literal && IsSubtype(prop, literal, []);
         });
         const writtenNegated = negated !== inverted;
         // No member admits the literal, so the test can never succeed; every
@@ -37043,9 +37241,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (exact.length === objType.Members.length) {
           return { name: objName, type: discriminant as TypeRecord, subjectType: objType, negated: writtenNegated, verdict: writtenNegated ? 'never-succeeds' as const : 'never-fails' as const, display: displayType(discriminant as TypeRecord) };
         }
-        if (kept.length === 0) {
-          continue;
-        }
         return {
           name: objName,
           type: CanonicalizeType({ Kind: 'union', Members: kept }),
@@ -37053,6 +37248,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           subjectType: objType,
           negated: writtenNegated,
         };
+      };
+      for (const [subject, against] of sides) {
+        const whole = recordFact(subject, against);
+        const own = whole?.verdict ? undefined : placeFact(subject, against);
+        if (!whole || !own || own.name === NON_PATH) {
+          if (whole ?? own) return whole ?? own;
+          continue;
+        }
+        // `x.kind` is a place of its own, so the `v === e` row reads it as
+        // well: a member whose `kind` is wider than the literal leaves it open.
+        const { source } = branchTypes(own);
+        return own.verdict || impossibleVerdict(source, own.type, own.excluded ?? own.type) ? own : { ...whole, additional: [own] };
       }
     }
     // #sec-declared-narrowing: a
@@ -37082,7 +37289,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     // #sec-falsy-and-truthy-parts: falsity can mean false, zero or an empty
     // string as well as absence. Keep both representable parts of the domain.
-    const bareName = e.type === 'IdentifierReference' || e.type === 'MemberExpression'
+    const bareName = e.type === 'IdentifierReference' || e.type === 'MemberExpression' || (e.type === 'ThisExpression' && whereClauseWalkDepth > 0)
       || (anyOperand && (e.type === 'CallExpression' || e.type === 'OptionalExpression')) ? subjectOf(e) : null;
     if (bareName !== null && !isLiteralOperand(e)) {
       const source = staticType(e);
@@ -37269,7 +37476,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     flowLive = live;
     return changed;
   };
-  type CapturedPlace = { name: string, owner: Frame, marker: string, data: boolean };
+  type CapturedPlace = {
+    name: string, owner: Frame, marker: string, data: boolean,
+    /** The place of the object, where what is captured is its members. */
+    object?: string,
+  };
   // A repeated accessor read need not reproduce its captured result even
   // when no source assignment names that property. New value correlations
   // require a binding or an established data slot, not an open shape alone.
@@ -37306,6 +37517,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     declareNarrowed(origin.marker, anyTypeRecord);
     capturedPlaces.add(origin);
     return origin;
+  };
+  /** Capture the members of the object a place holds: a call or a store can write one of them and leave the place as it was. */
+  const captureMembers = (expression: ParseNode): CapturedPlace | undefined => {
+    const object = narrowableName(expression);
+    if (object === null) return undefined;
+    const type = staticType(expression);
+    if (type && (type.Kind === 'union' ? type.Members : [type]).every((member) => cannotBeObject(member as TypeRecord))) return undefined;
+    const name = `${object}.\u0000members`;
+    const origin = { name, owner: flowOwner(name), marker: `${name}.\u0000capture${capturedPlaceSerial++}`, data: false, object };
+    declareNarrowed(origin.marker, anyTypeRecord);
+    capturedPlaces.add(origin);
+    return origin;
+  };
+  /** A store may have written a member of any object. */
+  const invalidateCapturedMembers = (): void => {
+    for (const origin of capturedPlaces) if (origin.object !== undefined) invalidateNarrowing(origin.name);
   };
   const placeStillCaptured = (origin: CapturedPlace | undefined): origin is CapturedPlace => !!origin
     && flowOwner(origin.name) === origin.owner && !!captureFlow().get(origin.owner)?.has(origin.marker);
@@ -37974,6 +38201,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // Type queries use the same edge algebra without executing the checker
   // walk recursively. Effects may widen facts; queries never publish them.
   const previewFlowEffects = (node: ParseNode): void => {
+    if (readingAgain) return;
     transferAggregateEffects(node);
     for (const name of flowWrites(node)) {
       invalidateNarrowing(name);
@@ -37985,6 +38213,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       invalidateCapturedAliases();
     }
     if (containsPropertyRead(node, true)) invalidateCapturedReads();
+  };
+
+  /** Check an operand of a test where the test is judged, and take only its effects on the facts anywhere else. */
+  const passOperand = (operand: ParseNode, visit: boolean): void => {
+    if (visit && !readingAgain) walk(operand);
+    else previewFlowEffects(operand);
   };
 
   type CompletionTest = { deciding: boolean, truthiness: boolean, results: (TestFlow & { truth?: boolean })[] };
@@ -38129,9 +38363,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const skipped: FlowFacts[] = [];
     const origins: CapturedPlace[] = [];
     if (visit) checkOptionalReceiver(node);
-    const view = optionalChainView(node, visit, skipped, true, origins);
+    const view = optionalChainView(node, visit && !readingAgain, skipped, true, origins);
     const clearAccessors = () => {
-      for (const origin of origins) if (!origin.data) invalidateNarrowing(origin.name);
+      for (const origin of origins) if (!origin.data && !readingAgain) invalidateNarrowing(origin.name);
     };
     const edges = effectOnTest({ whenTrue: normalFlow(), whenFalse: joinFlow(skipped) }, clearAccessors);
     clearAccessors();
@@ -38373,7 +38607,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (testWalkDepth === 0) logicalOperandTypes = new Map();
     testWalkDepth += 1;
     try {
-      return walkTestInner(test, deciding, truthiness, visit);
+      if (!readingAgain || !visit) return walkTestInner(test, deciding, truthiness, visit);
+      const from = impossibleTestVerdicts.length;
+      const result = walkTestInner(test, true, true, true);
+      const verdicts = impossibleTestVerdicts.slice(from).filter((verdict) => verdict.node === test);
+      return {
+        whenTrue: verdicts.some((verdict) => verdict.fails) ? undefined : result.whenTrue,
+        whenFalse: verdicts.some((verdict) => !verdict.fails) ? undefined : result.whenFalse,
+      };
     } finally {
       testWalkDepth -= 1;
       if (testWalkDepth === 0) logicalOperandTypes = null;
@@ -38388,11 +38629,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const domains = independent && independentDomains(independent);
     const reads = { incomplete: false };
     let pending = false;
-    const defer = visit && inferenceDepth === 0 && deferredTestDepth === 0 && !incomplete
+    const defer = visit && !readingAgain && inferenceDepth === 0 && deferredTestDepth === 0 && !incomplete
       && flowWrites(test).size === 0 && !containsPropertyRead(test)
       && !containsDeferredTestBoundary(test);
     const context = defer ? captureInitializerContext() : undefined;
     const mark = errors.length;
+    const logged = impossibleTestVerdicts.length;
     if (context) deferredTestDepth += 1;
     let result: TestFlow;
     // Composite tests revoke input proofs in the component that consumes
@@ -38417,6 +38659,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       flowReadCollectors.pop();
       if (independent) independentTestInputs.pop();
     }
+    // A verdict over an unfinished input decides nothing yet.
+    if (readingAgain && (pending || reads.incomplete)) impossibleTestVerdicts.length = logged;
     // Preserve completed component outputs before a later sibling can
     // introduce an unfinished input. Completion does not depend on when
     // another transfer first needs replay.
@@ -38524,6 +38768,220 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     readonly returnType?: Known | null;
   }
   /**
+   * #sec-narrowing-flow: the clauses judged as one sequence so far, each with
+   * the reading its judgment gave it and the places it reads, captured before
+   * it was judged. A sequence already refused is not read again.
+   */
+  interface ClauseSequence {
+    readonly clauses: SequenceClause[];
+    readonly captured: CapturedPlace[];
+    refused: boolean;
+  }
+  interface SequenceClause {
+    readonly clause: ParseNode.WhereClause;
+    readonly read: () => TestFlow | undefined;
+    readonly places: readonly CapturedPlace[];
+  }
+  const emptySequence = (): ClauseSequence => ({ clauses: [], captured: [], refused: false });
+  const releaseSequence = (sequence: ClauseSequence): void => sequence.captured.forEach((place) => capturedPlaces.delete(place));
+  /** Run a reading of clauses already judged, which leaves nothing behind but its answer. */
+  const readAgain = <T,>(reading: () => T): T => {
+    const outer = readingAgain;
+    const mark = errors.length;
+    const logged = impossibleTestVerdicts.length;
+    const entry = captureFlow();
+    const live = flowLive;
+    const exits = flowExits;
+    let answer: T;
+    readingAgain = true;
+    flowExits = [];
+    try {
+      speculate(() => {
+        answer = reading();
+        return false;
+      });
+    } finally {
+      readingAgain = outer;
+      errors.splice(mark);
+      impossibleTestVerdicts.length = logged;
+      typeRevision += 1;
+      restoreFlow(entry);
+      flowLive = live;
+      flowExits = exits;
+    }
+    return answer!;
+  };
+  /** Whether two sets of facts are the same, the ones the checker encodes in literals compared by what they encode. */
+  const sameFacts = (first: FlowFacts, second: FlowFacts): boolean => {
+    const encoded = (type: TypeRecord): Set<unknown> => new Set((type.Kind === 'union' ? type.Members : [type])
+      .map((member) => (member.Kind === 'literal' ? (member as { Value?: unknown }).Value : undefined)));
+    const same = (a: TypeRecord, b: TypeRecord): boolean => {
+      if (a === b) return true;
+      const values = encoded(a);
+      if (![...values].every((value) => typeof value === 'string' || typeof value === 'bigint')) return SameType(a, b);
+      const others = encoded(b);
+      return values.size === others.size && [...values].every((value) => others.has(value));
+    };
+    return first.size === second.size && [...first].every(([owner, facts]) => {
+      const others = second.get(owner);
+      return others?.size === facts.size && [...facts].every(([name, type]) => others.has(name) && same(type, others.get(name)!));
+    });
+  };
+  /**
+   * #sec-shared-stability: another thread may write a slot of a ~shared~ type
+   * at any time, so what one clause found there is nothing to the next.
+   */
+  const readsSharedSlot = (predicate: ParseNode): boolean => {
+    const shared = (type: Known, seen: Set<TypeRecord>): boolean => {
+      if (!type || seen.has(type)) return false;
+      seen.add(type);
+      if (type.Kind === 'shared') return true;
+      if (type.Kind === 'union' || type.Kind === 'intersection') return (type.Members as TypeRecord[]).some((member) => shared(member, seen));
+      const shape = structureOf(type);
+      if (shape?.Kind === 'object') return shape.Properties.some((property) => property.type.Kind !== 'function' && shared(property.type, seen));
+      if (shape?.Kind === 'tuple') return shape.Elements.some((element) => shared(element.Type, seen));
+      return shape?.Kind === 'array' && shared(shape.Element, seen);
+    };
+    const { places, tested } = placesRead(predicate);
+    const facts = captureFlow();
+    restoreFlow();
+    const found = places.some((place) => staticType(place)?.Kind === 'shared') || tested.some((object) => shared(staticType(object), new Set()));
+    restoreFlow(facts);
+    return found;
+  };
+  /**
+   * #sec-narrowing-flow: read the clauses of a sequence again in order, each
+   * under the facts then held, until a reading adds none and at most once for
+   * each clause. Answers the first that can no longer hold. A clause one of
+   * whose places may have been written since is left out, and so is one that
+   * reads a shared slot, which is looked for only where it can matter.
+   */
+  const clauseRuledOut = (sequence: readonly SequenceClause[], among = sequence): ParseNode.WhereClause | undefined => {
+    const entry = captureFlow();
+    const written = new Set(sequence.flatMap(({ places }) => places.filter((place) => flowOwner(place.name) !== place.owner
+      || !entry.get(place.owner)?.has(place.marker))));
+    const current = among.filter(({ places }) => !places.some((place) => written.has(place)));
+    const failed = readAgain(() => {
+      forgetWrittenObjects(written);
+      let held = captureFlow();
+      for (let pass = 0; pass < sequence.length; pass += 1) {
+        for (const { clause, read } of current) {
+          const facts = captureFlow();
+          const outcome = read();
+          if (outcome && !outcome.whenTrue) return clause;
+          resumeFlow(outcome?.whenTrue ?? facts);
+        }
+        const facts = captureFlow();
+        if (sameFacts(held, facts)) break;
+        held = facts;
+      }
+      return undefined;
+    });
+    const stable = failed ? among.filter(({ clause }) => !readsSharedSlot(clause.RefinementPredicate as ParseNode)) : among;
+    return stable.length === among.length ? failed : clauseRuledOut(sequence, stable);
+  };
+  /** An object is no longer known to be what a test found it to be where one of its members can have been written since. */
+  const forgetWrittenObjects = (places: Iterable<CapturedPlace>): void => {
+    for (const place of places) {
+      const { object } = place;
+      if (object !== undefined && !placeStillCaptured(place)) dropPlaceType(object);
+    }
+  };
+  /** Forget what is known of the type of one place, and keep what is known of its members. */
+  const dropPlaceType = (name: string): void => {
+    typeRevision += 1;
+    for (let i = frames.length - 1; i >= 0; i -= 1) {
+      const frame = frames[i] as Frame & { narrowed?: Set<string> };
+      if (frame.narrowed?.delete(name)) {
+        const declared = narrowedDeclarations.get(frame)?.get(name);
+        if (declared) frame.bindings.set(name, declared);
+        else frame.bindings.delete(name);
+        narrowedDeclarations.get(frame)?.delete(name);
+      }
+      if (frame.declaredNames.has(name)) break;
+    }
+  };
+  /**
+   * The parts of a predicate that name a place, whose values its tests read,
+   * and the objects whose members they read. The method a call selects is no
+   * such part.
+   */
+  const placesRead = (predicate: ParseNode): { places: ParseNode[], objects: ParseNode[], tested: ParseNode[] } => {
+    const places: ParseNode[] = [];
+    const objects: ParseNode[] = [];
+    const tested: ParseNode[] = [];
+    const visit = (value: unknown): void => {
+      if (!value || typeof value !== 'object') return;
+      if (Array.isArray(value)) {
+        value.forEach(visit);
+        return;
+      }
+      const node = value as ParseNode;
+      if (typeof node.type !== 'string') return;
+      if (node.type === 'CallExpression' && node.CallExpression.type === 'MemberExpression') {
+        visit(node.CallExpression.MemberExpression);
+        visit(node.CallExpression.Expression);
+        visit(node.Arguments);
+        return;
+      }
+      if (['IdentifierReference', 'MemberExpression', 'ThisExpression', 'ContractReturn'].includes(node.type) && narrowableName(node) !== null) {
+        places.push(node);
+        for (let read = node; read.type === 'MemberExpression';) {
+          read = unparenthesized(read.MemberExpression);
+          objects.push(read);
+        }
+        return;
+      }
+      if (node.type === 'IsExpression' || node.type === 'MatchExpression') tested.push(node.Expression);
+      if (node.type === 'RelationalExpression' && node.operator === 'in') tested.push(node.ShiftExpression);
+      for (const [key, child] of Object.entries(node)) if (!['parent', 'location', 'sourceText', 'strict'].includes(key)) visit(child);
+    };
+    visit(predicate);
+    return { places, objects: [...objects, ...tested], tested };
+  };
+  /**
+   * #sec-narrowing-flow: a function's body runs after its entry clauses, so
+   * what is known of a place the body may write, a member or a binding it
+   * assigns, does not pass between them and a clause judged after it or an
+   * application inside it. The bindings are those `site` reads.
+   */
+  const dropBodyWrites = (site: ParseNode): void => {
+    for (const facts of captureFlow().values()) {
+      for (const key of facts.keys()) {
+        const place = key.split('.\u0000')[0]!;
+        if (place.includes('.') || lexicalMutations.exposedParameters.has(place) || !(lexicalUnassigned(site, place) ?? !assignedNames.has(place))) {
+          invalidateNarrowing(place);
+        }
+      }
+    }
+    invalidateCapturedMembers();
+  };
+  /** Take the effects of a clause that is not judged, since it runs between the others. */
+  const passClause = (predicate: ParseNode): void => {
+    previewFlowEffects(predicate);
+    if (whereClauseAssigns(predicate)) invalidateCapturedMembers();
+  };
+  /**
+   * Read one more clause of a sequence under the facts held, and keep the
+   * facts it leaves. A contract may run any code, so the places it reads are
+   * captured; a compile-time evaluable predicate writes none.
+   */
+  const takeClause = (sequence: ClauseSequence, clause: ParseNode.WhereClause, read: () => TestFlow | undefined, evaluable: boolean): TestFlow | undefined => {
+    const predicate = clause.RefinementPredicate as ParseNode;
+    const reads = evaluable ? null : placesRead(predicate);
+    const places = reads ? [...reads.places.map(capturePlace), ...reads.objects.map(captureMembers)].flatMap((place) => place ?? []) : [];
+    sequence.captured.push(...places);
+    const outcome = read();
+    if (whereClauseAssigns(predicate)) invalidateCapturedMembers();
+    // One that explicit constants keep from holding, such as `where false`,
+    // keeps its written meaning and is no part of the sequence.
+    if (outcome?.whenTrue) {
+      resumeFlow(outcome.whenTrue);
+      if (!whereClauseAssigns(predicate)) sequence.clauses.push({ clause, read, places });
+    }
+    return outcome;
+  };
+  /**
    * #sec-where-clauses: the conditional form's AssignmentExpression decides a
    * branch and a `match` predicate's patterns are pattern positions, so both
    * are judged as they are in any other position. A branch predicate is
@@ -38562,6 +39020,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // `else` holding where the test fails. Neither selected arm is an
       // unconditional premise of a later clause; their join is.
       const before = captureFlow();
+      const live = flowLive;
       const outcome = walkWhereClause(conditional.Test as ParseNode);
       let consequent: TestFlow | undefined = { whenTrue: undefined, whenFalse: undefined };
       let alternate: TestFlow | undefined = conditional.Alternate
@@ -38569,15 +39028,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         : { whenTrue: outcome.whenFalse, whenFalse: undefined };
       try {
         if (outcome.whenTrue) {
-          restoreFlow(outcome.whenTrue);
+          resumeFlow(outcome.whenTrue);
           consequent = walkRefinementPredicate(conditional.Consequent as ParseNode);
         }
         if (conditional.Alternate && outcome.whenFalse) {
-          restoreFlow(outcome.whenFalse);
+          resumeFlow(outcome.whenFalse);
           alternate = walkRefinementPredicate(conditional.Alternate as ParseNode, discriminating);
         }
       } finally {
         restoreFlow(before);
+        flowLive = live;
       }
       // A branch whose predicate establishes no outcome leaves the clause
       // without one, so a later clause reads the facts before it.
@@ -38703,6 +39163,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     for (const ancestor of ancestors) if (pushTypeParameterScopeOf(ancestor)) enclosingScopes += 1;
     const pushedScope = pushTypeParameterScopeOf(signature);
+    invalidateNarrowing(THIS_PATH);
     frames.push(emptyFrame());
     try {
       const formals = new Set<string>();
@@ -38722,8 +39183,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // an enclosing generic declaration: its value parameters are subjects
       // at their domains, and its clauses are premises.
       const enclosing = enclosingGenericPremises(signature, clauses[0]!.RefinementPredicate as ParseNode);
-      walkEnclosingPremises(enclosing.clauses);
-      walkDeclarationClauses(signature, clauses, { formals, valueParameters: new Set([...valueTypeParameterNames(signature), ...enclosing.valueParameters]), returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result : null, thisType: declaredReceiverOf(signature) });
+      const premises = walkPremises(enclosing.clauses);
+      walkDeclarationClauses(signature, clauses, { formals, valueParameters: new Set([...valueTypeParameterNames(signature), ...enclosing.valueParameters]), returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result : null, thisType: declaredReceiverOf(signature) }, premises);
       // Only the real constructor runs its defaults. A view's initializer
       // grants omission and cannot supply a known argument to its predicate.
       if (signature.type === 'MethodSignature' && !construct) recordDefaultWhereChecks(signature, clauses, parameters);
@@ -38875,17 +39336,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * position and each fixed value as its constant, since the primary binds
    * before a specialization is matched.
    */
-  const walkPrimaryPremises = (specialization: ParseNode): void => {
+  const walkPrimaryPremises = (specialization: ParseNode, sequence: ClauseSequence): ClauseSequence => {
     const listOf = (node: ParseNode | undefined) => (node as { TypeParameters?: ParseNode.TypeParameters | null } | undefined)?.TypeParameters ?? null;
     const list = listOf(specialization);
-    if (!list || list.ListKind !== 'specialization' || !/^Class/.test(specialization.type)) return;
+    if (!list || list.ListKind !== 'specialization' || !/^Class/.test(specialization.type)) return sequence;
     const primaryNode = DeclarationGroup(specialization).find((candidate) => {
       const candidateList = listOf(candidate);
       return candidateList && candidateList.ListKind !== 'specialization' && candidateList.ListKind !== 'mixed';
     });
     const primary = listOf(primaryNode);
     const clauses = (primaryNode as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } } | undefined)?.ClassTail?.WhereClauses ?? [];
-    if (!primaryNode || !primary || clauses.length === 0) return;
+    if (!primaryNode || !primary || clauses.length === 0) return sequence;
     const places = new Map<ParseNode.TypeParameter, string>();
     const constants = new Map<ParseNode.TypeParameter, TypeRecord>();
     ((list as { SpecializationEntryList?: readonly ParseNode[] }).SpecializationEntryList ?? []).forEach((entry, position) => {
@@ -38900,33 +39361,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const resolved = pattern ? resolveType(pattern as ParseNode.Type) : null;
       if (resolved?.Kind === 'literal') constants.set(parameter, resolved);
     });
-    if (places.size === 0) return;
-    const priorPlaces = retainedParameterPlaces;
-    const priorConstants = retainedParameterConstants;
-    retainedParameterPlaces = places;
-    retainedParameterConstants = constants;
-    const mark = errors.length;
-    try {
-      for (const clause of clauses) {
-        const predicate = clause.RefinementPredicate as ParseNode;
-        if (whereClauseNamesThis(predicate) || whereClauseNamesReturn(predicate) || whereClauseAssigns(predicate)) continue;
-        // A premise only where every parameter it reads has a place or a constant here.
-        const open = LexicalFreeReferences(predicate).some((reference) => {
-          const binding = ResolveBindingDeclaration(reference, reference.name);
-          if (binding?.kind !== 'type-parameter' || binding.node !== primaryNode) return false;
-          const parameter = primary.TypeParameterList.find((candidate) => candidate.BindingIdentifier.name === reference.name);
-          return !parameter || (!places.has(parameter) && !constants.has(parameter));
-        });
-        if (open) continue;
-        const outcome = walkRefinementPredicate(predicate);
-        if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
-      }
-    } finally {
-      retainedParameterPlaces = priorPlaces;
-      retainedParameterConstants = priorConstants;
-      errors.splice(mark);
-    }
+    if (places.size === 0) return sequence;
+    const premises = clauses.filter((clause) => {
+      const predicate = clause.RefinementPredicate as ParseNode;
+      if (whereClauseNamesThis(predicate) || whereClauseNamesReturn(predicate) || whereClauseAssigns(predicate)) return false;
+      // A premise only where every parameter it reads has a place or a constant here.
+      return LexicalFreeReferences(predicate).every((reference) => {
+        const binding = ResolveBindingDeclaration(reference, reference.name);
+        if (binding?.kind !== 'type-parameter' || binding.node !== primaryNode) return true;
+        const parameter = primary.TypeParameterList.find((candidate) => candidate.BindingIdentifier.name === reference.name);
+        return !!parameter && (places.has(parameter) || constants.has(parameter));
+      });
+    });
+    return walkPremises(premises, sequence, boundTo(places, constants));
   };
+  /** Read a clause with each value parameter of its declaration as the place or the constant it is bound to. */
+  const boundTo = (places: Map<ParseNode.TypeParameter, string>, constants: Map<ParseNode.TypeParameter, TypeRecord>) => (
+    (clause: ParseNode.WhereClause) => (): TestFlow | undefined => {
+      const priorPlaces = retainedParameterPlaces;
+      const priorConstants = retainedParameterConstants;
+      retainedParameterPlaces = places;
+      retainedParameterConstants = constants;
+      typeRevision += 1;
+      try {
+        return walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
+      } finally {
+        retainedParameterPlaces = priorPlaces;
+        retainedParameterConstants = priorConstants;
+        typeRevision += 1;
+      }
+    });
   /**
    * The positions a specialization list gives its owner's parameters: a fixed
    * argument, a fixed value as a constant, or a capture as a place at its
@@ -38981,42 +39445,27 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     positions: NonNullable<ReturnType<typeof listPositionsOf>>): boolean => {
     if (positions.places.size === 0) return true;
     const ownerList = (ownerNode as { TypeParameters?: ParseNode.TypeParameters | null }).TypeParameters?.TypeParameterList ?? [];
+    const judged = (clause: ParseNode.WhereClause): boolean => {
+      const predicate = clause.RefinementPredicate as ParseNode;
+      return !whereClauseNamesThis(predicate) && !whereClauseNamesReturn(predicate) && !whereClauseAssigns(predicate);
+    };
     const before = captureFlow();
-    const wasJudging = judgingRetainedObligations;
-    const priorPlaces = retainedParameterPlaces;
-    const priorConstants = retainedParameterConstants;
     const mark = errors.length;
     frames.push(emptyFrame());
     try {
-      judgingRetainedObligations = true;
       for (const [name, domain] of positions.domains) declare(name, domain);
       const ownClauses = (caseNode as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses
         ?? (caseNode as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } }).ClassTail?.WhereClauses ?? [];
-      for (const clause of ownClauses) {
-        const predicate = clause.RefinementPredicate as ParseNode;
-        if (whereClauseNamesThis(predicate) || whereClauseNamesReturn(predicate) || whereClauseAssigns(predicate)) continue;
-        const outcome = walkRefinementPredicate(predicate);
-        if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
-      }
-      retainedParameterPlaces = positions.places;
-      retainedParameterConstants = positions.constants;
-      for (const clause of ownerClauses) {
-        const predicate = clause.RefinementPredicate as ParseNode;
-        if (whereClauseNamesThis(predicate) || whereClauseNamesReturn(predicate) || whereClauseAssigns(predicate)) continue;
-        // Only a clause every parameter of which has a place or a constant here.
-        const open = ownerParametersRead(predicate, ownerNode).some((reference) => {
-          const parameter = ownerList.find((candidate) => candidate.BindingIdentifier.name === reference.name);
-          return !parameter || (!positions.places.has(parameter) && !positions.constants.has(parameter));
-        });
-        if (open) continue;
-        const outcome = walkRefinementPredicate(predicate);
-        if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
-      }
-      return ![...positions.places.values()].some((place) => piecesFact(place)?.length === 0);
+      // Only a clause that reads a captured position, and every parameter of
+      // which has a place or a constant here.
+      const read = ownerClauses.filter((clause) => {
+        const parameters = ownerParametersRead(clause.RefinementPredicate as ParseNode, ownerNode)
+          .map((reference) => ownerList.find((candidate) => candidate.BindingIdentifier.name === reference.name));
+        return judged(clause) && parameters.some((parameter) => parameter && positions.places.has(parameter))
+          && parameters.every((parameter) => parameter && (positions.places.has(parameter) || positions.constants.has(parameter)));
+      });
+      return canHoldAfter(walkPremises(ownClauses.filter(judged)), read, boundTo(positions.places, positions.constants));
     } finally {
-      retainedParameterPlaces = priorPlaces;
-      retainedParameterConstants = priorConstants;
-      judgingRetainedObligations = wasJudging;
       frames.pop();
       errors.splice(mark);
       restoreFlow(before);
@@ -39097,19 +39546,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const a = clausesOf(first);
     const b = clausesOf(second);
     if (a.length === 0 || b.length === 0) return false;
-    const capturesOf = (node: ParseNode): string[] => SpecializationPatternsOf((node as { TypeParameters: ParseNode.TypeParameters }).TypeParameters)
-      .map((pattern) => (pattern.type === 'CaptureBinding' ? (pattern as unknown as ParseNode.CaptureBinding).BindingIdentifier.name : ''));
+    const capturesOf = (node: ParseNode): (ParseNode.CaptureBinding | undefined)[] => SpecializationPatternsOf((node as { TypeParameters: ParseNode.TypeParameters }).TypeParameters)
+      .map((pattern) => (pattern.type === 'CaptureBinding' ? pattern as unknown as ParseNode.CaptureBinding : undefined));
     let disjoint = false;
     const before = captureFlow();
     const mark = errors.length;
-    const logged = impossibleTestVerdicts.length;
-    const depth = frames.length;
     frames.push(emptyFrame());
     try {
-      const names = capturesOf(first);
-      const otherNames = capturesOf(second);
-      const correspondence = new Map(names.flatMap((name, i) => name && otherNames[i] ? [[name, otherNames[i]] as const] : []));
-      if (!correspondence.size) return false;
+      const captures = capturesOf(first);
+      // Each capture of the second reads as the first's in its position.
+      const places = new Map<ParseNode.TypeParameter, string>();
+      const left = new Set<string>();
+      const right = new Set<string>();
+      capturesOf(second).forEach((capture, i) => {
+        const corresponding = captures[i];
+        if (!capture || !corresponding) return;
+        places.set(capture as unknown as ParseNode.TypeParameter, corresponding.BindingIdentifier.name);
+        left.add(corresponding.BindingIdentifier.name);
+        right.add(capture.BindingIdentifier.name);
+      });
+      if (!places.size) return false;
       for (const [name, domain] of captureDomainsOf(first)) declare(name, domain);
       const usable = (clause: ParseNode.WhereClause, available: ReadonlySet<string>): boolean => {
         const predicate = clause.RefinementPredicate as ParseNode;
@@ -39121,39 +39577,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             return !!conversion && convertedIntegerBound(conversion) !== null;
           });
       };
-      const left = new Set(correspondence.keys());
-      const right = new Set(correspondence.values());
-      for (const clause of a.filter((clause) => usable(clause, left))) {
-        const outcome = walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
-        if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
-      }
-      if ([...correspondence].some(([name, other]) => name !== other)) {
-        // Transfer the facts about each shared coordinate into a fresh scope,
-        // including numeric intervals. Renaming or swapping the captures must
-        // leave the first predicate's facts intact until they have been read.
-        const facts = new Map(frames[frames.length - 1].bindings);
-        frames.push(emptyFrame());
-        for (const [name, other] of correspondence) {
-          declare(other, facts.get(name) ?? null);
-          const intervals = facts.get(piecesKey(name));
-          if (intervals) declareNarrowed(piecesKey(other), intervals);
-        }
-      }
-      for (const clause of b.filter((clause) => usable(clause, right))) {
-        const from = impossibleTestVerdicts.length;
-        const outcome = walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
-        if (predicateCannotHold(clause.RefinementPredicate as ParseNode, from)) {
-          disjoint = true;
-          break;
-        }
-        if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
-      }
+      disjoint = !canHoldAfter(walkPremises(a.filter((clause) => usable(clause, left))), b.filter((clause) => usable(clause, right)), boundTo(places, new Map()));
     } catch {
       disjoint = false;
     } finally {
-      frames.length = depth;
+      frames.pop();
       errors.splice(mark);
-      impossibleTestVerdicts.length = logged;
       restoreFlow(before);
     }
     if (disjoint) {
@@ -39165,57 +39594,105 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return disjoint;
   };
-  /** Establish enclosing clauses as facts; their own judgments are reported at their declarations. */
-  const walkEnclosingPremises = (premises: readonly ParseNode.WhereClause[]): void => {
-    if (premises.length === 0) return;
+  const asWritten = (clause: ParseNode.WhereClause) => (): TestFlow | undefined => walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
+  /** Establish premises as facts, in order; their own judgments are reported at their declarations. */
+  const walkPremises = (premises: readonly ParseNode.WhereClause[], sequence = emptySequence(),
+    reading: (clause: ParseNode.WhereClause) => () => TestFlow | undefined = asWritten): ClauseSequence => {
+    if (premises.length === 0) return sequence;
     const mark = errors.length;
-    for (const clause of premises) {
-      const outcome = walkRefinementPredicate(clause.RefinementPredicate as ParseNode);
-      if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
-    }
+    for (const clause of premises) takeClause(sequence, clause, reading(clause), true);
     errors.splice(mark);
+    // Premises that leave no value are refused where they are written.
+    sequence.refused ||= clauseRuledOut(sequence.clauses) !== undefined;
+    return sequence;
   };
-  const walkDeclarationClauses = (declaration: ParseNode, clauses: readonly ParseNode.WhereClause[], subjects: ClauseSubjects): void => {
-    // An inheritable result can be checked on an input admitted by a wider
-    // override. Only earlier results establish facts for its guarded branches.
+  /**
+   * Whether clauses judged after premises, whose reports belong to their own
+   * declarations, leave some value (#sec-narrowing-flow). Premises that leave
+   * none rule nothing more out.
+   */
+  const canHoldAfter = (premises: ClauseSequence, clauses: readonly ParseNode.WhereClause[], reading = asWritten): boolean => premises.refused
+    || clauseRuledOut([...premises.clauses, ...clauses.map((clause) => ({ clause, read: reading(clause), places: [] }))]) === undefined;
+  const reportRuledOut = (clause: ParseNode.WhereClause, failed: ParseNode.WhereClause): void => {
+    const textOf = (node: ParseNode.WhereClause) => Value((node as { sourceText?: string }).sourceText ?? 'the clause');
+    const report = (origin: ParseNode | undefined, message: string, ...args: readonly Formattable[]): void => (
+      ReportTypeDiagnostic(errors, 'rt-impossible-test', { owner: clause, site: clause, origin }, diagnosticPhase, message, ...args));
+    if (failed === clause) report(undefined, '$1 can never succeed: no value satisfies it together with the clauses before it', textOf(clause));
+    else report(failed, '$1 can never succeed: no value satisfies it together with the clauses before it, $2 among them', textOf(clause), textOf(failed));
+  };
+  const walkDeclarationClauses = (declaration: ParseNode, clauses: readonly ParseNode.WhereClause[], subjects: ClauseSubjects,
+    sequence = emptySequence()): void => {
+    try {
+      judgeDeclarationClauses(declaration, clauses, subjects, sequence);
+    } finally {
+      releaseSequence(sequence);
+    }
+  };
+  const judgeDeclarationClauses = (declaration: ParseNode, clauses: readonly ParseNode.WhereClause[], subjects: ClauseSubjects, sequence: ClauseSequence): void => {
     const parts = ContractPartsOf(declaration);
-    const publicMethod = declaration.type === 'MethodSignature' || declaration.type === 'AbstractMethodDefinition'
-      || (declaration.parent?.type === 'ClassTail' && 'ClassElementName' in declaration && declaration.ClassElementName?.type !== 'PrivateIdentifier');
-    if (publicMethod && parts.entries.length && parts.results.length && clauses.length === parts.entries.length + parts.results.length) {
+    if (parts.entries.length && parts.results.length && clauses.length === parts.entries.length + parts.results.length) {
+      // An inheritable result can be checked on an input admitted by a wider
+      // override. Only earlier results establish facts for its guarded branches.
+      // Any other result is judged after the entry clauses (#sec-checked-contracts).
+      const publicMethod = declaration.type === 'MethodSignature' || declaration.type === 'AbstractMethodDefinition'
+        || (declaration.parent?.type === 'ClassTail' && 'ClassElementName' in declaration && declaration.ClassElementName?.type !== 'PrivateIdentifier');
+      const premises: ClauseSequence = { ...sequence, clauses: [...sequence.clauses] };
       const start = captureFlow();
-      walkDeclarationClauses(declaration, parts.entries, subjects);
+      judgeDeclarationClauses(declaration, parts.entries, subjects, sequence);
       const afterEntry = captureFlow();
-      restoreFlow(start);
-      try { walkDeclarationClauses(declaration, parts.results, subjects); }
-      finally { restoreFlow(afterEntry); }
+      if (publicMethod) restoreFlow(start);
+      else dropBodyWrites(declaration);
+      try {
+        judgeDeclarationClauses(declaration, parts.results, subjects, publicMethod ? premises : sequence);
+      } finally {
+        restoreFlow(afterEntry);
+      }
       return;
     }
     for (const clause of clauses) {
       const predicate = clause.RefinementPredicate as ParseNode;
       const references = LexicalFreeReferences(predicate);
       const readsFormal = references.some((reference) => subjects.formals.has(reference.name));
-      if (whereClauseAssigns(predicate) && !readsFormal) continue;
       const readsThis = whereClauseNamesThis(predicate);
       const readsReturn = whereClauseNamesReturn(predicate);
-      if ((readsThis && !subjects.thisType) || (readsReturn && !subjects.returnType)) continue;
+      if ((whereClauseAssigns(predicate) && !readsFormal) || (readsThis && !subjects.thisType) || (readsReturn && !subjects.returnType)) {
+        passClause(predicate);
+        continue;
+      }
       const readsValueParameter = references.some((reference) => subjects.valueParameters.has(reference.name));
       const readsTypeParameter = references.some((reference) => ResolveBindingDeclaration(reference, reference.name)?.kind === 'type-parameter');
       const readsSubject = readsFormal || readsValueParameter || readsThis || readsReturn;
       // A clause over a type parameter alone is decided where an application binds it.
       if (!readsSubject && readsTypeParameter) continue;
-      if (subjects.thisType) thisTypeFrames.push(subjects.thisType);
-      if (readsReturn) contractReturnFrames.push(subjects.returnType!);
+      const withSubjects = <T,>(work: () => T): T => {
+        if (subjects.thisType) thisTypeFrames.push(subjects.thisType);
+        if (readsReturn) contractReturnFrames.push(subjects.returnType!);
+        try {
+          return work();
+        } finally {
+          if (readsReturn) contractReturnFrames.pop();
+          if (subjects.thisType) thisTypeFrames.pop();
+        }
+      };
+      const read = (): TestFlow | undefined => withSubjects(() => {
+        judgedClauses.add(clause);
+        try {
+          return walkRefinementPredicate(predicate);
+        } finally {
+          judgedClauses.delete(clause);
+        }
+      });
       const mark = errors.length;
-      judgedClauses.add(clause);
       // A contract's `return` is a place its clauses narrow in sequence.
       if (readsReturn && !lookup(CONTRACT_RETURN_PATH)) declareNarrowed(CONTRACT_RETURN_PATH, subjects.returnType!);
-      try {
-        const outcome = walkRefinementPredicate(predicate);
-        if (outcome?.whenTrue) restoreFlow(outcome.whenTrue);
-      } finally {
-        judgedClauses.delete(clause);
-        if (readsReturn) contractReturnFrames.pop();
-        if (subjects.thisType) thisTypeFrames.pop();
+      takeClause(sequence, clause, read, declaration.type === 'TypeAliasDeclaration');
+      if (errors.length > mark) sequence.refused = true;
+      if (!sequence.refused) {
+        const failed = withSubjects(() => clauseRuledOut(sequence.clauses));
+        if (failed) {
+          sequence.refused = true;
+          reportRuledOut(clause, failed);
+        }
       }
       // What the judgments leave open of a closed clause is evaluated at the
       // checking boundary where its failure would refuse every use: a false one
@@ -39262,6 +39739,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     /** A range pattern's keys, where the test is one rather than a comparison. */
     readonly range?: readonly [bigint | null, bigint | null];
   }
+  interface OrderDomain {
+    readonly min: bigint | null;
+    readonly max: bigint | null;
+    readonly width: 16 | 32 | 64 | null;
+    readonly closed: boolean;
+    /** Whether the integral keys are those of literals of a floating type, which orders its other values by `floatOrderKey`. */
+    readonly rekeyed: boolean;
+  }
   /**
    * The order a place's values take for clause-sequence intervals, or `null`
    * where none is kept: a closed set of integral literals by value, an integer
@@ -39269,7 +39754,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * Number through `floatOrderKey`. float16 is left out: its constants have no
    * exact rounding here, and an inexact one could refuse a satisfiable sequence.
    */
-  const orderDomainOf = (declared: TypeRecord): { readonly min: bigint | null, readonly max: bigint | null, readonly width: 16 | 32 | 64 | null, readonly closed: boolean } | null => {
+  const orderDomainOf = (declared: TypeRecord): OrderDomain | null => {
     // A refinement or other parameterization orders as its base does; what
     // its own clauses establish arrives as facts.
     const base = orderedBaseOf(declared);
@@ -39280,16 +39765,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const memberLimits = members.every((member) => member.Kind === 'literal') ? members.map(valueLimits) : [];
     if (memberLimits.length > 0 && memberLimits.every((l) => l !== null && l.lo === l.hi && integralKey(l.lo) !== null)) {
       const keys = memberLimits.map((l) => integralKey(l!.lo)!);
-      return { min: keys.reduce((a, b) => (a < b ? a : b)), max: keys.reduce((a, b) => (a > b ? a : b)), width: null, closed: true };
+      const rekeyed = members.some((member) => {
+        const of = eraseMetadata((member as { Base: TypeRecord }).Base);
+        return of.Kind === 'primitive' && ['number', 'float64', 'float32', 'float16'].includes(of.Name);
+      });
+      return { min: keys.reduce((a, b) => (a < b ? a : b)), max: keys.reduce((a, b) => (a > b ? a : b)), width: null, closed: true, rekeyed };
     }
     const type = operationalType(base as Known) as TypeRecord | null;
     if (!type) return null;
     const limits = integerLimits(type);
-    if (limits) return { min: limits.lo, max: limits.hi, width: null, closed: false };
-    if (type.Kind === 'primitive' && type.Name === 'bigint') return { min: null, max: null, width: null, closed: false };
+    if (limits) return { min: limits.lo, max: limits.hi, width: null, closed: false, rekeyed: false };
+    if (type.Kind === 'primitive' && type.Name === 'bigint') return { min: null, max: null, width: null, closed: false, rekeyed: false };
     const width = type.Kind === 'primitive' ? ({ number: 64, float64: 64, float32: 32, float16: 16 } as Record<string, 16 | 32 | 64 | undefined>)[type.Name] : undefined;
-    return width ? { min: floatOrderKey(-Infinity, width), max: floatOrderKey(Infinity, width), width, closed: false } : null;
+    return width ? { min: floatOrderKey(-Infinity, width), max: floatOrderKey(Infinity, width), width, closed: false, rekeyed: false } : null;
   };
+  /**
+   * The name a place's interval set is kept under. What is known of a place
+   * before an equality narrows it to literals of a floating type, and on a
+   * path where none does, has other keys, so the two sets are kept apart.
+   */
+  const intervalPlace = (place: string, domain: OrderDomain): string => (domain.rekeyed ? `${place}.\u0000literals` : place);
   /** A range pattern's end as an integral key, `null` for an end it lacks. */
   const integralRangeEnd = (end: number, open: boolean, side: 'low' | 'high'): bigint | null => {
     if (!Number.isFinite(end)) return null;
@@ -39521,6 +40016,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const domain = orderDomainOf(declared);
     if (!domain) return null;
     const { min, max } = domain;
+    place = intervalPlace(place, domain);
     const nan = domain.width !== null;
     if (rangeTest) {
       const pattern = rangeTest.Pattern as ParseNode.MatchRangePattern;
@@ -39536,8 +40032,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // A closed set's constant is read as the relational judgment reads it;
       // an integer type's and a bigint's fold exactly.
       const converted = convertedIntegerBound(constant);
-      const c = converted && SameType(converted.type, orderedBaseOf(declared)) ? converted.value
-        : domain.closed ? constantNumber(constant, declared) : (foldConstant(constant) ?? constantNumber(constant, declared));
+      const base = orderedBaseOf(declared);
+      const literals = literalBaseOf(base);
+      const folds = !domain.closed || (literals?.Kind === 'primitive' && literals.Name === 'bigint');
+      const c = converted && SameType(converted.type, base) ? converted.value
+        : (folds ? foldConstant(constant) : null) ?? constantNumber(constant, declared);
       if (c === null || (typeof c === 'number' && !Number.isFinite(c))) return null;
       return {
         place, op, label: `${op} ${c}`,
@@ -39844,20 +40343,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (const m of (t.Kind === 'union' ? t.Members : [t]) as TypeRecord[]) {
       const raw = m.Kind === 'literal' ? literalString((m as { Value?: unknown }).Value) : undefined;
       if (raw === undefined) return undefined;
-      if (raw === '') continue;
       const [lo, hi] = raw.split('|');
       pieces.push([lo === '' ? null : BigInt(lo!), hi === '' ? null : BigInt(hi!)]);
     }
     return normalizePieces(pieces);
   };
   const declarePieces = (place: string, pieces: readonly Piece[]): void => {
-    if (pieces.length === 0) {
-      // A retained obligation is read from the pieces its clauses leave, so
-      // an edge that leaves none is marked while one is judged; elsewhere the
-      // impossible test is the error and the edge is dead.
-      if (judgingRetainedObligations) declareNarrowed(piecesKey(place), { Kind: 'literal', Value: '', Base: makePrimitive('string') } as unknown as TypeRecord);
-      return;
-    }
+    // Where none is left, the impossible test is the error and the edge is dead.
+    if (pieces.length === 0) return;
     const stringBase = makePrimitive('string');
     const type = unionOf(pieces.map(([lo, hi]) => ({ Kind: 'literal', Value: `${lo ?? ''}|${hi ?? ''}`, Base: stringBase }) as unknown as TypeRecord));
     if (type !== empty) declareNarrowed(piecesKey(place), type as TypeRecord);
@@ -40049,7 +40542,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * over source relations, not a solver, and infers no arithmetic relation.
    */
   type PlaceOrder = '<' | '=' | '>';
-  type OrderedPlace = { place: string, domain: NonNullable<ReturnType<typeof orderDomainOf>> };
+  type OrderedPlace = { place: string, domain: OrderDomain };
   type PlaceRelation = { a: OrderedPlace, b: OrderedPlace, op: string, holds: readonly PlaceOrder[], label: string };
   const everyOrder: readonly PlaceOrder[] = ['<', '=', '>'];
   const mirrorOrder = (order: PlaceOrder): PlaceOrder => (order === '<' ? '>' : order === '>' ? '<' : '=');
@@ -40104,13 +40597,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const read = (x: string, y: string): PlaceOrder[] | undefined => {
       const t = lookup(relationKey(x, y));
       if (!t) return undefined;
-      const orders: PlaceOrder[] = [];
+      // A join keeps an order each path supplies once for each of them.
+      const orders = new Set<string | undefined>();
       for (const member of (t.Kind === 'union' ? t.Members : [t]) as TypeRecord[]) {
-        const raw = member.Kind === 'literal' ? literalString((member as { Value?: unknown }).Value) : undefined;
-        if (raw !== '<' && raw !== '=' && raw !== '>') return undefined;
-        orders.push(raw);
+        orders.add(member.Kind === 'literal' ? literalString((member as { Value?: unknown }).Value) : undefined);
       }
-      return orders;
+      const known = everyOrder.filter((order) => orders.has(order));
+      return known.length === orders.size ? known : undefined;
     };
     // The fact is kept under both places, so a store to either drops it.
     const forward = read(a, b);
@@ -40123,7 +40616,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     declareNarrowed(relationKey(b, a), encode(orders.map(mirrorOrder)));
   };
   const nanPossibleAt = (place: OrderedPlace): boolean => place.domain.width !== null && !lookup(categoryKey(place.place, 4));
-  const placePieces = (place: OrderedPlace): Piece[] => currentPieces({ place: place.place, min: place.domain.min, max: place.domain.max } as unknown as OrderedComparison)[0];
+  const placePieces = ({ place, domain }: OrderedPlace): Piece[] => currentPieces({ place: intervalPlace(place, domain), min: domain.min, max: domain.max } as unknown as OrderedComparison)[0];
   /** The orders two places may stand in: their retained relation, cut by what their interval sets leave. */
   const possibleOrders = (a: OrderedPlace, b: OrderedPlace): PlaceOrder[] => {
     if (a.place === b.place) return ['='];
@@ -40145,14 +40638,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const relationDomainKey = (place: string): string => `${place}.\u0000reldom`;
   const declareRelatedPlace = (place: OrderedPlace): void => {
     if (place.domain.width !== null) return;
-    declareNarrowed(relationDomainKey(place.place), { Kind: 'literal', Value: `${place.domain.min ?? ''}|${place.domain.max ?? ''}`, Base: makePrimitive('string') } as unknown as TypeRecord);
+    declareNarrowed(relationDomainKey(place.place), { Kind: 'literal', Value: `${place.domain.min ?? ''}|${place.domain.max ?? ''}|${place.domain.rekeyed ? 'literals' : ''}`, Base: makePrimitive('string') } as unknown as TypeRecord);
   };
   const relatedPlace = (place: string): OrderedPlace | null => {
     const t = lookup(relationDomainKey(place));
     const raw = t?.Kind === 'literal' ? literalString((t as { Value?: unknown }).Value) : undefined;
     if (raw === undefined) return null;
-    const [min, max] = raw.split('|');
-    return { place, domain: { min: min === '' ? null : BigInt(min!), max: max === '' ? null : BigInt(max!), width: null, closed: false } };
+    const [min, max, keyed] = raw.split('|');
+    return { place, domain: { min: min === '' ? null : BigInt(min!), max: max === '' ? null : BigInt(max!), width: null, closed: false, rekeyed: keyed !== '' } };
   };
   /** Close the retained relations and exchange limits with the interval sets; `false` where nothing is left. */
   const propagateRelations = (): boolean => {
@@ -40229,16 +40722,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             nextX = intersectPieces(nextX, nextY);
             nextY = nextX;
           }
-          if (nextX.length === 0 || nextY.length === 0) {
-            if (judgingRetainedObligations) declarePieces(nextX.length === 0 ? x : y, []);
-            return false;
-          }
+          if (nextX.length === 0 || nextY.length === 0) return false;
           if (!same(nextX, xs)) {
-            declarePieces(x, nextX);
+            declarePieces(intervalPlace(x, px.domain), nextX);
             changed = true;
           }
           if (!same(nextY, ys)) {
-            declarePieces(y, nextY);
+            declarePieces(intervalPlace(y, py.domain), nextY);
             changed = true;
           }
         }
@@ -40256,10 +40746,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (nanOnEdge && (nanPossibleAt(a) || nanPossibleAt(b))) return true;
     const possible = possibleOrders(a, b);
     const next = possible.filter((order) => relation.holds.includes(order) === outcome);
-    if (next.length === 0) {
-      if (judgingRetainedObligations) declarePieces(a.place, []);
-      return false;
-    }
+    if (next.length === 0) return false;
     if (a.place === b.place || whereClauseWalkDepth === 0) return true;
     declareRelatedPlace(a);
     declareRelatedPlace(b);
@@ -40269,6 +40756,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       recordCategories(b.place, allCategories & ~4);
     }
     return true;
+  };
+  /**
+   * The outcome of an ordered test that the interval set of its place settles,
+   * if it does. While no fact has cut the set, the relational judgment reads
+   * the domain, and so does a clause read again.
+   */
+  const orderedOutcome = (ordered: OrderedComparison): boolean | undefined => {
+    const [pieces, narrowed] = currentPieces(ordered);
+    if (!narrowed && !ordered.domainOnly && !readingAgain) return undefined;
+    if (intersectPieces(pieces, edgeRegions(ordered, true)).length === 0) return false;
+    // NaN satisfies no comparison, so a floating test can never fail only
+    // where the numeric partition already excludes NaN.
+    const nanPossible = ordered.nan && !lookup(categoryKey(ordered.place, 4));
+    return !nanPossible && intersectPieces(pieces, edgeRegions(ordered, false)).length === 0 ? true : undefined;
   };
   const walkTestOutcomes = (test: ParseNode, deciding: boolean, truthiness: boolean, visit: boolean): TestFlow => {
     const live = flowLive;
@@ -40290,16 +40791,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       || (twoPlaces.a.place === twoPlaces.b.place && !twoPlaces.a.place.includes('.'))) ? twoPlaces : null;
     let repeated = canon && deciding ? recordedOutcome(canon) : undefined;
     if (repeated === undefined && deciding && packed) repeated = packed.verdict;
-    if (repeated === undefined && deciding && ordered) {
-      const [pieces, narrowed] = currentPieces(ordered);
-      if (narrowed || ordered.domainOnly) {
-        // NaN satisfies no comparison, so a floating test can never fail only
-        // where the numeric partition already excludes NaN.
-        const nanPossible = ordered.nan && !lookup(categoryKey(ordered.place, 4));
-        if (intersectPieces(pieces, edgeRegions(ordered, true)).length === 0) repeated = false;
-        else if (!nanPossible && intersectPieces(pieces, edgeRegions(ordered, false)).length === 0) repeated = true;
-      }
-    }
+    if (repeated === undefined && deciding && ordered) repeated = orderedOutcome(ordered);
     if (repeated === undefined && deciding && related) {
       const possible = possibleOrders(related.a, related.b);
       const nan = nanPossibleAt(related.a) || nanPossibleAt(related.b);
@@ -40309,7 +40801,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     if (repeated === undefined && deciding && pointed) {
       const [, narrowed] = currentPieces(pointed);
-      if (narrowed) {
+      if (narrowed || readingAgain) {
         // NaN is equal to nothing, so it sits on the edge where `!==` succeeds
         // and on the edge where `===` fails.
         const nanPossible = pointed.nan && !lookup(categoryKey(pointed.place, 4));
@@ -40378,17 +40870,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return { whenTrue: result.whenFalse, whenFalse: result.whenTrue };
     }
     if (test.type === 'CallExpression' && originalBooleanCall(test)) {
-      if (visit) walk(test.CallExpression);
+      if (visit && !readingAgain) walk(test.CallExpression);
       let result = walkTest(test.Arguments[0], deciding, truthiness, visit);
       resumeFlow(joinFlow([result.whenTrue, result.whenFalse]));
       for (const argument of test.Arguments.slice(1)) {
-        if (visit) walk(argument);
-        else previewFlowEffects(argument);
+        passOperand(argument, visit);
         result = effectOnTest(result, () => previewFlowEffects(argument));
       }
       return result;
     }
-    if (test.type === 'DoExpression' && !test.star) return testedCompletion(test, deciding, truthiness, visit);
+    if (test.type === 'DoExpression' && !test.star) return testedCompletion(test, deciding, truthiness, visit && !readingAgain);
+    if (test.type === 'EqualityExpression' && visit && whereClauseWalkDepth > 0) {
+      const compared = comparedOutcomes(test, deciding, truthiness);
+      if (compared) return compared;
+    }
     if (test.type === 'EqualityExpression' && ['===', '!=='].includes(test.operator)) {
       const left = test.EqualityExpression;
       const right = test.RelationalExpression;
@@ -40408,12 +40903,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (rightConstant) {
           result = walkTest(left, deciding, truthiness, visit);
           resumeFlow(joinFlow([result.whenTrue, result.whenFalse]));
-          if (visit) walk(right);
-          else previewFlowEffects(right);
+          passOperand(right, visit);
           result = effectOnTest(result, () => previewFlowEffects(right));
         } else {
-          if (visit) walk(left);
-          else previewFlowEffects(left);
+          passOperand(left, visit);
           result = walkTest(right, deciding, truthiness, visit);
         }
         return constant === (test.operator === '===') ? result
@@ -40429,13 +40922,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           result = visitOptionalProducer(leftOptional, visit);
           resumeFlow(joinFlow([result.evaluated, result.skipped]));
           selected = singleValueOperandType(right) ?? staticType(right);
-          if (visit) walk(right);
-          else previewFlowEffects(right);
+          passOperand(right, visit);
           replayOptionalEffects(result, right);
         } else {
           selected = singleValueOperandType(left) ?? staticType(left);
-          if (visit) walk(left);
-          else previewFlowEffects(left);
+          passOperand(left, visit);
           result = visitOptionalProducer(rightOptional!, visit);
         }
         resumeFlow(joinFlow([result.evaluated, result.skipped]));
@@ -40445,19 +40936,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           : { whenTrue: selection.whenFalse, whenFalse: selection.whenTrue } : ordinary;
         return releaseCapturedPlaces(edges, result.origins);
       }
-      if (!narrowingFactOf(test, true) && strictDomainMembers(leftType, test.operator) && strictDomainMembers(rightType, test.operator)) {
+      // Beside a `float128` a Number literal is read from its digits, so its
+      // own type does not say what it equals (#sec-literal-propagation).
+      const readFromDigits = (literal: Known, peer: Known): boolean => literal?.Kind === 'literal' && literal.Value instanceof NumberValue
+        && !!peer && (peer.Kind === 'union' ? peer.Members : [peer]).some((member) => {
+          const base = eraseMetadata(member.Kind === 'literal' ? member.Base : member);
+          return base.Kind === 'primitive' && base.Name === 'float128';
+        });
+      if (!narrowingFactOf(test, true) && !readFromDigits(leftLiteral, rightType) && !readFromDigits(rightLiteral, leftType)
+        && strictDomainMembers(leftType, test.operator) && strictDomainMembers(rightType, test.operator)) {
         if (visit) staticType(test);
         const origins: CapturedPlace[] = [];
         const first = capturePlace(left);
         if (first) origins.push(first);
         const a = staticType(left);
-        if (visit) walk(left);
-        else previewFlowEffects(left);
+        passOperand(left, visit);
         const second = capturePlace(right);
         if (second) origins.push(second);
         const b = staticType(right);
-        if (visit) walk(right);
-        else previewFlowEffects(right);
+        passOperand(right, visit);
         const different = normalFlow();
         const as = strictDomainMembers(a, test.operator);
         const bs = strictDomainMembers(b, test.operator);
@@ -40515,7 +41012,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (visit) {
         checkOptionalReceiver(test);
       }
-      const view = optionalChainView(test, visit, skipped, true, origins);
+      const view = optionalChainView(test, visit && !readingAgain, skipped, true, origins);
       // The chain has already visited its callee, arguments and keys. Judge
       // the captured result without repeating those effects.
       const result = testResultOfVisited(view.expression, deciding && visit, truthiness && visit);
@@ -40529,8 +41026,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (test.type === 'PipelineExpression') {
       const input = test.PipelineExpression;
       const origin = capturePlace(input);
-      if (visit) walk(input);
-      else previewFlowEffects(input);
+      passOperand(input, visit);
       const frame = topicFrame(input);
       frame.declaredNames.add(TOPIC_NAME);
       frames.push(frame);
@@ -40548,7 +41044,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     if (test.type === 'CommaOperator') {
       const list = test.ExpressionList;
-      list.slice(0, -1).forEach((operand) => visit ? walk(operand) : previewFlowEffects(operand));
+      list.slice(0, -1).forEach((operand) => passOperand(operand, visit));
       return walkTest(list[list.length - 1], deciding, truthiness, visit);
     }
     if (test.type === 'LogicalANDExpression' || test.type === 'LogicalORExpression') {
@@ -40573,8 +41069,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const right = test.BitwiseORExpression;
       const source = staticType(left);
       if (visit && source) reportImpossibleTest(source, nullishType(), '??', true, test);
-      if (visit) walk(left);
-      else previewFlowEffects(left);
+      passOperand(left, visit);
       const selected = nullishFlow(left, undefined, source);
       resumeFlow(selected.whenFalse);
       const present = source ? NarrowFrom(source, nullishType()) : null;
@@ -40610,15 +41105,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const saved = savedPredicateResult(test);
     if (saved) {
-      if (visit) walk(test);
-      else previewFlowEffects(test);
+      passOperand(test, visit);
       if (visit && deciding && truthiness) judgeTruthiness(test);
       return saved;
     }
     const request = narrowingRequestOf(test);
-    if (visit && request) narrowingRequestsHere.push(request);
-    if (visit) walk(test);
-    else previewFlowEffects(test);
+    if (visit && request && !readingAgain) narrowingRequestsHere.push(request);
+    passOperand(test, visit);
     if (!flowLive) return { whenTrue: undefined, whenFalse: undefined };
     const fact = narrowingFactOf(test, true);
     if (visit && deciding) {
@@ -40684,6 +41177,43 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return { whenTrue: settled === false ? undefined : unchanged, whenFalse: settled === true ? undefined : unchanged };
   };
 
+  /**
+   * #sec-narrowing-flow: within a clause sequence a comparison of two Boolean
+   * tests whose facts already decide one of them establishes what the other
+   * does, under that outcome.
+   */
+  const comparedOutcomes = (test: ParseNode.EqualityExpression, deciding: boolean, truthiness: boolean): TestFlow | undefined => {
+    const left = test.EqualityExpression;
+    const right = test.RelationalExpression;
+    const equal = test.operator === '===' || test.operator === '==';
+    // Both are written as tests or places, and evaluating neither writes a place.
+    const isTest = (operand: ParseNode): boolean => {
+      const core = stripTest(operand);
+      if (core.type === 'CallExpression') return numericPredicateFact(core, false) !== undefined;
+      return !containsCall(core) && flowWrites(core).size === 0 && (core !== unparenthesized(operand) || narrowableName(core) !== null
+        || ['RelationalExpression', 'EqualityExpression', 'IsExpression', 'LogicalANDExpression', 'LogicalORExpression', 'ConditionalExpression', 'BooleanLiteral', 'MatchExpression'].includes(core.type));
+    };
+    if (!isTest(left) || !isTest(right)) return undefined;
+    const types = [staticType(left), staticType(right)];
+    if (!types.every(booleanType) || primitiveBlockDeclares(test.operator, makePrimitive('boolean'))) return undefined;
+    // A Boolean value on one side already composes with the other side's test,
+    // or narrows the place there, under the strict operators.
+    const strict = test.operator === '===' || test.operator === '!==';
+    if (types.some((type) => booleanSingleton(type) !== undefined) && (strict || narrowableName(left) !== null || narrowableName(right) !== null)) return undefined;
+    const outcomeOf = (side: ParseNode): boolean | undefined => {
+      const edges = readAgain(() => {
+        forgetWrittenObjects(capturedPlaces);
+        return walkTest(side);
+      });
+      return !edges.whenTrue === !edges.whenFalse || readsSharedSlot(side) ? undefined : !!edges.whenTrue;
+    };
+    const first = outcomeOf(left);
+    const decided = first ?? outcomeOf(right);
+    if (decided === undefined) return undefined;
+    passOperand(first === undefined ? right : left, true);
+    const result = walkTest(first === undefined ? left : right, deciding, truthiness);
+    return decided === equal ? result : { whenTrue: result.whenFalse, whenFalse: result.whenTrue };
+  };
   const testResultOfVisited = (test: ParseNode, deciding: boolean, truthiness: boolean): TestFlow => {
     const saved = savedPredicateResult(test);
     if (saved) return saved;
@@ -40974,7 +41504,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * cannot hold, a `number` position, and a position of two numeric types.
    */
   const recordTypePatternLiterals = (node: ParseNode.Type | null | undefined, position: Known): void => {
-    if (!node || !position || position.Kind === 'any' || mentionsTypeParameter(position)) return;
+    if (readingAgain || !node || !position || position.Kind === 'any' || mentionsTypeParameter(position)) return;
+    // A class or an interface that a test has narrowed is an intersection, and
+    // a position within it is of the type each part gives it.
+    const within = (arm: TypeRecord, partOf: (part: TypeRecord) => TypeRecord | null): TypeRecord | null => {
+      if (arm.Kind !== 'intersection') return partOf(arm);
+      const given = (arm.Members as TypeRecord[]).flatMap((part) => within(part, partOf) ?? []);
+      return given.length ? CanonicalizeType({ Kind: 'intersection', Members: given } as TypeRecord) : null;
+    };
     switch (node.type) {
       case 'ParenthesizedType':
         recordTypePatternLiterals(node.Type, position);
@@ -41024,10 +41561,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const raw = name.name ?? name.value;
           const key = typeof raw === 'string' ? raw : typeof raw === 'number' || typeof raw === 'bigint' ? String(raw) : undefined;
           if (key === undefined) continue;
-          const types = arms.map((arm) => {
-            const shape = compositeObjectShape(arm) ?? structureOf(arm);
+          const types = arms.map((arm) => within(arm, (part) => {
+            const shape = compositeObjectShape(part) ?? structureOf(part);
             return shape?.Kind === 'object' ? shape.Properties.find((property) => property.key === key)?.type ?? null : null;
-          });
+          }));
           if (types.length && types.every((type) => type)) {
             recordTypePatternLiterals(member.TypeAnnotation.Type, CanonicalizeType({ Kind: 'union', Members: types as TypeRecord[] }));
           }
@@ -41040,13 +41577,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const arms = position.Kind === 'union' ? position.Members : [position];
         node.TupleElementList.forEach((element, index) => {
           if (element.Rest) return;
-          const types = arms.map((arm) => {
-            const shape = structureOf(arm) ?? arm;
+          const types = arms.map((arm) => within(arm, (part) => {
+            const shape = structureOf(part) ?? part;
             if (shape.Kind === 'array') return shape.Element;
             if (shape.Kind !== 'tuple') return null;
             const elements = shape.Elements;
             return index < elements.length && !elements.slice(0, index + 1).some((prior) => prior.Rest) ? elements[index].Type : null;
-          });
+          }));
           if (types.length && types.every((type) => type)) {
             recordTypePatternLiterals(element.Type, CanonicalizeType({ Kind: 'union', Members: types as TypeRecord[] }));
           }
@@ -41058,10 +41595,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  /** The type operand of `x is T`, its literal types at their positions. */
+  /**
+   * The type operand of `x is T`, its literal types at their positions. A
+   * member of a class or an interface that a test has narrowed is of the type
+   * the parts of that intersection give it.
+   */
   const isOperandType = (ie: { Expression: ParseNode, Type?: ParseNode | null }): Known => {
     if (!ie.Type) return null;
-    recordTypePatternLiterals(ie.Type as ParseNode.Type, staticType(ie.Expression));
+    const place = narrowableName(ie.Expression);
+    recordTypePatternLiterals(ie.Type as ParseNode.Type, staticType(ie.Expression) ?? (place === null ? null : memberOfOwner(place)));
     return resolveType(ie.Type as ParseNode.Type);
   };
 
@@ -41526,13 +42068,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       walk(me.Expression as ParseNode);
       const subjectType = staticType(me.Expression as ParseNode);
       let remaining = subjectType;
-      let matchEntry = captureIndependentFlow();
+      let matchEntry: FlowFacts | undefined = captureIndependentFlow();
       const subjectName = narrowableName(me.Expression);
       const subjectOwner = subjectName === null ? null : flowOwner(subjectName);
       let subjectStable = true;
       const completed: (FlowFacts | undefined)[] = [];
       const results: TestFlow[] = [];
       me.Clauses.forEach((clause) => {
+        if (!matchEntry) return;
         resumeFlow(matchEntry);
         frames.push(emptyFrame());
         if (clause.Pattern) {
@@ -41597,10 +42140,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           } as unknown as ParseNode)
           : null;
         if (rangeArm) restoreFlow(clauseEntry);
+        const leaves = (edge: 'match' | 'miss'): boolean => !(subjectStable && clause.Pattern
+          && leavesNothing(me.Expression, (type) => patternBranches(type, clause.Pattern!)?.[edge]));
+        let unreachable = readingAgain && ((!!rangeArm && orderedOutcome(rangeArm) === false) || !leaves('match'));
+        if (missed && !leaves('miss')) missed = undefined;
         if (rangeArm && missed) {
+          const covered = readingAgain && orderedOutcome(rangeArm) === true;
           restoreFlow(missed);
           recordOrderedEdge(rangeArm, false);
-          missed = captureFlow();
+          missed = covered ? undefined : captureFlow();
           restoreFlow(clauseEntry);
         }
         if (subjectStable && clause.Pattern) projectDataPattern(me.Expression, clause.Pattern);
@@ -41673,11 +42221,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // #sec-match-exhaustiveness: a `default` is a clause like any other
           // here - after an irrefutable `when let x` the remaining type is
           // empty, and the `default` can match nothing that clause has left.
+          unreachable ||= isEmptyRecord(before) || impossible;
           if (isEmptyRecord(before)) {
             reportType('rt-unreachable-pattern', me, 'the $1 clause can match nothing the preceding clauses have left', Value(clause.Pattern === null ? 'default' : 'when'));
           } else if (impossible) {
             reportType('rt-pattern-domain', me, 'the pattern cannot match a position of type $1', Value(displayType(before as TypeRecord)));
           }
+        }
+        // Read again, a clause that can match nothing contributes no predecessor.
+        if (readingAgain && unreachable) {
+          frames.pop();
+          matchEntry = missed;
+          return;
         }
         let failedGuard: FlowFacts | undefined;
         if (clause.Guard) {
@@ -41707,7 +42262,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           matchEntry = joinFlow([matchEntry, outgoing])!;
           if (subjectName !== null && changesPlace(clause.Body, subjectName)) subjectStable = false;
         } else {
-          matchEntry = joinFlow([missed, failedGuard]) ?? new Map();
+          matchEntry = joinFlow([missed, failedGuard]) ?? (readingAgain ? undefined : new Map());
         }
       });
       resumeFlow(me.All ? matchEntry : joinFlow(completed));
@@ -47256,6 +47811,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     let owner = (Array.isArray(body) ? body[0] : body) as ParseNode | undefined;
     while (owner && !functionBoundary(owner)) owner = owner.parent;
     if (owner) registerBindingScope(owner, returnTypes.at(-1) ?? null, generatorType ?? null, !returnAnnotation && !!contextualReturn);
+    // The receiver of the code around a function is not the function's own.
+    if (owner && !/Arrow/.test(owner.type)) invalidateNarrowing(THIS_PATH);
     hoistVarBindings(body);
     if (body) {
       // proposal-runtime-types #sec-overloading-on-return-type: a CONCISE arrow
@@ -47339,8 +47896,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // The clauses of the enclosing generic declarations, a method's
             // class the nearest, establish the facts this clause is judged
             // under; their own judgments are reported where they are written.
-            walkEnclosingPremises(enclosing.clauses);
-            walkDeclarationClauses(owner, clauses, { formals, valueParameters, returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result as Known : null, thisType: declaredReceiverOf(owner) });
+            const premises = walkPremises(enclosing.clauses);
+            walkDeclarationClauses(owner, clauses, { formals, valueParameters, returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result as Known : null, thisType: declaredReceiverOf(owner) }, premises);
             recordDefaultWhereChecks(owner, clauses, params ?? []);
           } finally {
             if (captures.size > 0) frames.pop();
@@ -51181,7 +51738,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
           invalidateCapturedAliases();
           applyAssertionNarrowing(call);
-        } else if (tested) {
+        } else if (tested && !readingAgain) {
           chain.Arguments.forEach(previewFlowEffects);
           for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
           invalidateCapturedAliases();
@@ -51205,7 +51762,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           walk(chain.Expression);
         } else if (tested && chain.Expression) previewFlowEffects(chain.Expression);
-        if (active) for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
+        if (active && !readingAgain) for (const name of capturedMutationNames()) invalidateNarrowing(name, true);
         view.expression = unreachable ? typedExpressionView(member, neverType) : member;
         view.origin = origin;
       }
@@ -52942,10 +53499,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (aliasClauses.length > 0 && isPlainAlias && resolved && !mentionsTypeParameter(placeholder)) {
           const base = resolved.Kind === 'parameterized' ? ((resolved as { Base?: TypeRecord }).Base ?? resolved) : resolved;
           const beforeClauses = captureFlow();
+          // The value under test is not the receiver of the code around the alias.
+          invalidateNarrowing(THIS_PATH);
           try {
             const enclosing = enclosingGenericPremises(n, aliasClauses[0]!.RefinementPredicate as ParseNode);
-            walkEnclosingPremises(enclosing.clauses);
-            walkDeclarationClauses(n, aliasClauses, { formals: new Set(), valueParameters: enclosing.valueParameters, thisType: base as Known });
+            const premises = walkPremises(enclosing.clauses);
+            walkDeclarationClauses(n, aliasClauses, { formals: new Set(), valueParameters: enclosing.valueParameters, thisType: base as Known }, premises);
           } finally {
             restoreFlow(beforeClauses);
           }
@@ -52954,6 +53513,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // #sec-generic-where: a generic alias's clauses over its parameters
           // are judged at its declaration, as a generic function's are.
           const beforeClauses = captureFlow();
+          invalidateNarrowing(THIS_PATH);
           const pushedAliasScope = pushTypeParameterScopeOf(n);
           try {
             // #sec-where-clauses: a clause that reads `this` declares a generic
@@ -52961,8 +53521,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // base and each type parameter through its bound.
             const genericBase = resolved && resolved.Kind === 'parameterized' ? ((resolved as { Base?: TypeRecord }).Base ?? resolved) : resolved;
             const enclosing = enclosingGenericPremises(n, aliasClauses[0]!.RefinementPredicate as ParseNode);
-            walkEnclosingPremises(enclosing.clauses);
-            walkDeclarationClauses(n, aliasClauses, { formals: new Set(), valueParameters: new Set([...valueTypeParameterNames(n), ...enclosing.valueParameters]), thisType: (genericBase ?? undefined) as Known | undefined });
+            const premises = walkPremises(enclosing.clauses);
+            walkDeclarationClauses(n, aliasClauses, { formals: new Set(), valueParameters: new Set([...valueTypeParameterNames(n), ...enclosing.valueParameters]), thisType: (genericBase ?? undefined) as Known | undefined }, premises);
             recordDefaultWhereChecks(n, aliasClauses, []);
           } finally {
             if (pushedAliasScope) typeParameterScopes.pop();
@@ -55483,7 +56043,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // class's parameters where nothing applies the class.
           const classValues = valueTypeParameterNames(n);
           const classCaptures = captureDomainsOf(n);
-          const memberClauses = classValues.size === 0 ? [] : ((n.ClassTail as { ClassBody?: readonly ParseNode[] | null }).ClassBody ?? []).flatMap((element) => {
+          const memberClauses = classValues.size === 0 ? [] : ((n.ClassTail as { ClassBody?: readonly ParseNode[] | null }).ClassBody ?? []).map((element) => {
             if (!/Method/.test(element.type)) return [];
             const ownNames = new Set<string>();
             const collectNames = (value: unknown): void => {
@@ -55505,7 +56065,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               const references = LexicalFreeReferences(predicate);
               return references.some((reference) => classValues.has(reference.name)) && !references.some((reference) => ownNames.has(reference.name));
             });
-          });
+          }).filter((clauses) => clauses.length > 0);
           if (ownClauses.length > 0 || memberClauses.length > 0) {
             const beforeClassClauses = captureFlow();
             const pushedClassScope = pushTypeParameterScopeOf(n);
@@ -55513,11 +56073,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             try {
               for (const [name, domain] of classCaptures) declare(name, domain);
               const enclosing = ownClauses.length > 0 ? enclosingGenericPremises(n, ownClauses[0]!.RefinementPredicate as ParseNode) : { valueParameters: new Set<string>(), clauses: [] };
-              walkEnclosingPremises(enclosing.clauses);
-              if (ownClauses.length > 0) walkPrimaryPremises(n);
-              if (ownClauses.length > 0) walkDeclarationClauses(n, ownClauses, { formals: new Set(), valueParameters: new Set([...classValues, ...enclosing.valueParameters, ...classCaptures.keys()]) });
+              const sequence = walkPremises(enclosing.clauses);
+              if (ownClauses.length > 0) {
+                walkPrimaryPremises(n, sequence);
+                walkDeclarationClauses(n, ownClauses, { formals: new Set(), valueParameters: new Set([...classValues, ...enclosing.valueParameters, ...classCaptures.keys()]) }, sequence);
+              }
               if (ownClauses.length > 0 && (n as { TypeParameters?: { ListKind?: string } | null }).TypeParameters?.ListKind === 'parameters') recordDefaultWhereChecks(n, ownClauses, []);
-              if (memberClauses.length > 0) walkDeclarationClauses(n, memberClauses, { formals: new Set(), valueParameters: classValues });
+              // Each method states its own sequence, under the class's.
+              const underClass = captureFlow();
+              for (const clauses of memberClauses) {
+                walkDeclarationClauses(n, clauses, { formals: new Set(), valueParameters: classValues }, { ...sequence, clauses: [...sequence.clauses] });
+                restoreFlow(underClass);
+              }
               recordDefaultWhereChecks(n, ownClauses, []);
             } finally {
               if (classCaptures.size > 0) frames.pop();

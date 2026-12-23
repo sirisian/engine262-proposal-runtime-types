@@ -66,6 +66,13 @@ test('an enclosing conditional clause over two places is a premise of a retained
   accepted(`${g}function h<K: uint8, M: uint8>() where if (K > 5) { M > 10 } else { M < 3 } { return g.<M>(); }`);
 });
 
+test('a condition written as a constant leaves the clauses after it judged', () => {
+  for (const clause of ['(true ? x > 5 : false)', '(false ? false : x > 5)', 'if (true) { x > 5 }']) {
+    impossible(`function f(x: uint8) where ${clause} where x < 3 { return x; }`);
+    accepted(`function f(x: uint8) where ${clause} where x < 30 { return x; }`);
+  }
+});
+
 test('a contract in the conditional form is evaluated at the call', () => {
   const f = 'function f(x: uint8, y: uint8) where if (x > 5) { y > 10 } { return y; } function g(a: uint8, b: uint8) { return f(a, b); } ';
   expect(evaluated(`${f}String(g(9, 12));`)).toBe('12');
