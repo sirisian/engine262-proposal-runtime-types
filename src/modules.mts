@@ -12,7 +12,7 @@ import {
   type ImportEntry,
   type ExportEntry,
 } from './static-semantics/all.mts';
-import { type ModuleCheckInputs, CheckCyclicModuleDeclarations, CheckModuleWithImports, ExportedTypesOf, type BindingCompletion, BindingCompletionOf, ExportedCallableEvidenceOf, ExportedReferenceBindingsOf, ExportedAliasesOf, ExportedBuilderNodesOf, ExportedClassNodesOf, ExportedConstructorOriginsOf, type ImportedConstructorOrigin, ExportedInterfaceNodesOf, ExportedTypeAliasNodesOf, CheckedInterfaceTypeOf, type ImportedInterface, type ImportedTypeAlias } from './type-system/check.mts';
+import { type ModuleCheckInputs, CheckCyclicModuleDeclarations, CheckModuleWithImports, ExportedTypesOf, type BindingCompletion, BindingCompletionOf, ExportedCallableEvidenceOf, ExportedReferenceBindingsOf, ExportedAliasesOf, ExportedBuilderNodesOf, ExportedClassNodesOf, ExportedConstructorOriginsOf, type ImportedConstructorOrigin, ExportedInterfaceNodesOf, ExportedEnumNodesOf, ExportedTypeAliasNodesOf, CheckedInterfaceTypeOf, type ImportedInterface, type ImportedTypeAlias } from './type-system/check.mts';
 import { InstantiateFunctionObject } from './runtime-semantics/all.mts';
 import { collectOverloadGroups, MakeOverloadedFunction } from './abstract-ops/runtime-types.mts';
 import { skipDebugger } from './evaluator.mts';
@@ -436,6 +436,7 @@ function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly Li
   const importedClassModules = new Map<ParseNode, AbstractModuleRecord>();
   const importedInterfaces = new Map<string, ImportedInterface>();
   const importedTypeAliases = new Map<string, ImportedTypeAlias>();
+  const importedEnums = new Map<string, ParseNode.EnumDeclaration>();
   for (const { local, producer, binding } of imports) {
     if (producer instanceof SourceTextModuleRecord) dependencies?.add(producer.ECMAScriptCode);
     if (!binding) {
@@ -484,6 +485,8 @@ function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly Li
     if (constructor) importedConstructors.set(local, {
       ...constructor, module: constructor.module ?? producer,
     });
+    const enumNode = ExportedEnumNodesOf(producer.ECMAScriptCode)?.get(bindingName);
+    if (enumNode) importedEnums.set(local, enumNode);
     const classNode = ExportedClassNodesOf(producer.ECMAScriptCode)?.get(bindingName);
     if (classNode) {
       importedClasses.set(local, classNode);
@@ -502,7 +505,7 @@ function linkedModuleInputs(module: SourceTextModuleRecord, imports: readonly Li
   }
   return { imported: importedTypes, callables, importCompletions, referenceImports: importedReferences, namespaces: importedNamespaces,
     builders: importedBuilders, builderModules: importedBuilderModules, classes: importedClasses, constructors: importedConstructors,
-    classModules: importedClassModules, interfaces: importedInterfaces, aliases: importedTypeAliases, sourceModule: module };
+    classModules: importedClassModules, interfaces: importedInterfaces, aliases: importedTypeAliases, enums: importedEnums, sourceModule: module };
 }
 
 export type SourceTextModuleRecordInit = CyclicModuleRecordInit & Pick<SourceTextModuleRecord, 'ImportMeta' | 'ECMAScriptCode' | 'Context' | 'ImportEntries' | 'LocalExportEntries' | 'IndirectExportEntries' | 'StarExportEntries'> & Partial<Pick<SourceTextModuleRecord, 'OptionalIndirectExportEntries'>>;

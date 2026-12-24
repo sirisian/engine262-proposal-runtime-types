@@ -1,14 +1,15 @@
 import { expect, test } from 'vitest';
 import { evaluated, expectEarlyError as checkEarlyError } from '../harness.mts';
+import { observeModuleGraph } from '../module-observer.mts';
 
 /**
  * proposal-runtime-types: the SCOPE of the constructor-return rule.
  *
  * `return <expr>` is refused in a TYPED class's constructor. This file pins
- * WHERE that line falls: a typed class is one carrying at least one type
- * annotation, and an untyped class keeps JavaScript's semantics unchanged. The
- * second half is what keeps the proposal a superset, so it is asserted here
- * rather than assumed.
+ * WHERE that line falls: a typed class is one with an annotated instance field,
+ * declared or inherited, and an untyped class keeps JavaScript's semantics
+ * unchanged. The second half is what keeps the proposal a superset, so it is
+ * asserted here rather than assumed.
  *
  * The measurement that justifies the line:
  *
@@ -69,8 +70,8 @@ test('a decorator does not make a class typed', () => {
 
 test('a class is typed when an INSTANCE FIELD is annotated - #sec-typed-classes', () => {
   // An earlier reading drew this line wider: any annotation anywhere. That was
-  // corrected, because #sec-typed-classes ALREADY defines the term - "at least one of its public or private fields carries a type
-  // annotation" - and that definition has teeth elsewhere: a typed class "is
+  // corrected, because #sec-typed-classes ALREADY defines the term - "at least one of its public or private fields, declared
+  // or inherited, carries a type annotation" - and that definition has teeth elsewhere: a typed class "is
   // automatically sealed and its prototype frozen", implemented as
   // [[SealInstances]]. The wider reading gave one term two meanings, with the
   // constructor rule and the sealing rule disagreeing about which classes they
@@ -78,6 +79,27 @@ test('a class is typed when an INSTANCE FIELD is annotated - #sec-typed-classes'
   const returns = ' constructor() { return { a: 1 }; } }';
   expectEarlyError('class C { x: uint8 = 1;' + returns);
   expectEarlyError('class C { #x: uint8 = 1;' + returns);
+});
+
+test('a class is typed by a field it inherits, where its base is known', async () => {
+  // The class body alone does not say so, and the instance it lays out is the
+  // base's: `new H()` would give back an object with no `x`.
+  const returns = ' { constructor() { super(); return { a: 1 }; } }';
+  const base = 'class A { x: uint8 = 1; } ';
+  expectEarlyError(`${base} class H extends A${returns}`);
+  expectEarlyError(`${base} class B extends A {} class H extends B${returns}`);
+  expectEarlyError(`${base} const H = class extends A${returns};`);
+  for (const [imports, name] of [['import { A } from "producer";', 'A'], ['import { A as B } from "producer";', 'B'], ['import * as ns from "producer";', 'ns.A']]) {
+    expect(await observeModuleGraph({ producer: 'export class A { x: uint8 = 1; }', main: `${imports} class H extends ${name}${returns}` }))
+      .toMatchObject({ status: 'rejected', errorClass: 'SyntaxError', bodyEntries: [] });
+  }
+  // The forms that survive in a class typed by its own field survive here.
+  expect(evaluated(`${base} class H extends A { constructor(c) { super(); if (c) return this; return; } } String(new H(true).x);`)).toBe('1');
+  // A base that is not typed, is `dynamic`, or that the checker does not see.
+  expect(evaluated(`class U {} class H extends U${returns} String(new H().a);`)).toBe('1');
+  expect(evaluated(`class U { m(): uint8 { return 1; } } class H extends U${returns} String(new H().a);`)).toBe('1');
+  expect(evaluated(`${base} dynamic class H extends A${returns} String(new H().a);`)).toBe('1');
+  expect(evaluated(`${base} const same = (B: any): any => B; class H extends same(A)${returns} String(new H().a);`)).toBe('1');
 });
 
 test('and NOT typed by an annotation that says nothing about an instance', () => {

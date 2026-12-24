@@ -46,7 +46,8 @@ test('a reference-returning call supplies its referent type to a binding or rebi
 });
 
 test('immutable refs preserve ordinary const write restrictions', () => {
-  expectThrownKind('let x: uint8 = 1; const ref p = x; p = 2;', 'TypeError');
+  expectStaticTypeError('let x: uint8 = 1; const ref p = x; p = 2;');
+  expectThrownKind('let x: uint8 = 1; const ref p = x; eval("p = 2");', 'TypeError');
   expect(evaluated('let o = { x: 1 }; const ref p = o; p.x = 2; String(o.x);')).toBe('2');
 });
 

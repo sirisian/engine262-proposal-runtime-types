@@ -1,5 +1,5 @@
 // Generated from proposal-runtime-types/diagnostics.json.
-// Catalog SHA-256: 4fa40f17d7e83c74ffd959664aef7d0191817e14c7b6e94b258afe9c65b98168
+// Catalog SHA-256: c97fd8f69a1db2c58b98e8e7f35422ea6f8e4fe5dfbbcad82e675a3abe27d333
 export const TypeDiagnosticCatalog = [
   {
     "code": "RT_DEFAULT_EVALUATION",
@@ -315,7 +315,8 @@ export const TypeDiagnosticCatalog = [
     ],
     "errorClass": "StaticTypeError",
     "specification": [
-      "sec-typed-classes"
+      "sec-typed-classes",
+      "sec-class-member-kinds"
     ],
     "explanation": "An implementation or override fails the inherited callable or member contract.",
     "arguments": {
@@ -490,9 +491,61 @@ export const TypeDiagnosticCatalog = [
     ],
     "errorClass": "StaticTypeError",
     "specification": [
-      "sec-typed-storage"
+      "sec-typed-storage",
+      "sec-enums"
     ],
     "explanation": "The required member is not declared for the established receiver alternatives.",
+    "arguments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "relatedLocations": [
+      "declaration",
+      "origin"
+    ]
+  },
+  {
+    "code": "RT_DERIVED_CONSTRUCTOR",
+    "rule": "rt-derived-constructor",
+    "status": "provisional",
+    "applicability": "checked",
+    "phases": [
+      "static",
+      "pre-evaluation"
+    ],
+    "errorClass": "StaticTypeError",
+    "specification": [
+      "sec-derived-constructor-initialization"
+    ],
+    "explanation": "A path through a derived constructor uses or leaves an uninitialized this, or initializes it twice.",
+    "arguments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "relatedLocations": [
+      "declaration",
+      "origin"
+    ]
+  },
+  {
+    "code": "RT_IMMUTABLE_BINDING",
+    "rule": "rt-immutable-binding",
+    "status": "provisional",
+    "applicability": "checked",
+    "phases": [
+      "static",
+      "pre-evaluation"
+    ],
+    "errorClass": "StaticTypeError",
+    "specification": [
+      "sec-immutable-binding-stores",
+      "sec-reference-alias-write-permission"
+    ],
+    "explanation": "The operation stores to an immutable binding, directly or through an alias of it.",
     "arguments": {
       "type": "array",
       "items": {
@@ -515,7 +568,8 @@ export const TypeDiagnosticCatalog = [
     ],
     "errorClass": "StaticTypeError",
     "specification": [
-      "sec-pattern-static-semantics"
+      "sec-pattern-static-semantics",
+      "sec-immutable-binding-stores"
     ],
     "explanation": "The pattern binding is immutable.",
     "arguments": {
@@ -1244,7 +1298,8 @@ export const TypeDiagnosticCatalog = [
     ],
     "errorClass": "StaticTypeError",
     "specification": [
-      "sec-conversions"
+      "sec-conversions",
+      "sec-enums"
     ],
     "explanation": "The explicit conversion is not defined for these types.",
     "arguments": {
@@ -2522,7 +2577,8 @@ export const TypeDiagnosticCatalog = [
     ],
     "errorClass": "StaticTypeError",
     "specification": [
-      "sec-typed-storage"
+      "sec-typed-storage",
+      "sec-enums"
     ],
     "explanation": "The operation deletes protected typed storage.",
     "arguments": {
@@ -2965,4 +3021,4 @@ export const TypeDiagnosticCatalog = [
 ] as const;
 export type TypeDiagnosticCode = typeof TypeDiagnosticCatalog[number]['code'];
 export type TypeDiagnosticRule = typeof TypeDiagnosticCatalog[number]['rule'];
-export const TypeDiagnosticCatalogHash = '4fa40f17d7e83c74ffd959664aef7d0191817e14c7b6e94b258afe9c65b98168';
+export const TypeDiagnosticCatalogHash = 'c97fd8f69a1db2c58b98e8e7f35422ea6f8e4fe5dfbbcad82e675a3abe27d333';

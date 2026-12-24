@@ -767,12 +767,6 @@ export type TypeRecord =
     // A class case or partial's self template is closed by its receiving application before
     // a member's own generic binders are applied. This is not type identity.
     readonly ClassBodySelf?: ParseNode.ClassDeclaration,
-    // The WRITE type of each setter, which a derived class checks its own
-    // setters against and which [[Structure]] cannot carry: a property has one
-    // type there, and a getter already claims it. Declared beside [[Base]]
-    // because it travels with it - both are relations the record holds for the
-    // checker, and both were reached through casts.
-    readonly SetterTypes?: ReadonlyMap<string | SymbolValue, TypeRecord>,
     // proposal-runtime-types: the class constructor whose instances the
     // class type contains. Identity is still by [[Declaration]]; this is the
     // resolved constructor so membership needs no name lookup.

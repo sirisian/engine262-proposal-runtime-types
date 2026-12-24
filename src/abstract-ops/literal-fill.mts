@@ -2,6 +2,7 @@ import { Q } from '../completion.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { displayType, type TypeRecord } from '../type-system/records.mts';
+import { ConvertToEnum } from '../type-system/intern.mts';
 import type { ClassFieldDefinitionRecord } from '../runtime-semantics/ClassFieldDefinitionEvaluation.mts';
 import { DefaultValueOf, TakePendingCalleeContext } from '../type-system/runtime.mts';
 import { LiteralTextValueAt } from '../static-semantics/NumericValue.mts';
@@ -108,6 +109,7 @@ export function* ConvertSuppliedField(supplied: SuppliedField, fieldType: TypeRe
 export function* ConvertOperandValue(operand: ParseNode, value: Value, t: TypeRecord): ValueEvaluator {
   const filled = Q(yield* FillFromLiteral(operand, value, t, 0));
   if (filled !== undefined) return filled;
+  if (t.Kind === 'nominal' && t.EnumMembers !== undefined) return Q(yield* ConvertToEnum(value, t));
   return Q(yield* ConvertValue(value, t));
 }
 

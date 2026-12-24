@@ -14,6 +14,7 @@
 // Nothing in this engine computed it, so CompletionTypeOf had nothing to call.
 
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { ForPatternPositions } from './pattern-scopes.mts';
 
 /**
  * What the analysis cannot decide for itself.
@@ -140,15 +141,12 @@ function divergesFrom(node: ParseNode, ctx: DivergenceContext, frame: Frame): bo
       return !containsEscapingBreak(n.Statement, emptyFrame());
     }
     case 'ForStatement': {
-      const n = node as {
-        Expression_a?: ParseNode | null, Expression_b?: ParseNode | null, Statement: ParseNode,
-      };
       // `for (;;)`: no test at all. A `for (; true; )` is not this form; the
       // clause names the two forms and this follows it rather than widening it.
-      if (n.Expression_b !== undefined && n.Expression_b !== null) {
+      if (ForPatternPositions(node).test) {
         return false;
       }
-      return !containsEscapingBreak(n.Statement, emptyFrame());
+      return !containsEscapingBreak(node.Statement, emptyFrame());
     }
 
     // #sec-divergence: "A `do` statement diverges when its body does and no

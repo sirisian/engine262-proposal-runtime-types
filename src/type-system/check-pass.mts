@@ -1,5 +1,5 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { EnsureCompletion, Q, X } from '../completion.mts';
+import { EnsureCompletion, NormalCompletion, Q, X, type PlainCompletion } from '../completion.mts';
 import { FirstFreeReference } from '../static-semantics/PreprocessorEvaluability.mts';
 import { ModuleEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, RefBindingHolder } from '../execution-context/Environment.mts';
 import { BoundNames } from '../static-semantics/BoundNames.mts';
@@ -318,6 +318,15 @@ export function* RunPreEvaluationTypeCheck(root: ParseNode.Script | ParseNode.Mo
   }
 }
 
+/** Errors a check that followed evaluation found in the source. A Syntax Error among them has no diagnostic record, and is no failure to evaluate a type. */
+const recheckErrors = new WeakSet<object>();
+function recheckAfterTypeEvaluation(root: ParseNode.Script | ParseNode.Module): PlainCompletion<void> {
+  const errors = RecheckAfterTypeEvaluation(root);
+  if (errors.length === 0) return NormalCompletion(undefined);
+  recheckErrors.add(errors[0]);
+  return Throw(errors[0]);
+}
+
 function* runPreEvaluationTypeCheckWithDiagnostics(root: ParseNode.Script | ParseNode.Module,
   validateKey: (member: ParseNode) => PlainEvaluator): PlainEvaluator {
   const completed = EnsureCompletion(yield* runPreEvaluationTypeCheckMetered(root, validateKey));
@@ -329,7 +338,7 @@ function* runPreEvaluationTypeCheckWithDiagnostics(root: ParseNode.Script | Pars
       'the type evaluation budget was exhausted ($1) while checking this source text: $2',
       Value(BudgetExhaustionKind() ?? 'steps'), result.Type === 'throw' ? inspect(result.Value) : 'evaluation was abandoned');
   }
-  if (result.Type === 'throw' && !TypeDiagnosticOf(result.Value)) {
+  if (result.Type === 'throw' && !TypeDiagnosticOf(result.Value) && !recheckErrors.has(result.Value as ObjectValue)) {
     return CreateTypeDiagnostic('rt-type-evaluation', root, 'pre-evaluation',
       'type evaluation could not complete: $1', inspect(result.Value));
   }
@@ -752,8 +761,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
   // shapes/hooks, an alias or resolved import key can now supply a literal's
   // contextual binders. Refresh before treating their uses as closed types.
   if (operatorInputsPrepared || computedAliasResolved || HasPendingLiteralContexts(root)) {
-    const errors = RecheckAfterTypeEvaluation(root);
-    if (errors.length > 0) return Throw(errors[0]!);
+    Q(recheckAfterTypeEvaluation(root));
   }
   // #sec-bindtypearguments: a default can read earlier bindings. Evaluate
   // closed defaults per application, then publish the instantiated signature.
@@ -774,8 +782,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
       resolved = true;
     }
     if (!resolved) break;
-    const errors = RecheckAfterTypeEvaluation(root);
-    if (errors.length) return Throw(errors[0]);
+    Q(recheckAfterTypeEvaluation(root));
   }
   for (const check of DefaultConversionChecksOf(root)) {
     const context = surroundingAgent.runningExecutionContext;
@@ -1406,8 +1413,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
     }
     if (requests.length > 0 || computedAliasResolved || HasDeferredGuardChecks(root) || obligations.length > 0
         || keys?.size || HasDeferredStructuralKeys(root)) {
-      const errors = RecheckAfterTypeEvaluation(root);
-      if (errors.length > 0) return Throw(errors[0]!);
+      Q(recheckAfterTypeEvaluation(root));
     }
     const pending = DeferredTypeChecksOf(root).filter((o) => !completed.has(obligationKey(o)));
     const attempted = new Set(obligations.map(obligationKey));

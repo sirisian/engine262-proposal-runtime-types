@@ -68,7 +68,7 @@ test('a store the checker does not see is refused when it runs', () => {
   // A window over the member's array, and a `ref` to a field of its value.
   expect(evaluated(`${H}const h = new H(); ${UNSEEN}const w: Span.<uint8> = o.h.q; attempt(() => { w[0] = 9; }); out + String(h.q[0]);`)).toBe('TypeError,0');
   expect(evaluated('value class H { readonly q: [2].<uint8>; } function fill(out: Span.<uint8>): void { out[0] = 1; } const h: H = new H(); let r = ""; try { fill(h.q); r = "stored"; } catch (e) { r = e.name; } r + String(h.q[0]);')).toBe('TypeError0');
-  expect(evaluated(`${H}const h = new H(); const o: any = { h }; function f(): string { const ref r = o.h.p.a; try { r = 5; return 'stored'; } catch (e) { return e.name; } } f() + String(h.p.a);`)).toBe('TypeError0');
+  expect(evaluated(`${H}const h = new H(); const o: any = { h }; function f(): string { let ref r = o.h.p.a; try { r = 5; return 'stored'; } catch (e) { return e.name; } } f() + String(h.p.a);`)).toBe('TypeError0');
   // Replacing the member is refused as it always was.
   expect(evaluated(`${H}const h = new H(); ${UNSEEN}attempt(() => { o.h.p = new A(); }); out;`)).toBe('TypeError,');
   expect(evaluated(`${H}const h = new H(); const o: any = { h }; let m = ''; try { o.h.p.a = 3; } catch (e) { m = e.message; } m;`)).toBe('this value is stored in a readonly field and is read-only, so "a" cannot be stored to');

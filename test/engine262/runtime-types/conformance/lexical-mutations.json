@@ -428,8 +428,8 @@
         "bodyEntered": false,
         "errorClass": "StaticTypeError",
         "diagnostic": {
-          "code": "RT_RETURN_CONTRACT",
-          "rule": "rt-return-contract",
+          "code": "RT_IMMUTABLE_BINDING",
+          "rule": "rt-immutable-binding",
           "phase": "static",
           "errorClass": "StaticTypeError"
         }
@@ -439,8 +439,15 @@
       "name": "named expression: string",
       "source": "function outer(){function g(x:string){return x;}const shadow=function g(){g=function(){return 1;};};const q:string=g(\"s\");}",
       "expected": {
-        "completion": "normal",
-        "bodyEntered": true
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_IMMUTABLE_BINDING",
+          "rule": "rt-immutable-binding",
+          "phase": "static",
+          "errorClass": "StaticTypeError"
+        }
       }
     },
     {

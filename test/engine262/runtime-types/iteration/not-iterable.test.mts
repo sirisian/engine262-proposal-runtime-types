@@ -7,10 +7,10 @@ import { evaluated, expectThrown, ok } from '../harness.mts';
  * time refused the rest with "1 (typed) is not iterable", and the operand's
  * type is written at its declaration, so the judgment is determinable.
  *
- * Deliberately narrow, for the reason callability is: an ~object~ or a
- * ~nominal~ may carry `Symbol.iterator`, and the structures here do not record
- * it, so "no iterator in the structure" would refuse a type that has one. Every
- * case is in a function that is never called.
+ * An open ~object~ and an interface may carry `Symbol.iterator` without
+ * declaring it, so a type that does not mention one is left alone. An instance
+ * of a sealed class cannot, which absent-hook-early-errors.test.mts covers.
+ * Every case is in a function that is never called.
  */
 
 const dead = (source: string) => `function __never() { ${source} }`;

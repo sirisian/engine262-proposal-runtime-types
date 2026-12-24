@@ -487,10 +487,16 @@
         "loaded": [
           "main"
         ],
-        "bodyEntries": [
-          "main"
-        ],
-        "errorClass": "TypeError"
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_IMMUTABLE_BINDING",
+          "phase": "static",
+          "applicability": "checked",
+          "arguments": [
+            "\"r\""
+          ]
+        }
       }
     },
     {

@@ -187,7 +187,7 @@ export function IsDeclaredValueClass(t: TypeRecord): boolean {
  * says so itself; before that the declarations are walked, and a heritage the checking pass could
  * not resolve leaves the class's own fields to decide.
  */
-function isTypedClass(t: TypeRecord, depth = 0): boolean {
+export function isTypedClass(t: TypeRecord, depth = 0): boolean {
   if (t.Kind !== 'nominal' || t.EnumMembers !== undefined || depth > 1000) {
     return false;
   }

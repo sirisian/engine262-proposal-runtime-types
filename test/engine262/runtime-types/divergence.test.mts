@@ -125,6 +125,9 @@ test('while (true) and for (;;) diverge, as FORMS', () => {
   expect(diverges('while (c) { f(); }')).toBe(false);
   expect(diverges('for (; true; ) { f(); }')).toBe(false);
   expect(diverges('for (let i = 0; i < 10; i += 1) { f(); }')).toBe(false);
+  // A head that declares a binding has its test in another field.
+  expect(diverges('for (let i = 0; i < 10; ) { f(); }')).toBe(false);
+  expect(diverges('for (let i = 0; ; i += 1) { f(); }')).toBe(true);
 });
 
 test('a break targeting the infinite loop stops it diverging', () => {

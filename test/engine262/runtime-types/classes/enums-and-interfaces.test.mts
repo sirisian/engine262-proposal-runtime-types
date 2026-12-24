@@ -45,7 +45,8 @@ test('a bare underlying value is not of the enum type; the enum call is the way 
   // What IS of the type: the enumerators, and what the enum call returns.
   expect(evaluated('enum E { A, B = 10 } (E.A is E) && (E.B is E) ? "ok" : "no";')).toBe('ok');
   expect(evaluated('enum E { A, B = 10 } E(10) === E.B ? "ok" : "no";')).toBe('ok');
-  expectThrownKind('enum E { A, B = 10 } E(3);', 'TypeError');
+  expectStaticTypeError('enum E { A, B = 10 } E(3);');
+  expectThrownKind('enum E { A, B = 10 } function f(v) { return E(v); } f(3);', 'TypeError');
   // MIGRATED TO STATIC FORM. This asserted a RUNTIME throw, caught by the try -
   // which is what a value outside the enum produced while the checker's enum
   // record carried no member VALUES to compare against. It carries them now, so
@@ -218,7 +219,8 @@ test('an enumerator reports its ENUM as its type and belongs to the underlying o
   // The reverse conversion still works, and now compares two values of one
   // type: it converts its argument to the underlying type before looking.
   expect(evaluated('enum E: uint8 { A, B } String(E(1));')).toBe('1');
-  expectThrownKind('enum E: uint8 { A, B } E(99);', 'TypeError');
+  expectStaticTypeError('enum E: uint8 { A, B } E(99);');
+  expectThrownKind('enum E: uint8 { A, B } function f(v) { return E(v); } f(99);', 'TypeError');
 });
 
 test('an enumerator without an initializer continues from the one before', () => {
@@ -585,9 +587,12 @@ test('the reverse conversion is by value, for every underlying type', () => {
     + 'String(A(g) === A.X);')).toBe('true');
   // The result is the enumerator, so it reports the enum.
   expect(evaluated('enum S: string { A = "x" } String(Reflect.typeOf(S("x")) === S);')).toBe('true');
-  // A value matching no enumerator is a TypeError, per family.
-  expectThrownKind('enum N { Zero } N(5);', 'TypeError');
-  expectThrownKind('enum S: string { A = "x" } S("z");', 'TypeError');
+  // A value matching no enumerator is a TypeError, per family, and an early
+  // one where the operand is a constant.
+  expectStaticTypeError('enum N { Zero } N(5);');
+  expectStaticTypeError('enum S: string { A = "x" } S("z");');
+  expectThrownKind('enum N { Zero } function f(v) { return N(v); } f(5);', 'TypeError');
+  expectThrownKind('enum S: string { A = "x" } function f(v) { return S(v); } f("z");', 'TypeError');
   expectThrownKind('const s = Symbol("s"); enum Y: symbol { A = s } Y(Symbol("t"));', 'TypeError');
   expectThrownKind('class K {} enum A: K { X = new K() } A(new K());', 'TypeError');
 });

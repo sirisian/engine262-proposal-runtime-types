@@ -290,15 +290,17 @@ function resolveBindingDeclarationWalk(reference: ParseNode, name: string,
       for (const key of PARAMETER_KEYS) {
         if (key in at && boundNamesOf(at[key]).includes(name)) return { kind: 'parameter', node: at };
       }
-      if ((at.type === 'FunctionExpression' || at.type === 'GeneratorExpression' || at.type === 'AsyncFunctionExpression'
-        || at.type === 'AsyncGeneratorExpression') && (at.BindingIdentifier as { name?: string } | null)?.name === name) {
-        return { kind: 'function', node: at };
-      }
       // Body var declarations are not in the environment of a parameter
       // initializer, including a closure created by that initializer.
       const body = at.FunctionBody ?? at.ConciseBody ?? at.GeneratorBody ?? at.AsyncBody ?? at.AsyncGeneratorBody ?? at.AsyncConciseBody;
       const hoisted = child === body ? hoistedVarIn(body, name) : undefined;
       if (hoisted) return { kind: 'var', node: hoisted };
+      // The own name of a function expression is bound outside its body, so a
+      // `var` of that name, in a nested block too, is nearer.
+      if ((at.type === 'FunctionExpression' || at.type === 'GeneratorExpression' || at.type === 'AsyncFunctionExpression'
+        || at.type === 'AsyncGeneratorExpression') && (at.BindingIdentifier as { name?: string } | null)?.name === name) {
+        return { kind: 'function', node: at };
+      }
     }
     if (at.type === 'Catch' && isNode(at.CatchParameter) && boundNamesOf(at.CatchParameter).includes(name)) {
       return { kind: 'catch', node: at };

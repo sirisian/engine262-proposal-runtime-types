@@ -1,11 +1,15 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { ForPatternPositions } from './pattern-scopes.mts';
 import type { TypeRecord } from './records.mts';
 
 /** A lexical slot, distinct from its current referent and value type. */
 export interface ReferenceSlot { owner: ParseNode | null }
 export interface ReadonlyOrigin { key: string; constructorOwner?: ParseNode }
+/** What makes a binding immutable (#sec-immutable-binding-stores). */
+export type ImmutableBinding = 'const' | 'const ref' | 'using' | 'match pattern' | 'is pattern' | 'import' | 'namespace' | 'type alias' | 'class' | 'function';
+export interface ImmutableOrigin { binding: ImmutableBinding; name: string }
 export interface StoreOrigin { writeType: TypeRecord }
-export type ReferenceLocation = ReadonlyOrigin | StoreOrigin | ReferenceSlot;
+export type ReferenceLocation = ReadonlyOrigin | ImmutableOrigin | StoreOrigin | ReferenceSlot;
 export type ReferenceOperation =
   | { kind: 'bind' | 'rebind', slot: ReferenceSlot, locations: readonly ReferenceLocation[], source: ParseNode }
   | { kind: 'write', slot: ReferenceSlot };
@@ -31,7 +35,7 @@ export function ReferenceFunction(node: ParseNode | undefined): ParseNode | null
 export function CheckReferencePermissions(
   roots: readonly ParseNode[],
   operations: WeakMap<ParseNode, ReferenceOperation>,
-  report: (origin: ReadonlyOrigin, write: ParseNode) => void,
+  report: (origin: ReadonlyOrigin | ImmutableOrigin, write: ParseNode) => void,
   store?: (origin: StoreOrigin, write: ParseNode) => void,
 ): void {
   const functions: ParseNode[] = [];
@@ -79,7 +83,7 @@ export function CheckReferencePermissions(
     if (seen.has(slot)) return;
     seen.add(slot);
     for (const location of state.get(slot) ?? []) {
-      if ('key' in location) report(location, node);
+      if ('key' in location || 'binding' in location) report(location, node);
       else if ('writeType' in location) store?.(location, node);
       else checkWrite(location, state, node, seen);
     }
@@ -161,6 +165,7 @@ export function CheckReferencePermissions(
       case 'ForOfStatement':
       case 'ForInStatement': {
         const loop = node as unknown as Record<string, ParseNode | undefined>;
+        const { test, update } = node.type === 'ForStatement' ? ForPatternPositions(node) : { test: loop.Expression, update: undefined };
         let entry = input;
         if (node.type === 'ForStatement') {
           entry = visit(loop.LexicalDeclaration ?? loop.VariableDeclarationList ?? loop.Expression_a, entry).normal ?? new Map();
@@ -173,8 +178,7 @@ export function CheckReferencePermissions(
         let head = new Map(entry);
         for (;;) {
           let before = new Map(head);
-          if (node.type === 'ForStatement') before = visit(loop.Expression_b, before).normal ?? new Map();
-          else if (node.type === 'WhileStatement') before = visit(loop.Expression, before).normal ?? new Map();
+          if (node.type === 'ForStatement' || node.type === 'WhileStatement') before = visit(test, before).normal ?? new Map();
           if (node.type === 'ForOfStatement' || node.type === 'ForInStatement') {
             before = visit(loop.ForDeclaration ?? loop.LeftHandSideExpression, before).normal ?? new Map();
           }
@@ -184,13 +188,12 @@ export function CheckReferencePermissions(
             ...body.exits.filter((exit) => exit.kind === 'continue' && targetsLoop(exit)).map((exit) => normal(exit.state)),
           );
           let next = back.normal;
-          if (next && node.type === 'ForStatement') next = visit(loop.Expression_c, next).normal;
-          else if (next && node.type === 'DoWhileStatement') next = visit(loop.Expression, next).normal;
+          if (next && node.type === 'ForStatement') next = visit(update, next).normal;
+          else if (next && node.type === 'DoWhileStatement') next = visit(test, next).normal;
           const joined = next ? merge(entry, next) : entry;
           if (equal(head, joined)) {
             const breaks = body.exits.filter((exit) => exit.kind === 'break' && targetsLoop(exit));
             const exits = body.exits.filter((exit) => !((exit.kind === 'break' || exit.kind === 'continue') && targetsLoop(exit)));
-            const test = node.type === 'ForStatement' ? loop.Expression_b : loop.Expression;
             const endless = node.type === 'ForStatement' && !test
               || test?.type === 'BooleanLiteral' && test.value === true;
             const ordinaryExit = endless ? undefined : node.type === 'DoWhileStatement' ? next : before;

@@ -2,6 +2,7 @@ import type { Arguments } from '../value.mts';
 import { RationalConstructAt } from '../intrinsics/Rational.mts';
 import { CreateComplexValue } from '../intrinsics/Complex.mts';
 import { CheckedConvertValue, GoverningMetaTypes, NormalizeMetadataRecord, LookupClassType } from '../abstract-ops/runtime-types.mts';
+import { exactNumericEquals, exactNumericValue } from '../abstract-ops/testing-comparison.mts';
 import { VectorValue, ObjectValue, TypedStringValue } from '../value.mts';
 import { JSStringValue } from '../value.mts';
 import { CompositeFromShape } from '../intrinsics/Composite.mts';
@@ -27,6 +28,28 @@ import { appendOperations, type OperationSlots } from './records.mts';
  * proposal-runtime-types #sec-canonicalizetype and #sec-gettypeobject
  */
 export type TypeObject = ObjectValue & { TypeRecord: TypeRecord };
+
+/**
+ * #sec-enums: the enumerator whose value _converted_ is, a value of the enum's
+ * underlying type, or *undefined* where none has it. An enumerator's runtime
+ * type is its ENUM, so it and the value carry different Type Records and
+ * SameValue tells them apart. What they hold is compared, and exactly: two
+ * integers that round to one Number are two values, and a decimal is a value of
+ * its enum whatever its exponent.
+ */
+export function EnumeratorOfValue(enumerators: readonly Value[], converted: Value): Value | undefined {
+  const wanted = exactNumericValue(converted);
+  return enumerators.find((enumerator) => {
+    const held = wanted && exactNumericValue(enumerator);
+    return !!held && exactNumericEquals(held, wanted) || SameValue(converted, enumerator);
+  });
+}
+
+/** #sec-enums: the reverse conversion, `E(v)` or `v := E`, which receives the value at the underlying type before comparing. */
+export function* ConvertToEnum(value: Value, record: TypeRecord & { Kind: 'nominal' }): ValueEvaluator {
+  const received = record.Underlying !== undefined ? Q(yield* CheckedConvertValue(value, record.Underlying)) : value;
+  return EnumeratorOfValue(record.EnumMembers as readonly Value[], received) ?? Throw.TypeError('$1 is not a value of this enum', value);
+}
 
 /** A Type Object with the [[Call]] that makes `T(v)` a conversion. */
 type CallableTypeObject = TypeObject & { Call(thisArgument: Value, argumentsList: Arguments): ValueEvaluator };
@@ -814,30 +837,7 @@ export function GetTypeObject(t: TypeRecord, realm?: { readonly Intrinsics: { re
       }
     }
     if (record.Kind === 'nominal' && record.EnumMembers !== undefined) {
-      // #sec-enums: "calling the enum type with a value of the underlying type
-      // returns the enumerator whose value it is". The argument is converted to
-      // the underlying type FIRST, so the comparison is between two values of
-      // one type. Comparing before converting made `E(1)` fail once the
-      // enumerators carried their type: the stored `1` was a `uint8` and the
-      // argument an untyped Number, which SameValue distinguishes.
-      const converted = record.Underlying !== undefined
-        ? Q(yield* CheckedConvertValue(arg, record.Underlying))
-        : arg;
-      // An enumerator's runtime type is its ENUM, so the stored value and the
-      // converted argument carry different Type Records and SameValue tells
-      // them apart. Compare what they hold: both are values of the underlying
-      // type, which is the sense in which one IS the other.
-      const held = (v: Value) => ((v as unknown as { numberValue?: () => number }).numberValue
-        ? (v as unknown as { numberValue(): number }).numberValue() // eslint-disable-line @engine262/mathematical-value -- the value may be a typed number, which R does not accept
-        : undefined);
-      const wanted = held(converted);
-      for (const member of record.EnumMembers) {
-        const hasSameContent = wanted !== undefined && held(member) === wanted;
-        if (hasSameContent || SameValue(converted, member)) {
-          return member;
-        }
-      }
-      return Throw.TypeError('$1 is not a value of this enum', arg);
+      return Q(yield* ConvertToEnum(arg, record));
     }
     // Share the explicit conversion path, including metadata erasure, with :=.
     if (record.Kind === 'primitive' && (record.Name === 'decimal32' || record.Name === 'decimal64' || record.Name === 'decimal128')) {

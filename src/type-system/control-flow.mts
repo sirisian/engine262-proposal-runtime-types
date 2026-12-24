@@ -1,5 +1,6 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value } from '../value.mts';
+import { ForPatternPositions } from './pattern-scopes.mts';
 import type { TypeRecord } from './records.mts';
 
 /**
@@ -80,7 +81,7 @@ export const canCompleteNormally = (
       case 'WhileStatement': case 'DoWhileStatement': case 'ForStatement':
       case 'ForInStatement': case 'ForOfStatement': case 'ForAwaitStatement': {
         const body = visit(n.Statement as ParseNode);
-        const test = (n.type === 'ForStatement' ? n.Expression_b : n.Expression) as ParseNode | undefined;
+        const test = (n.type === 'ForStatement' ? ForPatternPositions(n).test : n.Expression) as ParseNode | undefined;
         const unbounded = (n.type === 'ForStatement' && !test)
           || (['WhileStatement', 'DoWhileStatement', 'ForStatement'].includes(n.type)
             && test?.type === 'BooleanLiteral' && test.value === true);
@@ -223,7 +224,7 @@ export const guardsABranch = (node: ParseNode): boolean => {
         return (parent as unknown as Record<string, unknown>).Expression === child
           || (parent as unknown as Record<string, unknown>).ShortCircuitExpression === child;
       case 'ForStatement':
-        return (parent as unknown as Record<string, unknown>).Expression_b === child;
+        return ForPatternPositions(parent).test === child;
       case 'ParenthesizedExpression':
       case 'UnaryExpression':
         child = parent;

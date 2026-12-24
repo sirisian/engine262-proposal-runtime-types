@@ -19,7 +19,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { CyclicModuleRecord, SourceTextModuleRecord, type AbstractModuleRecord, type ResolvedBindingRecord } from '../modules.mts';
 import { setNodeParent } from '../parse.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
-import { type PrimitiveOperatorEntry, ContractFactsOf, ExactIntegerMember, NumericArmRank, representsExactly, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription } from '../abstract-ops/runtime-types.mts';
+import { type PrimitiveOperatorEntry, ContractFactsOf, ExactIntegerMember, NumericArmRank, representsExactly, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription, CheckedConvertValue } from '../abstract-ops/runtime-types.mts';
 import { SameValue, ToBoolean } from '../abstract-ops/all.mts';
 import { DecimalPartsRepresentable, DecimalValueRepresentable, ParseDecimalDigits, ReduceDecimal } from '../intrinsics/Decimal.mts';
 import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mts';
@@ -69,9 +69,10 @@ import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { CompletionPaths, CompletionValues } from './completion-values.mts';
 import { templateArgumentType, isTemplateArgumentType, templateMembersType } from './template-argument.mts';
 import { intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
-import { CheckReferencePermissions, ReferenceFunction, type ReferenceSlot, type ReferenceLocation, type ReferenceOperation } from './reference-permissions.mts';
+import { CheckReferencePermissions, ReferenceFunction, type ImmutableBinding, type ReferenceSlot, type ReferenceLocation, type ReferenceOperation } from './reference-permissions.mts';
 import { ProducingOperand, isWellKnownNumericConstant, integerContextOperands, bigIntComparisonOperands, exactConstantOperands } from './numeric-constants.mts';
 import { ForPatternPositions, PatternBindingNames, PatternHasGovernedPosition, PatternScopeOf } from './pattern-scopes.mts';
+import { InitializationFaults, type InitializationFault } from './this-initialization.mts';
 import { declarationModuleEnvironment, resolvedAlias, resolvedAliasContext, resolvedAliasDeclaration, resolvedNamespaceBinding } from './resolving-aliases.mts';
 import { PublishedClassDenotation } from './class-denotation.mts';
 import { LexicalTypeParameterArgument, currentTypeParameterFrame, TypeParameterBindingsFor } from './runtime.mts';
@@ -92,7 +93,7 @@ import { displayPropertyKey,
   badKindedArgument, restElementType, parameterTypeRecord, validateCompositeShape, validateVectorType, IsFamilyRecord, InjectedClassOf, CanonicalWidthArgument, numericArgumentValue, UnderlyingOf } from './records.mts';
 import type { ObjectRecord, PropertyTypeRecord } from './records.mts';
 import { indexTypeRecord } from './index-type.mts';
-import { CanonicalizeType, isTypeObject } from './intern.mts';
+import { CanonicalizeType, EnumeratorOfValue, isTypeObject } from './intern.mts';
 import { elementTypeOfIterable, widenForBinding } from './unify.mts';
 import { CompileTimeEvaluabilityChecker, ResolveBindingDeclaration as ResolveWrittenBindingDeclaration, ModuleBindingDeclaration, LexicalFreeReferences } from './compile-time-evaluability.mts';
 import { DiscriminatingChainOf } from './DiscriminatingChain.mts';
@@ -109,7 +110,7 @@ import { isClassCase } from './class-application-effects.mts';
 import { ClassValueOrigins } from './class-value-origins.mts';
 import {
   iterationInterfaceRecord, protocolInterfaceRecord, registerProtocolReceiver, identityRecord, setParsedIdentityDeclaration, getParsedIdentityDeclaration, generatorPropertyType, GeneratorTypeOfProtocol } from './iteration-types.mts';
-import { IsValueTypeClass } from './layout.mts';
+import { isTypedClass, IsValueTypeClass } from './layout.mts';
 import {
   IsSharableValueType, SoAColumnsOf, LayoutOf, ReportedLayoutOf, FirstInvalidAliasCycle, IsReferenceClass, SubclassAddsStorageOver, setStaticFieldResolver,
   ComputeClassLayout, type ClassLayout, IsValueType,
@@ -2145,6 +2146,9 @@ export function ExportedConstructorOriginsOf(module: ParseNode.Module): Readonly
 const checkedClassOrigins = new WeakMap<ParseNode, boolean>();
 const moduleInterfaceNodes = new WeakMap<object, Map<string, ParseNode>>();
 const moduleTypeAliasNodes = new WeakMap<object, Map<string, ParseNode.TypeAliasDeclaration>>();
+const moduleEnumNodes = new WeakMap<object, Map<string, ParseNode.EnumDeclaration>>();
+/** The enums of a module whose binding its own source may give another value. An importer reads nothing from their names. */
+const replaceableEnums = new WeakSet<ParseNode.EnumDeclaration>();
 const checkedInterfaceTypes = new WeakMap<ParseNode, TypeRecord>();
 
 export function CheckedInterfaceTypeOf(declaration: ParseNode): TypeRecord | undefined {
@@ -2170,6 +2174,11 @@ export function ExportedTypeAliasNodesOf(module: ParseNode.Module): ReadonlyMap<
 
 export function ExportedInterfaceNodesOf(module: ParseNode.Module): ReadonlyMap<string, ParseNode> | undefined {
   return moduleInterfaceNodes.get(module);
+}
+
+/** The enum declarations of a module, by the name its own scope gives them. */
+export function ExportedEnumNodesOf(module: ParseNode.Module): ReadonlyMap<string, ParseNode.EnumDeclaration> | undefined {
+  return moduleEnumNodes.get(module);
 }
 
 export function ExportedClassNodesOf(module: ParseNode.Module): ReadonlyMap<string, ParseNode> | undefined {
@@ -3947,6 +3956,11 @@ function classHasOwnSealedStorage(t: TypeRecord): boolean {
 /** The members %Object.prototype% gives every object, which no class declares and every instance has. */
 const OBJECT_PROTOTYPE_MEMBERS: ReadonlySet<string> = new Set(['constructor', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
   'toLocaleString', 'toString', 'valueOf', '__proto__', '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__']);
+/** The members %Enum.prototype% and %Type.prototype% give an enum's Type Object beside its enumerators (#sec-enums). */
+const ENUM_PROTOTYPE_MEMBERS: ReadonlySet<string> = new Set(['toString', 'keys', 'values', 'entries', 'underlying', 'parse', 'tryParse', 'approximate',
+  'bitLength', 'elementByteLength', 'byteLength', 'alignment', 'hasLayout', 'isPlainData', 'family', 'min', 'max', 'minPositive', 'epsilon']);
+const enumInherits = (key: string | SymbolValue): boolean => (typeof key === 'string' ? ENUM_PROTOTYPE_MEMBERS.has(key) || OBJECT_PROTOTYPE_MEMBERS.has(key)
+  : key === wellKnownSymbols.iterator || key === wellKnownSymbols.toStringTag || key === wellKnownSymbols.hasInstance);
 
 function sealedWithDeclaredMembers(t: TypeRecord, overLibrary = false): boolean {
   let sealed = false;
@@ -4369,6 +4383,7 @@ export interface ModuleCheckInputs {
   classModules?: ReadonlyMap<ParseNode, AbstractModuleRecord>,
   interfaces?: ReadonlyMap<string, ImportedInterface>,
   aliases?: ReadonlyMap<string, ImportedTypeAlias>,
+  enums?: ReadonlyMap<string, ParseNode.EnumDeclaration>,
   sourceModule?: AbstractModuleRecord,
   builderModules?: ReadonlyMap<ParseNode, AbstractModuleRecord>,
   namespaces?: ReadonlyMap<string, AbstractModuleRecord>,
@@ -4767,6 +4782,7 @@ export function CheckModule(module: ParseNode.Module, specifier?: string): Objec
   const classes = new Map<string, ParseNode>();
   const interfaces = new Map<string, ParseNode>();
   const aliases = new Map<string, ParseNode.TypeAliasDeclaration>();
+  const enums = new Map<string, ParseNode.EnumDeclaration>();
   for (const item of module.ModuleBody?.ModuleItemList ?? []) {
     const wrapper = item as { type?: string, HoistableDeclaration?: ParseNode, Declaration?: ParseNode, ClassDeclaration?: ParseNode };
     const declaration = wrapper.type === 'ExportDeclaration'
@@ -4785,12 +4801,15 @@ export function CheckModule(module: ParseNode.Module, specifier?: string): Objec
     } else if (declaration?.type === 'TypeAliasDeclaration'
         && (declaration.TypeParameters?.ListKind ?? 'parameters') === 'parameters') {
       aliases.set(declaration.BindingIdentifier.name, declaration);
+    } else if (declaration?.type === 'EnumDeclaration') {
+      enums.set(declaration.BindingIdentifier.name, declaration);
     }
   }
   moduleBuilderNodes.set(module as unknown as object, builders);
   moduleClassNodes.set(module, classes);
   moduleInterfaceNodes.set(module, interfaces);
   moduleTypeAliasNodes.set(module, aliases);
+  moduleEnumNodes.set(module, enums);
   if (errors.length === 0) recordModuleAliases(specifier, module, new Map(session.frame.aliases));
   return errors;
 }
@@ -5334,16 +5353,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * run time's count, which ignores the values it does not take.
    */
   const checkEnumConversionCall = (call: ParseNode.CallExpression): void => {
-    const callee = call.CallExpression;
     const count = call.Arguments.length;
-    if (callee.type !== 'IdentifierReference' || count === 1 || assignedNames.has(callee.name)
-      || call.Arguments.some((argument) => (argument as { type?: string }).type === 'AssignmentRestElement')) return;
-    const declaration = enumNodes.get(callee.name);
-    if (!declaration || declaration.type !== 'EnumDeclaration' || ResolveBindingDeclaration(callee, callee.name)?.node !== declaration) return;
+    if (count === 1 || call.Arguments.some((argument) => (argument as { type?: string }).type === 'AssignmentRestElement')) return;
+    const declaration = establishedEnum(call.CallExpression);
+    if (!declaration) return;
+    const name = Value(declaration.BindingIdentifier.name);
     if (count === 0) {
-      reportType('rt-call-argument', call, '$1 converts one value to an enumerator of $1 and is called with none', Value(callee.name));
+      reportType('rt-call-argument', call, '$1 converts one value to an enumerator of $1 and is called with none', name);
     } else {
-      reportType('rt-call-argument', call, '$1 takes at most $2 arguments, and $3 were supplied', Value(callee.name), Value('1'), Value(String(count)));
+      reportType('rt-call-argument', call, '$1 takes at most $2 arguments, and $3 were supplied', name, Value('1'), Value(String(count)));
     }
   };
 
@@ -6619,6 +6637,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   let functionDepth = 0;
 
   let hasDirectEval = false;
+  /** The functions a direct `eval` in sloppy code can add a `var` to. */
+  const sloppyEvalFunctions = new Set<ParseNode | null>();
 
   const collectMutations = (node: unknown): void => {
     if (!node || typeof node !== 'object') {
@@ -6705,6 +6725,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       while (c?.type === 'ParenthesizedExpression') c = c.Expression;
       if (c && c.type === 'IdentifierReference' && c.name === 'eval') {
         hasDirectEval = true;
+        if (!c.strict) sloppyEvalFunctions.add(ReferenceFunction(c));
       }
     }
     for (const key of Object.keys(n)) {
@@ -11198,6 +11219,91 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     ? type.Members.length > 0 && type.Members.every(compositeReceiver)
     : type?.Kind === 'primitive' && type.Name === 'Composite');
 
+  /** Whether some value of a type can have a class that declares a compound assignment operator, which stores nothing (#sec-user-defined-operators). */
+  const compoundMayBeDeclared = (type: Known): boolean => {
+    const at = erasedForJudgment(type);
+    if (!at) return true;
+    if (at.Kind === 'union') return at.Members.some((member) => compoundMayBeDeclared(member as Known));
+    if (at.Kind === 'primitive') return at.Name === 'object';
+    // A function type admits an instance of a subclass of Function.
+    return at.Kind !== 'literal' && at.Kind !== 'void' && !primitiveEnumBase(at);
+  };
+  /**
+   * #sec-immutable-binding-stores: what makes the binding a name resolves to
+   * immutable, or *null* where it is not, or where evaluation can find a nearer
+   * binding of the name: one of an object a `with` statement names, or one a
+   * direct `eval` in sloppy code adds to a function around the reference.
+   */
+  const immutableBindingOf = (reference: ParseNode.IdentifierReference): ImmutableBinding | null => {
+    const { name, strict } = reference;
+    const binding = ResolveBindingDeclaration(reference, name);
+    let declared: ParseNode | undefined = binding?.node;
+    // A `var` is declared in the function, static block or program around it.
+    if (binding?.kind === 'var') {
+      while (declared && declared.type !== 'ClassStaticBlock' && ReferenceFunction(declared) !== declared) declared = declared.parent;
+    }
+    const around = new Set<ParseNode>();
+    for (; declared; declared = declared.parent) around.add(declared);
+    let child: ParseNode = reference;
+    let scope = reference.parent;
+    for (; scope; child = scope, scope = scope.parent) {
+      // Name resolution does not know the names a pattern binds.
+      if (PatternScopeOf(child).some((site) => PatternBindingNames(site.Pattern ?? null).some((bound) => bound.Name === name))) return 'is pattern';
+      if (around.has(scope)) break;
+      const bound = scope.type === 'MatchClause' ? PatternBindingNames(scope.Pattern).find((candidate) => candidate.Name === name) : undefined;
+      if (bound) return bound.IsConst ? 'match pattern' : null;
+      if (scope.type === 'WithStatement' && child === scope.Statement || sloppyEvalFunctions.has(scope)) return null;
+    }
+    const node = binding?.node as (ParseNode & { Ref?: boolean, LetOrConst?: string, ForBinding?: { Ref?: boolean }, Decorators?: readonly ParseNode[] | null }) | undefined;
+    switch (binding?.kind) {
+      case 'const': return node!.Ref || node!.ForBinding?.Ref ? 'const ref' : 'const';
+      // `using` is resolved as a `let`, being no constant whose value can be read.
+      case 'let': return node!.LetOrConst === 'using' || (node!.parent as { LetOrConst?: string } | undefined)?.LetOrConst === 'using' ? 'using' : null;
+      case 'import': return (node as ParseNode.ImportDeclaration).ImportClause?.NameSpaceImport?.ImportedBinding.name === name ? 'namespace' : 'import';
+      // A generic alias creates no binding.
+      case 'type': return node!.type === 'TypeAliasDeclaration' && !node!.TypeParameters ? 'type alias' : null;
+      // The body of a class sees an immutable binding of its name, and code
+      // outside it the mutable one. A decorator is evaluated outside.
+      case 'class': return scope === node && !node!.Decorators?.includes(child) ? 'class' : null;
+      // In sloppy code a store to a function expression's own name does nothing.
+      case 'function': return strict && node!.type.endsWith('Expression') && !sloppyEvalFunctions.has(node!) ? 'function' : null;
+      default: return null;
+    }
+  };
+  /** What a store does to the binding it names: the operator it is written with, and the Static Type of the target where it is written. */
+  type BindingStore = { operator: string, type: Known };
+  /**
+   * Whether a store to an immutable binding of _name_ fails. A compound
+   * assignment may call an operator the value's class declares, and a logical
+   * one may be known to keep the value it finds. Neither stores anything.
+   */
+  const bindingStoreFails = (kind: ImmutableBinding, name: string, { operator, type }: BindingStore): boolean => {
+    if (operator === '=') return true;
+    if (!['??=', '||=', '&&='].includes(operator)) return !compoundMayBeDeclared(type);
+    if (operator === '&&=') return !type || settledTruthiness(type) !== false;
+    // These hold a function, a Type Object or a namespace object.
+    if (['type alias', 'class', 'function', 'namespace'].includes(kind)) return false;
+    if (kind === 'import') {
+      // Its declaration says whether it is one of them, once it is linked.
+      const inputs = moduleCheckInputs.get(root);
+      if (!inputs || [inputs.classes, inputs.builders, inputs.enums, inputs.aliases, inputs.interfaces].some((declarations) => declarations?.has(name))) return false;
+    }
+    return !type || (operator === '??=' ? !AreDisjoint(type, nullishType()) : settledTruthiness(type) !== true);
+  };
+  /** Each store through an alias, whose origin the reference analysis finds afterwards. */
+  const aliasStores = new WeakMap<ParseNode, BindingStore>();
+  const immutableStoreMessages: Record<ImmutableBinding, string> = {
+    'const': '$1 is declared `const` and cannot be assigned; declare it `let` to assign it',
+    'const ref': '$1 is a `const ref`, which reads its referent and stores nothing to it; declare it `let ref` to store through it',
+    'using': '$1 is a `using` binding and cannot be assigned',
+    'match pattern': '$1 is bound `const` by its pattern and cannot be assigned; bind it `let` to assign it',
+    'is pattern': '$1 is an immutable pattern binding, as every name an `is` pattern binds is; copy it to a `let` to assign it',
+    'import': '$1 is an import, which the module that imports it cannot assign',
+    'namespace': '$1 is a module namespace and cannot be assigned',
+    'type alias': '$1 is a type alias and cannot be assigned',
+    'class': '$1 is the name of this class, and code inside the class cannot assign it',
+    'function': '$1 is the name of this function, and code inside the function cannot assign it',
+  };
   const requireWritableMember = (expression: ParseNode | null | undefined, operator = '=') => {
     const lhs = patternExpression(expression ?? undefined);
     if (lhs?.type === 'MemberExpression') {
@@ -11226,15 +11332,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (ResolveBindingDeclaration(lhs, lhs.name)?.kind === 'type-parameter') {
         reportType('rt-readonly-store', expression, '$1 is an immutable generic parameter', Value(lhs.name));
       }
+      const immutable = immutableBindingOf(lhs);
       const slot = referenceSlotForName(lhs.name);
-      if (slot) referenceOperations.set(lhs, { kind: 'write', slot });
-      for (let i = frames.length - 1; i >= 0; i -= 1) {
-        if (frames[i].declaredNames.has(lhs.name)) {
-          if (patternBindingFrames.get(frames[i])?.has(lhs.name)) {
-            reportType('rt-immutable-pattern-binding', expression, '$1 is an immutable pattern binding', Value(lhs.name));
-          }
-          break;
-        }
+      const store = immutable || slot ? { operator, type: operator === '=' ? null : staticType(lhs) } : null;
+      if (immutable && bindingStoreFails(immutable, lhs.name, store!)) {
+        reportType(immutable.endsWith('pattern') ? 'rt-immutable-pattern-binding' : 'rt-immutable-binding', lhs, immutableStoreMessages[immutable], Value(lhs.name));
+      }
+      if (slot) {
+        referenceOperations.set(lhs, { kind: 'write', slot });
+        aliasStores.set(lhs, store!);
       }
       return;
     }
@@ -11275,18 +11381,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // that would add a member names one the enum does not declare. The enum
     // binding is identified by its declaration; a shadowing or reassignment
     // leaves the receiver to its own type.
-    const enumBase = m.MemberExpression.type === 'IdentifierReference' ? m.MemberExpression as ParseNode.IdentifierReference : null;
-    const enumDeclaration = enumBase && !assignedNames.has(enumBase.name)
-      && !assignedGlobalProperties.has(enumBase.name) && !hasDirectEval ? enumNodes.get(enumBase.name) : undefined;
-    if (enumBase && enumDeclaration && enumDeclaration.type === 'EnumDeclaration'
-        && ResolveBindingDeclaration(enumBase, enumBase.name)?.node === enumDeclaration && operator !== '??=') {
-      const names = (enumDeclaration as ParseNode.EnumDeclaration).EnumMemberList.map((member) => member.IdentifierName.name);
+    const enumDeclaration = operator !== '??=' ? establishedEnum(m.MemberExpression) : null;
+    if (enumDeclaration) {
+      const enumName = enumDeclaration.BindingIdentifier.name;
       const written = memberKeys(m);
       const key = written?.length === 1 && typeof written[0] === 'string' ? written[0] : null;
-      if (key !== null && (names.includes(key) || /^(0|[1-9][0-9]*)$/.test(key))) {
-        reportType('rt-readonly-store', expression, '$1 is an enumerator of $2, a constant of the program, and cannot be assigned', Value(key), Value(enumBase.name));
+      if (key !== null && enumDeclares(enumDeclaration, key)) {
+        reportType('rt-readonly-store', expression, '$1 is an enumerator of $2, a constant of the program, and cannot be assigned', Value(key), Value(enumName));
       } else if (key !== null) {
-        reportType('rt-undeclared-member', expression, '$1 is not an enumerator of $2, and an enum admits no further members', Value(key), Value(enumBase.name));
+        reportType('rt-undeclared-member', expression, '$1 is not an enumerator of $2, and an enum admits no further members', Value(key), Value(enumName));
       }
       return;
     }
@@ -11411,12 +11514,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // first alias also changes the location reached through the second one.
   const borrowedLocations = (source: ParseNode): readonly ReferenceLocation[] => {
     const expression = patternExpression(source);
+    const stores: ReferenceLocation[] = [];
     if (expression?.type === 'IdentifierReference') {
+      // An alias of an immutable binding keeps its restriction, one of a
+      // `const ref` whatever that refers to.
+      const binding = immutableBindingOf(expression);
+      if (binding) stores.push({ binding, name: expression.name });
       const slot = referenceSlotForName(expression.name);
-      if (slot) return [slot];
+      if (slot) return [slot, ...stores];
     }
-    const stores: ReferenceLocation[] = locationWriteTypes(source).filter((type) => type.Kind !== 'any')
-      .map((writeType) => ({ writeType }));
+    stores.push(...locationWriteTypes(source).filter((type) => type.Kind !== 'any').map((writeType) => ({ writeType })));
     if (expression?.type !== 'MemberExpression') return stores;
     const fixed = fixedLayoutProperty(expression);
     if (fixed) return [...stores, { key: fixed.key }];
@@ -13197,6 +13304,45 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!name || name.type === 'PrivateIdentifier') return null;
     const key = classElementKey(name);
     return typeof key === 'string' ? key : null;
+  };
+  /**
+   * #sec-derived-constructor-initialization and #sec-typed-classes: what a
+   * constructor does with `this`, judged once its body has been walked, so that
+   * the calls that never return and the switches that cover every value are known.
+   */
+  const checkConstructorPaths = (constructor: ParseNode.MethodDefinition): void => {
+    let cls: ParseNode | undefined = constructor.parent;
+    while (cls && cls.type !== 'ClassDeclaration' && cls.type !== 'ClassExpression') cls = cls.parent;
+    if (!cls?.ClassTail.ClassHeritage || !ConstructorMethods(cls.ClassTail.ClassBody ?? []).includes(constructor)) return;
+    const name = Value(classNameForMessages(cls));
+    const faults = InitializationFaults(constructor, switchMayCoverDiscriminant, nonReturningEvaluation);
+    // A call that awaits an import can turn out never to return, which ends the
+    // path of a fault. One that stays whether or not it does is a fault now.
+    const settled = faults.length ? InitializationFaults(constructor, switchMayCoverDiscriminant, mayNotReturn) : [];
+    const messageOf = ({ kind, node, certain }: InitializationFault): string => {
+      if (kind === 'repeated') return 'the constructor of $1 has already called `super()` here, and `this` can be initialized only once';
+      if (kind === 'early') {
+        const [used, initialized] = node.type === 'SuperProperty' ? ['a `super` member', '`this`'] : ['`this`', 'it'];
+        return `the constructor of $1 ${certain ? 'uses' : 'can use'} ${used} here before it calls \`super()\`, which initializes ${initialized}`;
+      }
+      if (node.type === 'ReturnStatement') return `the constructor of $1 ${certain ? 'returns' : 'can return'} here without having called \`super()\``;
+      return certain ? 'the constructor of $1 ends without calling `super()`, so `this` is never initialized'
+        : 'the constructor of $1 can end without calling `super()`; call it on every path';
+    };
+    for (const fault of faults) {
+      if (settled.some(({ kind, node }) => kind === fault.kind && node === fault.node)) {
+        reportType('rt-derived-constructor', fault.node, messageOf(fault), name);
+      } else {
+        journalMembership(deferredGuardChecks, root, true);
+      }
+    }
+    // The parser reads a class's own fields. One that is typed by what it
+    // inherits is known here, once its base is.
+    const returns = (constructor as { ConstructorReturns?: readonly ParseNode.ReturnStatement[] }).ConstructorReturns ?? [];
+    const instance = returns.length ? instanceTypeOf(cls) : null;
+    if (instance && isTypedClass(instance)) {
+      errors.push(Throw.SyntaxError('A constructor yields its class and may return only `this`; write the expression as a statement followed by `return;`, or use a static method to return something else').Value as ObjectValue);
+    }
   };
   /** A class's name in a message: its own, the name of the binding it initializes, or `(anonymous class)`. */
   const classNameForMessages = (cls: ParseNode): string => {
@@ -16176,6 +16322,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               if (own.protected) {
                 reportType('rt-implements-contract', n, 'protected member $1 cannot supply the public contract of $2',
                   typeof p.key === 'string' ? Value(p.key) : p.key, Value(nm));
+              } else if (!readFails && own.readonly && !p.readonly) {
+                reportType('rt-implements-contract', n, instanceFieldKeys.includes(p.key)
+                  ? 'member $1 of $2 is readonly, and $3 declares one that can be assigned; mark it `readonly` in $3 or let $2 assign it'
+                  : 'accessor $1 of $2 has no setter, and $3 declares a member that can be assigned; mark it `readonly` in $3 or give $2 a setter',
+                typeof p.key === 'string' ? Value(p.key) : p.key, Value(className), Value(nm));
+              } else if (own.writeType && own.type.Kind === 'primitive' && own.type.Name === 'undefined') {
+                reportType('rt-implements-contract', n, 'accessor $1 of $2 has no getter, and $3 declares a member that can be read; give $2 a getter',
+                  typeof p.key === 'string' ? Value(p.key) : p.key, Value(className), Value(nm));
               } else report(own.type, p.type, root, 'rt-implements-contract');
             }
           }
@@ -16391,16 +16545,34 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // must be assignable to the derived's - the direction that makes a
       // narrowing (`set r(v: Dog)` over `set r(v: Animal)`) the error and a
       // widening legal, which is the reverse of the getter rule above.
-      // `base` is a TypeRecord of any kind here; [[SetterTypes]] lives on the
-      // ~nominal~ arm, which is the only kind a heritage clause can name.
-      const baseSetters = base?.Kind === 'nominal' ? base.SetterTypes : undefined;
-      if (baseSetters) {
-        for (const [skey, ownWrite] of setterTypes) {
-          const inheritedWrite = baseSetters.get(skey);
-          if (inheritedWrite && ownWrite && !IsAssignable(inheritedWrite, ownWrite)) {
-            report(inheritedWrite, ownWrite);
-          }
+      // The inherited structure carries the write type of the nearest setter,
+      // however far up the chain its class is.
+      for (const [skey, ownWrite] of setterTypes) {
+        const inheritedWrite = overrideStructure.Properties.find((prop) => prop.key === skey)?.writeType;
+        if (inheritedWrite && ownWrite && !IsAssignable(inheritedWrite, ownWrite)) {
+          report(inheritedWrite, ownWrite);
         }
+      }
+      // #sec-class-member-kinds: an accessor replaces the inherited accessor of
+      // its name as a whole, so a half that one has and this class does not
+      // declare is lost to every reader or writer that goes by the base. A half
+      // without a body is the abstract obligation's to report.
+      for (const key of new Set([...getterKeys, ...acc.setterKeys])) {
+        const inherited = overrideStructure.Properties.find((prop) => prop.key === key);
+        const prior = inherited && parent ? accessorDeclaredAlong(parent.declaration, key) : null;
+        const own = prior ? accessorElements(n, key) : null;
+        if (!inherited || !prior || !own?.length || ![...own, ...prior.elements].some(IsCheckedCode)) continue;
+        const lost = inherited.writeType !== undefined && !acc.setterKeys.has(key) && !prior.abstract.has('set') ? 'setter'
+          : !getterKeys.has(key) && !prior.abstract.has('get') && inherited.type.Kind !== 'any' && !IsAssignable(undefinedType, inherited.type) ? 'getter' : null;
+        if (!lost) continue;
+        const access = typeof key === 'string' ? { name: key, read: `super.${key}` } : { name: '[key]', read: 'super[key]' };
+        const type = lost === 'setter' ? inherited.writeType! : inherited.type;
+        const held = type.Kind === 'any' ? '' : `: ${displayType(type)}`;
+        reportType('rt-inherited-contract', own[0]!, lost === 'setter'
+          ? 'accessor $1 of $2 replaces the one of $3 and has no setter, so a store through $3 would fail; $4 keeps the inherited one'
+          : 'accessor $1 of $2 replaces the one of $3 and has no getter, so a read through $3 would be undefined; $4 keeps the inherited one',
+        typeof key === 'string' ? Value(key) : key, Value(classNameForMessages(n)), Value(classNameForMessages(prior.owner)),
+        Value(lost === 'setter' ? `set ${access.name}(v${held}) { ${access.read} = v; }` : `get ${access.name}()${held} { return ${access.read}; }`));
       }
       for (const key of accessorKeys) {
         const own = Properties.find((prop) => prop.key === key);
@@ -16495,12 +16667,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       PendingHeritageArguments: pendingHeritageArguments || undefined,
       Implements: resolvedInterfaces,
       ...fields,
-      // The WRITE type of each setter, which a derived class needs to check
-      // its own setters against and which the Structure cannot carry: a
-      // property has one type there, and a getter already claims it. Carried
-      // for the same reason as Base - a relation the record does not hold
-      // cannot be decided.
-      SetterTypes: setterTypes.size > 0 ? new Map(setterTypes) : undefined,
     } as unknown as TypeRecord;
     if (construct.length > 0) {
       // #sec-constructor-overloading: construction always returns the class, so duplicate
@@ -17195,6 +17361,87 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return null;
   };
 
+  /**
+   * The enum whose Type Object an expression names, by lexical resolution: one this source declares, one it imports by
+   * name, or one read from a module namespace (#sec-enums).
+   */
+  const enumOrigin = (expression: ParseNode | null | undefined): ParseNode.EnumDeclaration | null => {
+    const node = patternExpression(expression ?? undefined);
+    if (node?.type === 'MemberExpression') {
+      const exported = importedNamespaceMember(node);
+      if (!(exported?.BindingName instanceof JSStringValue) || !('ECMAScriptCode' in exported.Module)) return null;
+      return ExportedEnumNodesOf(exported.Module.ECMAScriptCode as ParseNode.Module)?.get(exported.BindingName.stringValue()) ?? null;
+    }
+    if (node?.type !== 'IdentifierReference') return null;
+    const binding = ResolveBindingDeclaration(node, node.name);
+    if (binding?.kind === 'import') return moduleCheckInputs.get(root)?.enums?.get(node.name) ?? null;
+    return binding?.node.type === 'EnumDeclaration' ? binding.node : null;
+  };
+  /** Whether the binding of an enum holds it throughout: its own source nowhere gives the name another value. */
+  const enumKeepsBinding = (declaration: ParseNode.EnumDeclaration): boolean => {
+    if (foreignDeclaration(declaration)) return !replaceableEnums.has(declaration);
+    const { name } = declaration.BindingIdentifier;
+    return !hasDirectEval && !assignedNames.has(name) && !assignedGlobalProperties.has(name);
+  };
+  /** The enum an expression denotes, where nothing gives the name it is read by another value. */
+  const establishedEnum = (expression: ParseNode | null | undefined): ParseNode.EnumDeclaration | null => {
+    const declaration = enumOrigin(expression);
+    return declaration && enumKeepsBinding(declaration) ? declaration : null;
+  };
+  /** The type of an enum an expression denotes. An imported enum has one once its module has been evaluated. */
+  const establishedEnumType = (expression: ParseNode): Known => {
+    const declaration = establishedEnum(expression);
+    if (!declaration) return null;
+    if (!foreignDeclaration(declaration)) return enumTypeOf(declaration.BindingIdentifier.name, declaration);
+    const evaluated = evaluatedEnums.get(declaration)?.record ?? null;
+    if (!evaluated && !afterTypeEvaluation) journalMembership(deferredGuardChecks, root, true);
+    return evaluated;
+  };
+  const isEnumPosition = (declaration: ParseNode.EnumDeclaration, key: string | SymbolValue): boolean => typeof key === 'string'
+    && /^(0|[1-9][0-9]*)$/.test(key) && Number(key) < declaration.EnumMemberList.length;
+  const enumDeclares = (declaration: ParseNode.EnumDeclaration, key: string | SymbolValue): boolean => isEnumPosition(declaration, key)
+    || declaration.EnumMemberList.some((member) => member.IdentifierName.name === key);
+  const checkedEnumReads = new WeakSet<ParseNode>();
+  /**
+   * #sec-enums: a read of a member that an enum neither declares nor inherits.
+   * Its Type Object takes no further member and it has no subclass, so the read
+   * is *undefined* in every run and names nothing. A decorator receives the Type
+   * Object before it is closed, so a decorated enum is not judged.
+   */
+  const checkEnumRead = (receiver: ParseNode | null | undefined, keys: readonly (string | SymbolValue)[] | null | undefined, site: ParseNode): void => {
+    if (!keys?.length || checkedEnumReads.has(site)) return;
+    const declaration = establishedEnum(receiver);
+    if (!declaration || declaration.Decorators?.length
+      || keys.some((key) => enumDeclares(declaration, key) || enumInherits(key))) return;
+    checkedEnumReads.add(site);
+    const { name } = declaration.BindingIdentifier;
+    const [key] = keys;
+    if (typeof key === 'string' && String(Number(key)) === key) {
+      reportType('rt-undeclared-member', site, '$1 is not a position of $2, which has $3 enumerators; an index is a position, and $4 finds an enumerator by its value',
+        Value(Number(key)), Value(name), Value(declaration.EnumMemberList.length), Value(`${name}(${key})`));
+    } else {
+      reportType('rt-undeclared-member', site, '$1 is not an enumerator of $2', typeof key === 'string' ? Value(key) : key, Value(name));
+    }
+  };
+  /** A member access that reads. A store to, a deletion of and an update of a member are judged by their own rules. */
+  const checkEnumMemberRead = (member: ParseNode.MemberExpression): void => {
+    let site: ParseNode = member;
+    while (site.parent?.type === 'ParenthesizedExpression') site = site.parent;
+    const { parent } = site;
+    if ((parent?.type === 'AssignmentExpression' && parent.LeftHandSideExpression === site && parent.AssignmentOperator !== '??=')
+      || parent?.type === 'UpdateExpression' || (parent?.type === 'UnaryExpression' && parent.operator === 'delete')) return;
+    checkEnumRead(member.MemberExpression, memberKeys(member), member);
+  };
+  /** `E.A` as a type names a member of the enum as the expression does. */
+  const checkEnumMemberType = (reference: ParseNode.TypeReference): void => {
+    const { IdentifierReference, MemberNames } = reference.TypeName;
+    if (!MemberNames.length) return;
+    const receiver = MemberNames.slice(0, -1).reduce<ParseNode>((base, part) => ({
+      type: 'MemberExpression', MemberExpression: base, IdentifierName: part, Expression: null, parent: reference,
+    } as unknown as ParseNode), IdentifierReference);
+    checkEnumRead(receiver, [MemberNames.at(-1)!.name], reference);
+  };
+
   const lookupEnumBinding = (name: string): string | null => {
     for (let i = frames.length - 1; i >= 0; i -= 1) {
       const e = frames[i].enumBindings.get(name);
@@ -17332,15 +17579,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const label = (clause as { Expression?: ParseNode }).Expression;
       let member: string | null = null;
       let labelEnum: string | null = null;
-      if (label && label.type === 'MemberExpression') {
-        const m = label as { MemberExpression?: ParseNode, IdentifierName?: { name: string } | null };
-        if (m.MemberExpression && m.MemberExpression.type === 'IdentifierReference' && m.IdentifierName) {
-          labelEnum = (m.MemberExpression as { name: string }).name;
-          member = m.IdentifierName.name;
-        }
+      let labelDeclaration: ParseNode.EnumDeclaration | null = null;
+      if (label?.type === 'MemberExpression' && label.IdentifierName) {
+        const base = label.MemberExpression;
+        // An imported enum is declared in another source, so its labels are
+        // reached through the import and not through a frame of this one.
+        labelDeclaration = (base.type === 'IdentifierReference' ? lookupEnum(base.name)?.declaration : undefined) ?? enumOrigin(base);
+        if (base.type === 'IdentifierReference') labelEnum = base.name;
+        else if (labelDeclaration && base.type === 'MemberExpression') labelEnum = labelDeclaration.BindingIdentifier.name;
+        if (labelEnum !== null) member = label.IdentifierName.name;
       }
-      if (member === null || !labelEnum || lookupEnum(labelEnum)?.declaration !== declaration || !names.includes(member)) {
-        invalid.push({ shown: member !== null && labelEnum !== null ? `${labelEnum}.${member}` : 'a non-enumerator case' });
+      if (member === null || labelDeclaration !== declaration || !names.includes(member)) {
+        invalid.push({ shown: member !== null ? `${labelEnum}.${member}` : 'a non-enumerator case' });
       } else {
         const value = enumeratorValue(member);
         if (covered.has(member) || (value !== undefined && [...covered].some((earlier) => {
@@ -17364,13 +17614,42 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * contributes `undefined`, and the design reserves the word to enums and
    * sealed hierarchies - deliberately narrower than the atoms a `match` reads,
    * so a switch over a `boolean` is not exhaustive for this purpose.
+   *
+   * The answer belongs to the point where the discriminant is evaluated. Its
+   * clauses narrow it, so asked again after the body the same expression has
+   * the type its last label left, which is no longer the enum or the sealed
+   * class (#sec-divergence). A `switch` already walked keeps its first answer.
    */
-  const switchCoversDiscriminant = (n: ParseNode): boolean => {
-    const block = (n as { CaseBlock?: { DefaultClause?: ParseNode | null } }).CaseBlock;
-    if (block?.DefaultClause) {
+  const switchCoverage = (n: ParseNode): SwitchCoverage => completionSwitches.at(-1)!.get(n) ?? judgeSwitchCoverage(n);
+  const recordSwitchCoverage = (n: ParseNode): SwitchCoverage => {
+    const coverage = judgeSwitchCoverage(n);
+    completionSwitches.at(-1)!.set(n, coverage);
+    return coverage;
+  };
+  const switchCoversDiscriminant = (n: ParseNode): boolean => switchCoverage(n) === true;
+  /** For a judgment that must hold: it does not hold yet where an imported enum decides it. */
+  const switchMayCoverDiscriminant = (n: ParseNode): boolean => switchCoverage(n) !== false;
+  const judgeSwitchCoverage = (n: ParseNode): SwitchCoverage => {
+    const { CaseBlock: block, Expression: discriminant } = n as ParseNode.SwitchStatement;
+    if (block.DefaultClause || switchCasesCoverDiscriminant(n)) {
       return true;
     }
-    return switchCasesCoverDiscriminant(n);
+    // An imported enum has no type here until its module is evaluated. Its
+    // labels say the discriminant may be one, so the check that follows
+    // evaluation decides whether every enumerator is written.
+    if (afterTypeEvaluation || root.type !== 'Module' || staticType(discriminant)) {
+      return false;
+    }
+    const labelReadsImport = ({ Expression: label }: ParseNode.CaseClause): boolean => {
+      let base: ParseNode = label;
+      while (base.type === 'MemberExpression' && base.IdentifierName) base = base.MemberExpression;
+      return base !== label && base.type === 'IdentifierReference' && ResolveBindingDeclaration(base, base.name)?.kind === 'import';
+    };
+    if (![...block.CaseClauses_a ?? [], ...block.CaseClauses_b ?? []].some(labelReadsImport)) {
+      return false;
+    }
+    journalMembership(deferredGuardChecks, root, true);
+    return 'awaiting-import';
   };
 
   /**
@@ -18545,10 +18824,29 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       });
     });
 
+  /**
+   * #sec-user-defined-conversions: whether a class of the chain converts to a
+   * tuple, which is what an array pattern reads where the value has no iterator.
+   * A conversion of an open specialization, or to a type not known here, may.
+   */
+  const convertsToTuple = (type: Known): boolean => {
+    for (let at = type; at?.Kind === 'nominal' && at.LibraryName === undefined; at = at.Base ?? null) {
+      if (!conversionMembers(at)) return true;
+      for (const { body, resolve } of conversionOperatorBodies(at)) {
+        for (const member of body) {
+          if (!IsInstanceConversion(member) || member.FormalParameters?.length) continue;
+          const target = resolve(member.Type);
+          if (!target || target.Kind === 'tuple') return true;
+        }
+      }
+    }
+    return false;
+  };
   // A negative protocol proof follows only stages this consumer reaches. Open
   // shapes and unknown returns are inconclusive; no getter or method is run.
+  // An array pattern has a second way to read a value, so it says it is one.
   const notIterable = (t: Known, asynchronous = false, skipEntryHook = false, steps = true,
-    stepArguments: readonly Known[] = []): boolean => {
+    stepArguments: readonly Known[] = [], pattern = false): boolean => {
     const propertyType = protocolMember;
     const everyAlternative = everyProtocolAlternative;
     const callFails = protocolCallFails;
@@ -18567,7 +18865,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const at = erasedForJudgment(t);
     if (!at) return false;
     if (at.Kind === 'union' || (at.Kind === 'intersection' && structureOf(at)?.Kind !== 'object')) {
-      return at.Members.length > 0 && at.Members.every((mem) => notIterable(mem, asynchronous, skipEntryHook, steps, stepArguments));
+      return at.Members.length > 0 && at.Members.every((mem) => notIterable(mem, asynchronous, skipEntryHook, steps, stepArguments, pattern));
     }
     if (at.Kind === 'void') return true;
     if (at.Kind === 'primitive') return at.Name !== 'string' && at.Name !== 'Composite';
@@ -18578,8 +18876,35 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (arm.Kind === 'primitive' && ['undefined', 'null'].includes(arm.Name)) return fallback();
       return callFails(arm, (result) => iteratorFails(result, asyncStep), [], at);
     });
-    const syncInvalid = () => invalid(propertyType(at, wellKnownSymbols.iterator), () => true, false);
-    return asynchronous ? invalid(propertyType(at, wellKnownSymbols.asyncIterator), syncInvalid, true) : syncInvalid();
+    // An absent hook reads as a nullish one does: no iterator, or for an
+    // asynchronous consumer the synchronous hook in its place.
+    const syncInvalid = () => (lacksHook(at, wellKnownSymbols.iterator) ? !pattern || !convertsToTuple(at)
+      : invalid(propertyType(at, wellKnownSymbols.iterator), () => true, false));
+    if (!asynchronous || lacksHook(at, wellKnownSymbols.asyncIterator)) return syncInvalid();
+    return invalid(propertyType(at, wellKnownSymbols.asyncIterator), syncInvalid, true);
+  };
+  /** Reports a value an iteration consumer cannot read, naming the hook where the type declares none. */
+  const reportNotIterable = (site: ParseNode, type: TypeRecord, { asynchronous = false, pattern }: { asynchronous?: boolean, pattern?: PatternNode } = {}): void => {
+    const shown = Value(displayType(type));
+    const arms = type.Kind === 'union' ? type.Members : [type];
+    if (!arms.every((arm) => lacksHook(erasedForJudgment(arm), wellKnownSymbols.iterator))) {
+      reportType('rt-iterable-required', site, 'a value of $1 is not iterable', shown);
+    } else if (pattern) {
+      // The slip is an array pattern over a class whose members have names.
+      const shape = structureOf(erasedForJudgment(arms[0]));
+      const names = shape?.Kind === 'object' ? shape.Properties.flatMap((property) => (typeof property.key === 'string' && property.type.Kind !== 'function' ? [property.key] : [])) : [];
+      const wanted = Math.max(1, (pattern.BindingElementList ?? pattern.AssignmentElementList ?? []).length);
+      if (names.length >= wanted) {
+        reportType('rt-iterable-required', site, 'a value of $1 is not iterable, since it declares no [Symbol.iterator]; $2 reads its members by name',
+          shown, Value(`{ ${names.slice(0, wanted).join(', ')} }`));
+      } else {
+        reportType('rt-iterable-required', site, 'a value of $1 is not iterable, since it declares no [Symbol.iterator]', shown);
+      }
+    } else if (asynchronous) {
+      reportType('rt-iterable-required', site, 'a value of $1 is not iterable, since it declares neither [Symbol.asyncIterator] nor [Symbol.iterator]', shown);
+    } else {
+      reportType('rt-iterable-required', site, 'a value of $1 is not iterable, since it declares no [Symbol.iterator]', shown);
+    }
   };
 
   // Only the typed async yield boundary separately awaits a real async
@@ -18893,6 +19218,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (typeof n.type !== 'string') return;
     if (n.type === 'TypeAnnotation' && n.Type) checkTypePositionEvaluability(n.Type as ParseNode);
     if (n.type === 'TypeAnnotation' && n.Type) checkUnappliedHigherKinded(n.Type as ParseNode);
+    if (n.type === 'TypeReference') checkEnumMemberType(n as unknown as ParseNode.TypeReference);
     // An alias's right-hand side and the target of `is` or `:=` are type
     // positions too (#sec-higher-kinded-parameters).
     if ((n.type === 'TypeAliasDeclaration' || n.type === 'IsExpression' || n.type === 'TypedConversionExpression') && n.Type) {
@@ -24102,6 +24428,44 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return valueClassFieldsOf(type, new Set(), false)?.get(member.IdentifierName.name) ?? null;
   };
 
+  /** The elements that declare the halves of a public instance accessor in one class, or *null* where the class gives the key another kind of member. */
+  const accessorElements = (cls: ParseNode, key: string | SymbolValue): ParseNode[] | null => {
+    const elements: ParseNode[] = [];
+    for (const element of classBodyOf(cls)) {
+      const name = nodeField<ParseNode.ClassElementName>(element, 'ClassElementName');
+      if ((element as { static?: boolean }).static || !name || name.type === 'PrivateIdentifier' || classElementKey(name) !== key) continue;
+      const accessor = element.type === 'AbstractMethodDefinition' ? !!element.Accessor
+        : element.type === 'FieldDefinition' ? !!element.accessor : memberKind(element) === 'get' || memberKind(element) === 'set';
+      if (!accessor) return null;
+      elements.push(element);
+    }
+    return elements;
+  };
+  /**
+   * The nearest class of a chain that declares an accessor of _key_, with the
+   * halves it leaves without a body. A decorator can replace a class or an
+   * element, and a computed name or a base the checker cannot see can hide a
+   * nearer member, so the search ends without an answer at any of them.
+   */
+  const accessorDeclaredAlong = (cls: ParseNode, key: string | SymbolValue): { owner: ParseNode, elements: ParseNode[], abstract: ReadonlySet<'get' | 'set'> } | null => {
+    const seen = new Set<ParseNode>();
+    for (let owner: ParseNode | undefined = cls; owner && !seen.has(owner); owner = heritageClassOf(owner)) {
+      seen.add(owner);
+      const decorated = (node: ParseNode): boolean => (nodeField<readonly unknown[] | null>(node, 'Decorators') ?? []).length > 0;
+      if (decorated(owner) || classBodyOf(owner).some((element) => {
+        const name = nodeField<ParseNode.ClassElementName>(element, 'ClassElementName');
+        return !!name && name.type !== 'PrivateIdentifier' && classElementKey(name) === undefined;
+      })) return null;
+      const elements = accessorElements(owner, key);
+      if (!elements || elements.some(decorated)) return null;
+      if (elements.length) {
+        const abstract = elements.flatMap((element) => (element.type === 'AbstractMethodDefinition' && element.Accessor ? [element.Accessor] : []));
+        return { owner, elements, abstract: new Set(abstract) };
+      }
+    }
+    return null;
+  };
+
   // Find the declaration supplying the read of a known class member. A
   // setter-only descriptor masks the inherited getter, even though it has
   // no getter of its own. A computed key or decorator can hide the answer.
@@ -24886,6 +25250,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         && (isNumericOperandName(source.Name) || ['string', 'boolean', 'symbol', 'undefined', 'null', 'bigint'].includes(source.Name))) {
       return missingScalarClassConversion(target, site) ? 'impossible' : 'unresolved';
     }
+    // #sec-enums: the operand is received at the underlying type before it is
+    // compared, so what never reaches that type reaches no enumerator.
+    const enumBase = primitiveEnumBase(target);
+    if (enumBase) return explicitConversionAvailability(source, enumBase, site) === 'impossible' ? 'impossible' : 'unresolved';
     // This closed scalar domain needs neither member inspection nor user
     // evaluation. In particular, do not erase brands to manufacture a proof.
     if (source.Kind !== 'primitive' || target.Kind !== 'primitive') return 'unresolved';
@@ -24955,6 +25323,85 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     } else {
       reportType('rt-explicit-conversion', root, '$1 has no explicit conversion to $2', Value(displayType(source)), Value(displayType(target)));
     }
+  };
+
+  /** The value an enumerator reference names, where the declaration or its evaluation gives it. */
+  const enumeratorValueNamed = (expression: ParseNode): Value | undefined => {
+    const member = patternExpression(expression);
+    const declaration = member?.type === 'MemberExpression' ? establishedEnum(member.MemberExpression) : null;
+    const key = declaration ? memberKey(member as ParseNode.MemberExpression) : undefined;
+    if (!declaration || typeof key !== 'string' || !enumDeclares(declaration, key)) return undefined;
+    const named = declaration.EnumMemberList.findIndex((enumerator) => enumerator.IdentifierName.name === key);
+    const members = (establishedEnumType((member as ParseNode.MemberExpression).MemberExpression) as { EnumMembers?: readonly (Value | undefined)[] } | null)?.EnumMembers;
+    return members?.[named >= 0 ? named : Number(key)];
+  };
+  /** Every value an operand can have, where the source fixes all of them, and *null* otherwise. */
+  const knownOperandValues = (operand: ParseNode): readonly Value[] | null => {
+    const enumerator = enumeratorValueNamed(operand);
+    if (enumerator !== undefined) return [enumerator];
+    const integer = foldConstant(operand);
+    if (integer !== null) return [Value(BigInt(Number(integer)) === integer ? Number(integer) : integer)];
+    const number = constantNumber(operand);
+    if (number !== null) return [Value(number)];
+    const type = singleValueOperandType(operand) ?? stringConstantValue(operand) ?? erasedForJudgment(staticType(operand));
+    const arms = type?.Kind === 'union' ? type.Members as readonly TypeRecord[] : type ? [type] : [];
+    const values = arms.map((arm) => (arm.Kind === 'literal' ? arm.Value : undefined));
+    return values.length > 0 && values.every((value): value is Value => value instanceof Value) ? values : null;
+  };
+  /**
+   * #sec-enums: a conversion to an enum whose operand has only known values,
+   * none of which an enumerator has. The run time's own steps decide it: the
+   * value is received at the underlying type and compared with each enumerator's.
+   */
+  const lacksEnumeratorValue = (operand: ParseNode, target: Known): boolean => {
+    const declared = enumRecordOf(erasedForJudgment(target)) as (TypeRecord & { EnumMembers?: readonly (Value | undefined)[], Declaration: ParseNode.EnumDeclaration }) | null;
+    const record = declared && ((evaluatedEnums.get(declared.Declaration)?.record ?? declared) as typeof declared);
+    const underlying = primitiveEnumBase(record);
+    if (!record?.EnumMembers || !underlying || !['string', 'boolean', 'number', 'bigint'].includes(underlying.Name)
+      && !isIntegerTypeName(underlying.Name) && !isFloatTypeName(underlying.Name) || !enumKeepsBinding(record.Declaration)) return false;
+    const operandValues = knownOperandValues(operand);
+    if (!operandValues) return false;
+    const received = (value: Value | undefined): Value | undefined => {
+      if (value === undefined) return undefined;
+      const completion = EnsureCompletion(skipDebugger(CheckedConvertValue(value, underlying)));
+      return completion.Type === 'normal' ? completion.Value as Value : undefined;
+    };
+    // A value past the integers a Number holds is exact only once its
+    // initializer has been evaluated, as one a function gives is known then.
+    const enumerators = record.EnumMembers.map((value) => (value instanceof NumberValue && Math.abs(R(value)) > Number.MAX_SAFE_INTEGER ? undefined : received(value)));
+    if (enumerators.some((value) => value === undefined)) {
+      if (!afterTypeEvaluation) journalMembership(deferredGuardChecks, root, true);
+      return false;
+    }
+    if (operandValues.some((value) => {
+      const converted = received(value);
+      return converted !== undefined && EnumeratorOfValue(enumerators as readonly Value[], converted) !== undefined;
+    })) return false;
+    const { name } = record.Declaration.BindingIdentifier;
+    const [written] = operandValues;
+    if (operandValues.length > 1) {
+      reportType('rt-explicit-conversion', operand, 'no value of $1 is the value of an enumerator of $2', Value(displayType(staticType(operand)!)), Value(name));
+    } else if (written instanceof JSStringValue && enumDeclares(record.Declaration, written.stringValue())) {
+      reportType('rt-explicit-conversion', operand, '$1 is the name of an enumerator of $2 and not its value; read it as $3',
+        written, Value(name), Value(`${name}.${written.stringValue()}`));
+    } else {
+      reportType('rt-explicit-conversion', operand, '$1 is not the value of an enumerator of $2', written, Value(name));
+    }
+    return true;
+  };
+
+  /**
+   * The type a constant operand of a conversion is read at. The operand of a
+   * conversion to an enum is received at the underlying type, so a constant
+   * that type holds and a Number does not is read there and keeps its digits.
+   */
+  const constantOperandContext = (operand: ParseNode, target: Known): Known => {
+    const underlying = primitiveEnumBase(target);
+    if (!underlying) return target;
+    const integer = foldConstant(operand);
+    const reads = integer !== null ? BigInt(Number(integer)) !== integer && !!ExactIntegerMember(integer, [underlying])
+      : !hasNumberRepresentation(underlying) && digitsHeldAt(operand, underlying) === true;
+    return reads ? underlying : target;
   };
 
   const requireWellFormedVector = (record: TypeRecord | null | undefined): boolean => {
@@ -25143,7 +25590,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     selectedIntegerConversion(operand, target);
     if (operand.type === 'NumericLiteral' || isNumericConstantExpression(operand)) {
       markConversionOperand(operand);
-      staticTypeIn(operand, target);
+      staticTypeIn(operand, constantOperandContext(operand, target));
       if (target && mentionsTypeParameter(target)) recordDeferredLiteral(operand);
     } else if (target && target.Kind === 'nominal' && unparenthesized(operand).type === 'ObjectLiteral'
       && /^Class(Declaration|Expression)$/.test((target as { Declaration?: ParseNode }).Declaration?.type ?? '')) {
@@ -25184,7 +25631,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (checkCreationOperand(operand, target, 0)) return;
       }
     }
-    requireExplicitConversion(staticType(operand), target, operand);
+    if (!lacksEnumeratorValue(operand, target)) requireExplicitConversion(staticType(operand), target, operand);
   };
   /**
    * Records the exact value of a conversion's literal operand where the target
@@ -28769,12 +29216,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return false;
   };
+  /** Whether a class, or a partial of it, declares an instance member under a computed name the checker cannot read. */
+  const declaresUnreadName = (cls: ParseNode): boolean => [cls, ...classPartialContributions(cls).map((part) => part.Declaration as ParseNode)]
+    .some((declaration) => classBodyOf(declaration).some((element) => {
+      const name = nodeField<ParseNode.ClassElementName>(element, 'ClassElementName');
+      return !(element as { static?: boolean }).static && !!name && name.type !== 'PrivateIdentifier' && classElementKey(name) === undefined;
+    }));
   /**
    * #sec-typed-storage: the classes among the arms of _receiver_ whose instances are sealed with
    * every member they have declared (`sealedWithDeclaredMembers`), and that do not declare
    * _named_: not as a field, a method or an accessor of the class or of a base. An index
-   * operator answers for every key, so a class that declares one is not among them. A
-   * built-in base the library lists declares what it lists (Question AP, AP2).
+   * operator answers for every key, so a class that declares one is not among them, and neither
+   * is one with a computed name the checker cannot read, which may be the key. A built-in base
+   * the library lists declares what it lists (Question AP, AP2).
    */
   const classesNotDeclaring = (receiver: Known, named: string | SymbolValue, access?: ParseNode.MemberExpression): TypeRecord[] => {
     if (receiver?.Kind === 'union') return receiver.Members.flatMap((arm) => classesNotDeclaring(arm, named, access));
@@ -28789,16 +29243,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return !!library && (typeof named !== 'string' || library.members.has(named));
       }
       const declaration = type.Declaration as ParseNode.ClassDeclaration | undefined;
+      // A static member and a private name are no member an instance answers for.
       return (declaration?.ClassTail?.ClassBody ?? []).some((element) => {
         const key = (element as { ClassElementName?: ParseNode.ClassElementName }).ClassElementName;
-        return classElementKey(key) === named;
-      }) || declaresName((type as { Base?: Known }).Base ?? null, seen);
+        return !(element as { static?: boolean }).static && key?.type !== 'PrivateIdentifier' && classElementKey(key) === named;
+      }) || (!!declaration && declaresUnreadName(declaration)) || declaresName((type as { Base?: Known }).Base ?? null, seen);
     };
     return sealedStructure?.Kind === 'object'
       && !sealedStructure.Properties.some((property) => property.key === named)
       && !declaresName(receiver)
       && sealedStructure.IndexSignatures.length === 0 ? [receiver] : [];
   };
+
+  /**
+   * Whether a sealed value has no hook of _key_: no class of its chain declares one, and none can
+   * be added to an instance. On any other value a hook that is not declared is only unknown.
+   */
+  const lacksHook = (type: Known, key: SymbolValue): boolean => type?.Kind === 'nominal' && classesNotDeclaring(type, key).length > 0;
 
   /**
    * #sec-typed-storage: `super.m(...)` in an instance member of a class, where no class it
@@ -28811,7 +29272,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const checkUndeclaredSuperCall = (target: ParseNode.SuperProperty, site: ParseNode): void => {
     const key = memberKey(target);
-    if (typeof key !== 'string' || OBJECT_PROTOTYPE_MEMBERS.has(key)) return;
+    if (key === undefined || (typeof key === 'string' && OBJECT_PROTOTYPE_MEMBERS.has(key))) return;
     let home: ParseNode | undefined = target.parent;
     while (home && (home.type !== 'MethodDefinition' && home.type !== 'FieldDefinition' && home.type !== 'ClassStaticBlock'
         && home.type !== 'FunctionDeclaration' && home.type !== 'FunctionExpression' && home.type !== 'ObjectLiteral')) home = home.parent;
@@ -28820,7 +29281,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const self = thisTypeFrames.at(-1);
     const base = self?.Kind === 'nominal' ? (self as { Base?: Known }).Base ?? null : null;
     for (const lacking of classesNotDeclaring(base, key)) {
-      reportType('rt-undeclared-member', site, '$1 is not a member of $2 or of a class it extends, so `super` cannot call it', Value(key), Value(displayType(lacking)));
+      reportType('rt-undeclared-member', site, '$1 is not a member of $2 or of a class it extends, so `super` cannot call it',
+        typeof key === 'string' ? Value(key) : key, Value(displayType(lacking)));
     }
   };
 
@@ -28845,12 +29307,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!keys) return;
     const receiver = operationalType(staticType(target.MemberExpression));
     for (const key of keys) {
-      if (typeof key !== 'string' || OBJECT_PROTOTYPE_MEMBERS.has(key)) continue;
+      if (typeof key === 'string' && OBJECT_PROTOTYPE_MEMBERS.has(key)) continue;
       for (const lacking of classesNotDeclaring(receiver, key, target)) {
         reportType('rt-undeclared-member', site, use === 'called'
           ? '$1 is not a member of $2, so it cannot be called; where a subclass may declare it, test the class with `is` or call it with `?.()`'
           : '$1 is not a member of $2, so it cannot be constructed; where a subclass may declare it, test the class with `is`',
-        Value(key), Value(displayType(lacking)));
+        typeof key === 'string' ? Value(key) : key, Value(displayType(lacking)));
       }
     }
   };
@@ -31041,10 +31503,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // TUPLE composite spreads (#sec-composite-getiterator reaches
             // "`for`-`of`, SPREAD, and array destructuring" alike), and a record
             // composite throws one step later from the operation that can tell.
-            if (notIterable(spread)) {
-              const completion = CreateTypeDiagnostic('rt-iterable-required', node, diagnosticPhase, 'a value of $1 is not iterable', Value(displayType(spread as TypeRecord))) as ThrowCompletion;
-              errors.push(completion.Value as ObjectValue);
-            }
+            if (notIterable(spread)) reportNotIterable(node, spread!);
             const contribution = StaticIterationContribution(spread, structureOf);
             // #sec-range-default-iterator-types: only a fresh range literal's
             // produced elements carry into a spread; a stored range retains
@@ -43643,11 +44102,60 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return isEmptyRecord(staticType(node));
   };
+  /** Whether an expression has no type yet because it comes from an import, whose types are known once it is linked or its module is evaluated. */
+  const awaitsImport = (expression: ParseNode, depth = 0): boolean => {
+    if (afterTypeEvaluation || root.type !== 'Module' || depth > 32 || staticType(expression)) return false;
+    let base = unparenthesized(expression);
+    while (base.type === 'MemberExpression' || base.type === 'NewExpression' || base.type === 'CallExpression') {
+      base = unparenthesized(base.type === 'CallExpression' ? base.CallExpression : base.MemberExpression);
+    }
+    if (base.type === 'IdentifierReference') {
+      const { name } = base;
+      const binding = ResolveBindingDeclaration(base, name);
+      const initializer = binding && nodeField<ParseNode | null>(binding.node, 'Initializer');
+      return binding?.kind === 'import' || !!frames.findLast((frame) => frame.declaredNames.has(name))?.unresolvedAnnotations.has(name)
+        || !!initializer && awaitsImport(initializer, depth + 1);
+    }
+    if (base.type !== 'ThisExpression' && base.type !== 'SuperProperty') return false;
+    // The member may be declared by a base this source does not show.
+    let cls: ParseNode | undefined = base;
+    while (cls && cls.type !== 'ClassDeclaration' && cls.type !== 'ClassExpression') cls = cls.parent;
+    const seen = new Set<ParseNode>();
+    for (; cls && !seen.has(cls); cls = heritageClassOf(cls)) {
+      seen.add(cls);
+      if ((cls as ParseNode.ClassDeclaration).ClassTail.ClassHeritage && !heritageClassOf(cls)) return true;
+    }
+    return false;
+  };
+  /** The calls whose callee awaits an import. One of them may turn out never to return. */
+  const awaitedCalls = new WeakSet<ParseNode>();
+  /** Whether a call whose callee is not known yet is read as one that never returns. */
+  let awaitedCallsEnd = false;
+  const mayNotReturn = (node: ParseNode): boolean => {
+    const outer = awaitedCallsEnd;
+    awaitedCallsEnd = true;
+    try {
+      return nonReturningEvaluation(node);
+    } finally {
+      awaitedCallsEnd = outer;
+    }
+  };
+  /**
+   * Whether a body can complete normally however the calls that await an import
+   * turn out. Where one of them decides it, the check that follows linking, or
+   * the evaluation of the modules, is the one that judges.
+   */
+  const canCompleteWhateverReturns = (body: ParseNode): boolean => {
+    if (!canCompleteNormally(body, switchMayCoverDiscriminant, nonReturningEvaluation)) return false;
+    const completes = canCompleteNormally(body, switchMayCoverDiscriminant, mayNotReturn);
+    if (!completes) journalMembership(deferredGuardChecks, root, true);
+    return completes;
+  };
   const nonReturningEvaluation = (node: ParseNode): boolean => {
     const n = unparenthesized(node);
     switch (n.type) {
       case 'CallExpression': return (inferenceDepth === 0 ? neverCallResults.get(n) ?? establishedNeverCall(n) : establishedNeverCall(n)) || nonReturningEvaluation(n.CallExpression)
-        || n.Arguments.some(nonReturningEvaluation);
+        || n.Arguments.some(nonReturningEvaluation) || awaitedCallsEnd && awaitedCalls.has(n);
       case 'ExpressionStatement': case 'IfStatement': case 'SwitchStatement': case 'WhileStatement':
         return nonReturningEvaluation(n.Expression);
       case 'AwaitExpression': return (inferenceDepth === 0 ? neverAwaitResults.get(n) ?? establishedNeverAwait(n) : establishedNeverAwait(n))
@@ -43666,7 +44174,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'LexicalDeclaration': return n.BindingList.some(nonReturningEvaluation);
       case 'VariableStatement': return n.VariableDeclarationList.some(nonReturningEvaluation);
       case 'TaggedTemplateExpression': return establishedNeverCall(templateCallView(n))
-        || nonReturningEvaluation(n.MemberExpression) || nonReturningEvaluation(n.TemplateLiteral);
+        || nonReturningEvaluation(n.MemberExpression) || nonReturningEvaluation(n.TemplateLiteral)
+        || awaitedCallsEnd && awaitsImport(n.MemberExpression);
       case 'NewExpression': return nonReturningEvaluation(n.MemberExpression) || !!n.Arguments?.some(nonReturningEvaluation);
       case 'TemplateLiteral': return n.ExpressionList.some(nonReturningEvaluation);
       case 'ArrayLiteral': return n.ElementList.some(nonReturningEvaluation);
@@ -43681,10 +44190,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'ExponentiationExpression': case 'ShiftExpression': case 'BitwiseANDExpression': case 'BitwiseORExpression': case 'BitwiseXORExpression':
         return Object.entries(n).some(([key, child]) => !['parent', 'location'].includes(key)
           && !!child && typeof child === 'object' && 'type' in child && nonReturningEvaluation(child as ParseNode));
-      case 'ForStatement': return !!n.Expression_a && nonReturningEvaluation(n.Expression_a)
-        || !!n.Expression_b && nonReturningEvaluation(n.Expression_b)
-        || !!n.LexicalDeclaration && nonReturningEvaluation(n.LexicalDeclaration)
-        || !!n.VariableDeclarationList?.some(nonReturningEvaluation);
+      case 'ForStatement': {
+        const { test } = ForPatternPositions(n);
+        return !!n.Expression_a && nonReturningEvaluation(n.Expression_a) || !!test && nonReturningEvaluation(test)
+          || !!n.LexicalDeclaration && nonReturningEvaluation(n.LexicalDeclaration)
+          || !!n.VariableDeclarationList?.some(nonReturningEvaluation);
+      }
       default: return false;
     }
   };
@@ -44182,7 +44693,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  const completionSwitches: Map<ParseNode, boolean>[] = [];
+  type SwitchCoverage = boolean | 'awaiting-import';
+  /** What each `switch` walked so far covers, one map for the source and one for each body being walked. */
+  const completionSwitches: Map<ParseNode, SwitchCoverage>[] = [new Map()];
   const doContexts = new WeakMap<ParseNode, Known>();
   const checkingDoExpressions = new Set<ParseNode>();
 
@@ -44198,15 +44711,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (checkingDoExpressions.has(node)) return null;
     checkingDoExpressions.add(node);
     const check = (): Known => {
-      const switches = new Map<ParseNode, boolean>();
-      completionSwitches.push(switches);
-      try {
-        markCompletionContext(node.Block!, contextual);
-        walk(node.Block);
-        return completionTypeOf(node.Block?.StatementList, switches);
-      } finally {
-        completionSwitches.pop();
-      }
+      markCompletionContext(node.Block!, contextual);
+      walk(node.Block);
+      return completionTypeOf(node.Block?.StatementList);
     };
     try {
       if (visit) return check();
@@ -44310,22 +44817,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const activePatternScopes = new Set<ParseNode>();
-  const patternBindingFrames = new WeakMap<Frame, Set<string>>();
   const withPatternScope = <T,>(node: ParseNode, action: () => T): T => {
     const sites = PatternScopeOf(node);
     if (!sites.length || activePatternScopes.has(node)) return action();
     return pushBlock(() => {
       activePatternScopes.add(node);
       const frame = frames[frames.length - 1];
-      const names = new Set<string>();
-      patternBindingFrames.set(frame, names);
       try {
         for (const site of sites) {
           declareMatchPatternBindings(site.Pattern ?? null, staticType(site.Expression));
-          for (const binding of PatternBindingNames(site.Pattern ?? null)) {
-            names.add(binding.Name);
-            frame.immutableNames.add(binding.Name);
-          }
+          for (const binding of PatternBindingNames(site.Pattern ?? null)) frame.immutableNames.add(binding.Name);
         }
         return action();
       } finally {
@@ -44419,8 +44920,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * #sec-do-expression-early-errors have already removed the forms whose
    * completion type would have been hard to state.
    */
-  const completionTypeOf = (list: readonly ParseNode[] | undefined, switches?: ReadonlyMap<ParseNode, boolean>): Known => {
-    const values = CompletionValues(list, (node) => switches?.get(node) ?? switchCoversDiscriminant(node), nonReturningEvaluation);
+  const completionTypeOf = (list: readonly ParseNode[] | undefined): Known => {
+    let awaitingImport = false;
+    const values = CompletionValues(list, (node) => {
+      const coverage = switchCoverage(node);
+      if (coverage === 'awaiting-import') awaitingImport = true;
+      return coverage === true;
+    }, nonReturningEvaluation);
+    if (awaitingImport) return null;
     if (values.length === 0) return neverType;
     let result: Known = null;
     for (const value of values) {
@@ -45082,7 +45589,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     };
     const restore = [mapState(narrowedDeclarations), mapState(bindingSites), mapState(invocationOrigins), mapState(unaryBindingParticipation),
       mapState(referenceSlots), mapState(metadataValueFacts), mapState(savedTags), mapState(savedPredicates),
-      mapState(inferenceBindingAnchors), mapState(preparedBindings), setState(uninitializedVars), setState(patternBindingFrames)];
+      mapState(inferenceBindingAnchors), mapState(preparedBindings), setState(uninitializedVars)];
     return () => {
       Object.assign(frame, cloneFrame(state), { narrowed: state.narrowed && new Set(state.narrowed) });
       restFrame.refRestNames = restNames && new Set(restNames);
@@ -46098,6 +46605,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return;
         }
         if (n.type === 'SwitchStatement') {
+          const exhaustive = recordSwitchCoverage(n) === true;
           const expression = n.Expression;
           const booleanDiscriminant = booleanSingleton(singleValueOperandType(expression) ?? staticType(expression));
           const evaluated = withIndependentFlowValue(expression, () => {
@@ -46189,7 +46697,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               fallthrough = runFlow(entry, () => clause.StatementList?.forEach(collect));
             }
             resumeFlow(joinFlow([fallthrough, ...takeFlowExits(n, 'break'),
-              !block.DefaultClause && !switchCoversDiscriminant(n) ? failed : undefined]));
+              !block.DefaultClause && !exhaustive ? failed : undefined]));
           });
           if (optionalResult) {
             const released = releaseCapturedPlaces({ whenTrue: normalFlow(), whenFalse: undefined }, optionalResult.origins);
@@ -46549,6 +47057,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // for the completion value. TypeScript, Rust and Python all keep "no more
       // values" in the protocol rather than in the element type.
       if (mode !== 'yield' && canCompleteNormally(body, switchCoversDiscriminant, nonReturningEvaluation)) {
+        if (!canCompleteNormally(body, switchMayCoverDiscriminant, nonReturningEvaluation)) return null;
         contributions.push(makePrimitive('undefined'));
       }
       if (contributions.length === 0) {
@@ -46592,10 +47101,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       declareParameters();
       const variableFrame = frames[frames.length - 1];
       varFrames.push(variableFrame);
+      completionSwitches.push(new Map());
       try {
         hoistVarBindings(body);
         return pushBlock(() => collectBody(variableFrame));
       } finally {
+        completionSwitches.pop();
         varFrames.pop();
       }
     });
@@ -48442,6 +48953,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (const type of locationWriteTypes(target)) requireValueAssignable(receivedTypeIn(value, type), type, target as ParseNode, value);
   };
 
+  /** The underlying type of an enum whose values are of a primitive type. */
+  const primitiveEnumBase = (type: Known): Extract<TypeRecord, { Kind: 'primitive' }> | null => {
+    const underlying = (enumRecordOf(type) as { Underlying?: TypeRecord } | null)?.Underlying;
+    return underlying?.Kind === 'primitive' ? underlying : null;
+  };
   const builtinUpdateFailures = new WeakSet<ParseNode>();
   const checkBuiltinUpdate = (node: ParseNode.UpdateExpression, target: ParseNode): boolean => {
     if (!operandParticipates(target)) return false;
@@ -48480,6 +48996,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return !declaresInboundConversion(destination, numeric) && !convertingConstructorAccepts(destination, numeric);
       }
       const at = erasedForJudgment(destination);
+      // The result is a value of the enum's underlying type, which is a value
+      // of the enum only by a conversion (#sec-enums).
+      if (primitiveEnumBase(at)) return true;
       // Not `string`: #sec-unary-operators-for-typed-values keeps
       // "numeric-to-String conversion on the existing update/store path" valid,
       // and says this rule "does not replace that boundary with ordinary
@@ -48501,7 +49020,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return destinations.length > 0 && destinations.every((destination) => !!typedClassDeclarationOf(destination)
           && !declaresInboundConversion(erasedForJudgment(destination) as TypeRecord, numberType));
       }
-      const at = erasedForJudgment(type);
+      const erased = erasedForJudgment(type);
+      const at = primitiveEnumBase(erased) ?? erased;
       if (at?.Kind !== 'primitive') return false;
       if (at.Name === 'symbol') return true;
       if (!['number', 'bigint', 'string', 'boolean', 'null', 'undefined'].includes(at.Name)
@@ -48806,9 +49326,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (node.type === 'ArrayBindingPattern' || node.type === 'ArrayAssignmentPattern') {
       const steps = (node.BindingElementList ?? node.AssignmentElementList ?? []).length > 0
         || !!(node.BindingRestElement ?? node.AssignmentRestElement);
-      if (notIterable(source.type, false, false, steps)) {
-        reportType('rt-iterable-required', node, 'a value of $1 is not iterable', Value(displayType(source.type!)));
-      }
+      if (notIterable(source.type, false, false, steps, [], true)) reportNotIterable(node as ParseNode, source.type!, { pattern: node });
       if (!steps && source.typed && iteratorCloseFails(source.type, false, false)) {
         reportType('rt-iterator-close', node, 'the iterator cannot satisfy the closing contract of this empty pattern');
       }
@@ -48879,6 +49397,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const key = p.BindingIdentifier?.name ?? p.IdentifierReference?.name ?? patternKey(p.PropertyName);
         if (key !== null) {
           consumed.add(key);
+          if (source.expression && !(p.BindingElement ?? p.AssignmentElement ?? p).Initializer) checkEnumRead(source.expression, [key], p as ParseNode);
         } else knownExclusions = false;
         let contribution = patternProperty(source, key,
           p.PropertyName?.type === 'PropertyName' ? p.PropertyName.ComputedPropertyName : undefined);
@@ -49072,7 +49591,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return;
     }
     if (node.type === 'ArrayBindingPattern') {
-      if (notIterable(source.type)) reportType('rt-iterable-required', site, 'a formal array pattern requires an iterable source');
+      if (notIterable(source.type, false, false, true, [], true)) reportNotIterable(site, source.type!, { pattern: node });
       const contribution = StaticIterationContribution(source.type, structureOf);
       const literal = patternExpression(source.expression);
       const positional = patternIterationStable(site);
@@ -49402,6 +49921,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     generatorContributions.push(contributions ?? null);
     asyncReturns.push((!!resumable && !generatorType) || (generatorType?.Kind === 'nominal' && generatorType.LibraryName === 'AsyncGenerator'));
     returnsProven.push(true);
+    completionSwitches.push(new Map());
     recordBindingKinds(params, true);
     const records = contextual ? contextualParameterRecords.get(contextual) : undefined;
     // #sec-type-annotations: all parameter bindings exist in the parameter
@@ -49571,12 +50091,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // cases implement it, and an application none matches is no viable overload.
     const bodylessOwner = !!((body as { parent?: { BodylessOwner?: boolean } } | null)?.parent?.BodylessOwner);
     if (checkReturns && hasDeclaredReturn && declaredReturn && !bodylessOwner
-      && canCompleteNormally(body as ParseNode, switchCoversDiscriminant, nonReturningEvaluation)
       // `void` is the annotation for a function that returns nothing, and
       // `IsAssignable(undefined, void)` is false - the two are different types.
       // It admits the implicit return by meaning, not by assignability.
       && declaredReturn.Kind !== 'void'
-      && !IsAssignable(undefinedType, declaredReturn)) {
+      && !IsAssignable(undefinedType, declaredReturn)
+      && canCompleteWhateverReturns(body as ParseNode)) {
       const completion = Throw.SyntaxError(
         'a function declared to return $1 can complete without a return, and that type does not admit undefined',
         Value(displayType(declaredReturn)),
@@ -49587,15 +50107,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // and that constant decides a result contract as a written one does.
     const completing = (body as { parent?: ParseNode } | null)?.parent;
     if (completing && !bodylessOwner && functionBoundary(completing)
-      && body && resultSources(completing).length && canCompleteNormally(body as ParseNode, switchCoversDiscriminant, nonReturningEvaluation)) {
+      && body && resultSources(completing).length && canCompleteWhateverReturns(body as ParseNode)) {
       recordResultValue(body as ParseNode, completing, { Kind: 'literal', Value: Value.undefined, Base: makePrimitive('undefined') });
     }
+    if (completing?.type === 'MethodDefinition' && body) checkConstructorPaths(completing);
     returnTypes.pop();
     returnContextIsContextual.pop();
     generatorTypes.pop();
     typedAsyncYieldBoundaries.pop();
     generatorContributions.pop();
     asyncReturns.pop();
+    completionSwitches.pop();
     varFrames.pop();
     frames.pop();
     restoreFlow(outerFlow);
@@ -52958,6 +53480,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const realm = surroundingAgent.currentRealmRecord;
     if (!literalSeed && !typedSeed) {
+      // A primitive reaches a prototype a program can still change. Any other
+      // type that is known not to be iterable is so whenever this runs.
+      const alternatives = seedType?.Kind === 'union' ? seedType.Members : seedType ? [seedType] : [];
+      if (alternatives.length && alternatives.every((arm) => !['primitive', 'literal'].includes(erasedForJudgment(arm)?.Kind ?? 'any') && notIterable(arm))) {
+        reportType('rt-builtin-argument', node, 'a collection seed must be iterable, null or undefined, and a value of $1 is not iterable', Value(displayType(seedType!)));
+        return;
+      }
       if (!currentConstruction()) return;
       const source = seedType?.Kind === 'literal' ? seedType.Base : seedType;
       if (source?.Kind === 'primitive' && knownNonObject(source)
@@ -54181,11 +54710,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // rest with "1 (typed) is not iterable", and the operand's type is written
       // at its declaration, so #sec-type-errors makes the judgment determinable.
       //
-      // Deliberately narrow, for the reason callability is: an ~object~ or a
-      // ~nominal~ may carry `Symbol.iterator`, and the structures here do not
-      // record it, so "no iterator in the structure" would refuse a type that
-      // has one. A range, a generator, a Map, a Set and a user class declaring
-      // the method all reach here as nominals and are untouched.
+      // Nor is an instance of a sealed class none of whose chain declares
+      // `Symbol.iterator`. An open ~object~, an interface and a class that is
+      // not sealed may carry the method without declaring it, and are left
+      // alone.
       if (f.AssignmentExpression) {
         const over = staticType(f.AssignmentExpression);
         if ((decl?.ForBinding?.Ref || decl?.Ref) && cannotRefIterate(over)) reportType('rt-reference-iteration', (node as ParseNode), 'a ref for-of loop requires an array or an SoA whose elements can be referenced');
@@ -54209,10 +54737,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // which #sec-composite-getiterator gives an inserted step and which
         // `iterator-operations.mts` already implements. A record composite still
         // throws, one step later and from the operation that can tell.
-        if (notIterable(over, (node as ParseNode).type === 'ForAwaitStatement', !!(decl?.ForBinding?.Ref || decl?.Ref))) {
-          const completion = CreateTypeDiagnostic('rt-iterable-required', root, diagnosticPhase, 'a value of $1 is not iterable', Value(displayType(over as TypeRecord))) as ThrowCompletion;
-          errors.push(completion.Value as ObjectValue);
-        }
+        const asynchronous = (node as ParseNode).type === 'ForAwaitStatement';
+        if (notIterable(over, asynchronous, !!(decl?.ForBinding?.Ref || decl?.Ref))) reportNotIterable(f.AssignmentExpression, over!, { asynchronous });
         const immediatelyBreaks = (statement: ParseNode): boolean => {
           if (statement.type === 'BreakStatement') return !statement.LabelIdentifier;
           if (statement.type !== 'Block') return false;
@@ -54801,7 +55327,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       case 'SpreadElement': {
         const over = staticType(n.AssignmentExpression);
-        if (notIterable(over)) reportType('rt-iterable-required', (node as ParseNode), 'a value of $1 is not iterable', Value(displayType(over!)));
+        if (notIterable(over)) reportNotIterable(n, over!);
         walk(n.AssignmentExpression);
         return;
       }
@@ -54850,11 +55376,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               const shape = structureOf(type);
               const disposer = shape?.Kind === 'object'
                 ? shape.Properties.find((property) => property.key === wellKnownSymbols.dispose)?.type : null;
-              return !disposer || (!notCallable(disposer) && !protocolCallFails(disposer, () => false, [], type));
+              if (!disposer) return !lacksHook(type, wellKnownSymbols.dispose);
+              return !notCallable(disposer) && !protocolCallFails(disposer, () => false, [], type);
             })) {
+              const arms = declared.Kind === 'union' ? declared.Members : [declared];
               const completion = CreateTypeDiagnostic('rt-disposal-contract', root, diagnosticPhase, (declared.Kind === 'primitive' || declared.Kind === 'literal'
                 ? 'a using resource of type $1 is a primitive, which has no Symbol.dispose method'
-                : 'a using resource of type $1 has a disposal contract that cannot be called without arguments'), Value(displayType(declared))) as ThrowCompletion;
+                : arms.every((arm) => lacksHook(arm, wellKnownSymbols.dispose)) ? 'a using resource of type $1 declares no [Symbol.dispose] method'
+                  : 'a using resource of type $1 has a disposal contract that cannot be called without arguments'), Value(displayType(declared))) as ThrowCompletion;
               errors.push(completion.Value as ObjectValue);
             }
             walk(binding);
@@ -55513,7 +56042,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return;
       }
       case 'SwitchStatement': {
-        completionSwitches.at(-1)?.set(n, switchCoversDiscriminant(n));
+        const exhaustive = recordSwitchCoverage(n) === true;
         const expression = unparenthesized(n.Expression);
         // proposal-runtime-types (spec sec-enums, sec-narrowing): a switch over an
         // enumerator must label its cases with enumerators of that enum, and a
@@ -55999,7 +56528,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             fallthrough = runFlow(entry, () => walk(clause.StatementList));
           }
           resumeFlow(joinFlow([fallthrough, ...takeFlowExits(n, 'break'),
-            !block.DefaultClause && !switchCoversDiscriminant(n) ? failed : undefined]));
+            !block.DefaultClause && !exhaustive ? failed : undefined]));
         });
         if (optionalResult || switchOrigins.length) {
           const released = releaseCapturedPlaces({ whenTrue: normalFlow(), whenFalse: undefined }, [...(optionalResult?.origins ?? []), ...switchOrigins]);
@@ -56406,6 +56935,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         if (u.operator === 'delete' && target?.type === 'MemberExpression') {
           const keys = memberKeys(target);
+          const enumeration = keys?.length ? establishedEnum(target.MemberExpression) : null;
+          if (enumeration && keys!.every((key) => enumDeclares(enumeration, key))) {
+            reportType('rt-typed-delete', n, '$1 is an enumerator of $2, a constant of the program, and cannot be deleted',
+              Value(keys![0] as string), Value(enumeration.BindingIdentifier.name));
+          }
           // Deletion asks about protected storage, not the validity of a read.
           // A union proves refusal only when every executing arm does.
           const protectedStorage = (receiver: Known, named: string | SymbolValue): 'property' | 'element' | null => {
@@ -56456,6 +56990,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'CallExpression': {
         const neverReturns = establishedNeverCall(n);
         neverCallResults.set(n, neverReturns);
+        if (!neverReturns && awaitsImport(n.CallExpression)) awaitedCalls.add(n);
         recordTrialObligation(n as ParseNode.CallExpression);
         // Select a direct explicit call's case even where its type is
         // never asked for (a call statement), so its errors are reported.
@@ -56521,7 +57056,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const destination = expected && compositeCallee(c.CallExpression, true) ? expected : undefined;
         if (destination) journalSet(compositeCreations, n, destination);
         else if (compositeCreations.has(n)) journalDelete(compositeCreations, n);
-        const conversionTarget = destination ?? (callee?.Kind === 'function' ? undefined : typeObjectTarget(c.CallExpression) ?? undefined);
+        const conversionTarget = destination ?? (callee?.Kind === 'function' ? undefined
+          : typeObjectTarget(c.CallExpression) ?? establishedEnumType(c.CallExpression) ?? undefined);
         vectorCallType(n as ParseNode.CallExpression, true);
         // A VALUE OF A PRIMITIVE TYPE IS NOT CALLABLE. #sec-type-errors makes a
         // determinable violation an Early Error, and this one is as determinable
@@ -56617,13 +57153,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
           } else if (vectorLanes) {
             checkCallArguments(c, vectorLanes, n);
-          } else if (argNodes.length === 0 && (c.Arguments ?? []).length === 0 && typeof laneCount !== 'number') {
+          } else if (argNodes.length === 0 && (c.Arguments ?? []).length === 0 && typeof laneCount !== 'number' && !enumRecordOf(conversionTarget)) {
             // A conversion with no argument converts *undefined*: `uint8()` is
             // `undefined := uint8`, which is refused before running; the call
-            // was refused only when it ran.
+            // was refused only when it ran. An enum's is refused below, by its
+            // argument count.
             requireExplicitConversion(undefinedType, conversionTarget, n as ParseNode);
           } else if (argNodes.length === 1) {
-            requireExplicitConversion(staticType(argNodes[0]!), conversionTarget, argNodes[0]);
+            if (!lacksEnumeratorValue(argNodes[0]!, conversionTarget)) requireExplicitConversion(staticType(argNodes[0]!), conversionTarget, argNodes[0]);
             // The argument is typed IN the target's context, which is what
             // `uint32(f())` needed: the overload resolves because the position
             // says `uint32`.
@@ -56680,7 +57217,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 comparisonConversionCalls.set(converted, conversionTarget as TypeRecord);
               }
               if (!selectedIntegerConversion(argNodes[0]!, conversionTarget as Known)) {
-                staticTypeIn(argNodes[0]!, conversionTarget as Known);
+                staticTypeIn(argNodes[0]!, constantOperandContext(argNodes[0]!, conversionTarget as Known));
               }
               // `T(9007199254740993)` reads its literal as `9007199254740993 := T` does.
               if (mentionsTypeParameter(conversionTarget as TypeRecord)
@@ -56960,6 +57497,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // leaves the written chain unreachable (#sec-narrowfrom).
         checkOptionalReceiver(n);
         optionalChainView(n, true);
+        for (let chain: ParseNode | undefined = n; chain?.type === 'OptionalExpression'; chain = patternExpression(chain.MemberExpression)) {
+          // The first link is the read of the receiver's member.
+          let first: ParseNode.OptionalChain | null = chain.OptionalChain;
+          while (first?.OptionalChain) first = first.OptionalChain;
+          if (first && (first.IdentifierName || first.Expression)) checkEnumRead(chain.MemberExpression, memberKeys(first), chain);
+        }
         return;
       }
       case 'TaggedTemplateExpression': {
@@ -56995,12 +57538,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const y = n as unknown as { hasStar?: boolean, AssignmentExpression?: ParseNode | null };
         if (y.hasStar && y.AssignmentExpression) {
           const yielded = staticType(y.AssignmentExpression);
-          const owner = ReferenceFunction(n);
-          if (yielded && (notIterable(yielded, owner?.type.startsWith('Async') === true, false, true, [undefinedType])
-            || (typedAsyncYieldBoundaries.at(-1) && typedAsyncDelegationFails(yielded)))) {
-            const completion = CreateTypeDiagnostic('rt-iterable-required', root, diagnosticPhase, 'a value of $1 is not iterable', Value(displayType(yielded as TypeRecord))) as ThrowCompletion;
-            errors.push(completion.Value as ObjectValue);
-          }
+          const asynchronous = ReferenceFunction(n)?.type.startsWith('Async') === true;
+          if (yielded && (notIterable(yielded, asynchronous, false, true, [undefinedType])
+            || (typedAsyncYieldBoundaries.at(-1) && typedAsyncDelegationFails(yielded)))) reportNotIterable(n, yielded, { asynchronous });
         }
         if (!y.hasStar && asyncReturns.at(-1)) checkAwaitAssimilation(y.AssignmentExpression);
         const generator = generatorTypes[generatorTypes.length - 1];
@@ -58027,6 +58567,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       case 'MemberExpression': {
         checkProtectedAccess(n);
+        checkEnumMemberRead(n);
         if (n.parent?.type !== 'MemberExpression' || n.parent.MemberExpression !== n) {
           recordConstructRead(n, staticType(n));
         }
@@ -58242,6 +58783,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const reportedReferenceWrites = new Set<ParseNode>();
   CheckReferencePermissions(referenceAnalysisRoots, referenceOperations, (origin, write) => {
     if (reportedReferenceWrites.has(write)) return;
+    if ('binding' in origin) {
+      if (!bindingStoreFails(origin.binding, origin.name, aliasStores.get(write)!)) return;
+      reportedReferenceWrites.add(write);
+      reportType('rt-immutable-binding', write, '$1 refers to $2, an immutable binding, so nothing can be stored through it',
+        Value((write as ParseNode.IdentifierReference).name), Value(origin.name));
+      return;
+    }
     const fn = ReferenceFunction(write);
     if (origin.constructorOwner && fn?.type === 'MethodDefinition'
         && classElementKey(fn.ClassElementName) === 'constructor') {
@@ -58891,6 +59439,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     pendingModuleConstructorOrigins.set(root, origins);
+  }
+
+  for (const item of root.type === 'Module' ? root.ModuleBody?.ModuleItemList ?? [] : []) {
+    if (item.type === 'EnumDeclaration' && !enumKeepsBinding(item)) replaceableEnums.add(item);
   }
 
   restoreFlow(new Map());

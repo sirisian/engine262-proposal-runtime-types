@@ -116,7 +116,8 @@ test('an enumeration indexes by position beside indexing by name', () => {
   expect(evaluated('enum Count: uint8 { Zero, One, Two } String(Count[0]) + "/" + String(Count[2]);')).toBe('0/2');
   const s = 'enum Sparse: uint8 { A = 10, B = 20 } ';
   expect(evaluated(`${s} String(Sparse[0]) + "/" + String(Sparse[1]);`)).toBe('10/20');
-  expect(evaluated(`${s} String(Sparse[10]);`)).toBe('undefined');
+  // An index that is no position names nothing, and the declaration says so.
+  expectThrown(`${s} String(Sparse[10]);`, 'an index is a position, and "Sparse(10)" finds an enumerator by its value');
   // Both older routes are undisturbed.
   expect(evaluated(`${s} String(Sparse["A"]) + "/" + String(Sparse(20) === Sparse.B);`)).toBe('10/true');
 });

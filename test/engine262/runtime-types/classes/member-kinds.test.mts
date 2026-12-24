@@ -88,7 +88,8 @@ test('a known method must preserve the inherited read and the effective property
 test('a method cannot replace a setter-only or generated primitive read on a known chain', () => {
   const masked = [
     'class B { set x(v: uint8) {} } class D extends B { x() {} }',
-    'class B { get x(): () => string { throw 0; } } class M extends B { set x(v: any) {} } class D extends M { x() {} }',
+    // The setter of M reads as undefined, which B's getter admits.
+    'class B { get x(): (() => string) | undefined { throw 0; } } class M extends B { set x(v: any) {} } class D extends M { x() {} }',
     'class B<T: type> { accessor x: T; } class D extends B.<uint8> { x(): uint8 { return 1; } }',
     'class B { accessor [Symbol.iterator]: uint8 = 1; } class D extends B { *[Symbol.iterator]() { yield 1; } }',
     'class B { x() {} accessor x: uint8 = 1; } class D extends B { x() {} }',

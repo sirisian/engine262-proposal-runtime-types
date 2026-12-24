@@ -35,6 +35,16 @@ test('loops that may perform no iterations retain an implicit return', () => {
   expectEarlyError('function f(o: object): uint8 { for (const key in o) { return 1; } }', 'SyntaxError');
 });
 
+test('a for loop is judged by its test, whether or not its head declares a binding', () => {
+  for (const head of ['let i: uint8 = 0; i < 5; ', 'let i: uint8 = 0; i < 5; i++', 'var i: uint8 = 0; i < 5; ', '; Math.random() < 2; ']) {
+    expectEarlyError(`function f(): uint8 { for (${head}) { } }`, 'SyntaxError');
+  }
+  for (const head of ['let i: uint8 = 0; ; i++', 'var i: uint8 = 0; ; i++']) {
+    expect(evaluated(`function f(): uint8 { for (${head}) { if (i > 3) { return i; } } } String(f());`)).toBe('4');
+    expectEarlyError(`function f(): uint8 { for (${head}) { if (i > 3) { break; } } }`, 'SyntaxError');
+  }
+});
+
 test('completion facts are also used for published return inference', () => {
   expect(evaluated('function f(x: boolean) { switch(x) { case true: default: return (1 := uint8); } } const n: uint8 = f(true); String(n);')).toBe('1');
   expectEarlyError('function f(x: boolean) { switch(x) { case true: return (1 := uint8); default: } } const n: uint8 = f(false);', 'StaticTypeError');

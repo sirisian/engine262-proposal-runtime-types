@@ -29,7 +29,8 @@ test('an UNannotated `const` still may not', () => {
 
 test('the binding is a real one of its type, and still constant', () => {
   expect(evaluated('const k: uint8; String(Reflect.typeOf(k) === uint8);')).toBe('true');
-  expectThrownKind('const k: uint8; k = 5;', 'TypeError');
+  expectStaticTypeError('const k: uint8; k = 5;');
+  expectThrownKind('const k: uint8; eval("k = 5");', 'TypeError');
 });
 
 test('a type with no default is a type error', () => {
