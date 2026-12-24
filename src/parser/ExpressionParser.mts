@@ -2978,7 +2978,8 @@ export abstract class ExpressionParser extends FunctionParser {
     const t = this.peek();
     if (t.type === Token.NUMBER || t.type === Token.BIGINT || t.type === Token.STRING
         || t.type === Token.TRUE || t.type === Token.FALSE || t.type === Token.NULL
-        || t.type === Token.ADD || t.type === Token.SUB) {
+        || t.type === Token.ADD || t.type === Token.SUB
+        || t.type === Token.DOT_DOT || t.type === Token.DOT_DOT_LT || t.type === Token.DOT_DOT_EQ) {
       const node = this.startNode<ParseNode.MatchLiteralPattern>();
       // A BARE `0` matches both zeros of the position's type; an explicit `+0`
       // or `-0` distinguishes them. Recorded at the PARSE because only the

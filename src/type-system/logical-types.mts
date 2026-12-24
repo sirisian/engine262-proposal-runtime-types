@@ -1,11 +1,11 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { BigIntValue, Value } from '../value.mts';
+import { exactNumericValue, type ExactNumeric } from '../abstract-ops/testing-comparison.mts';
+import { JSStringValue, Value } from '../value.mts';
 import { type TypeRecord, type Known } from './records.mts';
 import { CanonicalizeType } from './intern.mts';
 import { SameType, IsAssignable } from './relations.mts';
 import { NarrowTo, NarrowFrom, nullishType, empty } from './narrowing.mts';
 import { literalFitsNumericType } from './literal-fit.mts';
-import { R } from '#self';
 
 /**
  * proposal-runtime-types #sec-operator-results, step 1: `&&`, `||` and `??`
@@ -21,29 +21,21 @@ import { R } from '#self';
  */
 
 /**
- * Whether a literal type's value is falsy. The set is the language's: *false*,
- * *undefined*, *null*, `0` and `-0` and NaN, `0n`, and the empty String. A
- * TYPED number is the same question asked of the number it carries, since a
- * `uint32` zero is falsy exactly as `0` is.
+ * Whether a literal type's value is falsy, as ToBoolean reads it
+ * (#sec-existing-abstract-conversion-operations): *false*, *undefined*,
+ * *null*, the empty String, a zero or a NaN of any numeric type, and a complex
+ * both of whose components are zero.
  */
 export const isFalsyLiteralValue = (v: Value): boolean => {
   if (v === Value.false || v === Value.undefined || v === Value.null) {
     return true;
   }
-  // A TYPED number carries the Number it was built from, and a `uint32` zero
-  // is falsy exactly as `0` is, so both spellings are unwrapped the same way.
-  const inner = (v as { value?: Value }).value ?? v;
-  if (typeof (inner as { numberValue?: () => number }).numberValue === 'function') {
-    const x = Number((inner as { numberValue(): number }).numberValue()); // eslint-disable-line @engine262/mathematical-value -- a truthiness test, not a mathematical value in the spec sense
-    return x === 0 || Number.isNaN(x);
+  if (v instanceof JSStringValue) {
+    return v.stringValue() === '';
   }
-  if (inner instanceof BigIntValue) {
-    return R(inner) === 0n;
-  }
-  if (typeof (inner as { stringValue?: () => string }).stringValue === 'function') {
-    return (inner as { stringValue(): string }).stringValue() === '';
-  }
-  return false;
+  const number = exactNumericValue(v);
+  const isZero = (part: ExactNumeric): boolean => part.kind === 'finite' && part.n === 0n;
+  return !!number && (number.kind === 'nan' || (number.kind === 'complex' ? isZero(number.re) && isZero(number.im) : isZero(number)));
 };
 
 /** The union of two known types, canonicalized so member order never shows. */

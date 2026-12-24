@@ -1,14 +1,17 @@
-import { BigIntValue, ObjectValue, JSStringValue } from '../value.mts';
+import { BigIntValue, ObjectValue, JSStringValue, type Value } from '../value.mts';
 import { exactNumericValue } from '../abstract-ops/testing-comparison.mts';
 import { LookupClassOperator, RequireType } from '../abstract-ops/runtime-types.mts';
-import { type RangeEndpoint } from '../intrinsics/Range.mts';
+import { type RangeEndpoint, type RangeObject } from '../intrinsics/Range.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
 import { Evaluate, type ValueEvaluator } from '../evaluator.mts';
 import { Q } from '../completion.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { CreateRangeObject } from '../intrinsics/Range.mts';
-import { contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
+import { contextualTypeFor, pushContextualType, popContextualType, RuntimeTypeOf } from '../type-system/runtime.mts';
 import { isRangeShapeName } from '../type-system/range-bounds-match.mts';
+import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
+import { joinTypes } from '../type-system/logical-types.mts';
+import { ReadLiteralOperand } from './EvaluateStringOrNumericBinaryExpression.mts';
 import { GetValue, surroundingAgent, Throw } from '#self';
 
 /**
@@ -95,4 +98,26 @@ export function* Evaluate_RangeExpression(node: ParseNode.RangeExpression): Valu
   // The parser's bound pair passes straight through: the node and the value model
   // carry the same shape-independent endpoint view.
   return CreateRangeObject(start, end, RangeStartBound ?? undefined, RangeEndBound ?? undefined, surroundingAgent.currentRealmRecord, element);
+}
+
+/**
+ * #sec-patternmatches: the range that a pattern or a `case` label writes, as it
+ * is matched with a value. A literal endpoint takes the type of the value, as a
+ * literal beside it in a comparison does, so `0..=0.3` holds the `decimal64`
+ * 0.3 and not only what is below the Number nearest it. An endpoint that the
+ * type cannot hold keeps its own value.
+ */
+export function RangeMatchedWith(range: RangeObject, written: ParseNode, subject: Value): RangeObject {
+  const node = written.type === 'ParenthesizedExpression' ? written.Expression : written;
+  if (node.type !== 'RangeExpression') return range;
+  const adopted = (endpoint: RangeEndpoint | undefined, operand: ParseNode | null): RangeEndpoint | undefined => {
+    if (endpoint === undefined || !operand) return endpoint;
+    const read = ReadLiteralOperand(operand);
+    return (AdoptLiteralOperand(subject, endpoint as Value, { left: false, right: read.literal, rightNode: read.node })?.right ?? endpoint) as RangeEndpoint;
+  };
+  const start = adopted(range.RangeStart, node.RangeStart);
+  const end = adopted(range.RangeEnd, node.RangeEnd);
+  if (start === range.RangeStart && end === range.RangeEnd) return range;
+  const domain = [start, end].flatMap((endpoint) => (endpoint === undefined ? [] : [RuntimeTypeOf(endpoint as Value)])).reduce(joinTypes);
+  return CreateRangeObject(start, end, range.RangeStartBound, range.RangeEndBound, surroundingAgent.currentRealmRecord, domain);
 }

@@ -35,6 +35,7 @@ import { StampTypedArray } from '../abstract-ops/array-view.mts';
 import { IsOrdinaryOverloadGroup, CallOverloadBody, CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, MethodContractRevision, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
 import { CreateDecimalValue, decimalAdd, isDecimalObject, type DecimalObject, DecimalFromResult, CreateDecimalSpecial } from '../intrinsics/Decimal.mts';
 import { isFloat128Object, Float128ToBinary128, Binary128ToFloat128 } from '../intrinsics/Float128.mts';
+import { isRangeObject } from '../intrinsics/Range.mts';
 import { add as float128Add, finite as float128Finite } from '../intrinsics/Float128Arithmetic.mts';
 import { JSStringValue, TypedString, TypedBigInt } from '../value.mts';
 import type { Arguments, ReferenceRecord } from '../value.mts';
@@ -92,6 +93,7 @@ import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, PartialClassPub
  import { Evaluate_PropertyName } from './PropertyName.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
 import { InitializeBoundName } from './BindingInitialization.mts';
+import { RangeMatchedWith } from './RangeExpression.mts';
 import { MetadataObjectFor } from './ClassDefinitionEvaluation.mts';
 import { classTypeParameterFrame } from './CallExpression.mts';
 import { EnvironmentRecord, RefBindingHolder, Assert, IsConstructor, OrdinaryObjectCreate, CreateDataProperty, InCapturedTypeContext, BindTypeArgumentRecordsInto, specializationDepthExhausted, CompleteSpecializationResult, ClassMethodThisTypeOf, type CapturedTypeContext } from '#self';
@@ -1438,10 +1440,11 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
       // that makes a FLOAT subject matchable at all, since a float has no cases
       // to enumerate.
       const ref = Q(yield* Evaluate(P.Range as never));
-      const range = Q(yield* GetValue(ref as never));
-      if (!(range instanceof ObjectValue)) {
+      const written = Q(yield* GetValue(ref as never));
+      if (!(written instanceof ObjectValue)) {
         return false;
       }
+      const range = isRangeObject(written) ? RangeMatchedWith(written, P.Range, subject) : written;
       const contains = Q(yield* Get(range, Value('contains')));
       if (!IsCallable(contains)) {
         return false;

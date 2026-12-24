@@ -93,7 +93,9 @@ test('a bound and a pattern are refused in either order', () => {
     refused(alias(base, [first, second]));
     refused(alias(base, [second, first]));
   }
-  accepted(alias('uint8', ['this > 5', 'match (this) { when 1: true; when 30: true }']));
+  accepted(alias('uint8', ['this > 5', 'match (this) { when 10: true; when 30: true }']));
+  // Read again, a clause with a part that a later one rules out still holds.
+  accepted(alias('uint8', ['match (this) { when 1: true; when 30: true }', 'this > 5']));
   accepted(alias('string', ['this.length > 1', "this === 'ab'"]));
 });
 

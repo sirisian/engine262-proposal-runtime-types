@@ -15,6 +15,7 @@ import { OutOfRange } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { isRangeObject } from '../intrinsics/Range.mts';
 import { IsSealedSwitchClause } from '../type-system/check.mts';
+import { RangeMatchedWith } from './RangeExpression.mts';
 import { ReadLiteralOperand } from './EvaluateStringOrNumericBinaryExpression.mts';
 import {
   BlockDeclarationInstantiation,
@@ -55,9 +56,10 @@ function* CaseClauseIsSelected(constructor: ParseNode.CaseClause, input: Value):
     // to `default`. The containment is the one `is` already performs on a range
     // pattern, so the two spellings agree by construction.
     if (isRangeObject(clauseSelector)) {
-      const contains = Q(yield* Get(clauseSelector, Value('contains')));
+      const range = RangeMatchedWith(clauseSelector, constructor.Expression as ParseNode, input);
+      const contains = Q(yield* Get(range, Value('contains')));
       if (IsCallable(contains)) {
-        return Q(yield* Call(contains, clauseSelector, [input])) === Value.true;
+        return Q(yield* Call(contains, range, [input])) === Value.true;
       }
       return false;
     }

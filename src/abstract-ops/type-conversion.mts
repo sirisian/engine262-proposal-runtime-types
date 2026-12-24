@@ -28,6 +28,9 @@ import type { SymbolObject } from '../intrinsics/Symbol.mts';
 import type { BigIntObject } from '../intrinsics/BigInt.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { isComplexObject } from '../intrinsics/Complex.mts';
+import { isDecimalObject } from '../intrinsics/Decimal.mts';
+import { isFloat128Object } from '../intrinsics/Float128.mts';
+import { isRationalObject } from '../intrinsics/Rational.mts';
 import {
   Assert,
   Call,
@@ -41,6 +44,7 @@ import {
   F, R,
 } from './all.mts';
 import { modulo, truncate } from './math.mts';
+import { exactNumericValue } from './testing-comparison.mts';
 import {
   surroundingAgent,
   Throw,
@@ -163,6 +167,14 @@ export function ToBoolean(argument: Value): BooleanValue {
     // above makes, for the same reason: the value is numeric even though its
     // representation is not a Number.
     if (argument.ComplexReal === 0 && argument.ComplexImaginary === 0) {
+      return Value.false;
+    }
+  } else if (isDecimalObject(argument) || isRationalObject(argument) || isFloat128Object(argument)) {
+    // proposal-runtime-types #sec-existing-abstract-conversion-operations: a
+    // value of one of these is no Object, so it too is falsy where it is a zero
+    // or a NaN of its type.
+    const value = exactNumericValue(argument);
+    if (value?.kind === 'nan' || (value?.kind === 'finite' && value.n === 0n)) {
       return Value.false;
     }
   } else if (argument instanceof NumberValue) {

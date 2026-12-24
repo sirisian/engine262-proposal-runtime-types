@@ -1,4 +1,4 @@
-import { CreateRationalValue } from '../intrinsics/Rational.mts';
+import { CreateRationalValue, isRationalObject } from '../intrinsics/Rational.mts';
 import { ConversionSourceGraph, ConversionProvidersIn, InboundConversionDeclaration, ConversionSourceOf } from './class-conversion-evidence.mts';
 import { OrdinaryClassPrototype } from './nominal-prototype.mts';
 import { OrdinaryConstructors, OwnOrdinaryConversions } from './ordinary-conversions.mts';
@@ -7,9 +7,10 @@ import { ConstructContractOf } from './runtime.mts';
 import { ContractClauses, ContractPartsOf, ContractTypeParameters, DescribePredicates, PredicatesImplied } from './predicate-implication.mts';
 import { ModuleRequestsKeyEqual } from '../static-semantics/ModuleRequests.mts';
 import { decodeFloat16, encodeFloat16 } from '../host-defined/ieee754.mts';
+import { exactNumericEquals, exactNumericValue, type ExactNumeric } from '../abstract-ops/testing-comparison.mts';
 import type { Formattable } from '../host-defined/error-messages.mts';
 import { SelectCase, ValueArityAdmits, CaseParameters, CaseArgumentsAdmit, PlaceCaseArguments } from '../abstract-ops/callable-selection.mts';
-import { BigIntValue, NumberValue, TypedNumberValue, Value, ObjectValue, SymbolValue, JSStringValue } from '../value.mts';
+import { BigIntValue, BooleanValue, NumberValue, TypedNumberValue, Value, ObjectValue, SymbolValue, JSStringValue } from '../value.mts';
 import type { ThrowCompletion } from '../completion.mts';
 import { EnsureCompletion } from '../completion.mts';
 import { skipDebugger, type Evaluator } from '../evaluator.mts';
@@ -21,9 +22,10 @@ import { setNodeParent } from '../parse.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
 import { type PrimitiveOperatorEntry, ContractFactsOf, ExactIntegerMember, NumericArmRank, representsExactly, RegisteredPrimitiveOperators, GoverningMetaTypes, MetadataMismatchDescription, CheckedConvertValue } from '../abstract-ops/runtime-types.mts';
 import { SameValue, ToBoolean } from '../abstract-ops/all.mts';
-import { DecimalPartsRepresentable, DecimalValueRepresentable, ParseDecimalDigits, ReduceDecimal } from '../intrinsics/Decimal.mts';
+import { DecimalPartsRepresentable, DecimalValueRepresentable, isDecimalObject, ParseDecimalDigits, ReduceDecimal } from '../intrinsics/Decimal.mts';
 import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mts';
-import { fromRational as Float128FromRational } from '../intrinsics/Float128Arithmetic.mts';
+import { isFloat128Object } from '../intrinsics/Float128.mts';
+import { fromDecimal as Float128FromDecimal, fromRational as Float128FromRational } from '../intrinsics/Float128Arithmetic.mts';
 import { TV } from '../static-semantics/TemplateStrings.mts';
 import { NumericValue } from '../static-semantics/NumericValue.mts';
 import { LexicallyDeclaredNames } from '../static-semantics/LexicallyDeclaredNames.mts';
@@ -39,6 +41,8 @@ import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector } from './
 import { ContractFormals, ContractFormalName, ContractReadsCall, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
 import { instantiateClassBodySelf, MethodContractDeclaration, FunctionStorageDeclaration, propertyKeyValue } from './records.mts';
 import { exactOfLiteralText, integerFromDigits, largeIntegerCount } from './exact-real.mts';
+import { both, chosenBy, comparedIntervals, comparePlaces, composeStandings, cutsOf, cutsOfText, either, everyStanding, everything, floatingOrder, fractionOrder, integerOrder, intersectIntervals, intersectSets, isNothing, keptBeside, mirrorStanding, negated, nothing, orderNameOf, outsideIntervals, outsideSet, readSet, sameSets, satisfied, standingsBetween, textOrder, uniteIntervals, uniteSets, unread, writeSet,
+  type Compared, type Cut, type Interval, type Order, type Standing, type TestSets, type ValueSet } from './ordered-sets.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
 import { TupleReplacementTypes, TupleSearchTypes, TupleStorageShapeOf, TupleSequenceLengthRange, TupleStorageTypeAt, TupleLengthRange, TupleIndexType, TuplePrefixElement, TuplePrefixLength, TupleDefaultPlacementError } from './tuple-storage.mts';
@@ -144,7 +148,7 @@ import { inferRegExpLiteralType } from './regexp-inference.mts';
 import { Atoms, AtomsOfType } from './Atoms.mts';
 import { PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
 import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, eraseMetadata, hasPlainNumericMember, literalFitsNumericType, keyAdmittedBy, propertyContract, validIndexDomain } from './literal-fit.mts';
-import { falsyPartOf, truthyPartOf, joinTypes, logicalResultType, shortCircuitPartOf } from './logical-types.mts';
+import { falsyPartOf, isFalsyLiteralValue, truthyPartOf, joinTypes, logicalResultType, shortCircuitPartOf } from './logical-types.mts';
 import {
   effectiveFunctionType, callableForm, sameConstructParameter, selectConstructSignature,
 } from './callable-shapes.mts';
@@ -5805,35 +5809,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return null;
   };
-  /**
-   * The ordered tests a callee's clause makes of parameters bound to
-   * enclosing value parameters, as tests of those enclosing places in clause
-   * order; a conjunction contributes the conjuncts that are such tests.
-   */
-  const retainedOrderedTests = (predicate: ParseNode, retained: ReadonlyMap<string, { place: string, domain: TypeRecord }>): OrderedComparison[] => {
-    const t = unparenthesized(predicate);
-    if (t.type === 'LogicalANDExpression') {
-      return [...retainedOrderedTests(t.LogicalANDExpression as ParseNode, retained), ...retainedOrderedTests(t.BitwiseORExpression as ParseNode, retained)];
-    }
-    const named = (node: ParseNode) => {
-      const n = unparenthesized(node);
-      return n.type === 'IdentifierReference' ? retained.get((n as ParseNode.IdentifierReference).name) : undefined;
-    };
-    if (t.type === 'IsExpression' && (t as unknown as ParseNode.IsExpression).Pattern?.type === 'MatchRangePattern') {
-      const range = t as unknown as ParseNode.IsExpression;
-      const target = named(range.Expression as unknown as ParseNode);
-      const ordered = target ? orderedFromParts(target.place, target.domain, 'is', range.Expression as unknown as ParseNode, range) : null;
-      return ordered ? [ordered] : [];
-    }
-    if (t.type !== 'RelationalExpression' || !['<', '<=', '>', '>='].includes((t as ParseNode.RelationalExpression).operator as string)) return [];
-    const rel = t as ParseNode.RelationalExpression;
-    const left = named(rel.RelationalExpression as ParseNode);
-    const right = named(rel.ShiftExpression as ParseNode);
-    const ordered = left && !right ? orderedFromParts(left.place, left.domain, rel.operator as string, unparenthesized(rel.ShiftExpression as ParseNode), null)
-      : right && !left ? orderedFromParts(right.place, right.domain, mirroredOperator[rel.operator as string]!, unparenthesized(rel.RelationalExpression as ParseNode), null)
-        : null;
-    return ordered ? [ordered] : [];
-  };
   let judgingRetainedObligations = false;
   /** While clauses are read for another declaration: the parameters of their own, each read as a place there or as the constant it is bound to. */
   let retainedParameterPlaces: ReadonlyMap<ParseNode, string> | null = null;
@@ -9480,12 +9455,46 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (a === b) return true;
     const x = a as { numberValue?(): number, stringValue?(): string, value?: unknown };
     const y = b as { numberValue?(): number, stringValue?(): string, value?: unknown };
+    // A wide integer type holds integers that one Number stands for.
+    if (typeof x?.value === 'bigint' && typeof y?.value === 'bigint') return x.value === y.value;
     const nx = numericValueOf(a);
     const ny = numericValueOf(b);
     if (nx !== undefined && ny !== undefined) return Object.is(nx, ny) || nx === ny;
     if (typeof x?.stringValue === 'function' && typeof y?.stringValue === 'function') return x.stringValue() === y.stringValue();
-    if (typeof x?.value === 'bigint' && typeof y?.value === 'bigint') return x.value === y.value;
-    return false;
+    // The members of a decimal's cohort are equal, and are values of their own.
+    const [u, v] = [a, b] as Value[];
+    if (isDecimalObject(u) && isDecimalObject(v)) return u.DecimalExponent === v.DecimalExponent && equalLiteralValues(u, v);
+    return ((isFloat128Object(u) && isFloat128Object(v)) || (isRationalObject(u) && isRationalObject(v))) && equalLiteralValues(u, v);
+  };
+  /**
+   * The exact number that a value of a literal type or of an enumerator is, in
+   * the numeric type _base_ where the value has none of its own. One of a
+   * `float16` or a `float32` may keep the Number that its literal was written
+   * as, which the type rounds (#sec-literalvalueintype).
+   */
+  const exactOfLiteralValue = (value: unknown, base?: TypeRecord): ExactNumeric | undefined => {
+    if (!(value instanceof Value)) return undefined;
+    const type = value instanceof TypedNumberValue ? value.TypeRecord as TypeRecord : base;
+    const number = numericValueOf(value);
+    return exactNumericValue(type?.Kind === 'primitive' && number !== undefined && ['float16', 'float32'].includes(type.Name)
+      ? Value(roundedInto(number, type)) : value as Value);
+  };
+  /** Whether two values of literal types are equal, as `===` compares them. */
+  const equalLiteralValues = (a: unknown, b: unknown): boolean => {
+    const [x, y] = [a, b].map((value) => exactOfLiteralValue(value));
+    return x && y ? exactNumericEquals(x, y) : sameLiteralValue(a, b);
+  };
+  /**
+   * Whether the values of two literal types are equal, an enumerator being
+   * read at the type that underlies its enum, which its value has only once
+   * the enum is evaluated.
+   */
+  const equalLiterals = (a: TypeRecord, b: TypeRecord): boolean => {
+    const [x, y] = [a, b].map((literal) => {
+      const { Value: value, Base: base } = literal as { Value?: unknown, Base?: TypeRecord };
+      return base && isEnumType(base) && literalString(value) === undefined ? exactEnumerator(base, value) ?? undefined : exactOfLiteralValue(value, base);
+    });
+    return x && y ? exactNumericEquals(x, y) : sameLiteralValue((a as { Value?: unknown }).Value, (b as { Value?: unknown }).Value);
   };
   const enumeratorLiterals = (t: TypeRecord): TypeRecord[] | null => {
     if (!isEnumType(t)) return null;
@@ -9543,7 +9552,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const miss: TypeRecord[] = [];
     for (const m of members) {
       if (isEnumerator(m)) {
-        if (sameLiteralValue((m as { Value?: unknown }).Value, t.Value)) match.push(named === undefined ? m : t);
+        if (sameLiteralValue((m as { Value?: unknown }).Value, t.Value) || (named !== undefined && equalLiterals(m, t))) match.push(named === undefined ? m : t);
         else miss.push(m);
         continue;
       }
@@ -9771,7 +9780,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const valueLimits = (m: TypeRecord): { lo: number | bigint, hi: number | bigint, nan: boolean } | null => {
     if (m.Kind === 'parameterized') return null;
     if (m.Kind === 'literal') {
-      const n = numericValueOf(m.Value) ?? (m.Value as { value?: unknown } | undefined)?.value;
+      // One Number stands for several integers of a wide type.
+      const held = (m.Value as { value?: unknown } | undefined)?.value;
+      const n = typeof held === 'bigint' ? held : numericValueOf(m.Value);
       return typeof n === 'number' || typeof n === 'bigint' ? { lo: n, hi: n, nan: Number.isNaN(n) } : null;
     }
     const integer = integerLimits(m);
@@ -9846,16 +9857,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * are its underlying type's.
    */
   const literalTruthy = (v: unknown): boolean => {
-    if (v === Value.true) return true;
-    if (v === Value.false || v === Value.null || v === Value.undefined) return false;
-    const x = v as { numberValue?(): number, stringValue?(): string, value?: unknown };
-    const n = numericValueOf(v);
-    if (n !== undefined) return n !== 0 && !Number.isNaN(n);
-    if (typeof x?.stringValue === 'function') return x.stringValue().length > 0;
-    if (typeof x?.value === 'bigint') return x.value !== 0n;
-    // Of the numbers that are Objects, the complex zero alone is falsy.
-    if (x && typeof x === 'object' && 'ComplexReal' in x) return !isNumericZero(x);
-    if (x && typeof x === 'object' && 'value' in x) return Boolean(x.value);
+    if (v instanceof Value) return !isFalsyLiteralValue(v as Value);
+    if (v && typeof v === 'object' && 'value' in v) return Boolean(v.value);
     // An enumerator that is an Object, a function or a Symbol.
     return true;
   };
@@ -17316,11 +17319,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // simply matches nothing, which is imprecise rather than wrong.
     const memberValues: (Value | undefined)[] = [];
     let nextAuto = 0;
+    const written = decl.TypeAnnotation ? resolveType(decl.TypeAnnotation.Type) : null;
     for (const member of decl.EnumMemberList ?? []) {
       let v: Value | undefined;
       if (member.Initializer) {
         const initializerType = staticType(member.Initializer as ParseNode);
         v = initializerType && initializerType.Kind === 'literal' ? initializerType.Value : undefined;
+        // A Number does not tell the integers of a wide type apart.
+        if (v instanceof NumberValue && written && !Number.isSafeInteger(numericValueOf(v))) {
+          v = integerTestValue(member.Initializer as ParseNode, eraseMetadata(written as TypeRecord)) ?? v;
+        }
       } else {
         v = Value(nextAuto);
       }
@@ -17342,7 +17350,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // gives it; reading `number` here refused `let i: int32 = e` for an
       // `e: E`, which the subtype rule admits, and admitted `const n: number = e`.
       Underlying: decl.TypeAnnotation
-        ? resolveType(decl.TypeAnnotation.Type) ?? undefined
+        ? written ?? undefined
         : builtinTypeRecord('int32') ?? undefined,
     } as unknown as Known;
     enumTypeMemo.set(node, built);
@@ -26398,6 +26406,32 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       const rational = foldExactRational(node, constClosedInitializer, 0, bitwiseConstantValue);
       if (decimal !== null || rational !== null) journalSet(exactConstantOperands, node, { decimal, rational });
+    }
+  };
+  /** Record a name that stands for a numeric constant, which is read as its initializer would be there (#sec-literal-propagation). */
+  const recordConstantUse = (node: ParseNode): void => {
+    if (node.type === 'MemberExpression') {
+      if (!namespaceNumericSource(node)) return;
+      journalMembership(constLiteralUses, node, true);
+      recordIntegerContextOperand(node);
+      return;
+    }
+    if (node.type !== 'IdentifierReference') return;
+    // Innermost first, and STOP at the first frame that binds the name -
+    // an inner `let K` shadows an outer adopting `const K` and must not
+    // inherit its treatment.
+    for (let i = frames.length - 1; i >= 0; i -= 1) {
+      if (frames[i].constLiterals.has(node.name)) {
+        if (namesParameter(node)) return;
+        journalMembership(constLiteralUses, node, true);
+        recordIntegerContextOperand(node);
+        return;
+      }
+      if (frames[i].letConstants.has(node.name)) {
+        journalMembership(letConstantUses, node, true);
+        return;
+      }
+      if (frames[i].declaredNames.has(node.name)) return;
     }
   };
   /** A numeric constant operand under its parentheses and sign: a use of a named constant, or arithmetic over constants. */
@@ -35771,15 +35805,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       || (t.Kind === 'union' && t.Members.length > 0 && (t.Members as TypeRecord[]).every(enumValued)));
     const m = n as unknown as { MemberExpression?: ParseNode, IdentifierName?: { name: string } | null };
     if (n.type === 'MemberExpression' && m.MemberExpression?.type === 'IdentifierReference' && m.IdentifierName && enumValued(against)) {
-      const enumName = (m.MemberExpression as unknown as { name: string }).name;
-      const info = lookupEnum(enumName);
-      const record = info ? enumTypeOf(enumName) : null;
-      const values = (record as { EnumMembers?: readonly unknown[] } | null)?.EnumMembers;
-      const index = info ? info.names.indexOf(m.IdentifierName.name) : -1;
-      const value = values && index >= 0 && values.length === info!.names.length ? values[index] : undefined;
-      return value !== undefined && value !== null ? { Kind: 'literal', Value: value, Base: record } as TypeRecord : null;
+      return enumeratorNamed((m.MemberExpression as unknown as { name: string }).name, m.IdentifierName.name);
     }
     return null;
+  };
+  /** An enumerator as a literal of its enum, read from the declaration, which tells it before the enum is evaluated. */
+  const enumeratorNamed = (enumName: string, member: string): TypeRecord | null => {
+    const info = lookupEnum(enumName);
+    const record = info ? enumTypeOf(enumName) : null;
+    const values = (record as { EnumMembers?: readonly unknown[] } | null)?.EnumMembers;
+    const index = info ? info.names.indexOf(member) : -1;
+    const value = values && index >= 0 && values.length === info!.names.length ? values[index] : undefined;
+    return value !== undefined && value !== null ? { Kind: 'literal', Value: value, Base: record } as TypeRecord : null;
   };
 
   /**
@@ -35820,6 +35857,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const admitsNumericLiteral = (t: TypeRecord): boolean => {
     if (t.Kind === 'any' || mentionsTypeParameter(t)) return true;
     if (t.Kind === 'union') return (t.Members as TypeRecord[]).some(admitsNumericLiteral);
+    if (t.Kind === 'literal' && t.Base) return admitsNumericLiteral(t.Base);
     // A rational and a complex are Objects, and a numeric literal takes either
     // type (#sec-literalvalueintype), so `when 1` over a `rational64` is a
     // rational 1 rather than a test that can never succeed.
@@ -35908,9 +35946,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (intervalIsEmpty(iv)) return false;
     const base = numericBase(m);
     if (base.Kind === 'literal') {
-      const n = numericValueOf(literalValueOf(base));
+      // An endpoint takes the type of the value, which rounds both (#sec-patternmatches).
+      const owner = base.Base as TypeRecord;
+      const under = eraseMetadata(isEnumType(owner) ? UnderlyingOf(owner) ?? owner : owner);
+      const at = (value: number | undefined): number | undefined => (value !== undefined && under.Kind === 'primitive' ? roundedInto(value, under) : value);
+      const [n, lo, hi] = [at(numericValueOf(literalValueOf(base))), at(iv.lo)!, at(iv.hi)!];
       if (n === undefined) return true;
-      return (iv.loOpen ? n > iv.lo : n >= iv.lo) && (iv.hiOpen ? n < iv.hi : n <= iv.hi);
+      return (iv.loOpen ? n > lo : n >= lo) && (iv.hiOpen ? n < hi : n <= hi);
     }
     const integer = integerTypeOf(base);
     if (!integer) return !(base.Kind === 'primitive' && base.Name === 'bigint') || integerBounds(iv).lo <= integerBounds(iv).hi;
@@ -35976,17 +36018,28 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!endpointTag && typeof (written as unknown as { value?: unknown } | undefined)?.value === 'bigint') endpointTag = 'bigint';
     if (endpointTag !== 'number' && endpointTag !== 'bigint' && endpointTag !== 'string') return false;
     const ordered = (tag: string | null): boolean => (endpointTag === 'string' ? tag === 'string' : tag === 'number' || tag === 'bigint');
-    const tags = (positionType.Kind === 'union' ? positionType.Members as TypeRecord[] : [positionType]).map((m) => typeofTagOfType(m));
+    // A rational is an Object, and is ordered as a number is (#sec-ordered-element-types).
+    const rational = (t: TypeRecord): boolean => {
+      const base = numericBase(t);
+      return base.Kind === 'literal' ? rational(base.Base as TypeRecord) : base.Kind === 'primitive' && base.Name === 'rational';
+    };
+    const tags = (positionType.Kind === 'union' ? positionType.Members as TypeRecord[] : [positionType])
+      .map((m) => (rational(m) ? 'number' : typeofTagOfType(m)));
     if (tags.length > 0 && tags.every((tag) => tag !== null) && !tags.some(ordered)) return true;
     return rangeIntervalMisses(pattern, positionType as TypeRecord);
   };
 
-  /** The distinct numeric types whose values are Numbers among the members of _type_, a literal member read at its base. */
+  /** Whether a numeric type's values are Objects, as those of a rational or a complex are. */
+  const hasObjectValues = (type: TypeRecord): boolean => {
+    const base = eraseMetadata(type);
+    return base.Kind === 'primitive' && ['rational', 'complex'].includes(base.Name);
+  };
+  /** The distinct numeric types other than `bigint` among the members of _type_, a literal member read at its base. */
   const numericDomainsOf = (type: TypeRecord): TypeRecord[] => {
     const domains: TypeRecord[] = [];
     for (const member of type.Kind === 'union' ? type.Members : [type]) {
       const base = member.Kind === 'literal' ? member.Base : member;
-      if (base && typeofTagOfType(base) === 'number' && !domains.some((other) => SameType(other, base))) domains.push(base);
+      if (base && (typeofTagOfType(base) === 'number' || hasObjectValues(base)) && !domains.some((other) => SameType(other, base))) domains.push(base);
     }
     return domains;
   };
@@ -36035,7 +36088,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (integer !== undefined) {
         if (integer !== null) held.push({ ...lit, Base: d, Value: integer } as TypeRecord);
       } else if (literalFitsNumericType(lit, d)) {
-        held.push({ ...lit, Base: d, Value: new TypedNumberValue(R((lit as { Value: NumberValue }).Value), d as never) } as TypeRecord);
+        held.push({ ...lit, Base: d, Value: new TypedNumberValue(roundedInto(R((lit as { Value: NumberValue }).Value), d), d as never) } as TypeRecord);
       }
     }
     return held.length === 0 ? null : held.length === 1 ? held[0] : CanonicalizeType({ Kind: 'union', Members: held });
@@ -36086,7 +36139,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const base = singleNumericDomain(s);
             const literal = literalExpressionType(p.Literal);
             const digits = foldDecimal(p.Literal);
-            if (!base || !literal || literal.Kind !== 'literal' || !digits) return null;
+            if (!base || hasObjectValues(base) || !literal || literal.Kind !== 'literal' || !digits) return null;
             if (base.Kind === 'primitive' && base.Name === 'number') {
               // `BareZero` says only that no sign was written: a bare `5`
               // matches 5 alone, and narrowing it to `5 | -0` refused `const z:
@@ -36113,7 +36166,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const contextualValue = value.Value as Value;
             const selectedValue = contextualValue instanceof NumberValue && numeric.Kind === 'primitive'
               && ['uint', 'int', 'float16', 'float32', 'float64'].includes(numeric.Name)
-              ? new TypedNumberValue(R(contextualValue), numeric as never) : contextualValue;
+              ? new TypedNumberValue(roundedInto(R(contextualValue), numeric), numeric as never) : contextualValue;
             const selected = { ...literal, Base: base, Value: selectedValue } as TypeRecord;
             if (p.Literal.type === 'NumericLiteral' && p.Literal.value === 0 && numeric.Kind === 'primitive'
               && ['number', 'float16', 'float32', 'float64'].includes(numeric.Name)) {
@@ -36199,8 +36252,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const value = (type as { Value?: unknown }).Value;
       const number = numericValueOf(value as Value);
       const family = base.Name === 'string' ? 's' : base.Name === 'boolean' ? 'B' : base.Name === 'bigint' ? 'b' : number !== undefined ? 'n' : null;
+      const integer = (value as { value?: unknown } | undefined)?.value;
       const text = family === 's' ? jsString(value) : family === 'B' ? String(value === Value.true || value === true)
-        : number !== undefined ? String(number) : null;
+        : number !== undefined ? String(typeof integer === 'bigint' ? integer : number) : null;
       // A zero keeps its own record, since a signed-zero pattern keeps its
       // sign while strict equality identifies the two.
       if (family && text !== null && !(family === 'n' && number === 0)) return `${name}.\u0000excluded:${family}:${text}`;
@@ -36610,7 +36664,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return decided.length === 1 ? decided[0] : COUNTER_CONFLICT;
   };
   /** A Number literal's value at a float type it is adopted into: rounded as a float literal rounds (#sec-literalvalueintype). */
-  const roundedInto = (n: number, base: TypeRecord & { Kind: 'primitive' }): number => (base.Name === 'float32' ? Math.fround(n) : base.Name === 'float16' ? f16round(n) : n);
+  const roundedInto = (n: number, base: TypeRecord & { Kind: 'primitive' }): number => (base.Name === 'float32' ? Math.fround(n)
+    : base.Name === 'float16' ? decodeFloat16(encodeFloat16(n)) : n);
   const sameValueOrigins = new WeakMap<ParseNode, boolean>();
   const originalSameValueCall = (call: ParseNode): call is ParseNode.CallExpression => {
     if (call.type !== 'CallExpression' || globalStaticName(call.CallExpression, 'Object') !== 'is'
@@ -37262,13 +37317,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const xa = expandClosed(a);
     const xb = expandClosed(b);
     if (xa === a && xb === b) return false;
-    const values = (t: TypeRecord): unknown[] | null => {
+    const literals = (t: TypeRecord): readonly TypeRecord[] | null => {
       const members = t.Kind === 'union' ? t.Members as TypeRecord[] : [t];
-      return members.every((m) => m.Kind === 'literal') ? members.map((m) => (m as { Value?: unknown }).Value) : null;
+      return members.every((m) => m.Kind === 'literal') ? members : null;
     };
-    const va = values(xa);
-    const vb = values(xb);
-    return !!va && !!vb && !va.some((x) => vb.some((y) => sameLiteralValue(x, y)));
+    const va = literals(xa);
+    const vb = literals(xb);
+    return !!va && !!vb && !va.some((x) => vb.some((y) => equalLiterals(x, y)));
   };
   // `Object.<name>` and `Array.<name>`, each global unshadowed.
   const globalStaticName = (node: ParseNode | null | undefined, global: string): string | null => {
@@ -37307,92 +37362,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (typeof v === 'string') return v;
     const text = v as { stringValue?: () => string } | null | undefined;
     return text && typeof text.stringValue === 'function' ? text.stringValue() : null;
-  };
-  const constantString = (node: ParseNode): string | null => {
-    const core = unparenthesized(node) ?? node;
-    if (core.type === 'StringLiteral') return jsString((core as unknown as { value?: unknown }).value);
-    if (core.type === 'IdentifierReference') return jsString(literalValueOf(singleValueOperandType(core)));
-    return null;
-  };
-  /**
-   * #sec-narrowfrom: String order has a least value, the empty String, and a
-   * union of literal String types, or an enum over `string`, has a least and
-   * a greatest member in code-unit order, so a comparison with a String
-   * constant can be settled as a numeric one is.
-   */
-  /**
-   * The relational judgment of #sec-narrowing for an enum over `string`
-   * compared with one of its enumerators: its limits are its first and last
-   * enumerators in declaration position (#sec-ordered-element-types).
-   */
-  const enumPositionFact = (left: ParseNode, operator: string, right: ParseNode): NarrowingFact | undefined => {
-    const judge = (operand: ParseNode, constant: ParseNode, op: string): NarrowingFact | undefined | null => {
-      const written = staticType(operand);
-      const s = written && written.Kind !== 'any' ? judgedType(written) as TypeRecord | null : null;
-      const span = s ? enumPositionSpan(s, constant) : null;
-      if (!s || !span) return null;
-      const { index: k, lo, hi } = span;
-      const never = op === '<' ? lo >= k : op === '<=' ? lo > k : op === '>' ? hi <= k : hi < k;
-      const always = op === '<' ? hi < k : op === '<=' ? hi <= k : op === '>' ? lo > k : lo >= k;
-      const verdict = never ? 'never-succeeds' as const : always ? 'never-fails' as const : null;
-      if (verdict) return { name: narrowableName(operand) ?? NON_PATH, type: s, subjectType: s, negated: false, verdict, display: operator } as NarrowingFact;
-      // Each enumerator answers by its own position (#sec-narrowing).
-      const closed = expandClosed(unrefinedValue(s));
-      if (!orderedMembers(closed, operator)) return undefined;
-      return decidedMembersFact(dataValuePlace(operand) ? narrowableName(operand) : null, closed, (member) => {
-        const at = enumPositionSpan(member, constant);
-        if (!at) return undefined;
-        return op === '<' ? at.lo < k : op === '<=' ? at.lo <= k : op === '>' ? at.lo > k : at.lo >= k;
-      }, `${operator} ${(constant as { sourceText?: string }).sourceText ?? k}`, false, true, s);
-    };
-    const direct = judge(left, right, operator);
-    return direct !== null ? direct : judge(right, left, mirroredOperator[operator]!) ?? undefined;
-  };
-  const stringOrderFact = (left: ParseNode, operator: string, right: ParseNode): NarrowingFact | undefined => {
-    let operand = left;
-    let op = operator;
-    let c = constantString(right);
-    if (c === null) {
-      c = constantString(left);
-      if (c === null) return undefined;
-      operand = right;
-      op = mirroredOperator[operator];
-    }
-    const written = staticType(operand);
-    const subject = written && written.Kind !== 'any' ? judgedType(written) : null;
-    if (!subject) return undefined;
-    const closed = expandClosed(unrefinedValue(subject));
-    const limits = (closed.Kind === 'union' ? closed.Members as TypeRecord[] : [closed]).map((m): { lo: string, hi: string | null, forced?: boolean } | null => {
-      if (m.Kind === 'primitive' && m.Name === 'string') return { lo: '', hi: null };
-      // #sec-narrowing: a nullish member is compared as ToNumeric reads it,
-      // undefined as NaN and null as 0, against the String's Number value.
-      if (m.Kind === 'primitive' && (m.Name === 'undefined' || m.Name === 'null')) {
-        const n = m.Name === 'null' ? Number(c) : NaN;
-        return { lo: '', hi: '', forced: op === '<' ? 0 < n : op === '<=' ? 0 <= n : op === '>' ? 0 > n : 0 >= n };
-      }
-      const text = m.Kind === 'literal' ? jsString(m.Value) : null;
-      return text === null ? null : { lo: text, hi: text };
-    });
-    if (limits.length === 0 || limits.some((l) => l === null)) return undefined;
-    const k = c;
-    const known = limits as { lo: string, hi: string | null, forced?: boolean }[];
-    const succeedsNever = (l: { lo: string, hi: string | null, forced?: boolean }) => (l.forced !== undefined ? !l.forced : op === '<' ? l.lo >= k : op === '<=' ? l.lo > k
-      : op === '>' ? l.hi !== null && l.hi <= k : l.hi !== null && l.hi < k);
-    const failsNever = (l: { lo: string, hi: string | null, forced?: boolean }) => (l.forced !== undefined ? l.forced : op === '<' ? l.hi !== null && l.hi < k
-      : op === '<=' ? l.hi !== null && l.hi <= k : op === '>' ? l.lo > k : l.lo >= k);
-    const verdict = known.every(succeedsNever) ? 'never-succeeds' as const : known.every(failsNever) ? 'never-fails' as const : null;
-    if (!verdict) {
-      if (!orderedMembers(closed, operator)) return undefined;
-      const members = closed.Kind === 'union' ? closed.Members : [closed];
-      return decidedMembersFact(dataValuePlace(operand) ? narrowableName(operand) : null, closed, (member) => {
-        const limit = known[members.indexOf(member)];
-        return succeedsNever(limit) ? false : failsNever(limit) ? true : undefined;
-      }, `${operator} ${JSON.stringify(c)}`, false, true, subject);
-    }
-    return {
-      name: narrowableName(operand) ?? NON_PATH, type: subject, subjectType: subject, negated: false, verdict,
-      display: `${operator} ${JSON.stringify(c)}`,
-    } as NarrowingFact;
   };
   const constantNumber = (node: ParseNode, against: Known = null): number | null => {
     // Question O, O1: compared with an operand of a known type, a constant
@@ -37498,53 +37467,77 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const s = staticType(side) as TypeRecord;
       return { name: narrowableName(side) ?? NON_PATH, type: s, subjectType: s, negated: false, verdict: 'never-succeeds' as const, display: operator } as NarrowingFact;
     }
+    // Nor does the constant, beside any operand that participates.
+    for (const [nan, other] of [[left, right], [right, left]] as const) {
+      if (!isNaNConstant(nan)) continue;
+      const s = staticType(other);
+      return s && comparesPrimitives(other, operator)
+        ? { name: narrowableName(other) ?? NON_PATH, type: s, subjectType: s, negated: false, verdict: 'never-succeeds' as const, display: `${operator} NaN` } as NarrowingFact : undefined;
+    }
     const both = twoOperandLimitsFact(left, operator, right);
     if (both) return both;
-    let operand = left;
-    let op = operator;
-    let c = constantNumber(right, staticType(left));
-    if (c === null) {
-      c = constantNumber(left, staticType(right));
-      if (c === null) return enumPositionFact(left, operator, right) ?? stringOrderFact(left, operator, right);
-      operand = right;
-      op = mirroredOperator[operator];
+    for (const [operand, op, constant] of [[left, operator, right], [right, mirroredOperator[operator]!, left]] as const) {
+      const fact = constantLimitsFact(operand, op, constant);
+      if (fact !== undefined) return fact ?? undefined;
     }
+    return undefined;
+  };
+  /**
+   * #sec-narrowfrom: an operand compared with a constant is judged by the
+   * members of its type, each of which answers by the values it admits. An
+   * enum's enumerators and the two values of `boolean` are such members. An
+   * *undefined* member fails every ordered comparison, as NaN does, and a
+   * *null* member compares as 0, as ToNumeric reads them at run time. `null` is
+   * the answer of a comparison that is judged and settles nothing, and
+   * undefined that of one that is not judged here, a ~parameterized~ member
+   * being left to the metadata row of #table-narrowing-forms. A member whose
+   * comparison with the constant throws neither succeeds nor fails.
+   */
+  const constantLimitsFact = (operand: ParseNode, op: string, constant: ParseNode): NarrowingFact | null | undefined => {
     const written = staticType(operand);
     // A fixed shape's `length` has its exact lengths as limits, whatever its
     // Static Type.
     const lengths = exactLengthsOf(operand);
     const s = written && written.Kind !== 'any' ? judgedType(written) : lengths ? anyTypeRecord as TypeRecord : null;
     if (!s) return undefined;
-    // A closed set is read by its members, so an enum's limits are its
-    // least and greatest enumerator values.
     const closed = expandClosed(unrefinedValue(s));
-    // #sec-narrowing: an undefined member fails every ordered comparison, as
-    // NaN does, and a null member compares as the value 0, as ToNumeric reads
-    // them at run time.
-    const nullishLimits = (m: TypeRecord): { lo: number, hi: number, nan: boolean, forced?: false } | null => (m.Kind !== 'primitive' ? null
-      : m.Name === 'undefined' ? { lo: 0, hi: 0, nan: true, forced: false } : m.Name === 'null' ? { lo: 0, hi: 0, nan: false } : null);
-    const limits = lengths ? lengths.map((length) => ({ lo: length, hi: length, nan: false }))
-      : (closed.Kind === 'union' ? closed.Members as TypeRecord[] : [closed]).map((m) => valueLimits(m) ?? nullishLimits(m));
-    if (limits.length === 0 || limits.some((l) => l === null)) return undefined;
-    const k = c;
-    const succeedsNever = (l: { lo: number | bigint, hi: number | bigint, forced?: false }) => l.forced === false || (op === '<' ? compareLimit(l.lo, k) >= 0
-      : op === '<=' ? compareLimit(l.lo, k) > 0 : op === '>' ? compareLimit(l.hi, k) <= 0 : compareLimit(l.hi, k) < 0);
-    const failsNever = (l: { lo: number | bigint, hi: number | bigint, nan: boolean, forced?: false }) => l.forced === undefined && !l.nan && (op === '<' ? compareLimit(l.hi, k) < 0
-      : op === '<=' ? compareLimit(l.hi, k) <= 0 : op === '>' ? compareLimit(l.lo, k) > 0 : compareLimit(l.lo, k) >= 0);
-    const known = limits as { lo: number | bigint, hi: number | bigint, nan: boolean, forced?: false }[];
-    const verdict = Number.isNaN(k) || known.every(succeedsNever) ? 'never-succeeds' as const
-      : known.every(failsNever) ? 'never-fails' as const : null;
-    if (!verdict) {
-      if (lengths || !orderedMembers(closed, operator)) return undefined;
-      const members = closed.Kind === 'union' ? closed.Members : [closed];
-      return decidedMembersFact(dataValuePlace(operand) ? narrowableName(operand) : null, closed, (member) => {
-        const limit = known[members.indexOf(member)];
-        return succeedsNever(limit) ? false : failsNever(limit) ? true : undefined;
-      }, `${operator} ${String(c)}`, false, true, s);
-    }
-    return {
-      name: narrowableName(operand) ?? NON_PATH, type: s, subjectType: s, negated: false, verdict, display: `${operator} ${String(c)}`,
-    } as NarrowingFact;
+    const members = closed.Kind === 'union' ? closed.Members as TypeRecord[] : [closed];
+    const number = constantNumber(constant, written);
+    const value = literalValueOf(singleValueOperandType(constant, written));
+    const text = stringConstantOf(constant) ?? literalString(value);
+    const numeric = number ?? (text !== undefined ? Number(text) : value === Value.true ? 1 : value === Value.false ? 0 : null);
+    const throws = !!constantNumericType(constant);
+    const answerOf = (member: TypeRecord): boolean | undefined | null | 'throws' => {
+      if (member.Kind === 'parameterized') return null;
+      if (member.Kind === 'primitive' && (member.Name === 'undefined' || member.Name === 'null')) {
+        return throws ? 'throws' : numeric === null ? null : holdsBetween(member.Name === 'null' ? 0 : NaN, op, numeric);
+      }
+      const type = orderedTypeOf(member);
+      const sets = type && comparisonSets(type, op, constant);
+      if (sets) {
+        const [passes, fails] = [sets.passes, sets.fails].map((set) => !isNothing(intersectSets(type.admits, set)));
+        return passes && fails ? undefined : passes;
+      }
+      // The global Infinity takes no numeric type, and lies beyond every finite value of one.
+      const limits = number !== null && Math.abs(number) === Infinity ? valueLimits(member) : null;
+      if (!limits) return null;
+      const [least, greatest] = [limits.lo, limits.hi].map((limit) => holdsBetween(Number(limit), op, number!));
+      return least === greatest && !(least && limits.nan) ? least : undefined;
+    };
+    const answers = Number.isNaN(numeric) && text === undefined ? members.map(() => false)
+      : lengths ? number === null ? [null] : lengths.map((length) => holdsBetween(length, op, number)) : members.map(answerOf);
+    if (answers.some((answer) => answer === null)) return undefined;
+    // A constant that folds to a number is shown as that number, and any other as it is written.
+    const shown = number === null || literalOperand(unparenthesized(constant)) || enumeratorOperand(constant) ? (constant as { sourceText?: string }).sourceText : undefined;
+    const label = `${op} ${text === undefined ? shown ?? number : JSON.stringify(text)}`;
+    const verdict = answers.every((answer) => answer === false || answer === 'throws') ? 'never-succeeds' as const : answers.every((answer) => answer === true) ? 'never-fails' as const : null;
+    if (verdict) return { name: narrowableName(operand) ?? NON_PATH, type: s, subjectType: s, negated: false, verdict, display: label } as NarrowingFact;
+    if (lengths || !orderedMembers(closed, op)) return null;
+    return decidedMembersFact(dataValuePlace(operand) ? narrowableName(operand) : null, closed,
+      (member) => {
+        const answer = answers[members.indexOf(member)];
+        return typeof answer === 'boolean' ? answer : undefined;
+      }, label, false, true, s) ?? null;
   };
   // #sec-narrowing-flow: allocation excludes identities captured earlier.
   // To exclude a later read, the result must also stay private until the
@@ -37634,16 +37627,47 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return `decimal${width}(${reduced.significand}e${reduced.exponent})`;
   };
   const decimalTestKey = (place: string, value: string): string => `(${place} === ${value})`;
+  /** A numeric literal as a test names it: its Number, or its text where that writes another value, as one of a wide integer or a decimal may. */
+  const literalKey = (literal: ParseNode.NumericLiteral): string => {
+    if (typeof literal.value === 'bigint') return `${literal.value}n`;
+    const shown = String(literal.value);
+    const text = (literal as { sourceText?: string }).sourceText?.replace(/_/g, '') ?? shown;
+    const digitsOf = (sourceText: string) => {
+      const digits = exactOfLiteralText({ type: 'NumericLiteral', sourceText } as unknown as ParseNode);
+      return digits && digits.special === undefined ? ReduceDecimal(digits.significand, digits.exponent) : null;
+    };
+    const [written, number] = [digitsOf(text), digitsOf(shown)];
+    return !written || (number && number.significand === written.significand && number.exponent === written.exponent) ? shown : text;
+  };
+  /** Whether an operand holds only primitive values and values of ordered types, and of types that no program declares the operator for. */
+  const comparesPrimitives = (operand: ParseNode, operator: string): boolean => {
+    const type = staticType(operand);
+    return !!type && type.Kind !== 'any' && partsOf(expandClosed(unrefinedValue(type))).every((part) => {
+      const base = part.Kind === 'literal' ? part.Base as TypeRecord : part;
+      return (cannotBeObject(part) || !!orderedTypeOf(part)) && (base.Kind === 'primitive' && ['null', 'undefined'].includes(base.Name) || !declaresComparison(base, operator));
+    });
+  };
   /**
    * #sec-narrowing-flow: a test over plain bindings with no effects has one
    * canonical form, recorded as failed or succeeded on each edge, so a later
    * identical test before any write to those bindings is decided.
    */
-  const testCanon = (node: ParseNode, allowBare = false): { key: string, places: string[], negated: boolean, display?: string } | null => {
+  const testCanon = (node: ParseNode, allowBare = false): { key: string, places: string[], negated: boolean, display?: string, passes: string[], fails: string[], ofMember: boolean } | null => {
     const places = new Set<string>();
     const root = unparenthesized(node);
     let negated = false;
     let display: string | undefined;
+    // Within a clause sequence a test has one form however it is written, and
+    // each of its edges settles the other tests of the same operands that have
+    // one outcome there.
+    const sequenced = whereClauseWalkDepth > 0;
+    const [passes, fails]: [string[], string[]] = [[], []];
+    let ofMember = false;
+    /** One key for a test however its operands are ordered: _exchanged_ is the operator that reads them the other way, or `null` to keep them. */
+    const sameTest = (l: string, operator: string, r: string, exchanged: string | null, key = operator): string => {
+      display = `(${l} ${operator} ${r})`.replaceAll(CONTRACT_RETURN_PATH, 'return').replaceAll('.[', '[');
+      return exchanged === null ? `(${l} ${key} ${r})` : `(${r} ${exchanged} ${l})`;
+    };
     const ser = (n: ParseNode | null | undefined): string | null => {
       const core = n ? unparenthesized(n) ?? n : null;
       if (!core) return null;
@@ -37658,14 +37682,31 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           places.add(name);
           return name;
         }
-        case 'NumericLiteral': case 'BooleanLiteral': return String(e.value);
+        case 'NumericLiteral': return literalKey(core as ParseNode.NumericLiteral);
+        case 'BooleanLiteral': return String(e.value);
         case 'StringLiteral': return JSON.stringify(e.value);
         case 'NullLiteral': return 'null';
         case 'RelationalExpression': {
           if (!['<', '<=', '>', '>='].includes(e.operator as string)) return null;
-          const l = ser(e.RelationalExpression as ParseNode);
-          const r = l === null ? null : ser(e.ShiftExpression as ParseNode);
-          return l !== null && r !== null ? `(${l} ${e.operator as string} ${r})` : null;
+          const operand = core === root ? operandOf : ser;
+          const l = operand(e.RelationalExpression as ParseNode);
+          const r = l === null ? null : operand(e.ShiftExpression as ParseNode);
+          if (l === null || r === null) return null;
+          const operator = e.operator as string;
+          if (core !== root) return `(${l} ${operator} ${r})`;
+          const builtIn = (as: string): boolean => comparesPrimitives(e.RelationalExpression as ParseNode, as) && comparesPrimitives(e.ShiftExpression as ParseNode, as);
+          if (!sequenced || !builtIn(operator)) return sameTest(l, operator, r, null);
+          // No two primitive values are ordered both ways, nor are they equal
+          // where the one is less, whatever the types of the two are.
+          const [less, more] = operator.startsWith('>') ? [r, l] : [l, r];
+          passes.push(`testF:(${more} < ${less})`);
+          if (operator.length === 1) {
+            passes.push(`testT:(${less} <= ${more})`, `testF:(${more} <= ${less})`);
+            if (builtIn('==')) passes.push(...['===', '=='].map((equal) => (l > r ? `testF:(${r} ${equal} ${l})` : `testF:(${l} ${equal} ${r})`)));
+          } else {
+            fails.push(`testF:(${less} < ${more})`);
+          }
+          return sameTest(l, operator, r, operator.startsWith('>') ? mirroredOperator[operator]! : null);
         }
         case 'EqualityExpression': {
           if (core.operator === '===' || core.operator === '!==') {
@@ -37705,9 +37746,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return key;
             }
           }
-          const l = ser(e.EqualityExpression as ParseNode);
-          const r = l === null ? null : ser(e.RelationalExpression as ParseNode);
-          return l !== null && r !== null ? `(${l} ${e.operator as string} ${r})` : null;
+          const operand = core === root ? operandOf : ser;
+          const l = operand(e.EqualityExpression as ParseNode);
+          const r = l === null ? null : operand(e.RelationalExpression as ParseNode);
+          if (l === null || r === null) return null;
+          const operator = e.operator as string;
+          if (core !== root) return `(${l} ${operator} ${r})`;
+          // An inequality is the negation of the equality, so either settles
+          // the other. One that a program may declare keeps its own answer.
+          const primitive = (as: string): boolean => comparesPrimitives(e.EqualityExpression as ParseNode, as) && comparesPrimitives(e.RelationalExpression as ParseNode, as);
+          const builtIn = sequenced && (operator.length === 3 || primitive(operator));
+          negated = builtIn && operator.startsWith('!');
+          const equality = negated ? operator.replace('!', '=') : operator;
+          if (builtIn && primitive('==')) {
+            const [strict, loose] = ['===', '=='].map((equal) => (l > r ? `(${r} ${equal} ${l})` : `(${l} ${equal} ${r})`));
+            if (operator.length === 3) passes.push(`testT:${loose}`);
+            else fails.push(`testF:${strict}`);
+          }
+          if (builtIn && primitive('<')) passes.push(`testF:(${l} < ${r})`, `testF:(${r} < ${l})`);
+          return sameTest(l, operator, r, builtIn && l > r ? equality : null, equality);
         }
         case 'LogicalANDExpression': {
           const l = ser(e.LogicalANDExpression as ParseNode);
@@ -37727,11 +37784,23 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         default: return null;
       }
     };
+    /** An operand of the test itself: within a clause sequence a member with a known type and the result are places as a binding is. */
+    const operandOf = (n: ParseNode): string | null => {
+      const written = ser(n);
+      if (written !== null || !sequenced) return written;
+      const core = unparenthesized(n);
+      if (core.type === 'UnaryExpression' && core.operator === '-' && core.UnaryExpression.type === 'NumericLiteral') return `-${literalKey(core.UnaryExpression)}`;
+      const place = narrowableName(core);
+      if (place === null || (staticType(core) ?? anyTypeRecord).Kind === 'any') return null;
+      places.add(place);
+      ofMember = true;
+      return place;
+    };
     const key = ser(node);
     if (key === null || places.size === 0) return null;
     // A bare binding is a truthiness test whose facts already decide it.
     if (!allowBare && places.has(key)) return null;
-    return { key, places: [...places], negated, display };
+    return { key, places: [...places], negated, display, passes, fails, ofMember };
   };
   const recordedOutcome = (canon: { key: string, places: string[], negated?: boolean }): boolean | undefined => {
     if (canon.places.every((place) => !!lookup(`${place}.\u0000testF:${canon.key}`))) return !!canon.negated;
@@ -37751,7 +37820,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const tb = typeOf(b);
     if (!ta || !tb || ta.Kind !== 'literal' || tb.Kind !== 'literal') return undefined;
     if (!ta.Base || !tb.Base || !SameType(ta.Base as TypeRecord, tb.Base as TypeRecord)) return undefined;
-    const equal = sameLiteralValue(ta.Value, tb.Value);
+    const equal = equalLiterals(ta, tb);
     const negated = operator === '!==' || operator === '!=';
     return {
       name: narrowableName(a) ?? NON_PATH, type: ta, subjectType: ta, negated,
@@ -38076,6 +38145,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
         } else if (signedLiteral || named || constant) {
           let lit: Known = named ?? (constant ? { Kind: 'literal', Base: makePrimitive('number'), Value: Value(constant.value) } as TypeRecord : staticType(against));
+          // A literal is named as it is written, and not as its type rounds it.
+          let shown: string | undefined;
           // A place an equality has narrowed to literals still reads the
           // digits written beside it in the type those literals have.
           const literalBase = literalBaseOf(source);
@@ -38132,7 +38203,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             const value = EnsureCompletion(NumericValue(literal));
             errors.length = before;
             if (value.Type !== 'normal') return undefined;
-            lit = { ...lit, Base: numericSource, Value: value.Value };
+            const read = { ...lit, Base: numericSource, Value: value.Value } as TypeRecord;
+            // Equality does not tell the members of a decimal's cohort apart, so
+            // the literal is the one of them that an earlier test has left.
+            const left = decimalWidthOf(numericSource) === undefined ? [] : partsOf(source!).filter((part) => part.Kind === 'literal' && equalLiterals(part, read));
+            if (left.length > 0) shown = displayType(read);
+            lit = left.length > 0 ? unionOf(left) as TypeRecord : read;
           }
           // A `float64` holds the Number a literal it rounds to an infinity
           // evaluates to, and not the literal (Question BJ). A constant is
@@ -38159,7 +38235,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               && literalFitsNumericType(lit, numericSource)) {
             // Equality constructs the literal at the typed operand's type.
             // Narrowing must compare that same value.
-            lit = { ...lit, Base: numericSource, Value: new TypedNumberValue(R(lit.Value), numericSource as never) };
+            shown = displayType(lit);
+            lit = { ...lit, Base: numericSource, Value: new TypedNumberValue(roundedInto(R(lit.Value), numericSource), numericSource as never) };
           }
           // Question AN, AN1: beside a `bigint`, a literal that denotes an
           // integer is that integer, so `b === 3` tests for 3n.
@@ -38169,7 +38246,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // Either sign of a zero equals the other (#sec-narrowing-flow).
             const type = strictEvidenceType(lit);
             return { name, type, subjectType: staticType(subject), negated: negated !== inverted,
-              ...(type === lit ? {} : { display: displayType(lit) }),
+              ...(type === lit && shown === undefined ? {} : { display: shown ?? displayType(lit) }),
               ...(name !== NON_PATH && dataValuePlace(subject) && !changesPlace(against, name)
                 ? { scalarExclusion: lit as TypeRecord } : {}) };
           }
@@ -38664,6 +38741,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     let changed = false;
     for (const [key, raw] of captureFlow().get(source.owner) ?? []) {
       if (key !== source.name && (!key.startsWith(`${source.name}.\u0000`) || key.includes('\u0000capture'))) continue;
+      // What a clause sequence holds of the source and of its order to other
+      // places passes to an equal place by their relation (#sec-narrowing-flow).
+      if (key === setKey(source.name) || key.startsWith(`${source.name}${relationMark}`)) continue;
       if (strict && key.startsWith(`${source.name}.\u0000excluded`)) {
         const literal = excludedScalars[Number(key.slice(`${source.name}.\u0000excluded`.length))];
         // A failed SameValue test of one zero sign does not exclude the other.
@@ -38948,11 +39028,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // An intersection of refinements holds every member's clauses.
         const nullableOf = (type: Known): TypeRecord | null => {
           if (!type || type.Kind !== 'union') return null;
-          const others = (type.Members as readonly TypeRecord[]).filter((member) => !(member.Kind === 'primitive' && (member as { Name?: string }).Name === 'null'));
+          const others = (type.Members as readonly TypeRecord[]).filter((member) => !(member.Kind === 'primitive' && (member.Name === 'null' || member.Name === 'undefined')));
           return others.length === 1 && others.length < type.Members.length && refinementBaseOf(others[0]!) ? others[0]! : null;
         };
-        // A place that may be `null` holds its refinement's set and, for
-        // `null`, the 0 a comparison reads it as.
+        // The clauses of a refinement say nothing of the `null` or `undefined`
+        // that a place may hold beside a value of it.
         const nullableRefinement = nullableOf(written);
         const refinedMembers = nullableRefinement ? [nullableRefinement as Known]
           : written.Kind === 'intersection' && written.Members.every((member) => refinementBaseOf(member as TypeRecord) !== null)
@@ -39021,6 +39101,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return current;
         };
         const place = (path: readonly string[]): ParseNode => path.reduce<ParseNode>((node, key) => patternMember(node, key), receiver);
+        /** The ordered place that a path from the subject of the refinement names. */
+        const placeIn = (node: ParseNode): OrderedPlace | null => {
+          const path = RefinementPath(node);
+          const type = path ? read(path) : null;
+          const ordered = type && orderedTypeOf(unrefinedValue(type));
+          return ordered && { ...ordered, place: pathName(path!), domainOnly: false };
+        };
         let activeClause = clauses[0];
         const assertedType = (node: ParseNode.Type): Known => {
           const type = resolveType(node);
@@ -39109,11 +39196,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // the place it names for the clauses judged after it
           // (#sec-narrowing-flow); elsewhere it adds nothing.
           if (whereClauseWalkDepth > 0) {
-            const ordered = orderedAssertion(node, name, read);
-            if (ordered) {
-              recordOrderedEdge(ordered, true);
-              return;
-            }
+            const ordered = orderedTestOf(node, placeIn);
+            if (ordered) recordOrderedEdge(ordered, true);
+            if (ordered && unparenthesized(node).type === 'RelationalExpression') return;
           }
           if (node.type === 'IsExpression' && node.Type) {
             const path = RefinementPath(node.Expression);
@@ -39145,34 +39230,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
           }
         };
-        /**
-         * Within a clause sequence a refinement's clause over one ordered
-         * place projects as a set of pieces, its disjunctions as unions, its
-         * conditionals as the union of each branch under its test, its
-         * negations as complements; a part the pieces cannot read widens the
-         * set rather than narrowing it (#sec-refinement-narrowing).
-         */
-        const piecesOf = (node: ParseNode) => predicatePieces(node, (n) => orderedAssertion(n, name, read) ?? pointAssertion(n, name, read));
-        // A comparison reads `null` as 0. A refinement whose set holds 0 is
-        // therefore the numeric image of the nullable place too, and projects
-        // as written; one whose set excludes 0 would say of `null` what is
-        // false of it, and projects nothing.
-        if (nullableRefinement) {
-          const holdsZero = whereClauseWalkDepth > 0 && clauses.every((clause) => {
-            activeClause = clause;
-            const scope = new Map<string, Known>(clause.bindings);
-            retainTypeArgumentDeclarations(scope, clause.declarations, clause.bindings);
-            typeParameterScopes.push(scope);
-            try {
-              const projected = piecesOf(clause.predicate);
-              return !!projected && (projected.domain as { width?: number | null }).width == null
-                && projected.pieces.some(([lo, hi]) => (lo === null || lo <= 0n) && (hi === null || hi >= 0n));
-            } finally {
-              typeParameterScopes.pop();
-            }
-          });
-          if (!holdsZero) continue;
-        }
+        // Within a clause sequence a refinement's clause leaves each ordered
+        // place that it tests what the clause holds with (#sec-refinement-narrowing).
+        const projectSets = (predicate: ParseNode): void => {
+          for (const { place, sets } of predicateSets(predicate, placeIn)) {
+            if (nullableRefinement && place.place !== name) continue;
+            const left = nullableRefinement ? { ...sets.passes, null: true, undefined: true } : sets.passes;
+            declareSet(place, intersectSets(heldSet(place).set, left));
+          }
+        };
         // Each pass only installs stricter existing types. A syntax-sized
         // bound also keeps recursive aliases and contradictory clauses finite.
         const limit = clauses.reduce((total, clause) => total + RefinementProjectionSize(clause.predicate), 0);
@@ -39189,15 +39255,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 const priorConstants = retainedParameterConstants;
                 if (appliedConstants?.size) retainedParameterConstants = new Map([...(priorConstants ?? []), ...appliedConstants]);
                 try {
-                  const projected = piecesOf(clause.predicate);
-                  if (projected) {
-                    const [current] = currentPieces(projected.domain);
-                    declarePieces(projected.place, intersectPieces(current, projected.pieces));
-                  }
+                  projectSets(clause.predicate);
                 } finally {
                   retainedParameterConstants = priorConstants;
                 }
               }
+              if (nullableRefinement) continue;
               ProjectRefinement(clause.predicate, { decide, assert, decidePattern(subject, pattern) {
                 const path = RefinementPath(subject);
                 const source = path ? read(path) : null;
@@ -41777,760 +41840,593 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return type && Optional ? unionOf([type, undefinedType]) as TypeRecord : type;
   };
   /**
-   * #sec-narrowing-flow: an ordered comparison of a place against a constant,
-   * in the order of the place's domain. Values are keyed so that consecutive
-   * keys are adjacent values: an integer type's keys are its values, a
-   * `bigint`'s have no limits, and a binary floating type's step through its
-   * representable values with NaN kept beside the order. `eqLo` and `eqHi` key
-   * the least and greatest values equal to the constant, which differ only for
-   * a floating zero.
+   * #sec-narrowing-flow: a type whose values are ordered, and a place that has
+   * one. NaN, `null` and `undefined` have no position in an order, so what is
+   * held of a place keeps each of them beside its values.
    */
-  interface OrderedComparison {
-    /** Whether the place has no Static Type, its domain alone deciding its first test. */
-    readonly domainOnly?: boolean;
+  interface OrderedType {
+    readonly order: Order;
+    /** The type that the order is of: a numeric type, `string`, `boolean` or an enum. */
+    readonly base: TypeRecord;
+  }
+  interface OrderedPlace extends OrderedType {
     readonly place: string;
-    readonly op: string;
-    readonly label: string;
-    readonly eqLo: bigint;
-    readonly eqHi: bigint;
-    readonly min: bigint | null;
-    readonly max: bigint | null;
-    readonly nan: boolean;
-    /** A range pattern's keys, where the test is one rather than a comparison. */
-    readonly range?: readonly [bigint | null, bigint | null];
+    /** What the type that the place has now admits. */
+    readonly admits: ValueSet;
+    /** Whether the Static Type of the place does not tell what it admits, as the `number` of a length does not. */
+    readonly domainOnly: boolean;
+    /** Whether the place is a value parameter, of which the applications of its declaration decide a test that its type alone settles. */
+    readonly parameter?: boolean;
   }
-  interface OrderDomain {
-    readonly min: bigint | null;
-    readonly max: bigint | null;
-    readonly width: 16 | 32 | 64 | null;
-    readonly closed: boolean;
-    /** Whether the integral keys are those of literals of a floating type, which orders its other values by `floatOrderKey`. */
-    readonly rekeyed: boolean;
-  }
+  const orderedTypes = new Map<string, OrderedType>();
+  const enumOrders = new WeakMap<object, string>();
+  let enumOrderCount = 0;
+  const literalString = (raw: unknown): string | undefined => (typeof raw === 'string' ? raw
+    : raw && typeof (raw as { stringValue?: unknown }).stringValue === 'function' ? (raw as { stringValue(): string }).stringValue() : undefined);
+  /** The Strings of an enum over `string`, each at its position, which is its order (#sec-ordered-element-types). */
+  const enumTexts = (base: TypeRecord): readonly string[] | null => {
+    const texts = (enumeratorLiterals(base) ?? []).map((member) => literalString((member as { Value?: unknown }).Value));
+    return texts.length > 0 && texts.every((text) => text !== undefined) ? texts as string[] : null;
+  };
+  /** The exact number that the value of a literal type is, a Boolean's being 0 or 1. */
+  const exactLiteral = (value: unknown, base: TypeRecord): ExactNumeric | null => {
+    if (value instanceof BooleanValue) return { kind: 'finite', n: value.booleanValue() ? 1n : 0n, d: 1n };
+    if (typeof value === 'number' || typeof value === 'bigint') return exactNumericValue(Value(value as number)) ?? null;
+    return exactOfLiteralValue(value, base) ?? null;
+  };
   /**
-   * The order a place's values take for clause-sequence intervals, or `null`
-   * where none is kept: a closed set of integral literals by value, an integer
-   * type within its limits, `bigint` without limits, and float32, float64 or
-   * Number through `floatOrderKey`. float16 is left out: its constants have no
-   * exact rounding here, and an inexact one could refuse a satisfiable sequence.
+   * The exact number that an enumerator is. Until its enum is evaluated its
+   * value is a Number, which does not tell the values of a decimal, a rational
+   * or a `float128` apart, so there its initializer is read.
    */
-  const orderDomainOf = (declared: TypeRecord): OrderDomain | null => {
-    // A refinement or other parameterization orders as its base does; what
-    // its own clauses establish arrives as facts.
-    const base = orderedBaseOf(declared);
-    // A closed set is read by its members (#sec-narrowing), so a sparse one is
-    // judged no more finely than the span of its values.
-    const closedSet = expandClosed(base);
-    const members = (closedSet.Kind === 'union' ? closedSet.Members : [closedSet]) as TypeRecord[];
-    const memberLimits = members.every((member) => member.Kind === 'literal') ? members.map(valueLimits) : [];
-    if (memberLimits.length > 0 && memberLimits.every((l) => l !== null && l.lo === l.hi && integralKey(l.lo) !== null)) {
-      const keys = memberLimits.map((l) => integralKey(l!.lo)!);
-      const rekeyed = members.some((member) => {
-        const of = eraseMetadata((member as { Base: TypeRecord }).Base);
-        return of.Kind === 'primitive' && ['number', 'float64', 'float32', 'float16'].includes(of.Name);
-      });
-      return { min: keys.reduce((a, b) => (a < b ? a : b)), max: keys.reduce((a, b) => (a > b ? a : b)), width: null, closed: true, rekeyed };
+  const exactEnumerator = (owner: TypeRecord, value: unknown): ExactNumeric | null => {
+    const under = eraseMetadata(UnderlyingOf(owner) ?? owner);
+    const { Declaration } = owner as { Declaration?: ParseNode.EnumDeclaration };
+    const byDigits = under.Kind === 'primitive' && (decimalWidthOf(under) !== undefined || ['rational', 'float128'].includes(under.Name));
+    // The Number is one of the record that the declaration alone gives.
+    const written = byDigits && value instanceof NumberValue && Declaration ? enumTypeOf('', Declaration) as { EnumMembers?: readonly unknown[] } | null : null;
+    const initializer = written?.EnumMembers ? Declaration!.EnumMemberList?.[written.EnumMembers.indexOf(value)]?.Initializer : null;
+    return initializer ? exactConstant(initializer, under) : exactLiteral(value, under);
+  };
+  /** The cuts of a value of an ordered type, or `null` for one without a position. */
+  const cutsOfValue = ({ order, base }: OrderedType, value: unknown): readonly [Cut, Cut] | null => {
+    const text = literalString(value);
+    if (text === undefined) {
+      const number = isEnumType(base) ? exactEnumerator(base, value) : exactLiteral(value, base);
+      const cuts = number && cutsOf(order, number);
+      return cuts && uniteIntervals([cuts]).length > 0 ? cuts : null;
     }
-    const type = operationalType(base as Known) as TypeRecord | null;
-    if (!type) return null;
-    const limits = integerLimits(type);
-    if (limits) return { min: limits.lo, max: limits.hi, width: null, closed: false, rekeyed: false };
-    if (type.Kind === 'primitive' && type.Name === 'bigint') return { min: null, max: null, width: null, closed: false, rekeyed: false };
-    const width = type.Kind === 'primitive' ? ({ number: 64, float64: 64, float32: 32, float16: 16 } as Record<string, 16 | 32 | 64 | undefined>)[type.Name] : undefined;
-    return width ? { min: floatOrderKey(-Infinity, width), max: floatOrderKey(Infinity, width), width, closed: false, rekeyed: false } : null;
+    if (order.keys === 'text') return cutsOfText(text);
+    const at = enumTexts(base)?.indexOf(text) ?? -1;
+    return at < 0 ? null : [BigInt(at), BigInt(at) + 1n];
+  };
+  /** A type with its order (#sec-ordered-element-types), or `null` for one that is not ordered. */
+  const orderedBase = (base: TypeRecord): OrderedType | null => {
+    let name = displayType(base);
+    if (isEnumType(base)) {
+      const identity = (base as { Declaration?: object }).Declaration ?? base;
+      if (!enumOrders.has(identity)) enumOrders.set(identity, `enum ${enumOrderCount += 1}`);
+      name = enumOrders.get(identity)!;
+    }
+    const known = orderedTypes.get(name);
+    if (known) return known;
+    let order: Order | null = null;
+    const enumerators = enumeratorLiterals(base);
+    const limits = integerLimits(base);
+    if (enumTexts(base)) order = integerOrder(name, { lo: 0n, hi: BigInt(enumTexts(base)!.length - 1) }, 'text');
+    else if (enumerators) {
+      const under = UnderlyingOf(base);
+      const underlying = under && !isEnumType(under) ? orderedBase(under) : null;
+      const values = enumerators.map((member) => underlying && cutsOfValue({ order: underlying.order, base }, (member as { Value?: unknown }).Value));
+      if (underlying && values.every((cuts) => cuts !== null)) order = { ...underlying.order, name, whole: uniteIntervals(values as Interval[]), nan: false };
+    } else if (limits) order = integerOrder(name, limits, 'throws');
+    else if (base.Kind === 'primitive') {
+      order = base.Name === 'bigint' ? integerOrder(name, null, 'zero') : base.Name === 'boolean' ? integerOrder(name, { lo: 0n, hi: 1n }, 'zero')
+        : base.Name === 'string' ? textOrder : base.Name === 'rational' ? fractionOrder(name) : floatingOrder(base.Name);
+    }
+    if (!order) return null;
+    const made = { order: { ...order, name }, base };
+    orderedTypes.set(name, made);
+    return made;
+  };
+  /** The alternatives of a type, a refinement or another parameterization being read as what its values are values of. */
+  const orderedAlternatives = (type: TypeRecord, seen: readonly TypeRecord[] = []): readonly TypeRecord[] => {
+    if (seen.includes(type)) return [type];
+    const within = [...seen, type];
+    if (type.Kind === 'union') return (type.Members as readonly TypeRecord[]).flatMap((member) => orderedAlternatives(member, within));
+    const base = type.Kind === 'parameterized' ? type.Base as TypeRecord : type.Kind === 'intersection' ? refinedType(type)
+      : type.Kind === 'parameter' ? operationalType(type) : type.Kind === 'nominal' && refinementBaseOf(type) ? structureOf(type) : null;
+    return base ? orderedAlternatives(base as TypeRecord, within) : [type];
   };
   /**
-   * The name a place's interval set is kept under. What is known of a place
-   * before an equality narrows it to literals of a floating type, and on a
-   * path where none does, has other keys, so the two sets are kept apart.
+   * The one ordered type that the values of a type are of, with those that it
+   * admits, or `null` where it is not ordered: `null` and `undefined` may stand
+   * beside the ordered type, and any other alternative makes the place
+   * unordered. _beside_ is the ordered type of a place that a test has left
+   * with nothing but `null` or `undefined`.
    */
-  const intervalPlace = (place: string, domain: OrderDomain): string => (domain.rekeyed ? `${place}.\u0000literals` : place);
-  /** A range pattern's end as an integral key, `null` for an end it lacks. */
-  const integralRangeEnd = (end: number, open: boolean, side: 'low' | 'high'): bigint | null => {
-    if (!Number.isFinite(end)) return null;
-    if (side === 'low') return open ? BigInt(Math.floor(end)) + 1n : BigInt(Math.ceil(end));
-    return open ? BigInt(Math.ceil(end)) - 1n : BigInt(Math.floor(end));
-  };
-  /** A range pattern's ends read exactly where each present end is a BigInt literal, which a double would lose past 2^53; `null` for any other. */
-  const bigintRangeEnds = (pattern: ParseNode.MatchRangePattern): [bigint | null, bigint | null] | null => {
-    const range = pattern.Range as unknown as { RangeStart?: ParseNode | null, RangeEnd?: ParseNode | null, RangeStartBound?: string | null, RangeEndBound?: string | null };
-    const read = (node: ParseNode | null | undefined): bigint | null | undefined => {
-      if (!node) return null;
-      let sign = 1n;
-      let core = unparenthesized(node);
-      if (core.type === 'UnaryExpression' && (core as unknown as { operator?: string }).operator === '-') {
-        sign = -1n;
-        core = unparenthesized((core as unknown as { UnaryExpression: ParseNode }).UnaryExpression);
+  const orderedTypeOf = (type: TypeRecord, beside: OrderedType | null = null): OrderedType & { admits: ValueSet } | null => {
+    let ordered: OrderedType | null = null;
+    let nan = false;
+    const absent = { null: false, undefined: false };
+    const intervals: Interval[] = [];
+    for (const part of orderedAlternatives(type)) {
+      if (part.Kind === 'primitive' && (part.Name === 'null' || part.Name === 'undefined')) {
+        absent[part.Name] = true;
+        continue;
       }
-      const written = (core as unknown as { value?: unknown }).value;
-      return typeof written === 'bigint' ? sign * written : undefined;
-    };
-    const lo = read(range.RangeStart);
-    const hi = read(range.RangeEnd);
-    if (lo === undefined || hi === undefined || (lo === null && hi === null)) return null;
-    return [lo === null ? null : range.RangeStartBound === 'open' ? lo + 1n : lo, hi === null ? null : range.RangeEndBound === 'open' ? hi - 1n : hi];
-  };
-  /** A range pattern's end as a floating key: an open end steps past every value equal to it. */
-  const floatRangeEnd = (end: number, open: boolean, side: 'low' | 'high', width: 16 | 32 | 64): bigint => {
-    const value = width === 32 ? Math.fround(end) : width === 16 ? f16round(end) : end;
-    if (side === 'low') return open ? floatOrderKey(value === 0 ? 0 : value, width) + 1n : floatOrderKey(value === 0 ? -0 : value, width);
-    return open ? floatOrderKey(value === 0 ? -0 : value, width) - 1n : floatOrderKey(value === 0 ? 0 : value, width);
-  };
-  /** A refinement's or other parameterization's base, which orders as the refined type does. */
-  const orderedBaseOf = (declared: TypeRecord): TypeRecord => {
-    let base = declared;
-    for (const seen = new Set<TypeRecord>(); !seen.has(base);) {
-      seen.add(base);
-      if (base.Kind === 'parameterized') base = base.Base as TypeRecord;
-      else if (base.Kind === 'nominal' && refinementBaseOf(base)) base = structureOf(base)!;
-      // Refinements that intersect are ordered as the base they share.
-      else if (base.Kind === 'intersection') base = refinedType(base);
-      // #sec-narrowing-flow: a place that may be `null` is ordered as its
-      // other member. A comparison reads `null` as 0, which every numeric
-      // domain holds, so the member's interval set is the place's numeric
-      // image.
-      else if (base.Kind === 'union') {
-        const others = (base.Members as readonly TypeRecord[]).filter((member) => !(member.Kind === 'primitive' && (member as { Name?: string }).Name === 'null'));
-        if (others.length === 1 && others.length < base.Members.length) base = others[0]!;
+      const base = part.Kind === 'literal' ? part.Base && eraseMetadata(part.Base) : part;
+      const of: OrderedType | null = base ? orderedBase(base) : null;
+      if (!of || (ordered && ordered !== of)) return null;
+      ordered = of;
+      if (part.Kind !== 'literal') {
+        intervals.push(...of.order.whole);
+        nan ||= of.order.nan;
+      } else if (Number.isNaN(numericValueOf(part.Value))) nan = true;
+      else {
+        const cuts = cutsOfValue(of, part.Value);
+        if (!cuts) return null;
+        intervals.push(cuts);
       }
     }
-    return base;
+    ordered ??= beside;
+    return ordered && { ...ordered, admits: { intervals: uniteIntervals(intervals), nan, ...absent } };
   };
   /**
-   * #sec-ordered-element-types: an enum over `string` orders its enumerators by
-   * declaration position, so a comparison of one of its values with one of
-   * its enumerators is decided by positions: the enumerator's, the span of
-   * the positions the subject may hold, and the enum's count. `null` for any
-   * other comparison, a numeric enum's included, which orders by value.
+   * A String's `length` and a value pack's are places as an array's is
+   * (#sec-narrowing, the path rule): Numbers, whose values are those of an
+   * array's length type.
    */
-  const enumPositionSpan = (subject: TypeRecord, constant: ParseNode): { index: number, lo: number, hi: number, count: number } | null => {
-    const base = orderedBaseOf(subject);
-    const members = (base.Kind === 'union' ? base.Members : [base]) as TypeRecord[];
-    const first = members[0] as { Base?: TypeRecord } | undefined;
-    const owner = isEnumType(base) ? base : first?.Base && isEnumType(first.Base)
-      && members.every((member) => member.Kind === 'literal' && (member as { Base?: TypeRecord }).Base && SameType((member as { Base: TypeRecord }).Base, first.Base!)) ? first.Base : null;
-    const enumerators = owner ? enumeratorLiterals(owner) : null;
-    if (!owner || !enumerators || !enumerators.every((member) => literalString((member as { Value?: unknown }).Value) !== undefined)) return null;
-    // Only a member of this enum's own binding is an enumerator; a String
-    // constant of the same text compares by code units. The member folds to
-    // its value against an enum-valued peer.
-    const core = unparenthesized(constant);
-    const object = core.type === 'MemberExpression' ? unparenthesized((core as ParseNode.MemberExpression).MemberExpression as ParseNode) : null;
-    const declaration = (owner as { Declaration?: ParseNode }).Declaration;
-    if (object?.type !== 'IdentifierReference' || !declaration
-      || ResolveBindingDeclaration(object, (object as ParseNode.IdentifierReference).name)?.node !== declaration) return null;
-    const positionOf = (value: unknown): number => enumerators.findIndex((member) => sameLiteralValue((member as { Value?: unknown }).Value, value));
-    const index = positionOf(literalValueOf(singleValueOperandType(constant, owner)));
-    const held = isEnumType(base) ? enumerators.map((_, i) => i) : members.map((member) => positionOf((member as { Value?: unknown }).Value));
-    if (index < 0 || held.some((i) => i < 0)) return null;
-    return { index, lo: Math.min(...held), hi: Math.max(...held), count: enumerators.length };
-  };
-  /** An integral value as an order key, or `null` for one that is not integral. */
-  const integralKey = (value: number | bigint): bigint | null => (typeof value === 'bigint' ? value : Number.isInteger(value) ? BigInt(value) : null);
-  /** A binary floating value's key in its type's order, the sign folded so that -0 sits just below +0. */
-  /** A Number rounded to the nearest float16, as a literal in a float16 position rounds (#sec-literalvalueintype). */
-  const f16round = (value: number): number => decodeFloat16(encodeFloat16(value));
-  const floatOrderKey = (value: number, width: 16 | 32 | 64): bigint => {
-    if (width === 16) {
-      const [low, high] = encodeFloat16(value);
-      const bits = (low! | (high! << 8)) & 0xffff;
-      const magnitude = BigInt(bits & 0x7fff);
-      return bits >>> 15 ? -magnitude - 1n : magnitude;
-    }
-    if (width === 32) {
-      const bits = new Uint32Array(new Float32Array([value]).buffer)[0]!;
-      const magnitude = BigInt(bits & 0x7fffffff);
-      return bits >>> 31 ? -magnitude - 1n : magnitude;
-    }
-    const bits = new BigUint64Array(new Float64Array([value]).buffer)[0]!;
-    const magnitude = bits & 0x7fffffffffffffffn;
-    return bits >> 63n ? -magnitude - 1n : magnitude;
-  };
-  /**
-   * A String's `length` and a value pack's are places as an array's is, at an
-   * array's length type (#sec-narrowing, the path rule).
-   */
-  const lengthType = (node: ParseNode): TypeRecord | null => {
-    if (node.type !== 'MemberExpression') return null;
+  const lengths: OrderedType = { order: integerOrder('length', { lo: 0n, hi: 2n ** 64n - 1n }, 'zero'), base: makePrimitive('number') as TypeRecord };
+  orderedTypes.set('length', lengths);
+  const isLengthPlace = (node: ParseNode): boolean => {
+    if (node.type !== 'MemberExpression') return false;
     const m = node as unknown as { MemberExpression?: ParseNode, IdentifierName?: { name?: string } | null };
-    if (m.IdentifierName?.name !== 'length' || !m.MemberExpression) return null;
+    if (m.IdentifierName?.name !== 'length' || !m.MemberExpression) return false;
     const receiver = unparenthesized(m.MemberExpression);
     const received = staticType(receiver) as TypeRecord | null;
-    const base = received ? orderedBaseOf(received) : null;
-    if (base?.Kind === 'primitive' && base.Name === 'string') return makePrimitive('uint', [64]);
-    if (receiver.type !== 'IdentifierReference') return null;
+    const parts = received ? orderedAlternatives(received) : [];
+    if (parts.length > 0 && parts.every((part) => part.Kind === 'primitive' && part.Name === 'string')) return true;
+    if (receiver.type !== 'IdentifierReference') return false;
     const binding = ResolveBindingDeclaration(receiver, (receiver as ParseNode.IdentifierReference).name);
-    if (binding?.kind !== 'type-parameter') return null;
-    const list = (binding.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
-    const parameter = list.find((candidate) => candidate.BindingIdentifier.name === (receiver as ParseNode.IdentifierReference).name) as { IsValueParameter?: boolean, IsVariadic?: boolean, IsRest?: boolean } | undefined;
-    return parameter?.IsValueParameter && (parameter.IsVariadic || parameter.IsRest || (parameter as { Ellipsis?: boolean }).Ellipsis) ? makePrimitive('uint', [64]) : null;
+    if (binding?.kind !== 'type-parameter') return false;
+    const parameter = typeParameterDeclarationOf(receiver) as { IsValueParameter?: boolean, IsVariadic?: boolean, IsRest?: boolean, Ellipsis?: boolean };
+    return !!parameter.IsValueParameter && !!(parameter.IsVariadic || parameter.IsRest || parameter.Ellipsis);
   };
-  const orderedComparison = (test: ParseNode): OrderedComparison | null => {
-    const t = unparenthesized(test);
-    // A range pattern with constant endpoints bounds its place as the
-    // comparisons its endpoints spell would (#sec-pattern-static-semantics).
-    const rangeTest = t.type === 'IsExpression' && (t as unknown as ParseNode.IsExpression).Pattern?.type === 'MatchRangePattern'
-      ? t as unknown as ParseNode.IsExpression : null;
-    if (!rangeTest && t.type !== 'RelationalExpression') return null;
-    const rel = t as ParseNode.RelationalExpression;
-    if (!rangeTest && (!['<', '<=', '>', '>='].includes(rel.operator as string) || !rel.RelationalExpression)) return null;
-    const mirrored: Record<string, string> = { '<': '>', '>': '<', '<=': '>=', '>=': '<=' };
-    // A value type parameter (`N` of `<N: uint32>`) is a place too, typed by
-    // its constraint: the clauses a class and its methods state over it are
-    // narrowed in sequence like any other (round 5 follow-up, Q11, the merge).
-    const valueParameterConstraint = (node: ParseNode): TypeRecord | null => {
-      if (node.type !== 'IdentifierReference') return null;
-      const binding = ResolveBindingDeclaration(node, (node as ParseNode.IdentifierReference).name);
-      if (binding?.kind !== 'type-parameter') return null;
-      const list = (binding.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
-      const parameter = list.find((candidate) => candidate.BindingIdentifier.name === (node as ParseNode.IdentifierReference).name);
-      const constraint = parameter && (parameter as { IsValueParameter?: boolean }).IsValueParameter
-        ? (parameter as { TypeParameterConstraint?: ParseNode | null }).TypeParameterConstraint : null;
-      return constraint ? resolveType(constraint as ParseNode.Type) : null;
-    };
-    // A parameter a retained obligation binds to a constant is that constant, not a place.
-    const placeOf = (node: ParseNode): string | null => (node.type === 'IdentifierReference' && boundConstantOf(node) ? null
-      : narrowableName(node) ?? (valueParameterConstraint(node) ? (node as ParseNode.IdentifierReference).name : null));
-    let subject = unparenthesized((rangeTest ? rangeTest.Expression : rel.RelationalExpression) as ParseNode);
-    let constant = rangeTest ? subject : unparenthesized(rel.ShiftExpression as ParseNode);
-    let op = rangeTest ? 'is' : rel.operator as string;
-    if (placeOf(subject) === null && placeOf(constant) !== null) {
-      [subject, constant] = [constant, subject];
-      op = mirrored[op]!;
-    }
-    const place = placeOf(subject);
-    if (place === null || changesPlace(t, place)) return null;
-    const held = (lookup(place) ?? valueParameterConstraint(subject) ?? staticType(subject)) as TypeRecord | null;
-    const typed = held && unrefinedValue(held);
-    // A length's static type is `number`, its representation, while the values
-    // it can take, the place's domain here, are an index's.
-    const length = lengthType(subject);
-    const declared = length ?? typed;
-    if (!declared) return null;
-    // A place declared at a source refinement carries what that refinement's
-    // clauses establish, as if a narrowing transfer had just established it
-    // (#sec-refinement-narrowing).
-    if (!lookup(`${place}.\u0000refined`)) {
-      declareNarrowed(`${place}.\u0000refined`, anyTypeRecord);
-      projectRefinementFacts([place]);
-    }
-    const ordered = orderedFromParts(place, declared, op, constant, rangeTest);
-    // A length place's domain alone decides its first test: its Static Type,
-    // where it has one, is the `number` that represents it.
-    return ordered && (!typed || length) ? { ...ordered, domainOnly: true } : ordered;
+  /** The fact of what is held of an ordered place: the parts of its set, each a member, so that a join unites two sets as it unites any fact. */
+  const setKey = (place: string): string => `${place}.\u0000set`;
+  const setParts = (place: string): string[] | null => {
+    const fact = lookup(setKey(place));
+    return fact && (fact.Kind === 'union' ? fact.Members as TypeRecord[] : [fact]).map((member) => literalString((member as { Value?: unknown }).Value)!);
   };
-  /**
-   * An ordered assertion of a refinement's clause over a path from its
-   * subject, as an ordered test of the place that path names, or `null` for
-   * any other assertion (#sec-refinement-narrowing).
-   */
-  const orderedAssertion = (node: ParseNode, root: string, typeAt: (path: readonly string[]) => Known): OrderedComparison | null => {
-    const t = unparenthesized(node);
-    let target: ParseNode | undefined;
-    let constant: ParseNode | undefined;
-    let op = 'is';
-    let rangeTest: ParseNode.IsExpression | null = null;
-    if (t.type === 'IsExpression' && (t as unknown as ParseNode.IsExpression).Pattern?.type === 'MatchRangePattern') {
-      rangeTest = t as unknown as ParseNode.IsExpression;
-      target = rangeTest.Expression as unknown as ParseNode;
-      constant = target;
-    } else if (t.type === 'RelationalExpression' && ['<', '<=', '>', '>='].includes((t as ParseNode.RelationalExpression).operator as string)) {
-      const rel = t as ParseNode.RelationalExpression;
-      const left = rel.RelationalExpression as ParseNode;
-      const right = rel.ShiftExpression as ParseNode;
-      op = rel.operator as string;
-      if (RefinementPath(left)) {
-        target = left;
-        constant = right;
-      } else if (RefinementPath(right)) {
-        target = right;
-        constant = left;
-        op = mirroredOperator[op]!;
+  /** The ordered type that the facts of a place were recorded in. */
+  const recordedOrder = (place: string): OrderedType | null => {
+    const parts = setParts(place);
+    return (parts && orderedTypes.get(orderNameOf(parts[0]))) ?? null;
+  };
+  /** The ordered place that an operand names, or `null` where it names none. */
+  const orderedPlaceOf = (node: ParseNode): OrderedPlace | null => {
+    const subject = unparenthesized(node);
+    let constraint: TypeRecord | null = null;
+    if (subject.type === 'IdentifierReference') {
+      // A parameter bound to a constant is that constant, as a name of one is.
+      if (boundConstantOf(subject) || numericSourceOf(subject)) return null;
+      const binding = ResolveBindingDeclaration(subject, subject.name);
+      if (binding?.kind === 'type-parameter' && !retainedParameterPlaces?.has(typeParameterDeclarationOf(subject))) {
+        // A value parameter is a place of the type that constrains it, a capture
+        // of a specialization list one of the domain declared for it, and a type
+        // parameter is none.
+        const parameter = typeParameterDeclarationOf(subject) as { type?: string, IsValueParameter?: boolean, TypeParameterConstraint?: ParseNode | null };
+        constraint = parameter.IsValueParameter && parameter.TypeParameterConstraint ? resolveType(parameter.TypeParameterConstraint as ParseNode.Type) : null;
+        if (!constraint && !(parameter.type === 'CaptureBinding' && lookup(subject.name))) return null;
       }
     }
-    const path = target ? RefinementPath(target) : undefined;
-    const declared = path ? typeAt(path) : null;
-    if (!path || !constant || !declared) return null;
-    return orderedFromParts(path.length ? `${root}.${path.map(pathPropertyKey).join('.')}` : root, declared as TypeRecord, op, unparenthesized(constant), rangeTest);
-  };
-  /** An equality assertion of a refinement's clause over a path from its subject, keyed in the place's order. */
-  const pointAssertion = (node: ParseNode, root: string, typeAt: (path: readonly string[]) => Known): OrderedComparison | null => {
-    const t = unparenthesized(node);
-    if (t.type !== 'EqualityExpression' || !['===', '!=='].includes((t as ParseNode.EqualityExpression).operator as string)) return null;
-    const eq = t as ParseNode.EqualityExpression;
-    const left = eq.EqualityExpression as ParseNode;
-    const right = eq.RelationalExpression as ParseNode;
-    const [target, constant] = RefinementPath(left) ? [left, right] : RefinementPath(right) ? [right, left] : [undefined, undefined];
-    const path = target ? RefinementPath(target) : undefined;
-    const declared = path ? typeAt(path) : null;
-    if (!path || !constant || !declared) return null;
-    const point = orderedFromParts(path.length ? `${root}.${path.map(pathPropertyKey).join('.')}` : root, declared as TypeRecord, '>=', unparenthesized(constant), null);
-    return point && !point.range ? { ...point, op: eq.operator as string, label: `${eq.operator} ${(constant as { sourceText?: string }).sourceText ?? point.eqLo}` } : null;
-  };
-  /** The ordered test of a place at its declared type, keyed in its domain's order. */
-  const orderedFromParts = (place: string, declared: TypeRecord, op: string, constant: ParseNode, rangeTest: ParseNode.IsExpression | null): OrderedComparison | null => {
-    // An enum over `string` compared with one of its enumerators orders by
-    // declaration position (#sec-ordered-element-types).
-    const position = rangeTest ? null : enumPositionSpan(declared, constant);
-    if (position) {
-      const key = BigInt(position.index);
-      return { place, op, label: `${op} ${(constant as { sourceText?: string }).sourceText ?? position.index}`, eqLo: key, eqHi: key, min: 0n, max: BigInt(position.count - 1), nan: false };
-    }
-    const domain = orderDomainOf(declared);
-    if (!domain) return null;
-    const { min, max } = domain;
-    place = intervalPlace(place, domain);
-    const nan = domain.width !== null;
-    if (rangeTest) {
-      const pattern = rangeTest.Pattern as ParseNode.MatchRangePattern;
-      const exact = domain.width === null ? bigintRangeEnds(pattern) : null;
-      const interval = exact ? null : rangePatternInterval(pattern);
-      if (!exact && !interval) return null;
-      const range: [bigint | null, bigint | null] = exact ?? (domain.width === null
-        ? [integralRangeEnd(interval!.lo, interval!.loOpen, 'low'), integralRangeEnd(interval!.hi, interval!.hiOpen, 'high')]
-        : [floatRangeEnd(interval!.lo, interval!.loOpen, 'low', domain.width), floatRangeEnd(interval!.hi, interval!.hiOpen, 'high', domain.width)]);
-      return { place, op, label: `is ${(rangeTest.Pattern as { sourceText?: string }).sourceText ?? 'range'}`, eqLo: 0n, eqHi: 0n, min, max, nan, range };
-    }
-    if (domain.width === null) {
-      // A closed set's constant is read as the relational judgment reads it;
-      // an integer type's and a bigint's fold exactly.
-      const converted = convertedIntegerBound(constant);
-      const base = orderedBaseOf(declared);
-      const literals = literalBaseOf(base);
-      const folds = !domain.closed || (literals?.Kind === 'primitive' && literals.Name === 'bigint');
-      const c = converted && SameType(converted.type, base) ? converted.value
-        : (folds ? foldConstant(constant) : null) ?? constantNumber(constant, declared);
-      if (c === null || (typeof c === 'number' && !Number.isFinite(c))) return null;
-      return {
-        place, op, label: `${op} ${c}`,
-        eqLo: typeof c === 'bigint' ? c : BigInt(Math.ceil(c)), eqHi: typeof c === 'bigint' ? c : BigInt(Math.floor(c)),
-        min, max, nan,
-      };
-    }
-    const folded = foldConstant(constant);
-    const constantType = folded === null ? staticType(constant) as TypeRecord | null : null;
-    const written = folded !== null ? Number(folded)
-      : constantType?.Kind === 'literal' ? numericValueOf((constantType as { Value?: unknown }).Value) : undefined;
-    if (written === undefined || Number.isNaN(written)) return null;
-    // A literal compared with a float32 or a float16 takes that type's value.
-    const value = domain.width === 32 ? Math.fround(written) : domain.width === 16 ? f16round(written) : written;
-    return {
-      place, op, label: `${op} ${written}`,
-      eqLo: floatOrderKey(value === 0 ? -0 : value, domain.width), eqHi: floatOrderKey(value === 0 ? 0 : value, domain.width),
-      min, max, nan,
+    const place = narrowableName(subject);
+    if (place === null) return null;
+    const read = (): OrderedPlace | null => {
+      if (isLengthPlace(subject)) return { place, ...lengths, admits: { ...nothing, intervals: lengths.order.whole }, domainOnly: true };
+      const held = lookup(place) ?? constraint ?? staticType(subject);
+      const ordered = held ? orderedTypeOf(unrefinedValue(held), recordedOrder(place)) : null;
+      return ordered && { place, ...ordered, domainOnly: false, parameter: constraint !== null };
     };
+    const found = read();
+    // A place declared at a refinement holds what the clauses of the refinement
+    // establish, as if a narrowing transfer had just established it
+    // (#sec-refinement-narrowing).
+    if (!found || whereClauseWalkDepth === 0 || lookup(`${place}.\u0000refined`)) return found;
+    declareNarrowed(`${place}.\u0000refined`, anyTypeRecord);
+    projectRefinementFacts([place]);
+    return read();
   };
-  const intervalFact = (place: string, which: 'lo' | 'hi'): bigint | undefined => {
-    const t = lookup(`${place}.\u0000${which}`);
-    if (!t) return undefined;
-    const values = (t.Kind === 'union' ? t.Members : [t]).map((m) => {
-      const raw = (m as unknown as { Value?: unknown }).Value;
-      return m.Kind === 'literal' && typeof raw === 'bigint' ? raw : undefined;
-    });
-    if (values.some((v) => v === undefined)) return undefined;
-    const known = values as bigint[];
-    return known.reduce((a, b) => (which === 'lo' ? (a < b ? a : b) : (a > b ? a : b)));
+  /** What is held of an ordered place now, and whether a test has said so and not its type alone. */
+  const heldSet = ({ place, order, admits }: OrderedPlace): { set: ValueSet, narrowed: boolean } => {
+    const parts = setParts(place);
+    const recorded = parts && readSet(order, parts);
+    const without = (category: number): boolean => !!lookup(categoryKey(place, category));
+    const admitted = { ...admits, nan: admits.nan && !without(4),
+      intervals: admits.nan && [1, 2, 8, 16].every(without) ? [] : admits.intervals };
+    return recorded ? { set: intersectSets(admitted, recorded), narrowed: true } : { set: admitted, narrowed: false };
   };
-  /** The greater of two lower ends and the lesser of two upper ends, `null` being an end a `bigint` lacks. */
-  const higherLow = (a: bigint | null, b: bigint | null): bigint | null => (a === null ? b : b === null ? a : a > b ? a : b);
-  const lowerHigh = (a: bigint | null, b: bigint | null): bigint | null => (a === null ? b : b === null ? a : a < b ? a : b);
-  const emptyInterval = (lo: bigint | null, hi: bigint | null): boolean => lo !== null && hi !== null && lo > hi;
-  /** The keys of the place satisfying `place op constant` (`outcome` true) or its negation, as an inclusive interval. */
-  const comparisonRegion = (c: OrderedComparison, outcome: boolean): [bigint | null, bigint | null] => {
-    const split = c.op === '<' || c.op === '>=' ? c.eqLo - 1n : c.eqHi;
-    const below: [bigint | null, bigint | null] = [c.min, split];
-    const above: [bigint | null, bigint | null] = [split + 1n, c.max];
-    const satisfied = c.op === '<' || c.op === '<=' ? below : above;
-    return outcome ? satisfied : (satisfied === below ? above : below);
+  /** Hold a set of an ordered place. One that is empty is not held: the test that left it is the error, and the edge is dead. */
+  const declareSet = ({ place, order, admits }: OrderedPlace, set: ValueSet): void => {
+    if (isNothing(set)) return;
+    const text = makePrimitive('string');
+    declareNarrowed(setKey(place), unionOf(writeSet(order, set).map((part) => ({ Kind: 'literal', Value: part, Base: text }) as unknown as TypeRecord)) as TypeRecord);
+    if (admits.nan && !set.nan) recordCategories(place, allCategories & ~4);
+    else if (set.nan && isNothing({ ...set, nan: false })) recordCategories(place, 4);
   };
-  /**
-   * #sec-narrowing-flow: a comparison of a String place with a String constant,
-   * in code-unit order, the order a String comparison gives at run time. Every
-   * String has an immediate successor, itself with U+0000 appended, so an
-   * interval is kept exactly as an inclusive lower end and an exclusive upper
-   * end. An enumerator constant is left to the enum's own order.
-   */
-  interface StringComparison {
-    readonly place: string;
-    readonly op: string;
-    readonly label: string;
-    readonly constant: string;
-    /** A range pattern's Strings, as an inclusive lower and exclusive upper end, `null` for an absent end. */
-    readonly range?: [string | null, string | null];
-    /** Whether the place may still hold null or undefined, which fail the comparison but keep its failure possible. */
-    readonly nullish?: boolean;
-  }
+  /** Whether an operator over values of an ordered type may be one that a program declares, itself or through the one it is derived from. */
+  const declaresComparison = (base: TypeRecord, operator: string): boolean => {
+    if (operator === '===' || operator === '!==') return false;
+    const under = isEnumType(base) ? UnderlyingOf(base) ?? base : base;
+    return (operator === '==' || operator === '!=' ? ['==', '!='] : ['<', '<=', '>', '>=']).some((key) => !!declaredOperator(base, key)
+      || (!isEnumType(under) && primitiveBlockDeclares(key, under)));
+  };
   /** A String constant's value, or `undefined` for anything else, an enumerator included. */
   const stringConstantOf = (node: ParseNode): string | undefined => {
     const type = staticType(node) as TypeRecord | null;
     if (type?.Kind !== 'literal' || (type.Base && isEnumType(type.Base as TypeRecord))) return undefined;
     return literalString((type as { Value?: unknown }).Value);
   };
-  const literalString = (raw: unknown): string | undefined => (typeof raw === 'string' ? raw
-    : raw && typeof (raw as { stringValue?: unknown }).stringValue === 'function' ? (raw as { stringValue(): string }).stringValue() : undefined);
-  /** Whether a place of this type is ordered as Strings are: `string`, or a closed set of String values. */
-  const orderedAsString = (declared: TypeRecord): boolean => {
-    const base = orderedBaseOf(declared);
-    if (base.Kind === 'primitive' && base.Name === 'string') return true;
-    const closedSet = expandClosed(base);
-    const members = (closedSet.Kind === 'union' ? closedSet.Members : [closedSet]) as TypeRecord[];
-    return members.every((member) => member.Kind === 'literal' && literalString((member as { Value?: unknown }).Value) !== undefined);
+  /** The enumerator that an operand names, as a literal of its enum whatever it is compared with. */
+  const enumeratorOperand = (operand: ParseNode): TypeRecord & { Kind: 'literal' } | null => {
+    const core = unparenthesized(operand);
+    const holder = core.type === 'MemberExpression' ? core.MemberExpression : null;
+    const named = holder?.type === 'IdentifierReference' && lookupEnum(holder.name) ? singleValueOperandType(core, enumTypeOf(holder.name)) : null;
+    return named?.Kind === 'literal' ? named : null;
   };
-  const stringComparison = (test: ParseNode): StringComparison | null => {
-    const t = unparenthesized(test);
-    if (t.type === 'IsExpression' && (t as unknown as ParseNode.IsExpression).Pattern?.type === 'MatchRangePattern') {
-      const is = t as unknown as ParseNode.IsExpression;
-      const subject = unparenthesized(is.Expression as ParseNode);
-      const place = narrowableName(subject);
-      if (place === null || changesPlace(t, place)) return null;
-      const declared = heldValue(place, subject);
-      if (!declared || !orderedAsString(declared)) return null;
-      const range = (is.Pattern as ParseNode.MatchRangePattern).Range as unknown as { RangeStart?: ParseNode | null, RangeEnd?: ParseNode | null, RangeStartBound?: string | null, RangeEndBound?: string | null };
-      const start = range.RangeStart ? stringConstantOf(unparenthesized(range.RangeStart)) : null;
-      const end = range.RangeEnd ? stringConstantOf(unparenthesized(range.RangeEnd)) : null;
-      if (start === undefined || end === undefined) return null;
-      const from = start === null ? null : range.RangeStartBound === 'open' ? `${start}\u0000` : start;
-      const below = end === null ? null : range.RangeEndBound === 'open' ? end : `${end}\u0000`;
-      return { place, op: 'is', label: `is ${(is.Pattern as { sourceText?: string }).sourceText ?? 'range'}`, constant: start ?? end ?? '', range: [from, below] };
-    }
-    if (t.type !== 'RelationalExpression') return null;
-    const rel = t as ParseNode.RelationalExpression;
-    if (!['<', '<=', '>', '>='].includes(rel.operator as string) || !rel.RelationalExpression) return null;
-    let subject = unparenthesized(rel.RelationalExpression as ParseNode);
-    let constant = unparenthesized(rel.ShiftExpression as ParseNode);
-    let op = rel.operator as string;
-    if (narrowableName(subject) === null && narrowableName(constant) !== null) {
-      [subject, constant] = [constant, subject];
-      op = mirroredOperator[op]!;
-    }
-    const place = narrowableName(subject);
-    if (place === null || changesPlace(t, place)) return null;
-    const text = stringConstantOf(constant);
-    const declared = text === undefined ? null : heldValue(place, subject);
-    // A nullish member compares as 0 against the String's Number value, so
-    // against a String that is not numeric it only fails, and the Strings
-    // alone are bounded (#sec-narrowing).
-    const strings = declared ? unionOf((declared.Kind === 'union' ? declared.Members as TypeRecord[] : [declared])
-      .filter((m) => !(m.Kind === 'primitive' && (m.Name === 'null' || m.Name === 'undefined')))) : empty;
-    if (text === undefined || !declared || strings === empty || !orderedAsString(strings as TypeRecord)) return null;
-    const nullish = strings !== declared;
-    if (nullish && !Number.isNaN(Number(text))) return null;
-    return { place, op, label: `${op} ${JSON.stringify(text)}`, constant: text, nullish };
+  /** The numeric type that a constant has without a context, where it is one of the types that do not mix with a Number. */
+  const constantNumericType = (constant: ParseNode): TypeRecord | null => {
+    const type = staticType(constant) ?? enumeratorOperand(constant);
+    const base = type && (type.Kind === 'literal' ? type.Base : type);
+    const erased = base ? eraseMetadata(isEnumType(base) ? UnderlyingOf(base) ?? base : base) : null;
+    return erased?.Kind === 'primitive' && !['number', 'bigint', 'string', 'boolean', 'null', 'undefined', 'any'].includes(erased.Name) ? erased : null;
   };
-  /** The Strings an edge of a String comparison leaves its place, as an inclusive lower and exclusive upper end, `null` for none. */
-  const stringEdge = (c: StringComparison, outcome: boolean): [string | null, string | null] => {
-    const from = lookupStringEnd(c.place, 'from');
-    const below = lookupStringEnd(c.place, 'below');
-    if (c.range && !outcome) {
-      // The Strings outside a range are two intervals; the edge is recorded
-      // only where it is empty, the place lying within the range.
-      const within = (c.range[0] === null || (from !== null && from >= c.range[0])) && (c.range[1] === null || (below !== null && below <= c.range[1]));
-      return within ? ['', ''] : [from, below];
-    }
-    const split = c.op === '<' || c.op === '>=' ? c.constant : `${c.constant}\u0000`;
-    const satisfiedBelow = c.op === '<' || c.op === '<=';
-    const [rfrom, rbelow] = c.range ? c.range : satisfiedBelow === outcome ? [null, split] : [split, null];
-    const edgeFrom = from === null ? rfrom : rfrom === null ? from : (from > rfrom ? from : rfrom);
-    const edgeBelow = below === null ? rbelow : rbelow === null ? below : (below < rbelow ? below : rbelow);
-    return [edgeFrom, edgeBelow];
-  };
-  const lookupStringEnd = (place: string, which: 'from' | 'below'): string | null => {
-    const t = lookup(`${place}.\u0000${which}`);
-    if (!t) return null;
-    const values = (t.Kind === 'union' ? t.Members : [t]).map((m) => literalString((m as { Value?: unknown }).Value));
-    if (values.some((v) => v === undefined)) return null;
-    return (values as string[]).reduce((a, b) => (which === 'from' ? (a < b ? a : b) : (a > b ? a : b)));
-  };
-  const emptyStringEdge = ([from, below]: [string | null, string | null]): boolean => below !== null && (from ?? '') >= below;
-  const recordStringEdge = (c: StringComparison, outcome: boolean): void => {
-    const [from, below] = stringEdge(c, outcome);
-    const stringBase = makePrimitive('string');
-    if (from !== null) declareNarrowed(`${c.place}.\u0000from`, { Kind: 'literal', Value: from, Base: stringBase } as unknown as TypeRecord);
-    if (below !== null) declareNarrowed(`${c.place}.\u0000below`, { Kind: 'literal', Value: below, Base: stringBase } as unknown as TypeRecord);
-  };
+  const exactDecimal = (significand: bigint, exponent: number): ExactNumeric | null => (Math.abs(exponent) > 20000 ? null
+    : exponent < 0 ? { kind: 'finite', n: significand, d: 10n ** BigInt(-exponent) } : { kind: 'finite', n: significand * 10n ** BigInt(exponent), d: 1n });
   /**
-   * #sec-narrowing-flow: a comparison of a decimal place with a decimal
-   * constant, by magnitude, so that the members of a cohort are one value. No
-   * next value is computed, so a bound is an exact value and an infinitesimal
-   * offset, -1 just below it, 0 at it and +1 just above it, and the interval
-   * is read over the reals: it can miss an impossibility but never refuses a
-   * satisfiable sequence. A constant is read exactly from its source text, and
-   * one with more digits than the type holds is not judged, since the type
-   * would round it.
+   * The exact number that a comparison with a value of a numeric type takes a
+   * constant at: a literal, a named constant and arithmetic over them take the
+   * type (#sec-arithmetic-never-promotes), an integer type and a decimal their
+   * digits and a binary float the nearest of its values. `null` where the
+   * constant is not read here, as one of another numeric type is not.
    */
-  interface ExactDecimal {
-    readonly coef: bigint;
-    readonly exp: number;
-  }
-  interface DecimalComparison {
-    readonly place: string;
-    readonly op: string;
-    readonly label: string;
-    readonly constant: ExactDecimal;
-    /** A range pattern's bounds, `null` for an absent end. */
-    readonly range?: [DecimalBound, DecimalBound];
-  }
-  type DecimalBound = { readonly value: ExactDecimal, readonly offset: -1 | 0 | 1 } | null;
-  const decimalPrecision: Record<string, number> = { decimal32: 7, decimal64: 16, decimal128: 34 };
-  const exactDecimalOf = (node: ParseNode): ExactDecimal | null => {
-    let core = unparenthesized(node);
+  const exactConstant = (constant: ParseNode, base: TypeRecord): ExactNumeric | null => {
+    if (base.Kind !== 'primitive') return null;
+    let core = constant;
     let negative = false;
-    if (core.type === 'UnaryExpression' && (core as ParseNode.UnaryExpression).operator === '-') {
-      negative = true;
-      core = unparenthesized((core as ParseNode.UnaryExpression).UnaryExpression as ParseNode);
+    for (;;) {
+      if (core.type === 'ParenthesizedExpression') core = core.Expression;
+      else if (core.type === 'UnaryExpression' && (core.operator === '-' || core.operator === '+')) {
+        negative = negative !== (core.operator === '-');
+        core = core.UnaryExpression;
+      } else break;
     }
-    if (core.type !== 'NumericLiteral') return null;
-    const text = String((core as { sourceText?: string }).sourceText ?? '').replace(/_/g, '');
-    const match = /^(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
-    if (!match || !(match[1] || match[2])) return null;
-    let coef = BigInt((match[1] ?? '') + (match[2] ?? '')) * (negative ? -1n : 1n);
-    let exp = Number(match[3] ?? '0') - (match[2]?.length ?? 0);
-    while (coef !== 0n && coef % 10n === 0n) {
-      coef /= 10n;
-      exp += 1;
+    const signed = (value: ExactNumeric | null): ExactNumeric | null => (!negative || !value ? value
+      : value.kind === 'finite' ? { ...value, n: -value.n } : value.kind === 'infinity' ? { ...value, sign: value.sign > 0 ? -1 : 1 } : value);
+    if (core.type === 'IdentifierReference') {
+      const bound = boundConstantOf(core);
+      if (bound) return signed(exactLiteral(literalValueOf(bound), base));
+      if (bound === null) return null;
     }
-    return { coef, exp: coef === 0n ? 0 : exp };
+    // An enumerator is a value of the type that underlies its enum (#sec-enums).
+    const enumerator = enumeratorOperand(core);
+    if (enumerator) return SameType(eraseMetadata(UnderlyingOf(enumerator.Base) ?? enumerator.Base), base) ? signed(exactEnumerator(enumerator.Base, enumerator.Value)) : null;
+    const own = constantNumericType(constant);
+    if (own && !SameType(own, base)) return null;
+    const literal = exactOfLiteralText(core) ?? exactOfLiteralText(numericSourceOf(core) ?? core);
+    const written = literal && literal.special === undefined ? literal : null;
+    if (base.Name === 'boolean') {
+      const value = literalValueOf(singleValueOperandType(constant));
+      return value instanceof BooleanValue ? exactLiteral(value, base) : null;
+    }
+    if (base.Name === 'rational') {
+      const fraction = foldExactRational(constant, constClosedInitializer, 0, bitwiseConstantValue);
+      return fraction && { kind: 'finite', n: fraction.num, d: fraction.den };
+    }
+    if (decimalWidthOf(base) !== undefined) {
+      const digits = foldDecimal(constant);
+      return digits && exactDecimal(digits.sig, digits.exp);
+    }
+    if (base.Name === 'float128') {
+      // Its arithmetic rounds each step, so only a literal is read.
+      if (!written || Math.abs(written.exponent) > 5000) return null;
+      const { cls, sig, exp } = Float128FromDecimal(written.significand, written.exponent);
+      return cls !== 'finite' ? null : signed({ kind: 'finite', n: exp < 0 ? sig : sig << BigInt(exp), d: exp < 0 ? 1n << BigInt(-exp) : 1n });
+    }
+    if (integerLimits(base) || base.Name === 'bigint') {
+      const integer = (base.Name === 'bigint' ? bigIntOperandOf(constant)?.value : undefined) ?? exactIntegerOperand(constant);
+      if (integer !== null) return { kind: 'finite', n: integer, d: 1n };
+    }
+    const number = constantNumber(constant, base);
+    if (number === null) {
+      const integer = base.Name === 'number' && isBigIntConstant(constant) ? exactIntegerOperand(constant) : null;
+      return integer === null ? null : { kind: 'finite', n: integer, d: 1n };
+    }
+    const rounded = roundedInto(number, base);
+    const width = BinaryFloatWidthOf(base);
+    if (width !== undefined && base.Name !== 'number') {
+      // A value that the type rounds to an infinity is none of its values, and
+      // the global Infinity is a Number. A literal is rounded once, from its digits.
+      if (!Number.isFinite(rounded)) return null;
+      const digits = written && width !== 128 ? exactDecimal(written.significand, written.exponent) : null;
+      if (digits?.kind === 'finite' && width !== 128 && Math.abs(roundRationalToBinaryFloat(digits.n, digits.d, width)) !== Math.abs(rounded)) return null;
+    }
+    return exactNumericValue(Value(rounded)) ?? null;
   };
-  const compareDecimal = (a: ExactDecimal, b: ExactDecimal): number => {
-    const low = Math.min(a.exp, b.exp);
-    const x = a.coef * 10n ** BigInt(a.exp - low);
-    const y = b.coef * 10n ** BigInt(b.exp - low);
-    return x < y ? -1 : x > y ? 1 : 0;
+  /** Whether a constant is a BigInt, which equals no Number under strict equality. */
+  const isBigIntConstant = (constant: ParseNode): boolean => {
+    const type = staticType(constant);
+    const base = type?.Kind === 'literal' ? type.Base : type;
+    return base?.Kind === 'primitive' && base.Name === 'bigint';
   };
-  const compareBound = (a: NonNullable<DecimalBound>, b: NonNullable<DecimalBound>): number => compareDecimal(a.value, b.value) || a.offset - b.offset;
-  const decimalComparison = (test: ParseNode): DecimalComparison | null => {
+  /** The two cuts of a constant in the order of a type, or `null` where it is not read here. */
+  const constantCuts = (type: OrderedType, constant: ParseNode): readonly [Cut, Cut] | null => {
+    const { order, base } = type;
+    if (order.keys === 'text') {
+      const text = stringConstantOf(constant) ?? literalString(enumeratorOperand(constant)?.Value);
+      return text === undefined ? null : cutsOfText(text);
+    }
+    if (isEnumType(base)) {
+      const enumerator = singleValueOperandType(constant, base);
+      if (enumerator?.Kind === 'literal' && enumerator.Base && isEnumType(enumerator.Base) && SameType(enumerator.Base, base)) return cutsOfValue(type, enumerator.Value);
+    }
+    const number = enumTexts(base) ? null : exactConstant(constant, isEnumType(base) ? UnderlyingOf(base) ?? base : base);
+    return number && cutsOf(order, number);
+  };
+  const holdsBetween = (left: string | number, operator: string, right: string | number): boolean => (operator === '<' ? left < right : operator === '<=' ? left <= right
+    : operator === '>' ? left > right : operator === '>=' ? left >= right : left === right);
+  /** The values of an ordered type that a comparison with a constant holds for, any other operator being read as an equality. */
+  const comparedWith = (type: OrderedType, operator: string, constant: ParseNode): readonly Interval[] | null => {
+    // An enum over `string` compares with one of its enumerators by position,
+    // and with a String as Strings compare (#sec-narrowfrom).
+    const texts = enumTexts(type.base);
+    const text = texts ? stringConstantOf(constant) : undefined;
+    if (texts && text !== undefined) return uniteIntervals(texts.flatMap((member, at): Interval[] => (holdsBetween(member, operator, text) ? [[BigInt(at), BigInt(at) + 1n]] : [])));
+    const cuts = constantCuts(type, constant);
+    return cuts && comparedIntervals(operator, cuts);
+  };
+  /** The zero of an ordered type, the empty String being that of Strings. */
+  const zeroOf = (type: OrderedType): Interval[] => {
+    const cuts = type.order.keys === 'text' || enumTexts(type.base) ? cutsOfValue(type, '') : cutsOf(type.order, { kind: 'finite', n: 0n, d: 1n });
+    return cuts ? [cuts] : [];
+  };
+  /**
+   * What an ordered comparison of `null` with a constant answers, or `undefined`
+   * where it throws. `null` is read as 0, and a String as its Number value, so
+   * beside a value of a numeric type that does not mix with Number it throws.
+   */
+  const comparesNull = (type: OrderedType, operator: string, constant: ParseNode, intervals: readonly Interval[]): boolean | undefined => {
+    if (type.order.besideNull === 'throws' && constantNumericType(constant)) return undefined;
+    if (type.order.besideNull !== 'text') return intersectIntervals(zeroOf(type), intervals).length > 0;
+    const text = stringConstantOf(constant) ?? literalString(enumeratorOperand(constant)?.Value);
+    return text !== undefined && holdsBetween(0, operator, Number(text));
+  };
+  /** A test of one ordered place, with the values it throws for, which neither edge holds. */
+  interface ReadTest extends TestSets {
+    readonly throws?: ValueSet;
+  }
+  /** What a comparison with a constant leaves a value of an ordered type on each edge, or `null` where it is not read here. */
+  const comparisonSets = (type: OrderedType, operator: string, constant: ParseNode): ReadTest | null => {
+    if (declaresComparison(type.base, operator)) return null;
+    if (['===', '!==', '==', '!='].includes(operator)) {
+      const core = unparenthesized(constant);
+      const absent = core.type === 'NullLiteral' ? 'null' : isUnshadowedGlobal(core, 'undefined') ? 'undefined' : null;
+      const strict = operator.length === 3;
+      if (!absent && strict && type.base.Kind === 'primitive' && type.base.Name === 'number' && isBigIntConstant(constant)) return null;
+      const intervals = absent ? [] : comparedWith(type, '===', constant);
+      if (!intervals) return null;
+      const passes: ValueSet = { intervals, nan: false, null: absent === 'null' || (!!absent && !strict), undefined: absent === 'undefined' || (!!absent && !strict) };
+      const sets = { passes, fails: outsideSet(passes) };
+      return operator.startsWith('!') ? negated(sets) : sets;
+    }
+    const intervals = comparedWith(type, operator, constant);
+    if (!intervals) return null;
+    const ofNull = comparesNull(type, operator, constant, intervals);
+    const throws = ofNull === undefined;
+    return {
+      passes: { intervals, nan: false, null: ofNull === true, undefined: false },
+      fails: { intervals: outsideIntervals(intervals), nan: true, null: ofNull === false, undefined: !throws },
+      throws: { ...nothing, null: throws, undefined: throws },
+    };
+  };
+  /** What a literal pattern leaves a value of an ordered type. */
+  const literalPatternSets = (type: OrderedType, pattern: ParseNode.MatchLiteralPattern): TestSets | null => {
+    const { base, order } = type;
+    const literal = pattern.Literal;
+    // A number is no enumerator, whatever its value.
+    if (isEnumType(base) && !enumTexts(base) && literal.type !== 'NullLiteral') return null;
+    const sets = comparisonSets(type, '==', literal);
+    if (!sets) return null;
+    if (literal.type === 'NullLiteral') return comparisonSets(type, '===', literal);
+    // A pattern tells the members of a decimal's cohort apart, and the two zeros
+    // where its own is signed, so the value may be left where it fails.
+    const zero = intersectIntervals(sets.passes.intervals, zeroOf(type)).length > 0;
+    const apart = typeof order.keys === 'object' && (zero ? !pattern.BareZero : order.keys.radix === 10);
+    return apart ? { ...sets, fails: everything } : sets;
+  };
+  /**
+   * What a range pattern with constant endpoints leaves a value of an ordered
+   * type (#sec-matchrange). An endpoint takes the type as an operand of a
+   * comparison does, and one that the type cannot hold keeps its own value.
+   */
+  const rangePatternSets = (type: OrderedType, pattern: ParseNode.MatchRangePattern): TestSets | null => {
+    const { base, order } = type;
+    const range = pattern.Range as unknown as { RangeStart?: ParseNode | null, RangeEnd?: ParseNode | null, RangeStartBound?: string | null, RangeEndBound?: string | null };
+    const under = isEnumType(base) ? UnderlyingOf(base) ?? base : base;
+    if ((base.Kind === 'primitive' && base.Name === 'boolean') || (!range.RangeStart && !range.RangeEnd)) return null;
+    const texts = enumTexts(base);
+    const cutsAt = (end: ParseNode): readonly [Cut, Cut] | null => {
+      if (texts || order.keys === 'text') {
+        const text = stringConstantOf(end) ?? (texts ? undefined : literalString(enumeratorOperand(end)?.Value));
+        return text === undefined ? null : cutsOfText(text);
+      }
+      const held = decimalWidthOf(under) !== undefined || (under.Kind === 'primitive' && under.Name === 'rational') ? digitsHeldAt(end, under) !== false : true;
+      const exact = held ? constantCuts(type, end) : null;
+      if (exact || constantNumericType(end)) return exact;
+      const number = numberOfConstant(end);
+      const own = number === null ? undefined : exactNumericValue(Value(number));
+      return own ? cutsOf(order, own) : null;
+    };
+    const start = range.RangeStart ? cutsAt(range.RangeStart) : null;
+    const end = range.RangeEnd ? cutsAt(range.RangeEnd) : null;
+    if ((range.RangeStart && !start) || (range.RangeEnd && !end)) return null;
+    const within: Interval = [start ? start[range.RangeStartBound === 'open' ? 1 : 0] : null, end ? end[range.RangeEndBound === 'open' ? 0 : 1] : null];
+    const passes: ValueSet = { ...nothing, intervals: uniteIntervals(texts
+      ? texts.flatMap((text, at): Interval[] => (intersectIntervals([cutsOfText(text)], [within]).length > 0 ? [[BigInt(at), BigInt(at) + 1n]] : [])) : [within]) };
+    return { passes, fails: outsideSet(passes) };
+  };
+  /** What a test for a type leaves a value of an ordered type. A refinement may refuse any value of what it refines. */
+  const typePatternSets = (type: OrderedType, node: ParseNode.Type): TestSets | null => {
+    const tested = resolveType(node);
+    const named = tested && tested.Kind !== 'any' ? orderedTypeOf(tested as TypeRecord, type) : null;
+    if (!named || named.order !== type.order) return null;
+    const exact = partsOf(tested as TypeRecord).every((part) => part.Kind === 'literal' || part.Kind === 'primitive' || isEnumType(part));
+    return { passes: named.admits, fails: exact ? outsideSet(named.admits) : everything };
+  };
+  /** What a pattern leaves a value of an ordered type, a part that is not read here leaving it as it was, or `null` where no part is read. */
+  const patternSets = (type: OrderedType, whole: ParseNode.MatchPattern): TestSets | null => {
+    let read = false;
+    const setsOf = (pattern: ParseNode.MatchPattern): TestSets => {
+      let sets: TestSets | null = null;
+      switch (pattern.type) {
+        case 'MatchNotPattern': return negated(setsOf(pattern.Operand));
+        case 'MatchAndPattern': return both(setsOf(pattern.Left), setsOf(pattern.Right));
+        case 'MatchOrPattern': return either(setsOf(pattern.Left), setsOf(pattern.Right));
+        case 'MatchWildcardPattern': return satisfied;
+        case 'MatchLiteralPattern': sets = literalPatternSets(type, pattern); break;
+        case 'MatchRangePattern': sets = rangePatternSets(type, pattern); break;
+        case 'MatchTypePattern': sets = typePatternSets(type, pattern.Type); break;
+        default: break;
+      }
+      if (sets) read = true;
+      return sets ?? unread;
+    };
+    const sets = setsOf(whole);
+    return read ? sets : null;
+  };
+  /**
+   * A part of a pattern that matches none of the values held at its position
+   * (#sec-pattern-static-semantics): each side of an `or` is at the position of
+   * the whole, and the second side of an `and` at what the first has left.
+   */
+  const deadPart = (type: OrderedType, pattern: ParseNode.MatchPattern, held: ValueSet): ParseNode.MatchPattern | null => {
+    if (pattern.type === 'MatchNotPattern') return deadPart(type, pattern.Operand, held);
+    if (pattern.type === 'MatchOrPattern') return deadPart(type, pattern.Left, held) ?? deadPart(type, pattern.Right, held);
+    const sets = patternSets(type, pattern.type === 'MatchAndPattern' ? pattern.Left : pattern);
+    const left = intersectSets(held, sets?.passes ?? everything);
+    if (pattern.type === 'MatchAndPattern') return deadPart(type, pattern.Left, held) ?? deadPart(type, pattern.Right, left);
+    return isNothing(left) ? pattern : null;
+  };
+  /** A test of one ordered place: the values with which it can succeed and those with which it can fail. */
+  interface OrderedTest extends ReadTest {
+    readonly place: OrderedPlace;
+    readonly label: string;
+    /** Whether the test is of the truth of the place itself. */
+    readonly truth: boolean;
+  }
+  const comparisonParts = (test: ParseNode): { left: ParseNode, operator: string, right: ParseNode } | null => {
+    if (test.type === 'EqualityExpression') return { left: unparenthesized(test.EqualityExpression), operator: test.operator, right: unparenthesized(test.RelationalExpression) };
+    if (test.type !== 'RelationalExpression' || !test.RelationalExpression || !Object.hasOwn(mirroredOperator, test.operator)) return null;
+    return { left: unparenthesized(test.RelationalExpression as ParseNode), operator: test.operator, right: unparenthesized(test.ShiftExpression as ParseNode) };
+  };
+  /**
+   * #sec-narrowing-flow: a test that compares an ordered place with a constant,
+   * matches it with a pattern of constants, or asks for its truth, whichever
+   * way it is written. _placeOf_ gives the place that an operand names.
+   */
+  const orderedTestOf = (test: ParseNode, placeOf: (node: ParseNode) => OrderedPlace | null = orderedPlaceOf): OrderedTest | null => {
     const t = unparenthesized(test);
-    if (t.type === 'IsExpression' && (t as unknown as ParseNode.IsExpression).Pattern?.type === 'MatchRangePattern') {
-      const is = t as unknown as ParseNode.IsExpression;
-      const subject = unparenthesized(is.Expression as ParseNode);
-      const place = narrowableName(subject);
-      if (place === null || changesPlace(t, place)) return null;
-      const declared = heldValue(place, subject);
-      const base = declared ? orderedBaseOf(declared) : null;
-      const precision = base?.Kind === 'primitive' ? decimalPrecision[base.Name] : undefined;
-      if (!precision) return null;
-      const range = (is.Pattern as ParseNode.MatchRangePattern).Range as unknown as { RangeStart?: ParseNode | null, RangeEnd?: ParseNode | null, RangeStartBound?: string | null, RangeEndBound?: string | null };
-      const fits = (v: ExactDecimal | null): boolean => !!v && (v.coef < 0n ? -v.coef : v.coef).toString().length <= precision && v.exp >= -95 && v.exp <= 90;
-      const start = range.RangeStart ? exactDecimalOf(unparenthesized(range.RangeStart)) : null;
-      const end = range.RangeEnd ? exactDecimalOf(unparenthesized(range.RangeEnd)) : null;
-      if ((range.RangeStart && !fits(start)) || (range.RangeEnd && !fits(end)) || (!start && !end)) return null;
-      const lo: DecimalBound = start ? { value: start, offset: range.RangeStartBound === 'open' ? 1 : 0 } : null;
-      const hi: DecimalBound = end ? { value: end, offset: range.RangeEndBound === 'open' ? -1 : 0 } : null;
-      return { place, op: 'is', label: `is ${(is.Pattern as { sourceText?: string }).sourceText ?? 'range'}`, constant: (start ?? end)!, range: [lo, hi] };
+    const written = (node: ParseNode): string => (node as { sourceText?: string }).sourceText ?? '';
+    const testOf = (subject: ParseNode, label: string, read: (place: OrderedPlace) => ReadTest | null): OrderedTest | null => {
+      const place = placeOf(subject);
+      const sets = place && !changesPlace(t, place.place) ? read(place) : null;
+      return sets && { ...sets, place: place!, label, truth: subject === t };
+    };
+    if (t.type === 'IsExpression') {
+      const { Pattern, Type } = t as { Pattern?: ParseNode.MatchPattern, Type?: ParseNode.Type };
+      return Pattern ? testOf(t.Expression, `is ${written(Pattern)}`, (place) => patternSets(place, Pattern))
+        : Type ? testOf(t.Expression, `is ${written(Type)}`, (place) => typePatternSets(place, Type)) : null;
     }
-    if (t.type !== 'RelationalExpression') return null;
-    const rel = t as ParseNode.RelationalExpression;
-    if (!['<', '<=', '>', '>='].includes(rel.operator as string) || !rel.RelationalExpression) return null;
-    let subject = unparenthesized(rel.RelationalExpression as ParseNode);
-    let constant = unparenthesized(rel.ShiftExpression as ParseNode);
-    let op = rel.operator as string;
-    if (narrowableName(subject) === null && narrowableName(constant) !== null) {
-      [subject, constant] = [constant, subject];
-      op = mirroredOperator[op]!;
+    const compared = comparisonParts(t);
+    if (compared) {
+      const { left, operator, right } = compared;
+      const mirrored = mirroredOperator[operator] ?? operator;
+      return testOf(left, `${operator} ${written(right)}`, (place) => comparisonSets(place, operator, right))
+        ?? testOf(right, `${mirrored} ${written(left)}`, (place) => comparisonSets(place, mirrored, left));
     }
-    const place = narrowableName(subject);
-    if (place === null || changesPlace(t, place)) return null;
-    const declared = heldValue(place, subject);
-    const base = declared ? orderedBaseOf(declared) : null;
-    const precision = base?.Kind === 'primitive' ? decimalPrecision[base.Name] : undefined;
-    const value = precision ? exactDecimalOf(constant) : null;
-    if (!value || (value.coef < 0n ? -value.coef : value.coef).toString().length > precision! || value.exp < -95 || value.exp > 90) return null;
-    return { place, op, label: `${op} ${(constant as { sourceText?: string }).sourceText ?? ''}`, constant: value };
-  };
-  const readDecimalBound = (place: string, which: 'dlo' | 'dhi'): DecimalBound => {
-    const t = lookup(`${place}.\u0000${which}`);
-    if (!t) return null;
-    const bounds = (t.Kind === 'union' ? t.Members : [t]).map((m): DecimalBound => {
-      const encoded = literalString((m as { Value?: unknown }).Value);
-      const parts = encoded?.split(':');
-      return parts && parts.length === 3 ? { value: { coef: BigInt(parts[0]!), exp: Number(parts[1]) }, offset: Number(parts[2]) as -1 | 0 | 1 } : null;
+    return testOf(t, written(t), (place) => {
+      const fails: ValueSet = { ...everything, intervals: zeroOf(place) };
+      return { passes: outsideSet(fails), fails };
     });
-    if (bounds.some((b) => b === null)) return null;
-    return (bounds as NonNullable<DecimalBound>[]).reduce((a, b) => (which === 'dlo' ? (compareBound(a, b) <= 0 ? a : b) : (compareBound(a, b) >= 0 ? a : b)));
   };
-  /** The interval an edge of a decimal comparison leaves its place, `null` ends being unbounded. */
-  const decimalEdge = (c: DecimalComparison, outcome: boolean): [DecimalBound, DecimalBound] => {
-    const below = c.op === '<' || c.op === '<=';
-    const atBelow: -1 | 0 = c.op === '<' || c.op === '>=' ? -1 : 0;
-    // `x op c` splits the line between `c` with offset atBelow and the next point.
-    const upper: DecimalBound = { value: c.constant, offset: atBelow };
-    const lower: DecimalBound = { value: c.constant, offset: atBelow === -1 ? 0 : 1 };
-    const lo = readDecimalBound(c.place, 'dlo');
-    const hi = readDecimalBound(c.place, 'dhi');
-    if (c.range && !outcome) {
-      // The values outside a range are two intervals; the edge is recorded
-      // only where it is empty, the place lying within the range.
-      const within = (c.range[0] === null || (lo !== null && compareBound(lo, c.range[0]) >= 0)) && (c.range[1] === null || (hi !== null && compareBound(hi, c.range[1]) <= 0));
-      return within ? [{ value: c.constant, offset: 1 }, { value: c.constant, offset: 0 }] : [lo, hi];
-    }
-    const [rlo, rhi] = c.range ? c.range : below === outcome ? [null, upper] : [lower, null];
-    return [lo === null ? rlo : rlo === null ? lo : (compareBound(lo, rlo) >= 0 ? lo : rlo), hi === null ? rhi : rhi === null ? hi : (compareBound(hi, rhi) <= 0 ? hi : rhi)];
+  /** The outcome of a test that what is held of its place settles, if it does. */
+  const orderedOutcome = ({ place, passes, fails, throws = nothing }: OrderedTest): boolean | undefined => {
+    const { set } = heldSet(place);
+    return isNothing(intersectSets(set, passes)) ? false : isNothing(intersectSets(set, uniteSets(fails, throws))) ? true : undefined;
   };
-  const emptyDecimalEdge = ([lo, hi]: [DecimalBound, DecimalBound]): boolean => lo !== null && hi !== null && compareBound(lo, hi) > 0;
-  const recordDecimalEdge = (c: DecimalComparison, outcome: boolean): void => {
-    const [lo, hi] = decimalEdge(c, outcome);
-    const encode = (b: NonNullable<DecimalBound>): TypeRecord => ({ Kind: 'literal', Value: `${b.value.coef}:${b.value.exp}:${b.offset}`, Base: makePrimitive('string') }) as unknown as TypeRecord;
-    if (lo !== null) declareNarrowed(`${c.place}.\u0000dlo`, encode(lo));
-    if (hi !== null) declareNarrowed(`${c.place}.\u0000dhi`, encode(hi));
-    // The edge on which a comparison succeeds holds no NaN.
-    if (outcome) recordCategories(c.place, allCategories & ~4);
-  };
-  /** Install the keys an edge of an ordered test leaves its place, and the NaN its success excludes. */
   /**
-   * #sec-narrowing-flow: within a clause sequence a place holds a set of
-   * intervals. The set is one fact whose members are its pieces, so a join
-   * unions pieces as it unions any other fact; the hull is kept beside it in
-   * the `lo` and `hi` facts the other judgments read. A `null` end is an end a
-   * `bigint` lacks.
+   * Whether a test of an ordered place has narrowed it. Until one has, the
+   * judgment of the place's type settles a test of it, except that of a place
+   * whose type does not tell what it admits, and so it is while a clause is
+   * read again.
    */
-  type Piece = [bigint | null, bigint | null];
-  const piecesKey = (place: string): string => `${place}.\u0000pieces`;
-  const normalizePieces = (pieces: readonly Piece[]): Piece[] => {
-    const sorted = pieces.filter((p) => !emptyInterval(p[0], p[1]))
-      .sort((a, b) => (a[0] === null ? (b[0] === null ? 0 : -1) : b[0] === null ? 1 : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-    const merged: Piece[] = [];
-    for (const [lo, hi] of sorted) {
-      const last = merged[merged.length - 1];
-      if (last && (last[1] === null || lo === null || lo <= last[1] + 1n)) {
-        last[1] = last[1] === null || hi === null ? null : (hi > last[1] ? hi : last[1]);
-      } else {
-        merged.push([lo, hi]);
+  const settledBySet = ({ place }: OrderedTest): boolean => readingAgain || place.domainOnly || heldSet(place).narrowed;
+  /** The pattern of a test, or a part of it, that matches none of the values that the clauses before have left, unless the applications of a declaration decide that. */
+  const deadPattern = (test: OrderedTest, pattern: ParseNode.MatchPattern): ParseNode.MatchPattern | null => (test.place.parameter && !settledBySet(test) ? null
+    : orderedOutcome(test) === false ? pattern : deadPart(test.place, pattern, heldSet(test.place).set));
+  const reportDeadPattern = (dead: ParseNode.MatchPattern): void => pushImpossibleTest('never-succeeds', (dead as { sourceText?: string }).sourceText ?? '', dead);
+  /** An ordered place at the type that it has on the edge now taken. */
+  const placeNow = (place: OrderedPlace): OrderedPlace => {
+    const type = place.order === lengths.order ? null : lookup(place.place);
+    const now = type ? orderedTypeOf(unrefinedValue(type), place) : null;
+    return now && now.order === place.order ? { ...place, admits: now.admits } : place;
+  };
+  /** Hold what an edge of a test leaves its place; `false` where it leaves nothing. */
+  const recordOrderedEdge = (test: OrderedTest, outcome: boolean): boolean => {
+    const place = placeNow(test.place);
+    const left = intersectSets(heldSet(place).set, outcome ? test.passes : test.fails);
+    declareSet(place, left);
+    return !isNothing(left);
+  };
+  /**
+   * What a predicate leaves each ordered place that it tests: a conjunction
+   * what both sides leave, a disjunction what either does, a conditional what
+   * each branch does under its test, and a negation the reverse. A part that is
+   * not read here leaves a place as it was (#sec-refinement-narrowing).
+   */
+  const predicateSets = (predicate: ParseNode, placeOf: (node: ParseNode) => OrderedPlace | null): { place: OrderedPlace, sets: TestSets }[] => {
+    const tests = new Map<ParseNode, OrderedTest | null>();
+    const places = new Map<string, OrderedPlace>();
+    const branches = (t: ParseNode): readonly [ParseNode, ParseNode, ParseNode | null] | null => (t.type === 'ConditionalRefinement' ? [t.Test, t.Consequent, t.Alternate ?? null]
+      : t.type === 'ConditionalExpression' ? [t.ShortCircuitExpression, t.AssignmentExpression_a, t.AssignmentExpression_b] : null);
+    const setsAt = (node: ParseNode, at: string | null): TestSets => {
+      const t = unparenthesized(node);
+      if (t.type === 'UnaryExpression' && t.operator === '!') return negated(setsAt(t.UnaryExpression, at));
+      if (t.type === 'LogicalANDExpression') return both(setsAt(t.LogicalANDExpression, at), setsAt(t.BitwiseORExpression, at));
+      if (t.type === 'LogicalORExpression') return either(setsAt(t.LogicalORExpression, at), setsAt(t.LogicalANDExpression, at));
+      const taken = branches(t);
+      if (taken) return chosenBy(setsAt(taken[0], at), setsAt(taken[1], at), taken[2] ? setsAt(taken[2], at) : satisfied);
+      if (!tests.has(t)) {
+        const read = orderedTestOf(t, placeOf);
+        tests.set(t, read);
+        if (read && !places.has(read.place.place)) places.set(read.place.place, read.place);
       }
-    }
-    return merged;
-  };
-  const piecesFact = (place: string): Piece[] | undefined => {
-    const t = lookup(piecesKey(place));
-    if (!t) return undefined;
-    const pieces: Piece[] = [];
-    for (const m of (t.Kind === 'union' ? t.Members : [t]) as TypeRecord[]) {
-      const raw = m.Kind === 'literal' ? literalString((m as { Value?: unknown }).Value) : undefined;
-      if (raw === undefined) return undefined;
-      const [lo, hi] = raw.split('|');
-      pieces.push([lo === '' ? null : BigInt(lo!), hi === '' ? null : BigInt(hi!)]);
-    }
-    return normalizePieces(pieces);
-  };
-  const declarePieces = (place: string, pieces: readonly Piece[]): void => {
-    // Where none is left, the impossible test is the error and the edge is dead.
-    if (pieces.length === 0) return;
-    const stringBase = makePrimitive('string');
-    const type = unionOf(pieces.map(([lo, hi]) => ({ Kind: 'literal', Value: `${lo ?? ''}|${hi ?? ''}`, Base: stringBase }) as unknown as TypeRecord));
-    if (type !== empty) declareNarrowed(piecesKey(place), type as TypeRecord);
-    const bigintBase = makePrimitive('bigint');
-    const lo = pieces[0]![0];
-    const hi = pieces[pieces.length - 1]![1];
-    if (lo !== null) declareNarrowed(`${place}.\u0000lo`, { Kind: 'literal', Value: lo, Base: bigintBase } as unknown as TypeRecord);
-    if (hi !== null) declareNarrowed(`${place}.\u0000hi`, { Kind: 'literal', Value: hi, Base: bigintBase } as unknown as TypeRecord);
-  };
-  /** The pieces a place holds now, within its domain, and whether any fact has narrowed them. */
-  const currentPieces = (c: OrderedComparison): [Piece[], boolean] => {
-    const set = piecesFact(c.place);
-    if (set) return [normalizePieces(set.map(([lo, hi]): Piece => [higherLow(lo, c.min), lowerHigh(hi, c.max)])), true];
-    const [lo, hi, narrowed] = currentInterval(c);
-    return [emptyInterval(lo, hi) ? [] : [[lo, hi]], narrowed];
-  };
-  /** The regions an edge of an ordered test admits: one for a comparison or a range's success, up to two for a range's failure. */
-  const edgeRegions = (c: OrderedComparison, outcome: boolean): Piece[] => {
-    if (!c.range) return [comparisonRegion(c, outcome)];
-    const [rlo, rhi] = c.range;
-    if (outcome) return [[rlo, rhi]];
-    const regions: Piece[] = [];
-    if (rlo !== null) regions.push([c.min, rlo - 1n]);
-    if (rhi !== null) regions.push([rhi + 1n, c.max]);
-    return regions;
-  };
-  const intersectPieces = (pieces: readonly Piece[], regions: readonly Piece[]): Piece[] => normalizePieces(
-    pieces.flatMap(([lo, hi]) => regions.map(([rlo, rhi]): Piece => [higherLow(lo, rlo), lowerHigh(hi, rhi)])),
-  );
-  /** The pieces outside an inclusive key interval: the hole an exclusion cuts. */
-  const subtractPieces = (pieces: readonly Piece[], [a, b]: Piece): Piece[] => normalizePieces(
-    pieces.flatMap(([lo, hi]): Piece[] => (a !== null && b !== null && a > b ? [[lo, hi]]
-      : [...(a !== null ? [[lo, lowerHigh(hi, a - 1n)] as Piece] : []), ...(b !== null ? [[higherLow(lo, b + 1n), hi] as Piece] : [])])),
-  );
-  /** The pieces of a domain outside a set: the negation of the test that admitted it. */
-  const complementPieces = (c: OrderedComparison, pieces: readonly Piece[]): Piece[] => pieces.reduce<Piece[]>((rest, piece) => subtractPieces(rest, piece), [[c.min, c.max]]);
-  /**
-   * The set of pieces a predicate over one ordered place admits: a disjunction
-   * the union of its sides, a conjunction their intersection, a conditional
-   * the union of each branch under its test, a negation the complement, and a
-   * part the leaf reader cannot read widening the set rather than narrowing
-   * it (#sec-refinement-narrowing, #sec-generic-where).
-   */
-  const predicatePieces = (node: ParseNode, leaf: (n: ParseNode) => OrderedComparison | null): { place: string, domain: OrderedComparison, pieces: Piece[] } | null => {
-    const t = unparenthesized(node);
-    if (t.type === 'UnaryExpression' && t.operator === '!') {
-      const inner = predicatePieces(t.UnaryExpression, leaf);
-      return inner ? { ...inner, pieces: complementPieces(inner.domain, inner.pieces) } : null;
-    }
-    if (t.type === 'LogicalANDExpression' || t.type === 'LogicalORExpression') {
-      const left = predicatePieces(t.type === 'LogicalANDExpression' ? t.LogicalANDExpression : t.LogicalORExpression, leaf);
-      const right = predicatePieces(t.type === 'LogicalANDExpression' ? t.BitwiseORExpression : t.LogicalANDExpression, leaf);
-      if (t.type === 'LogicalANDExpression') {
-        if (!left || !right) return left ?? right;
-        return left.place === right.place ? { ...left, pieces: intersectPieces(left.pieces, right.pieces) } : null;
-      }
-      return left && right && left.place === right.place ? { ...left, pieces: normalizePieces([...left.pieces, ...right.pieces]) } : null;
-    }
-    if (t.type === 'ConditionalRefinement') {
-      const test = predicatePieces(t.Test, leaf);
-      if (!test) return null;
-      const consequent = predicatePieces(t.Consequent, leaf);
-      const alternate = t.Alternate ? predicatePieces(t.Alternate, leaf) : null;
-      if ((consequent && consequent.place !== test.place) || (alternate && alternate.place !== test.place)) return null;
-      const taken = consequent ? intersectPieces(test.pieces, consequent.pieces) : test.pieces;
-      const rest = complementPieces(test.domain, test.pieces);
-      return { ...test, pieces: normalizePieces([...taken, ...(alternate ? intersectPieces(rest, alternate.pieces) : rest)]) };
-    }
-    const asserted = leaf(t);
-    if (!asserted) return null;
-    const whole: Piece[] = [[asserted.min, asserted.max]];
-    const pieces = asserted.op === '===' ? intersectPieces(whole, [[asserted.eqLo, asserted.eqHi]])
-      : asserted.op === '!==' ? subtractPieces(whole, [asserted.eqLo, asserted.eqHi])
-        : intersectPieces(whole, edgeRegions(asserted, true));
-    return { place: asserted.place, domain: asserted, pieces };
-  };
-  /**
-   * Within a clause sequence an equality test of a place against a constant
-   * reads the place's set of intervals, and its failure cuts the constant out
-   * of the set; so an excluded value that leaves nothing is seen whichever
-   * order the exclusion and the ordered tests come in (#sec-narrowing-flow).
-   */
-  const equalityPoint = (test: ParseNode): OrderedComparison | null => {
-    const t = unparenthesized(test);
-    if (t.type !== 'EqualityExpression') return null;
-    const eq = t as ParseNode.EqualityExpression;
-    const op = eq.operator as string;
-    if (op !== '===' && op !== '!==') return null;
-    let subject = unparenthesized(eq.EqualityExpression as ParseNode);
-    let constant = unparenthesized(eq.RelationalExpression as ParseNode);
-    if (narrowableName(subject) === null && narrowableName(constant) !== null) [subject, constant] = [constant, subject];
-    const place = narrowableName(subject);
-    if (place === null || changesPlace(t, place)) return null;
-    // Keyed as the ordered tests of the same place are.
-    const declared = lengthType(subject) ?? heldValue(place, subject);
-    if (!declared) return null;
-    const point = orderedFromParts(place, declared, '>=', constant, null);
-    if (!point || point.range) return null;
-    return { ...point, op, label: `${op} ${(constant as { sourceText?: string }).sourceText ?? point.eqLo}` };
-  };
-  const equalityPieces = (point: OrderedComparison, outcome: boolean): Piece[] => {
-    const [pieces] = currentPieces(point);
-    const inside = intersectPieces(pieces, [[point.eqLo, point.eqHi]]);
-    return (point.op === '===') === outcome ? inside : subtractPieces(pieces, [point.eqLo, point.eqHi]);
-  };
-  const recordEqualityEdge = (point: OrderedComparison, outcome: boolean): void => {
-    declarePieces(point.place, equalityPieces(point, outcome));
+      const test = tests.get(t);
+      return test && test.place.place === at ? test : unread;
+    };
+    setsAt(predicate, null);
+    return [...places.values()].map((place) => ({ place, sets: setsAt(predicate, place.place) }));
   };
   /**
    * #sec-generic-where: a clause over a value pack, `I.some(i => i > 300)` or
    * `I.every(i => i > 300)`, reads the fragment's `some` and `every`
-   * (#sec-fragment-library), the callback an arrow returning one ordered
-   * test of its parameter against a constant. `some` can never succeed where
-   * no value of the pack's element domain passes the test, and `every`
-   * likewise once a non-empty pack is established; `every` can never fail
-   * where every value passes it, and `some` where that holds of a non-empty
-   * pack. Nothing is recorded on an edge: the pack's elements are not places.
+   * (#sec-fragment-library), the callback an arrow returning one test of its
+   * parameter against a constant. `some` can never succeed where no value of
+   * the pack's element type passes the test, and `every` likewise once a
+   * non-empty pack is established; `every` can never fail where every value
+   * passes it, and `some` where that holds of a non-empty pack. Nothing is
+   * recorded on an edge: the pack's elements are not places.
    */
   const packCallback = (test: ParseNode): { label: string, verdict: boolean | undefined } | null => {
     const t = unparenthesized(test);
@@ -42547,7 +42443,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!parameter.IsValueParameter || !parameter.IsVariadic) return null;
     const constraintNode = (parameter as { TypeParameterConstraint?: ParseNode | null }).TypeParameterConstraint;
     const constraint = constraintNode ? resolveType(constraintNode as ParseNode.Type) : null;
-    const element = constraint?.Kind === 'array' ? constraint.Element as TypeRecord : null;
+    const element = constraint?.Kind === 'array' ? orderedTypeOf(constraint.Element as TypeRecord) : null;
     if (!element || call.Arguments.length !== 1) return null;
     const arrow = unparenthesized(call.Arguments[0] as ParseNode);
     if (arrow.type !== 'ArrowFunction') return null;
@@ -42558,284 +42454,154 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const body = (arrow as ParseNode.ArrowFunction).ConciseBody as { type?: string, ExpressionBody?: { AssignmentExpression?: ParseNode } };
     const expression = body.type === 'ConciseBody' ? body.ExpressionBody?.AssignmentExpression : undefined;
     if (bound === undefined || !expression) return null;
-    const comparison = unparenthesized(expression);
-    if (comparison.type !== 'RelationalExpression') return null;
-    const rel = comparison as ParseNode.RelationalExpression;
-    let op = rel.operator as string;
-    if (!['<', '<=', '>', '>='].includes(op)) return null;
-    let subject = unparenthesized(rel.RelationalExpression as ParseNode);
-    let constant = unparenthesized(rel.ShiftExpression as ParseNode);
-    if (!(subject.type === 'IdentifierReference' && (subject as { name: string }).name === bound)) {
-      [subject, constant] = [constant, subject];
-      op = op === '<' ? '>' : op === '<=' ? '>=' : op === '>' ? '<' : '<=';
-    }
-    if (!(subject.type === 'IdentifierReference' && (subject as { name: string }).name === bound)) return null;
-    const elementPlace = `${(receiver as { name: string }).name}\u0000element`;
-    const ordered = orderedFromParts(elementPlace, element, op, constant, null);
-    if (!ordered || orderDomainOf(element)?.closed) return null;
-    const domain: Piece[] = [[ordered.min, ordered.max]];
-    const passes = intersectPieces(domain, edgeRegions(ordered, true)).length > 0;
-    const fails = ordered.nan || intersectPieces(domain, edgeRegions(ordered, false)).length > 0;
-    const lengthPieces = piecesFact(`${(receiver as { name: string }).name}.length`);
-    const nonEmpty = !!lengthPieces && lengthPieces.length > 0 && lengthPieces.every(([lo]) => lo !== null && lo >= 1n);
-    const label = `${(receiver as { name: string }).name}.${method}(${bound} => ${bound} ${op} ${(constant as { sourceText?: string }).sourceText ?? ''})`;
+    const pack = (receiver as { name: string }).name;
+    const tested = orderedTestOf(expression, (node) => (node.type === 'IdentifierReference' && node.name === bound
+      ? { ...element, place: `${pack}\u0000element`, domainOnly: true } : null));
+    if (!tested) return null;
+    const passes = !isNothing(intersectSets(element.admits, tested.passes));
+    const fails = !isNothing(intersectSets(element.admits, tested.fails));
+    const length = recordedPlace(`${pack}.length`);
+    const nonEmpty = !!length && intersectIntervals(heldSet(length).set.intervals, [[null, 1n]]).length === 0;
     const verdict = method === 'some'
       ? (!passes ? false : !fails && nonEmpty ? true : undefined)
       : (!fails ? true : !passes && nonEmpty ? false : undefined);
-    return { label, verdict };
-  };
-  const recordOrderedEdge = (ordered: OrderedComparison, outcome: boolean): void => {
-    const [pieces] = currentPieces(ordered);
-    declarePieces(ordered.place, intersectPieces(pieces, edgeRegions(ordered, outcome)));
-    // The edge on which a test succeeds holds no NaN.
-    if (outcome && ordered.nan) recordCategories(ordered.place, allCategories & ~4);
-  };
-  const currentInterval = (c: OrderedComparison): [bigint | null, bigint | null, boolean] => {
-    const lo = intervalFact(c.place, 'lo');
-    const hi = intervalFact(c.place, 'hi');
-    return [higherLow(lo ?? null, c.min), lowerHigh(hi ?? null, c.max), lo !== undefined || hi !== undefined];
+    return { label: `${pack}.${method}(${bound} => ${bound} ${tested.label})`, verdict };
   };
   /**
-   * #sec-narrowing-flow: within a clause sequence a proved ordered comparison
-   * or strict equality of two places of one ordered type retains the order
-   * relation between them. A relation is the set of orders the two values may
-   * still stand in, so a join unions it as it unions any other fact and a
-   * missing fact is every order. The closure is a fixed rule list: mirror,
-   * complement, transitivity, strict cycle, limit exchange with each place's
-   * interval set, and equality sharing one set. It is bounded propagation
-   * over source relations, not a solver, and infers no arithmetic relation.
+   * #sec-narrowing-flow: within a clause sequence a comparison of two places of
+   * one ordered type retains how the one stands to the other, as the set of the
+   * standings that they may be in, so that a join unites it as it unites any
+   * other fact and a missing fact is every standing. The closure is a fixed
+   * rule list: the standings of a first place to a third by way of a second,
+   * those that what is held of the two leaves, and the values of each that
+   * stand so to one of the other. It is bounded propagation over source
+   * relations, not a solver, and infers no arithmetic relation.
    */
-  type PlaceOrder = '<' | '=' | '>';
-  type OrderedPlace = { place: string, domain: OrderDomain };
-  type PlaceRelation = { a: OrderedPlace, b: OrderedPlace, op: string, holds: readonly PlaceOrder[], label: string };
-  const everyOrder: readonly PlaceOrder[] = ['<', '=', '>'];
-  const mirrorOrder = (order: PlaceOrder): PlaceOrder => (order === '<' ? '>' : order === '>' ? '<' : '=');
+  interface PlaceRelation {
+    readonly a: OrderedPlace;
+    readonly b: OrderedPlace;
+    readonly operator: string;
+    readonly label: string;
+  }
   const relationMark = '.\u0000rel:';
   const relationKey = (a: string, b: string): string => `${a}${relationMark}${b}`;
-  const orderedPlaceOf = (node: ParseNode): OrderedPlace | null => {
-    const subject = unparenthesized(node);
-    let constraint: TypeRecord | null = null;
-    if (subject.type === 'IdentifierReference') {
-      const binding = ResolveBindingDeclaration(subject, subject.name);
-      if (binding?.kind === 'type-parameter' && !retainedParameterPlaces?.has(typeParameterDeclarationOf(subject))) {
-        const list = (binding.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
-        const parameter = list.find((candidate) => candidate.BindingIdentifier.name === subject.name);
-        const written = parameter && (parameter as { IsValueParameter?: boolean }).IsValueParameter
-          ? (parameter as { TypeParameterConstraint?: ParseNode | null }).TypeParameterConstraint : null;
-        constraint = written ? resolveType(written as ParseNode.Type) : null;
-        // A type parameter that is not a value, or a value a retained
-        // obligation binds to a constant, is no place.
-        if (!constraint || boundConstantOf(subject)) return null;
-      }
-    }
-    const place = narrowableName(subject);
-    if (place === null) return null;
-    const declared = (lookup(place) ?? constraint ?? staticType(subject)) as TypeRecord | null;
-    const domain = declared ? orderDomainOf(unrefinedValue(declared)) : null;
-    return domain ? { place, domain } : null;
-  };
   const placeRelation = (test: ParseNode): PlaceRelation | null => {
     const t = unparenthesized(test);
-    let left: ParseNode | null | undefined;
-    let right: ParseNode | null | undefined;
-    let op: string;
-    if (t.type === 'RelationalExpression' && ['<', '<=', '>', '>='].includes(t.operator as string)) {
-      left = t.RelationalExpression as ParseNode | null;
-      right = t.ShiftExpression as ParseNode;
-      op = t.operator as string;
-    } else if (t.type === 'EqualityExpression' && ['===', '!=='].includes(t.operator)) {
-      left = t.EqualityExpression;
-      right = t.RelationalExpression;
-      op = t.operator;
-    } else return null;
-    if (!left || !right) return null;
-    const a = orderedPlaceOf(left);
-    const b = a && orderedPlaceOf(right);
-    if (!a || !b || a.domain.width !== b.domain.width) return null;
-    if (changesPlace(t, a.place) || changesPlace(t, b.place)) return null;
-    const holds: readonly PlaceOrder[] = op === '<' ? ['<'] : op === '<=' ? ['<', '='] : op === '>' ? ['>'] : op === '>=' ? ['>', '=']
-      : op === '===' ? ['='] : ['<', '>'];
-    const shown = (node: ParseNode, { place }: OrderedPlace): string => (unparenthesized(node) as { sourceText?: string }).sourceText ?? place;
-    return { a, b, op, holds, label: `${shown(left, a)} ${op} ${shown(right, b)}` };
+    const compared = comparisonParts(t);
+    const a = compared && orderedPlaceOf(compared.left);
+    const b = a && orderedPlaceOf(compared.right);
+    if (!compared || !a || !b || changesPlace(t, a.place) || changesPlace(t, b.place)) return null;
+    // A Number, a length among them, and a BigInt are compared by value, though their orders are not one.
+    const plain = ({ order }: OrderedPlace): string | null => (order.name === 'length' ? 'number' : ['number', 'bigint'].includes(order.name) ? order.name : null);
+    if (a.order !== b.order && !(plain(a) && plain(b) && (plain(a) === plain(b) || compared.operator.length < 3))) return null;
+    if (declaresComparison(a.base, compared.operator) || declaresComparison(b.base, compared.operator)) return null;
+    const shown = (node: ParseNode, { place }: OrderedPlace): string => (node as { sourceText?: string }).sourceText ?? place;
+    return { a, b, operator: compared.operator, label: `${shown(compared.left, a)} ${compared.operator} ${shown(compared.right, b)}` };
   };
-  const relationFact = (a: string, b: string): PlaceOrder[] | undefined => {
-    const read = (x: string, y: string): PlaceOrder[] | undefined => {
+  const relationFact = (a: string, b: string): readonly Standing[] | undefined => {
+    const read = (x: string, y: string): readonly Standing[] | undefined => {
       const t = lookup(relationKey(x, y));
       if (!t) return undefined;
-      // A join keeps an order each path supplies once for each of them.
-      const orders = new Set<string | undefined>();
-      for (const member of (t.Kind === 'union' ? t.Members : [t]) as TypeRecord[]) {
-        orders.add(member.Kind === 'literal' ? literalString((member as { Value?: unknown }).Value) : undefined);
-      }
-      const known = everyOrder.filter((order) => orders.has(order));
-      return known.length === orders.size ? known : undefined;
+      const kept = new Set((t.Kind === 'union' ? t.Members as TypeRecord[] : [t]).map((member) => literalString((member as { Value?: unknown }).Value)));
+      return everyStanding.filter((standing) => kept.has(standing));
     };
     // The fact is kept under both places, so a store to either drops it.
     const forward = read(a, b);
     return forward && read(b, a) ? forward : undefined;
   };
-  const declareRelation = (a: string, b: string, orders: readonly PlaceOrder[]): void => {
-    const stringBase = makePrimitive('string');
-    const encode = (list: readonly PlaceOrder[]): TypeRecord => unionOf(list.map((order) => ({ Kind: 'literal', Value: order, Base: stringBase }) as unknown as TypeRecord)) as TypeRecord;
-    declareNarrowed(relationKey(a, b), encode(orders));
-    declareNarrowed(relationKey(b, a), encode(orders.map(mirrorOrder)));
+  const declareRelation = (a: string, b: string, standings: readonly Standing[]): void => {
+    const text = makePrimitive('string');
+    const encode = (list: readonly Standing[]): TypeRecord => unionOf(list.map((standing) => ({ Kind: 'literal', Value: standing, Base: text }) as unknown as TypeRecord)) as TypeRecord;
+    declareNarrowed(relationKey(a, b), encode(standings));
+    declareNarrowed(relationKey(b, a), encode(standings.map(mirrorStanding)));
   };
-  const nanPossibleAt = (place: OrderedPlace): boolean => place.domain.width !== null && !lookup(categoryKey(place.place, 4));
-  const placePieces = ({ place, domain }: OrderedPlace): Piece[] => currentPieces({ place: intervalPlace(place, domain), min: domain.min, max: domain.max } as unknown as OrderedComparison)[0];
-  /** The orders two places may stand in: their retained relation, cut by what their interval sets leave. */
-  const possibleOrders = (a: OrderedPlace, b: OrderedPlace): PlaceOrder[] => {
-    if (a.place === b.place) return ['='];
-    let orders = [...(relationFact(a.place, b.place) ?? everyOrder)];
-    // Limits are exchanged over integral keys only: a floating domain's two
-    // zeros are equal values with different keys.
-    if (a.domain.width !== null) return orders;
-    const as = placePieces(a);
-    const bs = placePieces(b);
-    if (as.length === 0 || bs.length === 0) return [];
-    const [aLo, aHi] = [as[0]![0], as[as.length - 1]![1]];
-    const [bLo, bHi] = [bs[0]![0], bs[bs.length - 1]![1]];
-    if (aHi !== null && bLo !== null && aHi <= bLo) orders = orders.filter((order) => order !== '>' && (aHi < bLo ? order !== '=' : true));
-    if (aLo !== null && bHi !== null && aLo >= bHi) orders = orders.filter((order) => order !== '<' && (aLo > bHi ? order !== '=' : true));
-    if (intersectPieces(as, bs).length === 0) orders = orders.filter((order) => order !== '=');
-    return orders;
+  const comparedPlace = (place: OrderedPlace): Compared => ({ order: place.order, set: heldSet(place).set, zero: zeroOf(place) });
+  const relationEdges = ({ a, b, operator }: PlaceRelation): ReturnType<typeof comparePlaces> => comparePlaces(
+    operator, comparedPlace(a), comparedPlace(b), relationFact(a.place, b.place) ?? everyStanding, a.place === b.place,
+  );
+  /** The outcome of a test of two places that their relation and what is held of each settle, if they do. One that may throw is no test that never fails. */
+  const relationOutcome = (relation: PlaceRelation): boolean | undefined => {
+    const { passes, fails, throws } = relationEdges(relation);
+    return passes.standings.length === 0 ? false : fails.standings.length === 0 && !throws ? true : undefined;
   };
-  /** A related place's integral domain, kept beside its relations so it travels with the facts. */
-  const relationDomainKey = (place: string): string => `${place}.\u0000reldom`;
-  const declareRelatedPlace = (place: OrderedPlace): void => {
-    if (place.domain.width !== null) return;
-    declareNarrowed(relationDomainKey(place.place), { Kind: 'literal', Value: `${place.domain.min ?? ''}|${place.domain.max ?? ''}|${place.domain.rekeyed ? 'literals' : ''}`, Base: makePrimitive('string') } as unknown as TypeRecord);
+  /** The ordered place whose facts are recorded under a name. */
+  const recordedPlace = (place: string): OrderedPlace | null => {
+    const recorded = recordedOrder(place);
+    return recorded && placeNow({ ...recorded, place, admits: everything, domainOnly: false });
   };
-  const relatedPlace = (place: string): OrderedPlace | null => {
-    const t = lookup(relationDomainKey(place));
-    const raw = t?.Kind === 'literal' ? literalString((t as { Value?: unknown }).Value) : undefined;
-    if (raw === undefined) return null;
-    const [min, max, keyed] = raw.split('|');
-    return { place, domain: { min: min === '' ? null : BigInt(min!), max: max === '' ? null : BigInt(max!), width: null, closed: false, rekeyed: keyed !== '' } };
-  };
-  /** Close the retained relations and exchange limits with the interval sets; `false` where nothing is left. */
+  /**
+   * Close the retained relations and exchange limits between the sets of the
+   * places; `false` where nothing is left. Composing them finds every cycle of
+   * strict relations, so a limit passes along no path twice and the exchange
+   * ends.
+   */
   const propagateRelations = (): boolean => {
-    const graph = new Map<string, Map<string, PlaceOrder[]>>();
+    const graph = new Map<string, Map<string, readonly Standing[]>>();
     for (const frame of frames) {
       for (const name of (frame as { narrowed?: Set<string> }).narrowed ?? []) {
         const at = name.indexOf(relationMark);
         if (at < 0) continue;
-        const a = name.slice(0, at);
-        const b = name.slice(at + relationMark.length);
-        const orders = relationFact(a, b);
-        if (!orders) continue;
-        if (!graph.has(a)) graph.set(a, new Map());
-        graph.get(a)!.set(b, orders);
+        const [a, b] = [name.slice(0, at), name.slice(at + relationMark.length)];
+        if (a === b) continue;
+        const standings = relationFact(a, b);
+        if (standings) graph.set(a, (graph.get(a) ?? new Map()).set(b, standings));
       }
     }
     const nodes = [...graph.keys()];
-    if (nodes.length === 0) return true;
-    const get = (x: string, y: string): readonly PlaceOrder[] => graph.get(x)?.get(y) ?? everyOrder;
-    const compose = (first: readonly PlaceOrder[], second: readonly PlaceOrder[]): PlaceOrder[] => {
-      const out = new Set<PlaceOrder>();
-      for (const p of first) {
-        for (const q of second) {
-          if (p === '=') out.add(q);
-          else if (q === '=' || q === p) out.add(p);
-          else everyOrder.forEach((order) => out.add(order));
-        }
+    const between = (x: string, y: string): readonly Standing[] => graph.get(x)?.get(y) ?? everyStanding;
+    let changed = true;
+    /** Keep the standings among those given; `false` where none is left. */
+    const tighten = (x: string, y: string, among: readonly Standing[]): boolean => {
+      const current = between(x, y);
+      const next = current.filter((standing) => among.includes(standing));
+      if (next.length > 0 && next.length < current.length) {
+        graph.set(x, (graph.get(x) ?? new Map()).set(y, next));
+        graph.set(y, (graph.get(y) ?? new Map()).set(x, next.map(mirrorStanding)));
+        declareRelation(x, y, next);
+        changed = true;
       }
-      return [...out];
+      return next.length > 0;
     };
-    const tightened = new Set<string>();
-    for (let changed = true; changed;) {
+    while (changed) {
       changed = false;
       for (const k of nodes) {
         for (const i of nodes) {
           for (const j of nodes) {
-            if (i === j || i === k || j === k) continue;
-            const through = compose(get(i, k), get(k, j));
-            const current = get(i, j);
-            const next = current.filter((order) => through.includes(order));
-            if (next.length === current.length) continue;
-            if (next.length === 0) return false;
-            if (!graph.has(i)) graph.set(i, new Map());
-            if (!graph.has(j)) graph.set(j, new Map());
-            graph.get(i)!.set(j, next);
-            graph.get(j)!.set(i, next.map(mirrorOrder));
-            tightened.add(i < j ? `${i}\u0000${j}` : `${j}\u0000${i}`);
-            changed = true;
+            if (i !== j && i !== k && j !== k && !tighten(i, j, composeStandings(between(i, k), between(k, j)))) return false;
           }
         }
       }
-    }
-    for (const pair of tightened) {
-      const [i, j] = pair.split('\u0000') as [string, string];
-      declareRelation(i, j, get(i, j));
-    }
-    const same = (x: readonly Piece[], y: readonly Piece[]): boolean => x.length === y.length && x.every((piece, index) => piece[0] === y[index]![0] && piece[1] === y[index]![1]);
-    for (let round = 0; round <= nodes.length; round += 1) {
-      let changed = false;
       for (const x of nodes) {
-        for (const [y, orders] of graph.get(x)!) {
-          const px = relatedPlace(x);
-          const py = relatedPlace(y);
-          if (!px || !py || px.domain.width !== null || orders.includes('>')) continue;
-          const xs = placePieces(px);
-          const ys = placePieces(py);
-          if (xs.length === 0 || ys.length === 0) return false;
-          const strict = orders.includes('=') ? 0n : 1n;
-          const xLo = xs[0]![0];
-          const yHi = ys[ys.length - 1]![1];
-          let nextY = intersectPieces(ys, [[xLo === null ? null : xLo + strict, null]]);
-          let nextX = intersectPieces(xs, [[null, yHi === null ? null : yHi - strict]]);
-          if (orders.length === 1 && orders[0] === '=') {
-            nextX = intersectPieces(nextX, nextY);
-            nextY = nextX;
-          }
-          if (nextX.length === 0 || nextY.length === 0) return false;
-          if (!same(nextX, xs)) {
-            declarePieces(intervalPlace(x, px.domain), nextX);
-            changed = true;
-          }
-          if (!same(nextY, ys)) {
-            declarePieces(intervalPlace(y, py.domain), nextY);
-            changed = true;
-          }
+        for (const y of [...graph.get(x)!.keys()]) {
+          const px = recordedPlace(x);
+          const py = recordedPlace(y);
+          if (!px || !py) continue;
+          const [a, b] = [comparedPlace(px), comparedPlace(py)];
+          if (!tighten(x, y, standingsBetween(a, b))) return false;
+          const kept = keptBeside(a, b, between(x, y));
+          if (isNothing(kept)) return false;
+          if (sameSets(kept, a.set)) continue;
+          declareSet(px, kept);
+          changed = true;
         }
       }
-      if (!changed) break;
     }
     return true;
   };
-  /** Record what an edge of a two-place test leaves; `false` where that edge is impossible. */
+  /** Record what an edge of a test of two places leaves; `false` where that edge is impossible. */
   const recordRelationEdge = (relation: PlaceRelation, outcome: boolean): boolean => {
-    const { a, b } = relation;
-    // NaN satisfies no comparison and equals nothing, so it sits on the edge
-    // where `!==` succeeds and on every other test's failing edge.
-    const nanOnEdge = (relation.op === '!==') === outcome;
-    if (nanOnEdge && (nanPossibleAt(a) || nanPossibleAt(b))) return true;
-    const possible = possibleOrders(a, b);
-    const next = possible.filter((order) => relation.holds.includes(order) === outcome);
-    if (next.length === 0) return false;
-    if (a.place === b.place || whereClauseWalkDepth === 0) return true;
-    declareRelatedPlace(a);
-    declareRelatedPlace(b);
-    declareRelation(a.place, b.place, next);
-    if (!nanOnEdge && a.domain.width !== null) {
-      recordCategories(a.place, allCategories & ~4);
-      recordCategories(b.place, allCategories & ~4);
-    }
+    const [a, b] = [placeNow(relation.a), placeNow(relation.b)];
+    const edge = relationEdges({ ...relation, a, b })[outcome ? 'passes' : 'fails'];
+    if (edge.standings.length === 0) return false;
+    if (whereClauseWalkDepth === 0) return true;
+    declareSet(a, edge.a);
+    if (a.place === b.place) return true;
+    declareSet(b, edge.b);
+    if (edge.standings.length < everyStanding.length) declareRelation(a.place, b.place, edge.standings);
     return true;
   };
-  /**
-   * The outcome of an ordered test that the interval set of its place settles,
-   * if it does. While no fact has cut the set, the relational judgment reads
-   * the domain, and so does a clause read again.
-   */
-  const orderedOutcome = (ordered: OrderedComparison): boolean | undefined => {
-    const [pieces, narrowed] = currentPieces(ordered);
-    if (!narrowed && !ordered.domainOnly && !readingAgain) return undefined;
-    if (intersectPieces(pieces, edgeRegions(ordered, true)).length === 0) return false;
-    // NaN satisfies no comparison, so a floating test can never fail only
-    // where the numeric partition already excludes NaN.
-    const nanPossible = ordered.nan && !lookup(categoryKey(ordered.place, 4));
-    return !nanPossible && intersectPieces(pieces, edgeRegions(ordered, false)).length === 0 ? true : undefined;
-  };
+  /** Tests of which what a clause sequence holds of their places settles the result, without that being an error. */
+  const settledOperands = new WeakSet<ParseNode>();
   const walkTestOutcomes = (test: ParseNode, deciding: boolean, truthiness: boolean, visit: boolean): TestFlow => {
     const live = flowLive;
     const canon = live && visit ? testCanon(test) : null;
@@ -42843,73 +42609,48 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // that: an ordinary branch over a broad domain is not narrowed by order,
     // as value-origins' 'ordered-members: broad-domain' requires of
     // `if (x < 100) { if (x >= 100) {} }` over a uint8.
-    const ordered = live && visit && whereClauseWalkDepth > 0 ? orderedComparison(test) : null;
-    const textual = !ordered && live && visit && whereClauseWalkDepth > 0 ? stringComparison(test) : null;
-    const decimal = !ordered && !textual && live && visit && whereClauseWalkDepth > 0 ? decimalComparison(test) : null;
-    const pointed = !ordered && !textual && !decimal && live && visit && whereClauseWalkDepth > 0 ? equalityPoint(test) : null;
-    const packed = !ordered && !textual && !decimal && !pointed && live && visit && whereClauseWalkDepth > 0 ? packCallback(test) : null;
+    const sequenced = live && visit && whereClauseWalkDepth > 0;
+    const ordered = sequenced ? orderedTestOf(test) : null;
+    const packed = sequenced && !ordered ? packCallback(test) : null;
     // Two places are related within a clause sequence; one binding compared
     // with itself is decided wherever the test decides a branch, as its
     // self-equality is (#sec-narrowfrom).
-    const twoPlaces = !ordered && !textual && !decimal && !pointed && !packed && live && visit ? placeRelation(test) : null;
+    const twoPlaces = !ordered && !packed && live && visit ? placeRelation(test) : null;
     const related = twoPlaces && (whereClauseWalkDepth > 0
       || (twoPlaces.a.place === twoPlaces.b.place && !twoPlaces.a.place.includes('.'))) ? twoPlaces : null;
+    const settled = !deciding || (ordered?.truth && !truthiness) ? undefined
+      : packed ? packed.verdict : ordered ? orderedOutcome(ordered) : related ? relationOutcome(related) : undefined;
+    const mayThrow = related ? relationEdges(related).throws : !!ordered?.throws && !isNothing(intersectSets(heldSet(ordered.place).set, ordered.throws));
     let repeated = canon && deciding ? recordedOutcome(canon) : undefined;
-    if (repeated === undefined && deciding && packed) repeated = packed.verdict;
-    if (repeated === undefined && deciding && ordered) repeated = orderedOutcome(ordered);
-    if (repeated === undefined && deciding && related) {
-      const possible = possibleOrders(related.a, related.b);
-      const nan = nanPossibleAt(related.a) || nanPossibleAt(related.b);
-      const nanOnTrue = related.op === '!==';
-      if (!possible.some((order) => related.holds.includes(order)) && !(nanOnTrue && nan)) repeated = false;
-      else if (possible.every((order) => related.holds.includes(order)) && !(!nanOnTrue && nan)) repeated = true;
-    }
-    if (repeated === undefined && deciding && pointed) {
-      const [, narrowed] = currentPieces(pointed);
-      if (narrowed || readingAgain) {
-        // NaN is equal to nothing, so it sits on the edge where `!==` succeeds
-        // and on the edge where `===` fails.
-        const nanPossible = pointed.nan && !lookup(categoryKey(pointed.place, 4));
-        const nanOnTrue = pointed.op === '!==';
-        if (equalityPieces(pointed, true).length === 0 && !(nanOnTrue && nanPossible)) repeated = false;
-        else if (equalityPieces(pointed, false).length === 0 && !(!nanOnTrue && nanPossible)) repeated = true;
-      }
-    }
-    if (repeated === undefined && deciding && decimal && (lookup(`${decimal.place}.\u0000dlo`) || lookup(`${decimal.place}.\u0000dhi`))) {
-      // NaN satisfies no comparison, so the false edge holds it until an
-      // earlier success has excluded it.
-      if (emptyDecimalEdge(decimalEdge(decimal, true))) repeated = false;
-      else if (lookup(categoryKey(decimal.place, 4)) && emptyDecimalEdge(decimalEdge(decimal, false))) repeated = true;
-    }
-    if (repeated === undefined && deciding && textual && (lookup(`${textual.place}.\u0000from`) || lookup(`${textual.place}.\u0000below`))) {
-      if (emptyStringEdge(stringEdge(textual, true))) repeated = false;
-      else if (!textual.nullish && emptyStringEdge(stringEdge(textual, false))) repeated = true;
-    }
+    // What the type of a value parameter settles, its applications decide.
+    const byApplication = !!ordered?.place.parameter && !settledBySet(ordered);
+    if (!ordered || settledBySet(ordered)) repeated ??= settled;
     const errorsBefore = errors.length;
+    const dead = ordered && deciding && !readingAgain && test.type === 'IsExpression' && test.Pattern ? deadPattern(ordered, test.Pattern) : null;
     const result = walkTestResult(test, deciding, truthiness, visit);
     if (!live) return { whenTrue: undefined, whenFalse: undefined };
     // A comparison against a negative literal has no canonical form, but its
     // interval is as exact as any other's.
-    if (!canon && !ordered && !textual && !decimal && !pointed && !packed && !related) return result;
-    if (repeated !== undefined && errors.length === errorsBefore) {
-      pushImpossibleTest(repeated ? 'never-fails' : 'never-succeeds', canon?.display ?? canon?.key ?? ordered?.label ?? textual?.label ?? decimal?.label ?? pointed?.label ?? packed?.label ?? related!.label, test);
-    }
+    if (!canon && !ordered && !packed && !related) return result;
+    const label = ordered?.label ?? packed?.label ?? related?.label;
+    const shown = (canon?.ofMember ? label : undefined) ?? canon?.display ?? canon?.key ?? label!;
+    // What the type of a place settles is left to the judgment of its type,
+    // which does not read a test of every ordered type.
+    if (!byApplication) repeated ??= settled;
+    if (repeated !== undefined && errors.length === errorsBefore) pushImpossibleTest(repeated ? 'never-fails' : 'never-succeeds', shown, test);
+    if (dead && errors.length === errorsBefore) reportDeadPattern(dead);
     const resume = flowLive ? captureFlow() : undefined;
     const record = (facts: FlowFacts | undefined, outcome: boolean): FlowFacts | undefined => {
       if (!facts) return facts;
       restoreFlow(facts);
       if (canon) {
-        const mark = outcome !== canon.negated ? 'T' : 'F';
-        for (const place of canon.places) declareNarrowed(`${place}.\u0000test${mark}:${canon.key}`, anyTypeRecord);
+        const holds = outcome !== canon.negated;
+        for (const place of canon.places) {
+          for (const fact of [`test${holds ? 'T' : 'F'}:${canon.key}`, ...(holds ? canon.passes : canon.fails)]) declareNarrowed(`${place}.\u0000${fact}`, anyTypeRecord);
+        }
       }
-      if (ordered) recordOrderedEdge(ordered, outcome);
-      if (textual) recordStringEdge(textual, outcome);
-      if (decimal) recordDecimalEdge(decimal, outcome);
-      if (pointed) recordEqualityEdge(pointed, outcome);
-      if (related && !recordRelationEdge(related, outcome)) impossibleEdge[outcome ? 'whenTrue' : 'whenFalse'] = true;
-      else if ((related || ordered || pointed) && whereClauseWalkDepth > 0 && !propagateRelations()) {
-        impossibleEdge[outcome ? 'whenTrue' : 'whenFalse'] = true;
-      }
+      const left = ordered ? recordOrderedEdge(ordered, outcome) : !related || recordRelationEdge(related, outcome);
+      if ((!left && !byApplication) || ((related || ordered) && whereClauseWalkDepth > 0 && !propagateRelations())) impossibleEdge[outcome ? 'whenTrue' : 'whenFalse'] = true;
       return captureFlow();
     };
     const impossibleEdge = { whenTrue: false, whenFalse: false };
@@ -42918,9 +42659,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // A test the retained relations leave no order on which it succeeds can
     // never succeed, and one they leave none on which it fails can never fail.
     if (repeated === undefined && deciding && errors.length === errorsBefore) {
-      const shown = canon?.key ?? related?.label ?? ordered?.label ?? pointed?.label;
-      if (impossibleEdge.whenTrue && shown) pushImpossibleTest('never-succeeds', shown, test);
-      else if (impossibleEdge.whenFalse && related) pushImpossibleTest('never-fails', shown ?? related.label, test);
+      if (impossibleEdge.whenTrue) pushImpossibleTest('never-succeeds', shown, test);
+      else if (impossibleEdge.whenFalse && !mayThrow && (related || !ordered?.truth || truthiness)) pushImpossibleTest('never-fails', shown, test);
+    }
+    // #sec-narrowing-flow: an impossible result contributes no predecessor. It
+    // is no error where the test is of the truth of an operand.
+    if (sequenced && errors.length === errorsBefore && (impossibleEdge.whenTrue || impossibleEdge.whenFalse)) {
+      settledOperands.add(test);
+      return { whenTrue: impossibleEdge.whenTrue ? undefined : recorded.whenTrue, whenFalse: impossibleEdge.whenFalse ? undefined : recorded.whenFalse };
     }
     return recorded;
   };
@@ -43122,8 +42868,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const templateLiteral = unparenthesized(left)?.type === 'TemplateLiteral' && templateAlwaysTruthy(unparenthesized(left));
       const judgedLeft = type ? judgedType(type) : null;
       if (visit && ((judgedLeft && scalarTruth(narrowableName(left) ?? NON_PATH, judgedLeft) === isOr) || ((arrayLiteral || templateLiteral) && isOr))) reportType('rt-unreachable-operand', test, 'the right operand of $1 can never be evaluated, so it is dead code', Value(isOr ? '||' : '&&'));
+      const mark = errors.length;
       const first = walkTest(left, visit, false, visit);
-      resumeFlow(isOr ? first.whenFalse : first.whenTrue);
+      const reaching = isOr ? first.whenFalse : first.whenTrue;
+      if (visit && !reaching && errors.length === mark) {
+        let tested = unparenthesized(left);
+        while (tested.type === 'UnaryExpression' && tested.operator === '!') tested = unparenthesized(tested.UnaryExpression);
+        if (settledOperands.has(tested)) reportType('rt-unreachable-operand', test, 'the right operand of $1 can never be evaluated, so it is dead code', Value(isOr ? '||' : '&&'));
+      }
+      resumeFlow(reaching);
       const second = walkTest(right, deciding, truthiness, visit);
       return isOr
         ? { whenTrue: joinFlow([first.whenTrue, second.whenTrue])!, whenFalse: second.whenFalse }
@@ -43483,6 +43236,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // A numeric or string literal pattern covers the literal type of the same
       // value, so the NarrowFrom fold of #sec-match-exhaustiveness can empty a
       // literal subject: `match (1) { when 1: ... }` is the spec's own example.
+      const integer = integerTestValue(p.Literal, atom.Base as TypeRecord);
+      if (integer !== undefined) return integer !== null && sameLiteralValue(want, integer);
       const numberOf = (v: unknown): number | undefined => {
         if (typeof v === 'number') return v;
         if (v instanceof NumberValue) return R(v);
@@ -43509,6 +43264,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     if (p.type !== 'MatchTypePattern' || !p.Type) {
       return false;
+    }
+    // An exclusion leaves the enumerators of an enum, each of which the pattern
+    // that names it covers.
+    if (atom.Kind === 'literal' && isEnumType(atom.Base) && p.Type.type === 'TypeReference' && !p.Type.TypeArguments && p.Type.TypeName.MemberNames.length === 1) {
+      const named = enumeratorNamed(p.Type.TypeName.IdentifierReference.name, p.Type.TypeName.MemberNames[0].name);
+      if (named?.Kind === 'literal' && SameType(atom.Base, named.Base)) return equalLiterals(atom, named);
     }
     const patternType = resolveType(p.Type);
     return patternType ? IsSubtype(atom, patternType, []) && HoldsClauses(atom, patternType) : false;
@@ -43698,6 +43459,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return resolveType(ie.Type as ParseNode.Type);
   };
 
+  /**
+   * An endpoint of a range takes the type of the value it is matched with as an
+   * operand of a comparison does (#sec-patternmatches), a named constant from
+   * its digits, and beside a BigInt as the integer that it denotes.
+   */
+  const recordRangeEndpoints = ({ RangeStart, RangeEnd }: ParseNode.RangeExpression, matched: Known): void => {
+    for (const end of [RangeStart, RangeEnd]) {
+      if (!end) continue;
+      recordConstantUse(unparenthesized(end));
+      const integer = matched && partsOf(matched).some((part) => isBigIntPeer(part.Kind === 'literal' ? part.Base : part)) ? bigIntOperandOf(end) : null;
+      if (integer) journalSet(bigIntComparisonOperands, integer.core, integer.own);
+    }
+  };
   const declareMatchPatternBindings = (pattern: ParseNode.MatchPattern | null, positionType: Known = null, subPattern = false): Known => {
     if (!pattern) return positionType;
     const read = positionType && unrefinedValue(positionType);
@@ -43722,7 +43496,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // A dynamic array may satisfy a tuple's length test at evaluation.
       if (positionType.Kind === 'array' && positionType.Extent === 'dynamic' && target.Kind === 'tuple'
         || positionType.Kind === 'tuple' && target.Kind === 'array' && target.Extent === 'dynamic') return target;
-      const result = NarrowTo(positionType, target);
+      // An enumerator is one of the enumerators that are left where it has the value of one.
+      const result = target.Kind === 'literal' ? narrowToTested(positionType, target) : NarrowTo(positionType, target);
       if (result !== empty) return result;
       // #sec-narrowfrom: an ~empty~ that rests on an object's members is not a
       // fact about the value, so it neither narrows nor is reported.
@@ -43815,7 +43590,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // disjoint `===` it is not guarding a branch with.
         if (subPattern && numeric === null && positionType && positionType.Kind !== 'any' && positionType.Kind !== 'literal' && !mentionsTypeParameter(positionType)) {
           const literalType = staticType(pattern.Literal);
-          if (literalType && literalType.Kind !== 'any' && NarrowTo(positionType, literalType) === empty) {
+          // A String is the enumerator of an enum over `string` that has its value.
+          if (literalType && literalType.Kind !== 'any' && narrowToTested(positionType, literalType) === empty) {
             reportType('rt-pattern-domain', pattern, 'the pattern cannot match a position of type $1', Value(displayType(positionType)));
           }
         }
@@ -43836,13 +43612,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           : positionType?.Kind === 'union' && positionType.Members.length > 0 && positionType.Members.every((m) => m.Kind === 'literal')
             ? positionType.Members : [];
         const armBase = (literalArms[0] as { Base?: TypeRecord } | undefined)?.Base;
-        const narrowedBase = armBase && armBase.Kind === 'primitive' && isNumericValueTypeName(armBase.Name)
+        const narrowedBase = armBase && armBase.Kind === 'primitive' && isNumericOperandName(armBase.Name)
           && !['number', 'bigint'].includes(armBase.Name)
           && literalArms.every((arm) => !!(arm as { Base?: TypeRecord }).Base && SameType((arm as { Base: TypeRecord }).Base, armBase))
           ? armBase : undefined;
+        // Beside BigInts alone it is the integer that it denotes.
+        const integerOf = numeric !== null && literalArms.length > 0 && literalArms.every((arm) => isBigIntPeer(arm.Base)) ? bigIntOperandOf(pattern.Literal) : null;
         if (numeric !== null && numeric !== 0 && positionType && !mentionsTypeParameter(positionType) && !narrowedBase
             && positionType.Kind === 'union' && positionType.Members.length > 0 && positionType.Members.every((m) => m.Kind === 'literal')) {
-          const literalType = staticType(pattern.Literal);
+          const literalType = integerOf ? bigIntLiteralType(integerOf.value) : staticType(pattern.Literal);
           if (literalType && literalType.Kind === 'literal' && NarrowTo(positionType, literalType) === empty) {
             reportType('rt-pattern-domain', pattern, 'the pattern cannot match a position of type $1', Value(displayType(positionType)));
           }
@@ -43854,7 +43632,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return neverType;
         }
         if (numeric !== null && positionType) {
-          const at = narrowedBase ?? positionType;
+          const at = narrowedBase ?? (integerOf ? makePrimitive('bigint') : positionType);
           // A rational and a complex take a literal as the other numeric types
           // do (Question BA), and the run time converts it from its digits.
           const numericTypes = (at.Kind === 'union' ? at.Members : [at])
@@ -43864,8 +43642,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             staticTypeIn(pattern.Literal, numericTypes[0]);
           }
           const numericFamilies = ['uint', 'int', 'float16', 'float32', 'float64', 'float128'];
+          const integer = integerTestValue(pattern.Literal, positionType);
           if (positionType.Kind === 'primitive' && numericFamilies.includes(positionType.Name)
-              && !fitsNumericType(numeric, positionType.Name, positionType.Arguments)) {
+              && (integer === undefined ? !fitsNumericType(numeric, positionType.Name, positionType.Arguments) : integer === null)) {
             const completion = CreateTypeDiagnostic('rt-numeric-range', pattern, diagnosticPhase, '$1 is not a value of $2', Value(String(numeric)), Value(displayType(positionType))) as ThrowCompletion;
             errors.push(completion.Value as ObjectValue);
           } else if (positionType.Kind === 'union') {
@@ -44044,6 +43823,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         break;
       }
       case 'MatchRangePattern':
+        recordRangeEndpoints(pattern.Range as ParseNode.RangeExpression, positionType);
         if (rangePatternUnmatchable(pattern, positionType)) {
           if (subPattern) {
             reportType('rt-pattern-domain', pattern, 'the pattern cannot match a position of type $1', Value(displayType(positionType as TypeRecord)));
@@ -44283,29 +44063,30 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           missed = captureFlow();
           restoreFlow(clauseEntry);
         }
-        // #sec-narrowing-flow: within a clause sequence a range pattern with
-        // constant endpoints bounds its subject on each edge, as the same
-        // pattern in an `is` test does.
-        const rangeArm = whereClauseWalkDepth > 0 && clause.Pattern?.type === 'MatchRangePattern' && subjectName !== null && subjectStable
-          ? orderedComparison({
+        // #sec-narrowing-flow: within a clause sequence a pattern of constants
+        // cuts what is held of its subject on each edge, as the same pattern in
+        // an `is` test does.
+        const orderedArm = whereClauseWalkDepth > 0 && clause.Pattern && subjectName !== null && subjectStable
+          ? orderedTestOf({
             type: 'IsExpression', Expression: me.Expression, Pattern: clause.Pattern, parent: me, location: clause.Pattern.location,
           } as unknown as ParseNode)
           : null;
-        if (rangeArm) restoreFlow(clauseEntry);
+        if (orderedArm) restoreFlow(clauseEntry);
+        const deadInArm = orderedArm && !readingAgain ? deadPattern(orderedArm, clause.Pattern!) : null;
+        const errorsBefore = errors.length;
         const leaves = (edge: 'match' | 'miss'): boolean => !(subjectStable && clause.Pattern
           && leavesNothing(me.Expression, (type) => patternBranches(type, clause.Pattern!)?.[edge]));
-        let unreachable = readingAgain && ((!!rangeArm && orderedOutcome(rangeArm) === false) || !leaves('match'));
+        let unreachable = readingAgain && ((!!orderedArm && orderedOutcome(orderedArm) === false) || !leaves('match'));
         if (missed && !leaves('miss')) missed = undefined;
-        if (rangeArm && missed) {
-          const covered = readingAgain && orderedOutcome(rangeArm) === true;
+        if (orderedArm && missed) {
           restoreFlow(missed);
-          recordOrderedEdge(rangeArm, false);
-          missed = covered ? undefined : captureFlow();
+          const left = recordOrderedEdge(orderedArm, false) && propagateRelations();
+          missed = left || !readingAgain ? captureFlow() : undefined;
           restoreFlow(clauseEntry);
         }
         if (subjectStable && clause.Pattern) projectDataPattern(me.Expression, clause.Pattern);
         publishSubject(selected);
-        if (rangeArm) recordOrderedEdge(rangeArm, true);
+        if (orderedArm && !(recordOrderedEdge(orderedArm, true) && propagateRelations())) unreachable ||= readingAgain;
         // #sec-pattern-static-semantics: bounds supply universal verdicts,
         // without replacing a surviving parameter's identity in its bindings.
         let patternDead = subjectName !== null && !!clause.Pattern && scalarFactExcluded({ name: subjectName,
@@ -44380,6 +44161,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             reportType('rt-pattern-domain', me, 'the pattern cannot match a position of type $1', Value(displayType(before as TypeRecord)));
           }
         }
+        if (deadInArm && errors.length === errorsBefore) reportDeadPattern(deadInArm);
         // Read again, a clause that can match nothing contributes no predecessor.
         if (readingAgain && unreachable) {
           frames.pop();
@@ -44427,6 +44209,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // pattern made wholly of literal values (or `or`s of them) is judged.
       if (!me.All && subjectType && subjectType.Kind !== 'any') {
         const coveredValues = new Set<string>();
+        // Two literals that one Number stands for are one value to a binary
+        // float, and may be two to a wide integer or a decimal.
+        const byNumber = partsOf(expandClosed(unrefinedValue(subjectType))).every((part) => BinaryFloatWidthOf(eraseMetadata(part.Kind === 'literal' ? part.Base as TypeRecord : part)) !== undefined);
         const valueKeys = (pattern: ParseNode): string[] | null => {
           const p = pattern as unknown as { type?: string, Literal?: { type?: string, value?: unknown }, Left?: ParseNode, Right?: ParseNode, Type?: ParseNode };
           if (p.type === 'MatchOrPattern') {
@@ -44436,7 +44221,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           if (p.type === 'MatchLiteralPattern' && p.Literal
               && ['NumericLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(p.Literal.type!)) {
-            return [`${p.Literal.type}:${String(p.Literal.value)}`];
+            return [`${p.Literal.type}:${p.Literal.type === 'NumericLiteral' && !byNumber ? literalKey(p.Literal as unknown as ParseNode.NumericLiteral) : String(p.Literal.value)}`];
           }
           if (p.type === 'MatchTypePattern' && p.Type) {
             const t = resolveType(p.Type as ParseNode.Type);
@@ -55185,29 +54970,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       finishIteration();
       return;
     }
-    if (!Array.isArray(node) && (node as ParseNode).type === 'IdentifierReference') {
-      const name = (node as unknown as { name?: string }).name;
-      if (typeof name === 'string') {
-        // Innermost first, and STOP at the first frame that binds the name -
-        // an inner `let K` shadows an outer adopting `const K` and must not
-        // inherit its treatment.
-        for (let i = frames.length - 1; i >= 0; i -= 1) {
-          if (frames[i].constLiterals.has(name)) {
-            if (namesParameter(node as ParseNode)) break;
-            journalMembership(constLiteralUses, node as object, true);
-            recordIntegerContextOperand(node as ParseNode);
-            break;
-          }
-          if (frames[i].letConstants.has(name)) {
-            journalMembership(letConstantUses, node as object, true);
-            break;
-          }
-          if (frames[i].declaredNames.has(name)) {
-            break;
-          }
-        }
-      }
-    }
+    if (!Array.isArray(node)) recordConstantUse(node as ParseNode);
     // And a bitwise operator or a shift, which an integer reads from its
     // Number and a decimal, a rational and a `float128` from its record
     // (Question BO).
@@ -55219,10 +54982,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // #sec-check-elision: a computed index into a fixed-length `[N].<T>` whose
     // key is a range counter proven below _N_.
     if ('type' in node && node.type === 'MemberExpression') {
-      if (namespaceNumericSource(node)) {
-        journalMembership(constLiteralUses, node, true);
-        recordIntegerContextOperand(node);
-      }
       const m = node;
       const key = m.Expression;
       if (key?.type === 'IdentifierReference') {
@@ -56224,6 +55983,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // integer is that integer, so `case 3:` is `case 3n:` and is judged
             // as that label is below.
             recordBigIntBeside(label, subject as Known, expression);
+            const range = unparenthesized(label);
+            if (range.type === 'RangeExpression') recordRangeEndpoints(range, subject as Known);
             const bigIntAdopted = bigIntOperandValue(label, subject as Known, expression);
             if (bigIntAdopted !== null) labelType = bigIntLiteralType(bigIntAdopted);
             // A RANGE LABEL MATCHES BY CONTAINMENT. #sec-ranges: "A `case` whose

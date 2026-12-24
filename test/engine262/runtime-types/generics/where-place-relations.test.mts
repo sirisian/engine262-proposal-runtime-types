@@ -3,12 +3,12 @@ import { evaluated, observeScript } from '../harness.mts';
 
 /**
  * #sec-narrowing-flow: within a sequence of `where` clauses a proved ordered
- * comparison or strict equality of two places of one ordered type retains the
- * order relation between them, closed by a fixed rule list: mirror,
- * complement, transitivity, strict cycle, limit exchange with each place's
- * interval set, and equality sharing one set. #sec-narrowfrom: an ordered
- * comparison of one preserved value with itself is decided as its
- * self-equality is.
+ * comparison or equality of two places of one ordered type retains the order
+ * relation between them, the standings that their values may be in, closed by a
+ * fixed rule list: mirror, transitivity, strict cycle, and the exchange of
+ * limits with what each place holds, whatever the ordered type.
+ * #sec-narrowfrom: an ordered comparison of one preserved value with itself is
+ * decided as its self-equality is.
  */
 const verdictOf = (source: string): string => {
   const observed = observeScript(source);
@@ -55,9 +55,67 @@ test('a recorded relation decides its complement and its mirror', () => {
   neverSucceeds('function f(a: uint8, b: uint8) where a === b where a < b { return a; }');
 });
 
-test('a failed floating comparison retains no relation until NaN is excluded', () => {
+test('a failed floating comparison leaves the two apart until NaN is excluded', () => {
   accepted('function f(a: float64, b: float64) where !(a < b) where a >= b { return a; }');
   neverSucceeds('function f(a: float64, b: float64) where a < b where a >= b { return a; }');
+  // Whichever clause excludes it, and wherever that is written.
+  neverFails('function f(a: float64, b: float64) where a > 0 where b > 0 where !(a < b) where a >= b { return a; }');
+  neverSucceeds('function f(a: float64, b: float64) where !(a < b) where a > 0 where b > 0 where a < b { return a; }');
+  neverSucceeds('function f(a: float64, b: float64) where !(a < b) where !(a >= b) where a > 0 where b > 0 { return a; }');
+  accepted('function f(a: float64, b: float64) where !(a < b) where !(a >= b) where a > 0 { return a; }');
+});
+
+test('places of every ordered type exchange limits', () => {
+  for (const type of ['float16', 'float32', 'float64', 'number', 'float128', 'decimal64', 'rational64', 'rational.<bigint>']) {
+    const f = (clauses: string): string => `function f(a: ${type}, b: ${type}) ${clauses} { return a; }`;
+    neverSucceeds(f('where a < b where b <= 1.5 where a > 1.5'));
+    neverSucceeds(f('where a === b where a > 2.5 where b <= 2.5'));
+    neverSucceeds(f('where a <= b where b < 1.5 where a >= 1.5'));
+    accepted(f('where a <= b where b <= 1.5 where a >= 1.5'));
+    // One value left to the one is not left to the other where the two differ.
+    neverSucceeds(f('where a >= 1.5 && a <= 1.5 where a !== b where b === 1.5'));
+  }
+  neverSucceeds("function f(a: string, b: string) where a > 'm' where a < b where b < 'c' { return a; }");
+  neverSucceeds("function f(a: string, b: string) where a >= 'm' where a < b where b === 'm' { return a; }");
+  accepted("function f(a: string, b: string) where a >= 'm' where a < b where b < 'n' { return a; }");
+  neverSucceeds("function f(a: string, b: string) where a < b where b <= '' { return a; }");
+  neverSucceeds('function f(a: bigint, b: bigint) where a < b where b <= 5n where a === 5n { return a; }');
+  neverSucceeds('function f(a: boolean, b: boolean) where a < b where a { return a; }');
+  neverSucceeds("enum E: string { p = 'z', q = 'm', r = 'a' } function f(a: E, b: E) where a < b where b === E.p { return a; }");
+});
+
+test('both equalities relate two places, in either order', () => {
+  neverSucceeds('function f(a: uint8, b: uint8) where a == b where a != b { return a; }');
+  neverSucceeds('function f(a: uint8, b: uint8) where a != b where b === a { return a; }');
+  neverSucceeds('function f(a: float32, b: float32) where a == b where b < a { return a; }');
+  neverFails('function f(a: string, b: string) where a !== b where b != a { return a; }');
+  neverSucceeds('function f(a: uint8, b: uint8, c: uint8) where a == b where b == c where a > c { return a; }');
+});
+
+test('null and undefined stand to a value as a comparison reads them', () => {
+  neverSucceeds('function f(a: number | null, b: number | null) where a < b where b === null where a >= 0 { return a; }');
+  accepted('function f(a: number | null, b: number | null) where a <= b where a === null where b === null { return a; }');
+  neverSucceeds('function f(a: uint8 | null, b: uint8 | null) where a !== b where a === null where b === null { return a; }');
+  accepted('function f(a: uint8 | undefined, b: uint8 | undefined) where !(a < b) where !(a >= b) { return a; }');
+  neverSucceeds('function f(a: uint8 | undefined, b: uint8 | undefined) where a === b where a === undefined where b !== undefined { return a; }');
+  neverSucceeds('function f(a: uint8 | undefined, b: uint8) where a < b where a === undefined { return b; }');
+  // Two typed values compare, and one of them beside null throws.
+  neverSucceeds('function f(a: uint8 | null, b: uint8) where a <= b where a === null { return b; }');
+  accepted('function f(a: uint8 | null, b: uint8 | null) where a <= b where a === null { return a; }');
+});
+
+test('a test within a pattern or a match passes to a related place', () => {
+  neverSucceeds('function f(a: uint8, b: uint8) where a === b where match (a) { when 0: false; default: true; } where b === 0 { return a; }');
+  neverFails('function f(a: uint8, b: uint8) where a === b where match (a) { when 0: false; default: true; } where !b { return a; }');
+  neverSucceeds('function f(a: uint8, b: uint8) where a < b where match (a) { when 0..=9: false; default: true; } where b < 5 { return a; }');
+  neverSucceeds("function f(a: string, b: string) where a > 'b' where a < b where b is 'a' { return a; }");
+});
+
+test('an impossible test between places of a dense order ends the exchange', () => {
+  // The exchange once took one representable value from the limits at a time.
+  neverFails('function f(a: float32, b: float32) where a > b where (b !== a || b === a) { return a; }');
+  neverFails('function f(a: float64, b: float64) where if (a > b) { (b !== a || b === a) } else { a >= b } { return a; }');
+  neverSucceeds('function f(a: number, b: number, c: number) where a < b where b < c where (c < a || a === c) { return a; }');
 });
 
 test('each operand contributes its interval set', () => {
