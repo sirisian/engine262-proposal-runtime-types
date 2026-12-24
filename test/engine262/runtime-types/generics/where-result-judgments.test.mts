@@ -75,3 +75,29 @@ test('a known result still needs its receiver and a closed result still fails ea
   expect(evaluated(source + '[run(2),run(5),log].join("/");')).toBe('4/TypeError/gg');
   refused('class B{score():uint8 where return>2{return 1;}}', 'rt-return-contract');
 });
+
+test('a clause of an async method or a generator reads the result alone', () => {
+  const accepted = (source: string): void => expect(observeScript(source), source).toMatchObject({ completion: { Type: 'normal' } });
+  for (const [head, type] of [['async m', 'Promise.<uint8>'], ['*m', 'Generator.<uint8, uint8, void>'], ['async *m', 'AsyncGenerator.<uint8, uint8, void>']] as const) {
+    for (const holder of [(method: string) => `class C { ${method} }`, (method: string) => `class C { static ${method} }`, (method: string) => `const o = { ${method} };`]) {
+      const method = (clauses: string): string => holder(`${head}(v: uint8): ${type} where ${clauses} { return v; }`);
+      // Neither is a test of the promise or the generator, which is equal to no number.
+      accepted(method('return === 3'));
+      accepted(method('return !== 3'));
+      refused(method('return is uint8'), 'rt-impossible-test');
+      refused(method('return === 3 where return !== 3'), 'rt-impossible-test');
+    }
+  }
+});
+
+test('a clause that tests the bare result narrows it', () => {
+  const pair = (type: string, first: string, second: string): string => `function f(x: ${type}): ${type} where ${first} where ${second} { return x; }`;
+  for (const type of ['boolean', 'uint8', 'string', 'uint8 | null']) {
+    refused(pair(type, 'return', '!return'), 'rt-constant-condition');
+    refused(pair(type, '!return', 'return'), 'rt-constant-condition');
+    refused(pair(type, 'return', 'return'), 'rt-constant-condition');
+  }
+  refused(pair('uint8', 'return', 'return === 0'), 'rt-impossible-test');
+  refused(pair('string', '!return', "return === 'a'"), 'rt-impossible-test');
+  expect(evaluated(`${pair('uint8 | null', 'return', 'return > 3')} String(f(5));`)).toBe('5');
+});

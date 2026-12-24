@@ -1790,6 +1790,11 @@ function* ConvertValueUnbacked(value: Value, t: TypeRecord, observations?: Struc
     }
   }
 
+  // #sec-where-clauses: a conversion to a refinement converts to the type it
+  // refines and checks the predicates, which are no part of the value: it
+  // carries what it carries across any other boundary.
+  const refined = RefinedType(t);
+  if (refined !== t) return Q(yield* RequireRefined(Q(yield* ConvertValue(value, refined, observations, source)), t, undefined, observations));
   // Explicit numeric construction is a provenance boundary. Membership may
   // validate a bare payload without giving it the requested runtime type.
   // Handle carried metadata before either membership or base-family conversion.
@@ -1975,6 +1980,7 @@ function* ConvertValueUnbacked(value: Value, t: TypeRecord, observations?: Struc
         }
       }
     }
+    if (t.Members.every((m) => RefinedType(m) !== m)) return atBase;
     const numeric = Q(StampNumericType(atBase, t));
     if (numeric !== undefined) return numeric;
     if (atBase instanceof ObjectValue) {
@@ -2737,7 +2743,30 @@ export function* CheckedConvertValue(value: Value, t: TypeRecord, sequenceObserv
     CheckedConvertValueUnbacked(value, t, sequenceObservation, choices, undefined, observations, source));
 }
 
-const refinedConversionsInProgress = new Set<TypeRecord>();
+/** The type that a refinement refines at its innermost base, or the type itself for any other (#sec-where-clauses). */
+export function RefinedType(t: TypeRecord): TypeRecord {
+  let refined = t;
+  while (refined.Kind === 'parameterized' && Object.hasOwn(refined.Metadata, 'where')) refined = refined.Base;
+  return refined;
+}
+
+/** The value whose predicates each refinement in progress is evaluating. */
+const refinedConversionsInProgress = new Map<TypeRecord, Value>();
+/** Check the predicates of a refinement for a value of the type it refines. The check converts once more, which is then no second entry. */
+function* RequireRefined(value: Value, t: TypeRecord, choices?: ConstructionSelections, observations?: StructuralValueObservations): ValueEvaluator {
+  const outer = refinedConversionsInProgress.get(t);
+  refinedConversionsInProgress.set(t, value);
+  try {
+    return Q(yield* RequireType(value, t, undefined, choices, observations));
+  } finally {
+    if (outer) refinedConversionsInProgress.set(t, outer);
+    else refinedConversionsInProgress.delete(t);
+  }
+}
+const entersRefinement = (value: Value, t: TypeRecord): boolean => {
+  const checked = refinedConversionsInProgress.get(t);
+  return !checked || !SameValue(checked, value);
+};
 function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObservation?: SequenceObservation,
   choices?: ConstructionSelections, objectMemberConversion?: ElementConversion, observations?: StructuralValueObservations, source?: ConversionSource): ValueEvaluator {
   const convertChecked = (value: Value, target: TypeRecord, observed?: SequenceObservation): ValueEvaluator =>
@@ -2748,37 +2777,20 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
     ?? ((member: Value, target: TypeRecord, key?: string | number, child?: SequenceObservation): ValueEvaluator =>
       RequireType(member, target, child, choices, observations, key === undefined ? undefined : source?.member(key)));
   value = Q(yield* MaterializeGenericCallable(value, t));
-  // A refined primitive type (an alias with `where` clauses over a primitive)
-  // is entered by converting to the primitive and then checking the refinement
-  // (round 5 follow-up, Q17): `(5 := P)` for `type P = uint8 where this > 2`
-  // used to fail, because the number was checked against P unconverted.
-  // A refinement of a refinement is entered at the innermost base, as one
-  // refinement is at its base.
-  let refinedPrimitive: TypeRecord = t;
-  while (refinedPrimitive.Kind === 'parameterized' && Object.hasOwn(refinedPrimitive.Metadata, 'where')) refinedPrimitive = refinedPrimitive.Base;
-  if (t.Kind === 'parameterized' && Object.hasOwn(t.Metadata, 'where')
-      && refinedPrimitive.Kind === 'primitive' && !(value instanceof ObjectValue) && !refinedConversionsInProgress.has(t)) {
-    refinedConversionsInProgress.add(t);
-    try {
-      const converted = Q(yield* convertChecked(value, refinedPrimitive));
-      return Q(yield* RequireType(converted, t, sequenceObservation, choices, observations));
-    } finally {
-      refinedConversionsInProgress.delete(t);
-    }
+  // #sec-where-clauses: a value enters a refinement at the innermost type it
+  // refines, converted to that type before a predicate reads it, as the number
+  // of `(5 := P)` for `type P = uint8 where this > 2` is. The members of an
+  // object are converted as its membership is judged.
+  const refined = RefinedType(t);
+  if (refined !== t && entersRefinement(value, t)
+      && (refined.Kind === 'primitive' ? !(value instanceof ObjectValue) : ['union', 'array', 'tuple'].includes(refined.Kind))) {
+    return Q(yield* RequireRefined(Q(yield* convertChecked(value, refined, sequenceObservation)), t, choices, observations));
   }
   if (t.Kind === 'nominal') {
     const refined = t as unknown as { Declaration?: { type?: string, WhereClauses?: readonly unknown[] | null }, Structure?: TypeRecord };
     if (refined.Declaration?.type === 'TypeAliasDeclaration' && (refined.Declaration.WhereClauses?.length ?? 0) > 0
-        && refined.Structure?.Kind === 'primitive' && !(value instanceof ObjectValue) && !refinedConversionsInProgress.has(t)) {
-      // The membership check below converts through this function again; the
-      // second time it takes the ordinary path.
-      refinedConversionsInProgress.add(t);
-      try {
-        const converted = Q(yield* convertChecked(value, refined.Structure));
-        return Q(yield* RequireType(converted, t, undefined, choices, observations));
-      } finally {
-        refinedConversionsInProgress.delete(t);
-      }
+        && refined.Structure?.Kind === 'primitive' && !(value instanceof ObjectValue) && entersRefinement(value, t)) {
+      return Q(yield* RequireRefined(Q(yield* convertChecked(value, refined.Structure)), t, choices, observations));
     }
   }
   // Nominal conversion selection follows membership and considers the
@@ -7030,7 +7042,7 @@ export function* SpecializationWhereHolds(fn: object, frame: Map<string, TypeRec
         } finally {
           EndFragmentEvaluation();
         }
-        if (verdict === Value.false || verdict === Value.null || verdict === Value.undefined) {
+        if (ToBoolean(verdict) === Value.false) {
           admitted = false;
           break;
         }
@@ -7526,7 +7538,7 @@ function* VerifyContractClauses(fn: object, clauses: readonly ParseNode[] | null
       contractContext.ScriptOrModule = savedScript;
       PopContractReturn();
     }
-    if (verdict === Value.false || verdict === Value.undefined || verdict === Value.null) {
+    if (ToBoolean(verdict) === Value.false) {
       // #sec-checked-contracts: "a clause that is falsy is a type error naming
       // THE BUILDER, THE ARGUMENTS IT WAS GIVEN, AND THE CLAUSE" - three things,
       // and a different requirement from the generic bound's, which is "reported

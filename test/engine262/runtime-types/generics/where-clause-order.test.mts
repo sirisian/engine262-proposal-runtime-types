@@ -470,6 +470,20 @@ test('a call is judged at the types of its arguments under every clause', () => 
   expect(evaluated(`${r}function g(p: R, o: R, b: boolean) where (p.k !== 'b') !== (p.v < 0) where toB(o) where p.k !== 'a' { return p.k; } g(r, r, true);`)).toBe('b');
 });
 
+test('a constant argument decides no clause after one that can store to what it reads', () => {
+  expect(evaluated('function g(x: uint8) where (x = 5, true) where x > 4 { return x; } String(g(1));')).toBe('5');
+  expect(evaluated('function g(x: uint8) where x < 3 where (x++, true) where x > 2 { return x; } String(g(2));')).toBe('3');
+  expect(evaluated('function g(o: { n: uint8 }) where (o.n = 5, true) where o.n > 4 { return o.n; } String(g({ n: 1 }));')).toBe('5');
+  expect(evaluated('function set(o: { n: uint8 }): boolean { o.n = 5; return true; } function g(o: { n: uint8 }) where set(o) where o.n > 4 { return o.n; } String(g({ n: 1 }));')).toBe('5');
+  // Nor does the type of an argument.
+  expect(evaluated('type Tiny = uint8 where this < 3; function g(x: uint8) where (x = 5, true) where x > 4 { return x; } function h(y: Tiny) { return g(y); } String(h(1));')).toBe('5');
+  // A clause before the store is decided, and so is one that reads a primitive after a call.
+  for (const source of [
+    'function g(x: uint8) where x > 4 where (x = 5, true) { return x; } g(1);',
+    'function set(o: { n: uint8 }): boolean { o.n = 5; return true; } function g(o: { n: uint8 }, x: uint8) where set(o) where x > 4 { return x; } g({ n: 1 }, 1);',
+  ]) expect(observeScript(source), source).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-where-unsatisfied' } });
+});
+
 test('generated sequences are refused as an exhaustive search answers', () => {
   let state = 20;
   const random = (n: number): number => {

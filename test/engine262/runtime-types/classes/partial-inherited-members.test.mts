@@ -84,10 +84,12 @@ for (const side of ['instance', 'static']) {
 }
 
 test('an interface lookup retains the inherited method and the replacement result obligation', () => {
-  const src = `interface I { m(x:number):number where return<8; }
+  const src = (result: string) => `interface I { m(x:number):number where return<8; }
     class A {m(x:number):number{return 5;}} class B extends A implements I {}
-    partial class B {m(x:number):number{return 9;}}
+    partial class B {m(x:number):number{return ${result};}}
     const a:any=new A(),b:any=new B();let bad;try{bad=b.m(0);}catch(e){bad=e.name;}
     [a.m(0),bad].join("/");`;
-  expect(evaluated(src)).toBe('5/TypeError');
+  expect(evaluated(src('x+9'))).toBe('5/TypeError');
+  // A constant that breaks the obligation is refused where it is returned.
+  expect(observeScript(src('9'))).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-return-contract' } });
 });

@@ -847,6 +847,14 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
     const declaration = item.type === 'ExportDeclaration' ? item.HoistableDeclaration : item;
     return declaration?.type === 'FunctionDeclaration' || declaration?.type === 'ImportDeclaration' ? [declaration] : [];
   }));
+  // #sec-check-insertion: a clause reads a constant as the value its position
+  // holds, which is the constant converted to the type of the position. One
+  // that does not convert is refused as a value of that type.
+  const asHeld = function* asHeld(constant: Value, type: TypeRecord | undefined): PlainEvaluator<Value> {
+    if (!type) return constant;
+    const converted = EnsureCompletion(yield* CheckedConvertValue(constant, type));
+    return converted.Type === 'normal' ? converted.Value : constant;
+  };
   // #sec-type-errors: the clauses a constant decides are evaluated once the
   // enumerations of this source text have been processed, so that a clause
   // or a constant that names an enumerator can read it.
@@ -974,6 +982,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
             } else if ((literal as { EvaluatedSource?: boolean }).EvaluatedSource) {
               undecided = true;
             }
+            value = Q(yield* asHeld(value, check.valueTypes?.get(name)));
             X(scope.CreateImmutableBinding(Value(name), Value.true));
             X(scope.InitializeBinding(Value(name), value));
           }
@@ -987,6 +996,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
               if (built.Type === 'normal') returned = built.Value as Value;
               else undecided = true;
             }
+            returned = Q(yield* asHeld(returned, check.returnType));
           }
           if (undecided) continue;
           context.LexicalEnvironment = scope;
@@ -1019,6 +1029,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
               }
             }
             try {
+              if (!unread) self = Q(yield* asHeld(self, check.thisType));
               result = unread ? EnsureCompletion(Value.true) : EnsureCompletion(yield* EvaluateRefinementPredicate(predicate, self));
             } finally {
               if (check.returnValue) PopContractReturn();

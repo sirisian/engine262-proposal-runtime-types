@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError } from '../harness.mts';
+import { evaluated, expectStaticTypeError, settledAfterJobs } from '../harness.mts';
 import { Agent, ManagedRealm, setSurroundingAgent, EnsureCompletion } from '#self';
 
 /**
@@ -78,4 +78,22 @@ test('what the clauses admit and refuse is unchanged', () => {
   // A later specialization is judged on its own arguments, not on a memo hit
   // from an earlier one.
   expectStaticTypeError(`${G}f.<4>((1 := uint32)); f.<1>((1 := uint32));`);
+});
+
+// #sec-where-clauses: a predicate holds where ToBoolean of its result is
+// *true*, so a zero, NaN and the empty String fail as *false* does.
+test('a clause holds where its value is truthy, wherever it is read', () => {
+  const outcome = (body: string): string => `(() => { try { return ${body}; } catch (e) { return e.name; } })()`;
+  // What a function returns, and what a contract that it keeps reads of its parameters.
+  const every = '[0, -0, NaN, 0n, "", 0 := uint8, 0 := float32, null, undefined, false, 1, -1n, "0", {}].map((v: any) => { try { f(v); return "T"; } catch (e) { return "F"; } }).join("")';
+  expect(evaluated(`function f(v: any): any where return { return v; } ${every};`)).toBe('FFFFFFFFFFTTTT');
+  expect(evaluated(`class B { m(v: any): any where v { return v; } } class D extends B { m(w: any): any { return w; } } const d = new D(); const f = (v: any): any => d.m(v); ${every};`)).toBe('FFFFFFFFFFTTTT');
+  expect(evaluated(`function* g(v: any): Generator.<uint8, uint8, void> where return { return v; } [${outcome('String(g(0).next().value)')}, ${outcome('String(g(1).next().value)')}].join();`)).toBe('TypeError,1');
+  expect(settledAfterJobs('async function f(v: any): Promise.<string> where return.length { return v; } f("").then(() => { globalThis.settled = "held"; }, (e) => { globalThis.settled = e.name; });')).toBe('TypeError');
+  // An application that the checker does not see.
+  expect(evaluated(`class C<N: uint8> where N {} const D: any = C; [${outcome('typeof new D.<0>()')}, ${outcome('typeof new D.<1>()')}].join();`)).toBe('TypeError,object');
+  expect(evaluated(`class B { m<N: uint8>(): uint8 where N { return 1; } } class D extends B { m<M: uint8>(): uint8 { return 2; } } const d: any = new D(); [${outcome('String(d.m.<0>())')}, ${outcome('String(d.m.<1>())')}].join();`)).toBe('TypeError,2');
+  // The filter of a specialized case.
+  expect(evaluated('function f<N: uint8>(): string { return "owner"; } function f<const M>(): string where M { return "case"; } [f.<0>(), f.<1>()].join();')).toBe('owner,case');
+  expect(evaluated('class C<N: uint8> { t: string = "owner"; } class C<const M> where M { t: string = "case"; } [new C.<0>().t, new C.<1>().t].join();')).toBe('owner,case');
 });

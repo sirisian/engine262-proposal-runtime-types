@@ -103,3 +103,11 @@ test('a relation to an enclosing value generic reaches a nested clause', () => {
 test('an ordinary branch is not narrowed by a relation', () => {
   expect(evaluated("function f(a: uint8, b: uint8) { if (a < b) { if (a >= b) {} } } 'ok';")).toBe('ok');
 });
+
+test('the message shows a relation as the source writes it', () => {
+  const f = (clauses: string): string => `function f(x: uint8, y: uint8): uint8 ${clauses} { return x; }`;
+  expect(verdictOf(f('where return > x where return < x'))).toContain('the "return < x" test can never succeed');
+  expect(verdictOf(f('where return < x where x <= return'))).toContain('the "x <= return" test can never succeed');
+  expect(verdictOf(f('where return < x where return < x'))).toContain('the "return < x" test can never fail');
+  expect(verdictOf('type P = { a: uint8, b: uint8 } where this.a < this.b where this.b < this.a;')).toContain('the "this.b < this.a" test can never succeed');
+});

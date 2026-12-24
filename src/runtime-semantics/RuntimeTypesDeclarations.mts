@@ -3723,7 +3723,7 @@ function* SpecializeBoundClass(declaration: ParseNode.ClassDeclaration, frame: M
         } finally {
           EndFragmentEvaluation();
         }
-        if (verdict === Value.false || verdict === Value.undefined || verdict === Value.null) {
+        if (ToBoolean(verdict) === Value.false) {
           return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
         }
       }

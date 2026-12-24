@@ -42,7 +42,7 @@ import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumeri
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
-import { ApplyValidateHook, HasMetaHooks, MetaTypeClaiming, CheckedConvertValue, CrossBareValueIntoParameterization, GoverningMetaTypes, LookupClassType, MetaTypeGoverns, MetadataPortion, RegisteredEnumOf } from '../abstract-ops/runtime-types.mts';
+import { ApplyValidateHook, HasMetaHooks, MetaTypeClaiming, CheckedConvertValue, CrossBareValueIntoParameterization, GoverningMetaTypes, LookupClassType, MetaTypeGoverns, MetadataPortion, RefinedType, RegisteredEnumOf } from '../abstract-ops/runtime-types.mts';
 import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
 import { isTokenStream } from '../intrinsics/TokenStream.mts';
 import { MetadataObjectFor } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
@@ -2576,6 +2576,9 @@ export function* InferGenericBindingsFrom(
               return Throw.TypeError('$1 is not assignable to $2', Value(displayType(el.Type)), Value(displayType(constraint.Element)));
             }
           }
+        } else if (tp.IsValueParameter && bound.Kind === 'literal' && RefinedType(constraint) !== constraint) {
+          // #sec-where-clauses: a constant enters a refinement at the type it refines, a default as a written argument does.
+          bound = { ...bound, Value: Q(yield* CheckedConvertValue(bound.Value as Value, constraint)), Base: constraint } as TypeRecord;
         } else if (!Q(yield* ConstraintAdmits(bound, constraint)) && !literalArmsFit(bound, constraint)) {
           return Throw.TypeError('$1 is not assignable to $2', Value(displayType(bound)), Value(displayType(constraint)));
         }
@@ -7381,7 +7384,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
                 for (const clause of classClauses) {
                   const reference = Q(yield* Evaluate(clause.RefinementPredicate as never));
                   const verdict = Q(yield* GetValue(reference as never));
-                  if (verdict === Value.false || verdict === Value.undefined || verdict === Value.null) {
+                  if (ToBoolean(verdict) === Value.false) {
                     return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
                   }
                 }

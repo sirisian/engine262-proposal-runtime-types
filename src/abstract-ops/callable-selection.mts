@@ -35,7 +35,7 @@ import { IsFamilyConstraintEvaluationFailure } from '../type-system/runtime.mts'
 import { DispatchSignaturesOf, classFrameOfMethod, SignaturesOf, InferGenericCallBindings, functionTypeParameters, functionWhereClauses, SpecializationWhereHolds, classFrameOfObject, CheckedConvertValue } from './runtime-types.mts';
 import { SetCasePlacement, NamedCallArguments, NamedCallItemsOf, CheckedNumberViewOf, SelectedNamedArguments } from './named-call.mts';
 import {
-  Throw, Value, Q, Call, CreateBuiltinFunction, EnsureCompletion, GetValue, ExecutionContext, surroundingAgent, type PlainEvaluator, type ValueEvaluator,
+  Throw, Value, Q, Call, CreateBuiltinFunction, EnsureCompletion, GetValue, ToBoolean, ExecutionContext, surroundingAgent, type PlainEvaluator, type ValueEvaluator,
 } from '#self';
 
 type Argument = TypeRecord | number;
@@ -377,7 +377,7 @@ export function* SelectClassCase(primary: Declaration, cases: readonly Declarati
           } finally {
             EndFragmentEvaluation();
           }
-          if (verdict === Value.false || verdict === Value.undefined || verdict === Value.null) {
+          if (ToBoolean(verdict) === Value.false) {
             holds = false;
             break;
           }
