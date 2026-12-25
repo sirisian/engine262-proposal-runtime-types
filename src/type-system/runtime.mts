@@ -7,7 +7,7 @@ import type { PrivateEnvironmentRecord } from '../execution-context/PrivateEnvir
 import { EnvironmentRecord, DeclarativeEnvironmentRecord, FunctionEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity } from '../execution-context/Environment.mts';
 import { TypeNameEnvironmentFor } from '../execution-context/TypeNames.mts';
 import { isRationalObject, rationalWidthOf } from '../intrinsics/Rational.mts';
-import { FamilyCasesOf, SpecializedClassConstructor, ResolveInterfaceDeclaration, InterfaceTypeContextOf, IsPendingInterfaceShape } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { ApplyClassToRecords, ExtendAppliedInterface, FamilyCasesOf, InterfaceOpenApplicationsOf, InterfaceOpenBasesOf, SpecializedClassConstructor, ResolveInterfaceDeclaration, InterfaceTypeContextOf, IsPendingInterfaceShape } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { sourceTextOf } from '../parser/TokensOf.mts';
 import { FirstEvaluabilityViolation } from '../static-semantics/PreprocessorEvaluability.mts';
 import { wrappedParse } from '../parse.mts';
@@ -47,6 +47,10 @@ import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
 import { isTokenStream } from '../intrinsics/TokenStream.mts';
 import { MetadataObjectFor } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { ResolveConstructorOperand, GenericClassDeclarationOf, MaterializeSpecialization, ClassTypeEnvironmentOf, ClassTypeContextOf, ClassCaseApplication } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import {
+  CollectOpenApplications, CompleteOpenApplication, OpenApplicationRecord, OpenArgumentHasDomain, RetainOpenApplication,
+  type OpenBinding, type OpenCallee, type OpenGuard,
+} from './open-applications.mts';
 import { CompositeMembership } from './composite-membership.mts';
 import { BuilderOperand, WithBuilderCalls } from './recursive-builders.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
@@ -56,12 +60,12 @@ import { EvaluateGenericSource } from './check-pass.mts';
 import type { GenericTypeCapture, TypeParameterRecord } from './records.mts';
 import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
 import { BuilderEvaluabilityViolation } from './builder-evaluability.mts';
-import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { DecidingClauses, ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-library.mts';
 import type { ParameterRecord, SignatureRecord, TupleElementRecord, TypeRecord } from './records.mts';
 import { joinTypes } from './logical-types.mts';
 import { literalFitsNumericType, scalarContribution, scalarDomain, keyAdmittedBy } from './literal-fit.mts';
-import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setCompositeInterfaceForm, compositeTreeShape, ArgumentWeight, GROWING_APPLICATION_LIMIT, setDeferredOperatorImpl, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
+import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setCompositeInterfaceForm, compositeTreeShape, ArgumentWeight, GROWING_APPLICATION_LIMIT, setDeferredOperatorImpl, isOpenType, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
 import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
 } from './budget.mts';
@@ -673,9 +677,11 @@ export function* InCapturedTypeContext<T>(captured: CapturedTypeContext, action:
   if (captured.ScriptOrModule) context.ScriptOrModule = captured.ScriptOrModule;
   if (captured.TypeParameterFrame) pushTypeParameterFrame(copyTypeParameterFrame(captured.TypeParameterFrame));
   if (bindings) pushTypeParameterFrame(copyTypeParameterFrame(bindings));
+  const endCollection = CollectOpenApplications(undefined);
   try {
     return yield* action();
   } finally {
+    endCollection();
     typeParameterFrames.splice(0, typeParameterFrames.length, ...frames);
     context.LexicalEnvironment = environment;
     context.VariableEnvironment = variableEnvironment;
@@ -1005,33 +1011,40 @@ export function packElementAdmits(record: TypeRecord, elementBound: TypeRecord):
  * does. A constraint that is no collection at all is a type error
  * (#sec-variadic-parameters).
  */
-export function packConstraintRefuses(elements: readonly TypeRecord[], constraint: TypeRecord): boolean {
+export function packConstraintRefuses(elements: readonly TypeRecord[], constraint: TypeRecord, open?: OpenBinding): boolean {
+  const refuses = (e: TypeRecord, bound: TypeRecord): boolean => {
+    if (packElementAdmits(e, bound)) return false;
+    if (!open || !isOpenType(e)) return true;
+    open.Unjudged = true;
+    return false;
+  };
   if (constraint.Kind === 'array') {
     const extent = (constraint as { Extent?: number | null }).Extent;
     if (typeof extent === 'number' && elements.length !== extent) {
       return true;
     }
-    return elements.some((e) => !packElementAdmits(e, constraint.Element));
+    return elements.some((e) => refuses(e, constraint.Element));
   }
   if (constraint.Kind === 'tuple') {
     if (constraint.Elements.some((e) => e.Rest)) {
       const element = restElementType(constraint);
-      return elements.some((e) => !packElementAdmits(e, element));
+      return elements.some((e) => refuses(e, element));
     }
     if (elements.length !== constraint.Elements.length) {
       return true;
     }
-    return elements.some((e, i) => !packElementAdmits(e, constraint.Elements[i]!.Type));
+    return elements.some((e, i) => refuses(e, constraint.Elements[i]!.Type));
   }
   return true;
 }
 
 /** Place a concrete value pack in its collection domain before converting its
  * elements. A tuple can give two identical source literals different domains. */
-export function valuePackDomains(values: readonly TypeRecord[], constraint: TypeRecord): readonly TypeRecord[] | null {
+export function valuePackDomains(values: readonly TypeRecord[], constraint: TypeRecord,
+  admits: (value: TypeRecord, domain: TypeRecord) => boolean = packElementAdmits): readonly TypeRecord[] | null {
   if (constraint.Kind === 'array') {
     if (typeof constraint.Extent === 'number' && constraint.Extent !== values.length) return null;
-    return values.every((value) => packElementAdmits(value, constraint.Element))
+    return values.every((value) => admits(value, constraint.Element))
       ? values.map(() => constraint.Element) : null;
   }
   if (constraint.Kind !== 'tuple') return null;
@@ -1042,22 +1055,22 @@ export function valuePackDomains(values: readonly TypeRecord[], constraint: Type
     const targets: TypeRecord[] = [];
     for (const [i, value] of values.entries()) {
       const target = TupleStorageTypeAt(shape, i, values.length);
-      if (!target || !packElementAdmits(value, target)) return null;
+      if (!target || !admits(value, target)) return null;
       targets.push(target);
     }
     return targets;
   }
   const segments = constraint.Elements;
   const counts = SequenceAssignment(segments.map((e) => ({ Rest: e.Rest, Optional: e.Initial !== 'none' })), values.length,
-    (i, k) => segments[k].Rest || packElementAdmits(values[i], segments[k].Type),
-    (start, count, k) => !segments[k].Rest || valuePackDomains(values.slice(start, start + count), segments[k].Type) !== null);
+    (i, k) => segments[k].Rest || admits(values[i], segments[k].Type),
+    (start, count, k) => !segments[k].Rest || valuePackDomains(values.slice(start, start + count), segments[k].Type, admits) !== null);
   if (counts === 'unmatched') return null;
   const targets: TypeRecord[] = [];
   for (const [i, count] of counts.entries()) {
     if (!count) continue;
     const segment = segments[i];
     if (segment.Rest) {
-      const nested = valuePackDomains(values.slice(targets.length, targets.length + count), segment.Type);
+      const nested = valuePackDomains(values.slice(targets.length, targets.length + count), segment.Type, admits);
       if (!nested) return null;
       for (const target of nested) targets.push(target);
     } else targets.push(segment.Type);
@@ -1067,13 +1080,20 @@ export function valuePackDomains(values: readonly TypeRecord[], constraint: Type
 
 /** A default supplies tuple elements just as a written spread does. Store the
  * admitted constants in a plain argument tuple, before any consumer keys it. */
-function* AdmitValuePack(pack: TypeRecord, constraint: TypeRecord | null, name: string): PlainEvaluator<TypeRecord> {
+function* AdmitValuePack(pack: TypeRecord, constraint: TypeRecord | null, name: string, open?: OpenBinding): PlainEvaluator<TypeRecord> {
   const values = pack.Kind === 'tuple' ? spreadElementsOf(pack) : null;
-  if (!values || values.some((v) => v.Kind !== 'literal' && v.Kind !== 'parameter')) {
+  if (!values || values.some((v) => v.Kind !== 'literal' && !(open && isOpenType(v)))) {
     return Throw.TypeError('$1 requires a fixed tuple of value arguments', Value(name));
   }
-  const targets = constraint ? valuePackDomains(values, constraint) : null;
+  // An element that is a parameter without an argument holds its place, and
+  // is judged when specialization supplies the argument.
+  const targets = constraint ? valuePackDomains(values, constraint, (value, domain) => isOpenType(value) || packElementAdmits(value, domain)) : null;
   if (constraint && !targets) return Throw.TypeError('$1 is not assignable to $2', Value(displayType(pack)), Value(displayType(constraint)));
+  for (const [i, value] of targets ? values.entries() : []) {
+    if (!isOpenType(value)) continue;
+    const unconverted = Q(yield* OpenArgumentHasDomain(value, targets![i]));
+    if (!unconverted) open!.Unjudged = open!.Undetermined = true;
+  }
   return yield* AdmittedValuePackElements(values, targets);
 }
 
@@ -1210,13 +1230,14 @@ export function* BindTypeArgumentRecordsInto(
   parameterRecords?: readonly TypeParameterRecord[],
   computedKinds?: readonly (boolean | undefined)[],
   defaulted?: Set<ParseNode.TypeParameter>,
+  open?: OpenBinding,
 ): PlainEvaluator<TypeRecord[]> {
   const context = surroundingAgent.runningExecutionContext;
   const savedEnvironment = context.LexicalEnvironment;
   const parameterEnvironment = NewTypeParameterEnvironment(savedEnvironment, params, frame);
   context.LexicalEnvironment = parameterEnvironment;
   try {
-    return yield* BindTypeArgumentRecordsInParameterEnvironment(params, records, names, frame, applied, interfaceIdentity, parameterRecords, computedKinds, defaulted);
+    return yield* BindTypeArgumentRecordsInParameterEnvironment(params, records, names, frame, applied, interfaceIdentity, parameterRecords, computedKinds, defaulted, open);
   } finally {
     context.LexicalEnvironment = savedEnvironment;
   }
@@ -1232,8 +1253,11 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
   parameterRecords?: readonly TypeParameterRecord[],
   computedKinds?: readonly (boolean | undefined)[],
   defaulted?: Set<ParseNode.TypeParameter>,
+  open: OpenBinding = { Unjudged: false, Undetermined: false },
 ): PlainEvaluator<TypeRecord[]> {
-  const entries = records.map((record, i) => ({ record, name: names[i], value: computedKinds?.[i] }));
+  const entries = records.map((record, i) => ({ record, name: names[i], value: computedKinds?.[i], open: isOpenType(record) }));
+  // Which pack an open element joins depends on the element.
+  if (entries.some((e) => e.open) && params.filter((q) => q.IsVariadic).length > 1) open.Unjudged = open.Undetermined = true;
   const elementBounds: (TypeRecord | null)[] = [];
   for (const q of params) {
     let bound: TypeRecord | null = null;
@@ -1256,7 +1280,7 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
     entries,
     entries.map((e) => e.name),
     (j, e) => (e.value === undefined || e.value === !!params[j].IsValueParameter)
-      && (!elementBounds[j] || packElementAdmits(e.record, elementBounds[j]!)),
+      && (!elementBounds[j] || e.open || packElementAdmits(e.record, elementBounds[j]!)),
   );
   if (!assigned.ok) {
     return typeArgumentBindingError(assigned.kind, applied, (assigned as { name?: string }).name);
@@ -1315,8 +1339,8 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
         record = { Kind: 'tuple', Elements: run.map((e) => ({ Type: e.record, Rest: false, Initial: 'none' })) };
       }
       if (q.IsValueParameter) {
-        record = Q(yield* AdmitValuePack(record, constraint, name ?? applied));
-      } else if (constraint && packConstraintRefuses(record.Elements.map((e) => e.Type), constraint)) {
+        record = Q(yield* AdmitValuePack(record, constraint, name ?? applied, open));
+      } else if (constraint && packConstraintRefuses(record.Elements.map((e) => e.Type), constraint, open)) {
         return Throw.TypeError('$1 is not assignable to $2', Value(displayType(record)), Value(displayType(constraint)));
       }
     } else {
@@ -1338,7 +1362,16 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
       }
       // A literal type supplied for T: type extends U must satisfy U
       // unchanged. Only a value parameter converts the literal's value.
-      if (q.IsValueParameter && record.Kind === 'literal' && constraint) {
+      if (constraint && (isOpenType(record) || isOpenType(constraint))) {
+        // #sec-bindtypearguments: an argument that is a parameter without an
+        // argument of its own is judged when specialization supplies one.
+        if (q.IsValueParameter) {
+          const unconverted = Q(yield* OpenArgumentHasDomain(record, constraint));
+          if (!unconverted) open.Unjudged = open.Undetermined = true;
+        } else {
+          open.Unjudged ||= constraint.Kind === 'family-pattern' || !IsAssignable(record, constraint);
+        }
+      } else if (q.IsValueParameter && record.Kind === 'literal' && constraint) {
         const converted = EnsureCompletion(yield* CheckedConvertValue(record.Value as Value, constraint));
         if (converted.Type !== 'normal') {
           return Throw.TypeError('$1 is not assignable to $2', Value(displayType(record)), Value(displayType(constraint)));
@@ -1420,10 +1453,11 @@ export function* OrderNamedTypeArguments(
   argRecords: readonly TypeRecord[],
   argNames: readonly (string | undefined)[],
   typeName: string,
+  open?: OpenBinding,
 ): PlainEvaluator<readonly TypeRecord[]> {
   // A list with a VARIADIC parameter distributes by the pack rule.
   if (params.some((q) => (q as { IsVariadic?: boolean }).IsVariadic === true)) {
-    return yield* BindTypeArgumentRecords(params, argRecords, argNames, typeName);
+    return yield* BindTypeArgumentRecordsInto(params, argRecords, argNames, new Map(), typeName, undefined, undefined, undefined, undefined, open);
   }
   if (!argNames.some((n) => n !== undefined)) {
     return argRecords;
@@ -1535,9 +1569,17 @@ export function* ApplyGenericTypeDeclaration(record: TypeRecord, argumentsList: 
     || record.Declaration.type === 'TypeAliasDeclaration'));
   const parameters = record.Declaration.TypeParameters?.TypeParameterList ?? [];
   const kinds: (boolean | undefined)[] | undefined = needsComputedArgumentKinds(parameters, argumentsList) ? [] : undefined;
+  const spreads: boolean[] = [];
   for (const argument of argumentsList) {
     if ((argument as { IsSpread?: boolean }).IsSpread) {
-      const elements = spreadElementsOf(Q(yield* TypeNodeToTypeRecord(argument)));
+      const spread = Q(yield* TypeNodeToTypeRecord(argument));
+      const elements = spreadElementsOf(spread);
+      if (!elements && isOpenType(spread)) {
+        spreads[records.length] = true;
+        records.push(openSpreadOperand(spread));
+        names.push(undefined);
+        continue;
+      }
       if (!elements) return Throw.TypeError('$1', Value('a spread type argument must be a tuple or an array of stated extent'));
       records.push(...elements);
       names.push(...elements.map(() => undefined));
@@ -1549,10 +1591,39 @@ export function* ApplyGenericTypeDeclaration(record: TypeRecord, argumentsList: 
       names.push(typeArgumentNameOf(argument));
     }
   }
+  if (spreads.length) {
+    const application = OpenApplicationRecord(openCalleeOf(record), records, names, spreads);
+    RetainOpenApplication(application);
+    return application;
+  }
   if (record.Declaration.type === 'TypeAliasDeclaration') {
     return yield* InstantiateGenericAlias(record.Declaration, records, record, names, kinds);
   }
   return yield* InstantiateGenericInterface(record, records, names, kinds);
+}
+
+/** `...J` where nothing has bound the pack `J`: a tuple of whatever it holds, spliced once it is known. */
+function openSpreadOperand(pack: TypeRecord): TypeRecord {
+  return { Kind: 'tuple', Elements: [{ Type: pack, Rest: true, Initial: 'none' }] };
+}
+
+/** How an application of a generic alias or interface is bound when its open arguments are known. */
+function openCalleeOf(record: TypeRecord): OpenCallee {
+  Assert(record.Kind === 'nominal' && (record.Declaration.type === 'InterfaceDeclaration' || record.Declaration.type === 'TypeAliasDeclaration'));
+  const { Declaration } = record;
+  return { Identity: record.DeclarationIdentity ?? Declaration, Name: Declaration.BindingIdentifier.name, Record: record,
+    Apply: Declaration.type === 'TypeAliasDeclaration' ? (args, names) => InstantiateGenericAlias(Declaration, args, record, names)
+      : (args, names) => InstantiateGenericInterface(record, args, names) };
+}
+
+/** The parameters that an application's arguments leave open. */
+function openParametersOf(frame: ReadonlyMap<string, TypeRecord>): ReadonlySet<string> {
+  return new Set([...frame].filter(([, bound]) => isOpenType(bound)).map(([name]) => name));
+}
+
+/** Whether a clause reads a parameter whose argument is not known yet. */
+function clauseIsOpen(clause: ParseNode.WhereClause, open: ReadonlySet<string>): boolean {
+  return open.size > 0 && FreeReferences(clause.RefinementPredicate as never).some((reference) => open.has(reference.name));
 }
 
 /** Bind an interface application in the context of its actual declaration binding. */
@@ -1571,9 +1642,11 @@ export function* InstantiateGenericInterface(
   const declaration = record.Declaration;
   const captured = InterfaceTypeContextOf(record);
   Assert(captured !== undefined);
+  const open: OpenBinding = { Unjudged: false, Undetermined: false };
+  const parameters = declaration.TypeParameters?.TypeParameterList ?? [];
   const apply = function* (): PlainEvaluator<TypeRecord> {
-    const bound = Q(yield* BindTypeArgumentRecordsInto(declaration.TypeParameters?.TypeParameterList ?? [],
-      argumentsList, names, new Map(), declaration.BindingIdentifier.name, record.DeclarationIdentity, undefined, computedKinds));
+    const bound = Q(yield* BindTypeArgumentRecordsInto(parameters,
+      argumentsList, names, new Map(), declaration.BindingIdentifier.name, record.DeclarationIdentity, undefined, computedKinds, undefined, open));
     const bad = badKindedArgument(record, bound);
     if (bad) {
       return bad.kind === 'not-generic'
@@ -1584,7 +1657,110 @@ export function* InstantiateGenericInterface(
     }
     return { ...record, Arguments: bound };
   };
-  return yield* InCapturedTypeContext(captured, () => EvaluateWithTypeBudget(declaration.BindingIdentifier.name, apply()));
+  const applied = Q(yield* InCapturedTypeContext(captured, () => EvaluateWithTypeBudget(declaration.BindingIdentifier.name, apply())));
+  Assert(applied.Kind === 'nominal');
+  if (open.Unjudged) {
+    const application = OpenApplicationRecord(openCalleeOf(record), argumentsList, names);
+    RetainOpenApplication(application);
+    if (open.Undetermined) return application;
+  }
+  // The interface was evaluated once, with its parameters standing for
+  // themselves. What its members and its heritage could not judge then is
+  // judged with these arguments.
+  const bindings = new Map(parameters.map((parameter, i) => [parameter.BindingIdentifier.name, applied.Arguments[i] as TypeRecord]));
+  const bind = (type: TypeRecord): TypeRecord => substituteFreeTypeParameters(type, bindings, parameters)!;
+  for (const { Application, Guards } of InterfaceOpenApplicationsOf(record)) {
+    const application = { ...Application, Operands: Application.Operands.map((operand) => bind(operand as TypeRecord)) };
+    const undecided: OpenGuard[] = [];
+    let owed = true;
+    for (const guard of Guards) {
+      const held = { ...guard, Bindings: new Map([...guard.Bindings].map(([name, bound]) => [name, bind(bound)])) };
+      if (clauseIsOpen(guard.Clause, openParametersOf(held.Bindings))) {
+        undecided.push(held);
+      } else {
+        const holds = Q(yield* GuardHolds(held));
+        owed &&= holds;
+      }
+    }
+    if (!owed) continue;
+    if (undecided.length > 0 || application.Operands.some((operand) => isOpenType(operand))) {
+      RetainOpenApplication(application, undecided);
+    } else if (openApplicationDepth < GROWING_APPLICATION_LIMIT) {
+      openApplicationDepth += 1;
+      try {
+        Q(yield* CompleteOpenApplication(application));
+      } finally {
+        openApplicationDepth -= 1;
+      }
+    }
+  }
+  const bases: TypeRecord[] = [];
+  for (const base of InterfaceOpenBasesOf(record)) {
+    const application = { ...base, Operands: base.Operands.map((operand) => bind(operand as TypeRecord)) };
+    if (application.Operands.some((operand) => isOpenType(operand))) {
+      const outer = OpenApplicationRecord(openCalleeOf(record), argumentsList, names);
+      RetainOpenApplication(outer);
+      return outer;
+    }
+    const completed = Q(yield* CompleteOpenApplication(application));
+    if (completed) bases.push(completed);
+  }
+  if (bases.length === 0) return applied;
+  return ExtendAppliedInterface(applied, bases)
+    ?? Throw.TypeError('$1 cannot extend $2: it is not an interface or a type with a structural form', Value(declaration.BindingIdentifier.name), Value(bases.map((base) => displayType(base)).join(', ')));
+}
+
+// An application of an interface whose members apply it to growing arguments
+// is completed as far as a program reads it.
+let openApplicationDepth = 0;
+
+const memberClauses = new WeakMap<ParseNode, readonly ParseNode.WhereClause[]>();
+/** The clauses of the members that the type of an alias writes which decide, for the alias's arguments, whether a member can be called at all. */
+function memberClausesOf(declaration: ParseNode.TypeAliasDeclaration): readonly ParseNode.WhereClause[] {
+  let known = memberClauses.get(declaration);
+  if (!known) {
+    const found: ParseNode.WhereClause[] = [];
+    const visit = (node: ParseNode): void => {
+      if (node.type === 'MethodSignature') found.push(...DecidingClauses(node, declaration.TypeParameters?.TypeParameterList ?? []));
+      for (const [key, child] of Object.entries(node)) {
+        if (key === 'parent' || key === 'location') continue;
+        for (const part of Array.isArray(child) ? child : [child]) if (part && typeof part === 'object' && 'type' in part) visit(part as ParseNode);
+      }
+    };
+    visit(declaration.Type);
+    memberClauses.set(declaration, known = found);
+  }
+  return known;
+}
+
+/** #sec-generic-where: whether the clauses of a member of an object type let it be called for the arguments of the declarations around it. */
+function* MemberIsOffered(member: ParseNode.MethodSignature): PlainEvaluator<boolean> {
+  const parameters: ParseNode.TypeParameter[] = [];
+  for (let at: ParseNode | undefined = member.parent; at; at = at.parent) {
+    parameters.push(...((at as { TypeParameters?: ParseNode.TypeParameters | null }).TypeParameters?.TypeParameterList ?? []));
+  }
+  const open = openParametersOf(currentTypeParameterFrame() ?? new Map());
+  for (const clause of DecidingClauses(member, parameters)) {
+    if (clauseIsOpen(clause, open)) continue;
+    const holds = Q(yield* EvaluateRefinementPredicate(clause.RefinementPredicate, Value.undefined));
+    if (!holds) return false;
+  }
+  return true;
+}
+
+/** #sec-generic-where: whether a member can be called at all for the arguments of the declaration around it. */
+function* GuardHolds({ Clause, Parameters, Bindings, Context }: OpenGuard): PlainEvaluator<boolean> {
+  const frame = new Map<string, TypeRecord>();
+  for (const parameter of Parameters) {
+    const { name } = parameter.BindingIdentifier;
+    const bound = Bindings.get(name);
+    if (bound && !isOpenType(bound)) Q(yield* BindTypeParameterTyped(frame, name, bound, parameter));
+  }
+  return yield* InCapturedTypeContext(Context, () => {
+    const context = surroundingAgent.runningExecutionContext;
+    context.LexicalEnvironment = NewTypeParameterEnvironment(context.LexicalEnvironment, Parameters, frame);
+    return EvaluateRefinementPredicate(Clause.RefinementPredicate, Value.undefined);
+  }, frame);
 }
 
 export function* InstantiateGenericAlias(
@@ -1605,7 +1781,7 @@ export function* InstantiateGenericAlias(
     pushTypeParameterFrame(new Map(captured.Bindings));
   }
   try {
-    return yield* InstantiateGenericAliasInContext(declaration, argRecords, argNames, captured?.Bindings ?? currentTypeParameterFrame() ?? new Map(), computedKinds);
+    return yield* InstantiateGenericAliasInContext(declaration, argRecords, argNames, captured?.Bindings ?? currentTypeParameterFrame() ?? new Map(), computedKinds, descriptor);
   } finally {
     context.LexicalEnvironment = savedEnvironment;
     if (savedFrames) typeParameterFrames.splice(0, typeParameterFrames.length, ...savedFrames);
@@ -1618,6 +1794,7 @@ function* InstantiateGenericAliasInContext(
   argNames: readonly (string | undefined)[],
   captures: ReadonlyMap<string, TypeRecord>,
   computedKinds?: readonly (boolean | undefined)[],
+  descriptor?: TypeRecord,
 ): PlainEvaluator<TypeRecord> {
   const params = declaration.TypeParameters?.TypeParameterList ?? [];
   // proposal-runtime-types #sec-evaluation-budget: instantiating an alias is
@@ -1648,7 +1825,9 @@ function* InstantiateGenericAliasInContext(
       );
     }
     const frame = new Map<string, TypeRecord>();
-    argRecords = Q(yield* BindTypeArgumentRecordsInto(params, argRecords, argNames, frame, declaration.BindingIdentifier.name, undefined, undefined, computedKinds));
+    const open: OpenBinding = { Unjudged: false, Undetermined: false };
+    const written = argRecords;
+    argRecords = Q(yield* BindTypeArgumentRecordsInto(params, argRecords, argNames, frame, declaration.BindingIdentifier.name, undefined, undefined, computedKinds, undefined, open));
     // A value generic binds as a value of its domain, as a function's or a
     // class's does, so a clause reading it compares like with like.
     for (const parameter of params) {
@@ -1663,6 +1842,22 @@ function* InstantiateGenericAliasInContext(
     let selectedType: ParseNode.Type = declaration.Type;
     let caseFrame: Map<string, TypeRecord> | undefined;
     const aliasCases = FamilyCasesOf(declaration);
+    const openParameters = openParametersOf(frame);
+    if (descriptor && openParameters.size > 0) {
+      // Which case applies, what a refinement asks of a value and which members
+      // can be called are settled by the arguments; a clause over the
+      // parameters alone leaves the type as it is written.
+      const clauses = declaration.WhereClauses ?? [];
+      const settled = aliasCases.length > 0 || clauses.some((clause) => mentionsThis([clause]))
+        || memberClausesOf(declaration).some((clause) => clauseIsOpen(clause, openParameters));
+      open.Undetermined ||= settled;
+      open.Unjudged ||= settled || clauses.some((clause) => clauseIsOpen(clause, openParameters));
+      if (open.Unjudged) {
+        const application = OpenApplicationRecord(openCalleeOf(descriptor), written, argNames);
+        RetainOpenApplication(application);
+        if (open.Undetermined) return application;
+      }
+    }
     if (aliasCases.length > 0) {
       const selected = Q(yield* SelectClassCase(declaration as never, aliasCases as never, argRecords));
       if (selected) {
@@ -1715,7 +1910,7 @@ function* InstantiateGenericAliasInContext(
         : null;
       if (clauses && clauses.length > 0) {
         for (const clause of clauses) {
-          if (mentionsThis([clause])) continue;
+          if (mentionsThis([clause]) || clauseIsOpen(clause, openParameters)) continue;
           if (GenericWhereVerified(clause, frame)) continue;
           const holds = Q(yield* EvaluateRefinementPredicate(clause.RefinementPredicate, Value.undefined));
           if (holds === false) {
@@ -2552,6 +2747,11 @@ export function* InferGenericBindingsFrom(
             return Throw.TypeError('the type parameter $1 of $2 is not determined by the arguments and has no default; supply it explicitly with $2.<...>', Value(paramName), Value(owner ?? 'the declaration'));
           }
         }
+      }
+      // #sec-parameter-kinds: arguments that supply different values supply
+      // none, and the call has to state it.
+      if (tp.IsValueParameter && !tp.IsVariadic && bound.Kind === 'union') {
+        return Throw.TypeError('$1 requires a value argument', Value(paramName));
       }
       // spec sec-computed-constraints: the binding is checked against its
       // evaluated constraint, as any binding is. A mismatched argument fails here
@@ -6416,9 +6616,43 @@ function declarationNamed(from: ParseNode, name: string): ParseNode | null {
   return null;
 }
 
-function pendingComputedType(node: ParseNode.ComputedType): TypeRecord | undefined {
-  const record = deferredFamilyDefault(node, lookupTypeParameter) ?? deferredOverUnboundParameter(node, lookupTypeParameter);
-  return record && { ...record, DefaultEnvironment: surroundingAgent.runningExecutionContext.LexicalEnvironment } as TypeRecord;
+const openComputedTypes = new WeakMap<EnvironmentRecord, WeakMap<ParseNode, object>>();
+/** A call that reads a parameter without an argument is carried, and evaluated by _resolve_ once each parameter it reads has one. */
+function pendingComputedType(node: ParseNode.ComputedType,
+  resolve: () => PlainEvaluator<TypeRecord> = () => TypeNodeToTypeRecord(node)): TypeRecord | undefined {
+  const context = surroundingAgent.runningExecutionContext;
+  const Environment = context.LexicalEnvironment;
+  const family = deferredFamilyDefault(node, lookupTypeParameter);
+  if (family) return { ...family, DefaultEnvironment: Environment } as TypeRecord;
+  const record = deferredOverUnboundParameter(node, lookupTypeParameter);
+  if (record?.Kind !== 'deferred') return undefined;
+  let identities = openComputedTypes.get(Environment);
+  if (!identities) openComputedTypes.set(Environment, identities = new WeakMap());
+  let Identity = identities.get(node);
+  if (!Identity) identities.set(node, Identity = {});
+  const parameters = record.OperandNames!.map((name) => typeParameterDeclaredAs(name, node));
+  const captured: CapturedTypeContext = { Environment, PrivateEnvironment: context.PrivateEnvironment, TypeParameterFrame: currentTypeParameterFrame(),
+    TypeParameterList: parameters.filter((parameter) => parameter !== undefined), Realm: context.Realm, ScriptOrModule: context.ScriptOrModule };
+  const application = OpenApplicationRecord({ Identity, Name: node.sourceText, Record: record,
+    * Apply(args) {
+      const bindings = new Map<string, TypeRecord>();
+      for (const [i, name] of record.OperandNames!.entries()) {
+        Q(yield* BindTypeParameterTyped(bindings, name, args[i]!, parameters[i]));
+      }
+      return yield* InCapturedTypeContext(captured, resolve, bindings);
+    } }, record.Operands as readonly TypeRecord[]);
+  RetainOpenApplication(application);
+  return application;
+}
+
+/** The type parameter that _name_ denotes where _node_ is written. */
+function typeParameterDeclaredAs(name: string, node: ParseNode): ParseNode.TypeParameter | undefined {
+  for (let at: ParseNode | undefined = node; at; at = at.parent) {
+    const list = (at as { TypeParameters?: ParseNode.TypeParameters | null }).TypeParameters?.TypeParameterList;
+    const declared = Array.isArray(list) ? list.find((parameter) => parameter.BindingIdentifier.name === name) : undefined;
+    if (declared) return declared;
+  }
+  return undefined;
 }
 
 /** A scalar default is an argument at its declared kind. A constraint or pack default denotes a type. */
@@ -6439,7 +6673,7 @@ export function* ResolveWrittenTypeArgument(argument: ParseNode.Type, parameter?
     return yield* TypeNodeToTypeRecord(argument, (parameter.Arity ?? 0) > 0);
   }
   if ((recordKind || parameter?.IsValueParameter) && core.type === 'ComputedType' && !(argument as { IsSpread?: boolean }).IsSpread) {
-    const deferred = pendingComputedType(core);
+    const deferred = pendingComputedType(core, () => ResolveWrittenTypeArgument(argument, parameter));
     if (deferred) return deferred;
     const completion = EnsureCompletion(yield* evaluateComputedType(core, true));
     if (completion.Type !== 'normal') return completion;
@@ -6799,6 +7033,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         && needsComputedArgumentKinds(parameters, node.TypeArguments.TypeArgumentList) ? [] : undefined;
       const argRecords: TypeRecord[] = [];
       const argNames2: (string | undefined)[] = [];
+      const openSpreads: boolean[] = [];
       if (node.TypeArguments) {
         for (const argNode of node.TypeArguments.TypeArgumentList) {
           // #sec-type-references: a SPREAD argument splices its tuple's elements
@@ -6806,6 +7041,12 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           if ((argNode as { IsSpread?: boolean }).IsSpread) {
             const spreadRecord = Q(yield* TypeNodeToTypeRecord(argNode));
             const spreadElements = spreadElementsOf(spreadRecord);
+            if (!spreadElements && (sourceClass || sourceDeclaration?.type === 'InterfaceDeclaration') && isOpenType(spreadRecord)) {
+              openSpreads[argRecords.length] = true;
+              argNames2.push(undefined);
+              argRecords.push(openSpreadOperand(spreadRecord));
+              continue;
+            }
             if (!spreadElements) {
               return Throw.TypeError('$1', Value(`a spread type argument of ${name} must be a tuple or an array of stated extent`));
             }
@@ -7251,6 +7492,21 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         }
       }
       if (baseRecord) {
+        const denoted = baseRecord;
+        const written = [...argRecords];
+        const openApplication = () => {
+          const application = OpenApplicationRecord(!sourceClass && denoted.Kind === 'nominal' && denoted.Declaration.type === 'InterfaceDeclaration' ? openCalleeOf(denoted) : {
+            Identity: denoted.Kind === 'nominal' && denoted.DeclarationIdentity || denoted, Name: name, Record: denoted,
+            * Apply(args, argNames) {
+              // The class can have been evaluated since the application was written.
+              let current = classDenotation?.constructor;
+              if (!current) current = Q(yield* GetValue(ref));
+              return Q(yield* ApplyClassToRecords(current, args, argNames)) ?? { ...denoted, Arguments: args } as TypeRecord;
+            } }, written, argNames2, openSpreads);
+          RetainOpenApplication(application);
+          return application;
+        };
+        if (openSpreads.length > 0) return openApplication();
         if (asDeclaration && !node.TypeArguments) return baseRecord;
         // #sec-type-references: an alias of a completed application already has
         // its arguments. A bare alias does not apply the family a second time.
@@ -7269,6 +7525,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
         const declParamsEarly = baseRecord.Kind === 'nominal'
           ? (baseRecord.Declaration as unknown as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } })?.TypeParameters?.TypeParameterList
           : undefined;
+        const open: OpenBinding = { Unjudged: false, Undetermined: false };
         // A declaration with a VARIADIC parameter distributes its
         // arguments by the pack rule whether or not any is named.
         if (computedKinds || argNames2.some((n) => n !== undefined) || (declParamsEarly?.some((q) => (q as { IsVariadic?: boolean }).IsVariadic === true) ?? false)) {
@@ -7284,8 +7541,8 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           if (declarationEnvironment) context.LexicalEnvironment = declarationEnvironment;
           try {
             const ordered2 = Q(yield* (computedKinds
-              ? BindTypeArgumentRecordsInto(params2, argRecords, argNames2, new Map(), name, undefined, undefined, computedKinds)
-              : OrderNamedTypeArguments(params2, argRecords, argNames2, name)));
+              ? BindTypeArgumentRecordsInto(params2, argRecords, argNames2, new Map(), name, undefined, undefined, computedKinds, undefined, open)
+              : OrderNamedTypeArguments(params2, argRecords, argNames2, name, open)));
             argRecords.length = 0;
             argRecords.push(...ordered2);
           } finally {
@@ -7318,19 +7575,24 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           const bindsDefaults = declParamsC !== undefined && declParamsC.length > 0
             && !declParamsC.some((q) => (q as { IsVariadic?: boolean }).IsVariadic === true)
             && (argRecords.length > 0 || node.TypeArguments != null || !isTypeArgumentPosition);
+          const frameC = new Map<string, TypeRecord>();
           if (declParamsC && bindsDefaults) {
-            const frameC = new Map<string, TypeRecord>();
             const sourceContext = ClassTypeContextOf(value) ?? (baseRecord.Constructor && ClassTypeContextOf(baseRecord.Constructor));
             // Written arguments have already resolved in the caller. Defaults
-            // and value domains see the family that owns this application.
+            // and value domains see the family that owns this application, and
+            // the parameters that are bound before theirs.
             const parameterType = function* (source: ParseNode.Type): PlainEvaluator<TypeRecord> {
-              if (sourceContext) return yield* InCapturedTypeContext(sourceContext, () => ResolveTypeParameterSource(source), frameC);
               const context = surroundingAgent.runningExecutionContext;
+              const resolve = () => {
+                context.LexicalEnvironment = NewTypeParameterEnvironment(context.LexicalEnvironment, declParamsC, frameC);
+                return ResolveTypeParameterSource(source);
+              };
+              if (sourceContext) return yield* InCapturedTypeContext(sourceContext, resolve, frameC);
               const saved = context.LexicalEnvironment;
               context.LexicalEnvironment = ClassTypeEnvironmentOf(value) ?? saved;
               pushTypeParameterFrame(frameC);
               try {
-                return yield* ResolveTypeParameterSource(source);
+                return yield* resolve();
               } finally {
                 popTypeParameterFrame();
                 context.LexicalEnvironment = saved;
@@ -7358,40 +7620,59 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
                 } else if (!Q(yield* ConstraintAdmits(recordC, declaredC))) {
                   return Throw.TypeError('$1 is not assignable to $2', Value(displayType(recordC)), Value(displayType(declaredC)));
                 }
+              } else if (paramC.IsValueParameter && paramC.TypeParameterConstraint && isOpenType(recordC)) {
+                const declaredC = Q(yield* parameterType(paramC.TypeParameterConstraint));
+                const unconverted = Q(yield* OpenArgumentHasDomain(recordC, declaredC));
+                if (!unconverted) open.Unjudged = open.Undetermined = true;
               }
-              if (paramC.BindingIdentifier?.name) {
-                frameC.set(paramC.BindingIdentifier.name, recordC);
-              }
+              // A clause reads a value parameter as its value, as the
+              // specialization's does; the record is this binding's own.
+              if (paramC.BindingIdentifier?.name) bindTypeParameter(frameC, paramC.BindingIdentifier.name, { ...recordC }, paramC);
             }
-            // A class's own `where` clauses hold of every application, an
-            // annotation's included (round 5 follow-up, Q22): a type position
-            // in a later script, eval or Function code is judged here, as an
-            // expression application is when the class is specialized.
-            const classDeclaration = baseRecord.Declaration as unknown as { type?: string, ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } };
-            const classClauses = (classDeclaration?.type === 'ClassDeclaration' || classDeclaration?.type === 'ClassExpression')
-              ? classDeclaration.ClassTail?.WhereClauses : undefined;
-            if (classClauses?.length && frameC.size === declParamsC.length) {
-              const context = surroundingAgent.runningExecutionContext;
-              const savedEnvironment = context.LexicalEnvironment;
-              const scope = new DeclarativeEnvironmentRecord(ClassTypeEnvironmentOf(value) ?? savedEnvironment);
-              for (const [parameterName, bound] of frameC) {
-                const parameterValue = Q(yield* TypeParameterValue(bound));
-                X(scope.CreateImmutableBinding(Value(parameterName), Value.true));
-                X(scope.InitializeBinding(Value(parameterName), parameterValue));
-              }
-              context.LexicalEnvironment = scope;
-              try {
-                for (const clause of classClauses) {
-                  const reference = Q(yield* Evaluate(clause.RefinementPredicate as never));
-                  const verdict = Q(yield* GetValue(reference as never));
-                  if (ToBoolean(verdict) === Value.false) {
-                    return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
-                  }
+          } else if (declParamsC?.length === argRecords.length && node.TypeArguments) {
+            // The pack rule has bound every parameter already.
+            for (const [i, paramC] of declParamsC!.entries()) {
+              bindTypeParameter(frameC, paramC.BindingIdentifier.name, { ...argRecords[i]! }, paramC);
+            }
+          }
+          // A class's own `where` clauses hold of every application, an
+          // annotation's included (round 5 follow-up, Q22): a type position
+          // in a later script, eval or Function code is judged here, as an
+          // expression application is when the class is specialized.
+          const classDeclaration = baseRecord.Declaration as unknown as { type?: string, ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } };
+          const classClauses = (classDeclaration?.type === 'ClassDeclaration' || classDeclaration?.type === 'ClassExpression')
+            ? classDeclaration.ClassTail?.WhereClauses : undefined;
+          if (classClauses?.length && frameC.size === declParamsC?.length) {
+            const openParameters = openParametersOf(frameC);
+            const context = surroundingAgent.runningExecutionContext;
+            const savedEnvironment = context.LexicalEnvironment;
+            const scope = new DeclarativeEnvironmentRecord(ClassTypeEnvironmentOf(value) ?? savedEnvironment);
+            for (const [parameterName, bound] of frameC) {
+              if (openParameters.has(parameterName)) continue;
+              const parameterValue = Q(yield* TypeParameterValue(bound));
+              X(scope.CreateImmutableBinding(Value(parameterName), Value.true));
+              X(scope.InitializeBinding(Value(parameterName), parameterValue));
+            }
+            context.LexicalEnvironment = scope;
+            try {
+              for (const clause of classClauses) {
+                if (clauseIsOpen(clause, openParameters)) {
+                  open.Unjudged = true;
+                  continue;
                 }
-              } finally {
-                context.LexicalEnvironment = savedEnvironment;
+                const reference = Q(yield* Evaluate(clause.RefinementPredicate as never));
+                const verdict = Q(yield* GetValue(reference as never));
+                if (ToBoolean(verdict) === Value.false) {
+                  return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
+                }
               }
+            } finally {
+              context.LexicalEnvironment = savedEnvironment;
             }
+          }
+          if (open.Unjudged) {
+            const application = openApplication();
+            if (open.Undetermined) return application;
           }
         }
         // proposal-runtime-types #sec-iteration-types: an iteration interface is
@@ -7809,9 +8090,9 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           if (methodFrame.size > 0) {
             pushTypeParameterFrame(methodFrame);
           }
-          let built;
+          let attempt;
           try {
-            built = Q(yield* functionRecordFromSignature(
+            attempt = EnsureCompletion(yield* functionRecordFromSignature(
               member.MethodSignature.FunctionTypeParameterList,
               member.MethodSignature.TypeAnnotation,
               (member.MethodSignature as unknown as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } }).TypeParameters?.TypeParameterList,
@@ -7821,6 +8102,13 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
               popTypeParameterFrame();
             }
           }
+          if (attempt.Type !== 'normal') {
+            // No caller reaches a member that its own clauses refuse for these
+            // arguments, and nothing is asked of what its signature names.
+            const offered = Q(yield* MemberIsOffered(member.MethodSignature));
+            if (!offered) attempt = EnsureCompletion(anyType);
+          }
+          const built = Q(attempt);
           type = built.Kind === 'function'
             ? { Kind: 'function', Signatures: built.Signatures.map((sig) => ({ ...sig, ThisType: SelfThisTypeRecord })) }
             : built;

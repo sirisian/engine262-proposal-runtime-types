@@ -1097,6 +1097,11 @@ let aliasApplicationImpl: ((alias: object, operands: readonly (TypeRecord | numb
 export function setAliasApplicationImpl(f: typeof aliasApplicationImpl): void {
   aliasApplicationImpl = f;
 }
+/** Applies a declaration whose open arguments have all closed: `open-applications.mts` owns the binding. */
+let openApplicationImpl: ((application: Extract<TypeRecord, { Kind: 'deferred' }>) => TypeRecord | null) | null = null;
+export function setOpenApplicationImpl(f: typeof openApplicationImpl): void {
+  openApplicationImpl = f;
+}
 export function setDeferredOperatorImpl(f: (operator: 'keyof' | 'indexed', operands: readonly TypeRecord[]) => TypeRecord | null): void {
   deferredOperatorImpl = f;
 }
@@ -2113,7 +2118,9 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
         const r = a as TypeRecord;
         return r.Kind === 'parameter' ? (r as { Name: string }).Name : displayType(r);
       };
-      const node = t.Operator as Partial<ParseNode.ComputedType>;
+      const applied = t.Operator as { type?: string, Name?: string, Callee?: TypeRecord, BindingIdentifier?: { name?: string } } | undefined;
+      // A builder call reads as it was written, over whatever its parameters stand for.
+      const node = (applied?.Callee?.Kind === 'deferred' ? applied.Callee.Operator : t.Operator) as Partial<ParseNode.ComputedType>;
       if (node.type === 'ComputedType' && node.sourceText) return node.sourceText;
       if (t.Operator === 'iterator-completion') return `IteratorCompletionValue<${show(t.Operands[0]!)}>`;
       if (t.Operator === 'keyof') {
@@ -2122,9 +2129,10 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
       if (t.Operator === 'indexed') {
         return `${show(t.Operands[0]!)}[${show(t.Operands[1]!)}]`;
       }
-      // An alias application is named by its alias declaration.
-      const aliasName = (t.Operator as { type?: string, BindingIdentifier?: { name?: string } } | undefined)?.type === 'TypeAliasDeclaration'
-        ? (t.Operator as { BindingIdentifier?: { name?: string } }).BindingIdentifier?.name : undefined;
+      // An alias application is named by its alias declaration, and any
+      // application over open arguments by the declaration it applies.
+      const aliasName = applied?.type === 'TypeAliasDeclaration' ? applied.BindingIdentifier?.name
+        : applied?.type === 'OpenApplication' ? applied.Name : undefined;
       const builderName = aliasName ?? (t.Operator as { name?: { stringValue?: () => string } } | undefined)
         ?.name?.stringValue?.() ?? 'a builder';
       return `${builderName}.<${t.Operands.map(show).join(', ')}>`;
@@ -2480,6 +2488,32 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
 };
 
 /**
+ * Whether a type waits for an argument: it names a parameter that nothing has
+ * bound. The parameters of a generic signature are its own, so
+ * `<T: type>(x: T) => T` waits for nothing.
+ */
+export function isOpenType(t: Known): boolean {
+  if (!mentionsTypeParameter(t)) return false;
+  const seen = new Map<object, string[]>();
+  const visit = (part: unknown, own: readonly string[]): boolean => {
+    if (!part || typeof part !== 'object' || part instanceof Value) return false;
+    if (Array.isArray(part)) return part.some((item) => visit(item, own));
+    const scopes = seen.get(part);
+    const scope = own.join();
+    if (scopes?.includes(scope)) return false;
+    if (scopes) scopes.push(scope); else seen.set(part, [scope]);
+    const record = part as { Kind?: string, Name?: string, TypeParameters?: readonly { Name: string }[] };
+    if (record.Kind === 'parameter') return !own.includes(record.Name!);
+    const inner = record.TypeParameters?.length ? [...own, ...record.TypeParameters.map((p) => p.Name)] : own;
+    return Object.entries(record).some(([key, value]) => !syntaxFields.has(key) && visit(value, inner));
+  };
+  return visit(t, []);
+}
+/** What a record keeps of its declaration: syntax and identities, not parts of the type. */
+const syntaxFields: ReadonlySet<string> = new Set(['Declaration', 'DeclarationIdentity', 'Constructor', 'Structure', 'Operator',
+  'ConstraintNode', 'DefaultNode', 'InitializerNode', 'DefaultEnvironment', 'SourceContext', 'Parameter', 'Metadata', 'Facts']);
+
+/**
  * #sec-generics: _t_ with each type parameter replaced by what the
  * call bound it to.
  *
@@ -2593,6 +2627,10 @@ const substituteTypeParametersUncached = (t: Known, bindings: ReadonlyMap<string
       a && typeof a === 'object' && 'Kind' in a
         ? walk(a as TypeRecord) as TypeRecord
         : a));
+    if ((t.Operator as { type?: string } | null)?.type === 'OpenApplication') {
+      const application = { ...t, Operands };
+      return Operands.some((a) => isOpenType(a as TypeRecord)) ? application : openApplicationImpl?.(application) ?? application;
+    }
     const still = Operands.some((a) => a && typeof a === 'object' && 'Kind' in a && mentionsTypeParameter(a as TypeRecord));
     if (t.Operator === 'iterator-completion') return iteratorCompletionValue(Operands[0] as TypeRecord);
     // An ALIAS application (#sec-specialization-lists) - its operator the alias

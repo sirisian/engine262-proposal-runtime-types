@@ -41,7 +41,7 @@ import { DisjointMethodSelectors, HasMethodTypeInputs, MethodSelector } from './
 import { ContractFormals, ContractFormalName, ContractReadsCall, PredicateNamesReturn, SameContractCapture } from './contract-parameters.mts';
 import { instantiateClassBodySelf, MethodContractDeclaration, FunctionStorageDeclaration, propertyKeyValue } from './records.mts';
 import { exactOfLiteralText, integerFromDigits, largeIntegerCount } from './exact-real.mts';
-import { both, chosenBy, comparedIntervals, comparePlaces, composeStandings, cutsOf, cutsOfText, either, everyStanding, everything, floatingOrder, fractionOrder, integerOrder, intersectIntervals, intersectSets, isNothing, keptBeside, mirrorStanding, negated, nothing, orderNameOf, outsideIntervals, outsideSet, readSet, sameSets, satisfied, standingsBetween, textOrder, uniteIntervals, uniteSets, unread, writeSet,
+import { both, chosenBy, comparedIntervals, comparePlaces, composeStandings, cutsOf, cutsOfText, either, everyStanding, everything, floatingOrder, fractionOrder, holdsIntegers, integerOrder, integersIn, intersectIntervals, intersectSets, isNothing, keptBeside, mirrorStanding, negated, nothing, orderNameOf, outsideIntervals, outsideSet, readSet, sameSets, satisfied, standingsBetween, textOrder, uniteIntervals, uniteSets, unread, writeSet,
   type Compared, type Cut, type Interval, type Order, type Standing, type TestSets, type ValueSet } from './ordered-sets.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
@@ -99,7 +99,7 @@ import type { ObjectRecord, PropertyTypeRecord } from './records.mts';
 import { indexTypeRecord } from './index-type.mts';
 import { CanonicalizeType, EnumeratorOfValue, isTypeObject } from './intern.mts';
 import { elementTypeOfIterable, widenForBinding } from './unify.mts';
-import { CompileTimeEvaluabilityChecker, ResolveBindingDeclaration as ResolveWrittenBindingDeclaration, ModuleBindingDeclaration, LexicalFreeReferences } from './compile-time-evaluability.mts';
+import { CompileTimeEvaluabilityChecker, DecidingClauses, ResolveBindingDeclaration as ResolveWrittenBindingDeclaration, ModuleBindingDeclaration, LexicalFreeReferences } from './compile-time-evaluability.mts';
 import { DiscriminatingChainOf } from './DiscriminatingChain.mts';
 import { ProjectRefinement, RefinementPath, RefinementProjectionSize } from './refinement-narrowing.mts';
 import { SourceWhereOrigin } from './runtime.mts';
@@ -906,6 +906,12 @@ export interface GenericWhereCheck {
   readonly closed?: boolean;
   /** #sec-generic-where: the defaults whose substitution this check decides, refused if it fails. */
   readonly unreachableDefault?: readonly string[];
+  /** #sec-generic-where: the clauses of the members around the type this check is for, which is owed only where they hold. */
+  readonly guards?: readonly GenericWhereCheck[];
+  /** #sec-generic-where: whether an argument is not known before an enclosing declaration is applied. Only a clause that evaluates to false is reported then. */
+  readonly open?: boolean;
+  /** #sec-generic-where: the application that owes the clauses for a type in the header of what it applies, and is reported in place of the clause. */
+  readonly appliedBy?: ParseNode;
   /**
    * Round 5, Gap 1: a runtime-subject predicate over value parameters, decided
    * at a call whose arguments are compile-time evaluable. Each named parameter
@@ -5889,33 +5895,233 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       });
     });
   };
+  /** The clauses that every application of a declaration has to satisfy: its own, a class's in its tail, or those a member keeps from the one it overrides. */
+  const applicationClausesOf = (declaration: ParseNode): readonly ParseNode.WhereClause[] => {
+    const own = (declaration as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses;
+    return (own?.length && ContractPartsOf(declaration).entries.length ? own : undefined)
+      ?? (declaration as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } }).ClassTail?.WhereClauses
+      ?? (InheritedWhereDeclarationOf(declaration) as { WhereClauses?: readonly ParseNode.WhereClause[] | null } | undefined)?.WhereClauses
+      ?? own ?? [];
+  };
+  /** Clauses that an application owes, read with the parameters of their declaration bound as it binds them. */
+  interface Obligation {
+    readonly declaration: ParseNode;
+    readonly clauses: readonly ParseNode.WhereClause[];
+    readonly bindings: ReadonlyMap<string, TypeRecord>;
+    /** The clauses of the members around the type that owes them. A member that no caller can reach owes nothing. */
+    readonly guards: readonly Obligation[];
+    /** The application in the header of the declaration applied that owes them, where it is not the application itself. */
+    readonly application?: ParseNode;
+  }
+  /** Whether what is owed is owed by one of others already, under no more guards. */
+  const owedAmong = (obligation: Obligation, others: readonly Obligation[]): boolean => others.some((other) => other.declaration === obligation.declaration
+    && sameBindings(other.bindings, obligation.bindings)
+    && other.guards.every((guard) => obligation.guards.some((own) => own.clauses === guard.clauses && sameBindings(own.bindings, guard.bindings))));
+  /** The parameters of the declarations around a type that what is owed for it names. */
+  const parametersOwing = ({ bindings }: Obligation): ParseNode[] => [...bindings.values()]
+    .flatMap((bound) => (bound.Kind === 'tuple' ? bound.Elements.map((element) => element.Type) : [bound]))
+    .flatMap((bound) => (bound.Kind === 'parameter' ? (bound as { CapturedDeclaration?: ParseNode }).CapturedDeclaration ?? [] : []));
+  const parametersReadBy = (clause: ParseNode.WhereClause): ParseNode[] => LexicalFreeReferences(clause.RefinementPredicate as ParseNode).map((reference) => typeParameterDeclarationOf(reference));
   /** Applications already judged: the judgment reads only declarations, so it has one answer. */
   const judgedApplications = new WeakSet<object>();
+  /** The enclosing parameter that an argument stands for at a node, where the node can name it. */
+  const retainedParameter = (node: ParseNode, bound: TypeRecord): { place: string, domain: TypeRecord } | null => {
+    if (bound.Kind !== 'parameter') return null;
+    const { Name, CapturedDeclaration } = bound as { Name: string, CapturedDeclaration?: ParseNode };
+    if (CapturedDeclaration && typeParameterNamed(node, Name) !== CapturedDeclaration) return null;
+    const enclosing = enclosingValueParameter(node, Name);
+    return enclosing && { place: Name, domain: enclosing.domain };
+  };
+  /**
+   * #sec-bindtypearguments: an argument is converted to the domain of the
+   * parameter that receives it, which keeps its value. A clause reads it at
+   * that domain, as a place of its own. Where the values of one domain are
+   * integers, the other place holds none but those that they convert to.
+   */
+  const convertedArgument = (place: string, type: TypeRecord, into: string, domain: TypeRecord) => (): TestFlow | undefined => {
+    whereClauseWalkDepth += 1;
+    const [from, to] = ([[place, type], [into, domain]] as const).map(([name, declared]) => withRefinement(name, () => {
+      const ordered = orderedTypeOf(unrefinedValue(lookup(name) ?? declared), recordedOrder(name));
+      return ordered && { place: name, ...ordered, domainOnly: false, parameter: true };
+    }));
+    whereClauseWalkDepth -= 1;
+    if (!from || !to || enumTexts(from.base) || enumTexts(to.base)) return undefined;
+    const held = (side: OrderedPlace, other: OrderedPlace): ValueSet => {
+      const { set } = heldSet(side);
+      return other.order.keys === 'integer' ? intersectSets(set, { ...nothing, intervals: integersIn(heldSet(other).set.intervals, side.order) }) : set;
+    };
+    const [given, received] = [held(from, to), held(to, from)];
+    const whenFalse = captureFlow();
+    if (isNothing(given) || isNothing(received)) return { whenTrue: undefined, whenFalse };
+    declareSet(from, given);
+    declareSet(to, received);
+    // Where no value is rounded, each stands to other places as the other does.
+    if (from.order.keys === 'integer' ? holdsIntegers(given.intervals, to.order) : to.order.keys === 'integer') declareRelation(place, into, ['=']);
+    const whenTrue = captureFlow();
+    restoreFlow(whenFalse);
+    return { whenTrue, whenFalse };
+  };
+  let unknownArguments = 0;
+  /**
+   * The entries that an obligation adds to a sequence that is read at a node.
+   * Each parameter of the callee reads as the place or the constant it is
+   * bound to, an element of a pack as a parameter, and one whose argument is
+   * not known as a place of its own, which no other parameter of its name
+   * shares. What the walk of a clause reports belongs to the callee's own
+   * declaration, where it is judged on its own domain. A clause that reads no
+   * enclosing parameter is decided by itself, and is an entry only where
+   * _closed_ asks for it.
+   */
+  const entriesOf = (obligation: Obligation, node: ParseNode, closed = false): SequenceClause[] => {
+    const places = new Map<ParseNode.TypeParameter, string>();
+    const constants = new Map<ParseNode.TypeParameter, TypeRecord>();
+    const parameters = ContractTypeParameters(obligation.declaration);
+    // The parameters that are bound to enclosing ones, a pack to some of them.
+    const retained = new Set<ParseNode.TypeParameter>();
+    const entries: SequenceClause[] = [];
+    /** The place that stands for an argument at the domain of the parameter that receives it. */
+    const placeFor = (parameter: ParseNode.TypeParameter, argument: TypeRecord | undefined, domain: TypeRecord | null): string => {
+      const kept = argument && parameter.IsValueParameter ? retainedParameter(node, argument) : null;
+      if (kept) retained.add(parameter);
+      const converts = !!kept && !!domain && !SameType(domain, kept.domain);
+      const place = kept && !converts ? kept.place
+        : kept ? `${kept.place}\u0000${displayType(domain!)}` : `${parameter.BindingIdentifier.name}\u0000${unknownArguments += 1}`;
+      const held = kept && !converts ? kept.domain : domain;
+      if (held && !mentionsTypeParameter(held) && !lookup(place)) declareNarrowed(place, held);
+      if (converts) {
+        if (!lookup(kept.place)) declareNarrowed(kept.place, kept.domain);
+        entries.push({ clause: parameter as unknown as ParseNode.WhereClause, read: convertedArgument(kept.place, kept.domain, place, domain!), places: [], admitted: 1, obligation });
+      }
+      return place;
+    };
+    for (const parameter of parameters) {
+      const bound = obligation.bindings.get(parameter.BindingIdentifier.name);
+      const domain = parameter.IsValueParameter && parameter.TypeParameterConstraint ? resolveType(parameter.TypeParameterConstraint) : null;
+      if (bound?.Kind === 'tuple' && parameter.IsValueParameter) {
+        const element = domain?.Kind === 'array' ? domain.Element as TypeRecord : null;
+        constants.set(parameter, { ...bound, Elements: bound.Elements.map((part) => (part.Type.Kind === 'literal' ? part
+          : { ...part, Type: { Kind: 'parameter', Name: placeFor(parameter, part.Type, element) } as TypeRecord })) });
+      } else if (bound?.Kind === 'literal') constants.set(parameter, bound);
+      else places.set(parameter, placeFor(parameter, bound, parameter.IsVariadic ? null : domain));
+    }
+    const own = new Set<ParseNode>(parameters);
+    const reading = boundTo(places, constants);
+    for (const clause of obligation.clauses) {
+      const predicate = clause.RefinementPredicate as ParseNode;
+      if (!whereClauseNamesThis(predicate) && namesHold(predicate, own, node)
+        && (closed || LexicalFreeReferences(predicate).some((reference) => retained.has(typeParameterDeclarationOf(reference))))) {
+        entries.push({ clause, read: reading(clause), places: [], obligation });
+      }
+    }
+    return entries;
+  };
+  /** Whether a node is in the header of a declaration around it, and in no body or value. */
+  const inHeaderOf = (declaration: ParseNode, node: ParseNode): boolean => {
+    for (let at = node; at !== declaration; at = at.parent!) {
+      if (Object.entries(at.parent!).some(([key, child]) => outsideHeader.has(key) && (child === at || (Array.isArray(child) && child.includes(at))))) return false;
+    }
+    return true;
+  };
+  const ownObligations = new WeakMap<ParseNode, readonly { application: ParseNode, owed: readonly Obligation[] }[]>();
+  /** What the header of a declaration owes whatever the declaration is applied to, but for the signature of a member with a clause that decides it. */
+  const obligationsOf = (declaration: ParseNode): readonly { application: ParseNode, owed: readonly Obligation[] }[] => {
+    let known = ownObligations.get(declaration);
+    if (!known) {
+      const given = new Map(ContractTypeParameters(declaration).flatMap((parameter) => {
+        const { name } = parameter.BindingIdentifier;
+        const own = parameter.IsValueParameter ? captureLexicalTypeParameters({ Kind: 'parameter', Name: name } as TypeRecord, within(declaration)) : null;
+        return own ? [[name, own] as const] : [];
+      }));
+      const owed = given.size > 0 && canOwe(declaration) ? carriedObligations(declaration, given) : [];
+      known = headerApplicationsOf(declaration).map(({ application }) => ({ application, owed: owed.filter((obligation) => obligation.application === application && obligation.guards.length === 0) }))
+        .filter((entry) => entry.owed.length > 0);
+      ownObligations.set(declaration, known);
+    }
+    return known;
+  };
+  /**
+   * #sec-generic-where: what the headers of the declarations around a node owe
+   * is a premise of what those headers hold. An application is judged after
+   * those before it, so that two that contradict each other are refused once,
+   * and one in the signature of a member with a clause that decides it, or in
+   * a default, after them all. _read_ is the parameters that what is judged
+   * reads. A premise that no declaration states establishes no facts, since
+   * what repeats it is no dead code.
+   */
+  const takeOwed = (sequence: ClauseSequence, node: ParseNode, read: readonly ParseNode[]): ClauseSequence => {
+    if (sequence.refused) return sequence;
+    const isApplication = node.type === 'TypeReference' || node.type === 'TypeArgumentsExpression';
+    const owners = ancestorsOf(node).filter((owner) => ContractTypeParameters(owner).length > 0 && obligationsOf(owner).length > 0 && inHeaderOf(owner, node));
+    const owed = owners.flatMap((owner) => {
+      const late = headerApplicationsOf(owner).some(({ application, guards, omits }) => application === node && (guards.length > 0 || omits));
+      return obligationsOf(owner).filter(({ application }) => !isApplication || late || application.location.startIndex < node.location.startIndex);
+    });
+    // One that is about other parameters says nothing of what is judged, unless a clause relates them.
+    const related = new Set(read);
+    const statements = [...sequence.clauses.map(({ clause }) => parametersReadBy(clause)), ...owed.flatMap(({ owed: obligations }) => obligations.map(parametersOwing))];
+    for (let size = -1; size < related.size;) {
+      size = related.size;
+      for (const names of statements) if (names.some((name) => related.has(name))) names.forEach((name) => related.add(name));
+    }
+    const entries = owed.flatMap(({ application, owed: obligations }) => obligations.filter((obligation) => parametersOwing(obligation).some((name) => related.has(name)))
+      .flatMap((obligation) => entriesOf(obligation, node).map((entry) => ({ ...entry, owedBy: application }))));
+    if (entries.length > 0) {
+      sequence.clauses.push(...entries);
+      // What a header owes that leaves no value is refused where the header writes it.
+      sequence.refused = !(owners.length === 1 && headerHolds(owners[0]!, sequence.clauses, node)) && clauseRuledOut(sequence.clauses) !== undefined;
+    }
+    return sequence;
+  };
+  const holdingHeaders = new WeakMap<ParseNode, boolean>();
+  /** Whether some binding satisfies all that the header of a declaration owes, under the clauses of the declaration and of those around it. */
+  const headerHolds = (owner: ParseNode, clauses: ClauseSequence['clauses'], node: ParseNode): boolean => {
+    let holds = holdingHeaders.get(owner);
+    if (holds === undefined) {
+      const around = clauses.filter(({ clause, owedBy }) => {
+        let at: ParseNode | undefined = clause;
+        while (at && at !== owner) at = at.parent;
+        return !owedBy && (!at || applicationClausesOf(owner).includes(clause));
+      });
+      holds = clauseRuledOut([...around, ...obligationsOf(owner).flatMap(({ owed }) => owed.flatMap((obligation) => entriesOf(obligation, node)))]) === undefined;
+      holdingHeaders.set(owner, holds);
+    }
+    return holds;
+  };
+  /** Whether all that an application owes, but for what its members' clauses decide, has been read with the rest of the header it is in, and can hold. */
+  const readWithHeader = (node: ParseNode, sequence: ClauseSequence['clauses']): boolean => {
+    let owner = node.parent;
+    while (owner && ContractTypeParameters(owner).length === 0 && (owner.type === 'ClassTail' || !(owner as { WhereClauses?: readonly unknown[] | null }).WhereClauses?.length)) owner = owner.parent;
+    return !!owner && headerApplicationsOf(owner).some(({ application, guards, omits }) => application === node && guards.length === 0 && !omits)
+      && obligationsOf(owner).length > 0 && headerHolds(owner, sequence, node);
+  };
+  const ancestorsOf = (node: ParseNode): ParseNode[] => {
+    const ancestors: ParseNode[] = [];
+    for (let at = node.parent; at; at = at.parent) ancestors.unshift(at);
+    return ancestors;
+  };
   /**
    * #sec-generic-where: an application whose arguments still name enclosing
-   * value parameters retains its callee's clauses as obligations on them. One
-   * that the enclosing declarations' domains and clauses rule out can never
-   * hold, whichever specialization reaches it, so it is refused at the
-   * application. Its ordered tests are judged by the interval rule of
-   * #sec-narrowing-flow under the enclosing clauses, whose own judgments are
-   * reported at their declarations; anything else stays deferred.
+   * value parameters retains its callee's clauses as obligations on them, and
+   * those of each application that the types of the callee's header make with
+   * its arguments. One that the enclosing declarations' domains and clauses
+   * rule out can never hold, whichever specialization reaches it, so it is
+   * refused at the application. Its ordered tests are judged by the interval
+   * rule of #sec-narrowing-flow under the enclosing clauses, whose own
+   * judgments are reported at their declarations; anything else stays deferred.
    */
-  const judgeRetainedObligations = (application: object, declaration: GenericWhereCheck['declaration'], clauses: readonly ParseNode.WhereClause[], bindings: ReadonlyMap<string, TypeRecord>): void => {
+  const judgeRetainedObligations = (application: object, declaration: GenericWhereCheck['declaration'], clauses: readonly ParseNode.WhereClause[],
+    bindings: ReadonlyMap<string, TypeRecord>, carried: readonly Obligation[] = []): void => {
     if (judgingRetainedObligations || !(application as { parent?: unknown }).parent || judgedApplications.has(application)) return;
     const node = application as ParseNode;
-    const calleeValues = valueTypeParameterNames(declaration as ParseNode);
-    const retained = new Map<string, { place: string, domain: TypeRecord }>();
-    const owners = new Set<ParseNode>();
-    for (const [name, bound] of bindings) {
-      if (!calleeValues.has(name) || bound.Kind !== 'parameter') continue;
-      const enclosing = enclosingValueParameter(node, (bound as { Name: string }).Name);
-      if (!enclosing) continue;
-      retained.set(name, { place: (bound as { Name: string }).Name, domain: enclosing.domain });
-      owners.add(enclosing.owner);
-    }
-    if (retained.size === 0) return;
+    const obligations: readonly Obligation[] = [{ declaration, clauses, bindings, guards: [] }, ...carried];
+    const enclosing = new Map(obligations.flatMap((obligation) => [obligation, ...obligation.guards]).flatMap((obligation) => {
+      const values = valueTypeParameterNames(obligation.declaration);
+      return [...obligation.bindings].flatMap(([name, bound]) => (values.has(name)
+        ? (bound.Kind === 'tuple' ? bound.Elements.map((element) => element.Type) : [bound]).flatMap((part) => retainedParameter(node, part) ?? []) : []));
+    }).map(({ place, domain }) => [place, domain]));
+    if (enclosing.size === 0) return;
     if (!walkIsAt(node)) {
-      postponedJudgments.set(node, () => judgeRetainedObligations(node, declaration, clauses, bindings));
+      postponedJudgments.set(node, () => judgeRetainedObligations(node, declaration, clauses, bindings, carried));
       return;
     }
     judgedApplications.add(application);
@@ -5935,79 +6141,491 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const before = captureFlow();
     try {
       dropBodyWrites(node);
-      for (const { place, domain } of retained.values()) if (!lookup(place)) declareNarrowed(place, domain);
-      // Each parameter of the callee reads as the place or the constant it is
-      // bound to. What the walk of a clause reports belongs to the callee's
-      // own declaration, where it is judged on its own domain.
-      const places = new Map<ParseNode.TypeParameter, string>();
-      const constants = new Map<ParseNode.TypeParameter, TypeRecord>();
-      const calleeParameters = (declaration as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
-      for (const parameter of calleeParameters) {
-        const name = parameter.BindingIdentifier.name;
-        const bound = bindings.get(name);
-        const kept = retained.get(name);
-        if (kept) places.set(parameter, kept.place);
-        else if (bound?.Kind === 'literal') constants.set(parameter, bound);
+      for (const [place, domain] of enclosing) if (!lookup(place)) declareNarrowed(place, domain);
+      const failing = (entry: SequenceClause): SequenceClause => ({ ...entry,
+        read: () => {
+          const flow = entry.read();
+          return flow && { whenTrue: flow.whenFalse, whenFalse: flow.whenTrue };
+        } });
+      const premises = takeOwed(walkPremises(enclosingClauses), node, obligations.flatMap((obligation) => [obligation, ...obligation.guards]).flatMap(parametersOwing));
+      const sequence = [...premises.clauses];
+      const report = (entries: readonly SequenceClause[]): void => {
+        // An argument that has no value of the parameter's domain is refused for that, whatever the clauses say.
+        const conversions = entries.filter((entry) => (entry.clause as ParseNode).type === 'TypeParameter');
+        const unfit = conversions.length > 0 && clauseRuledOut([...sequence, ...conversions]) !== undefined;
+        const failed = clauseRuledOut([...sequence, ...entries]);
+        sequence.push(...entries);
+        const beside = clauseRuledOut(sequence.filter((entry) => !entry.owedBy)) ? undefined : causeOf(sequence, entries);
+        const among = unfit ? conversions : entries.filter((entry) => !conversions.includes(entry));
+        reportObligation(node, entries[0]!.obligation!, (among.find((entry) => entry.clause === failed) ?? among.at(-1)!).clause, beside);
+      };
+      const known = premises.clauses.flatMap(({ obligation }) => obligation ?? []);
+      // What an application owes whatever its members' clauses say is read at once, and one by one only where it leaves no value.
+      const owed = premises.refused ? [] : obligations.filter((obligation) => obligation.guards.length === 0 && !owedAmong(obligation, known))
+        .map((obligation) => entriesOf(obligation, node)).filter((entries) => entries.length > 0);
+      if (owed.length > 0 && !readWithHeader(node, sequence) && clauseRuledOut([...sequence, ...owed.flat()])) {
+        let first = 0;
+        for (let last = owed.length - 1; first < last;) {
+          const middle = Math.floor((first + last) / 2);
+          if (clauseRuledOut([...sequence, ...owed.slice(0, middle + 1).flat()])) last = middle;
+          else first = middle + 1;
+        }
+        sequence.push(...owed.slice(0, first).flat());
+        report(owed[first]!);
+        return;
       }
-      // A clause that reads no retained parameter is no obligation on one.
-      const own = new Set<ParseNode>(calleeParameters);
-      const obligations = clauses.filter((clause) => {
-        const predicate = clause.RefinementPredicate as ParseNode;
-        return !whereClauseNamesThis(predicate) && namesHold(predicate, own, node)
-          && LexicalFreeReferences(predicate).some((reference) => places.has(typeParameterDeclarationOf(reference)));
-      });
-      const premises = walkPremises(enclosingClauses);
-      const reading = boundTo(places, constants);
-      if (!canHoldAfter(premises, obligations, reading)) {
-        reportType('rt-where-unsatisfied', node, 'a $1 clause is not satisfied by this application', Value('where'));
-      } else if (declaration.type === 'TypeAliasDeclaration') {
+      sequence.push(...owed.flat());
+      const established: { guard: Obligation, holds: boolean }[] = [];
+      for (const obligation of premises.refused ? [] : obligations) {
+        if (obligation.guards.length === 0 || owedAmong(obligation, known)) continue;
+        // A member's signature is owed where its own clauses hold whatever the arguments are.
+        if (!obligation.guards.every((guard) => {
+          let verdict = established.find((entry) => entry.guard.clauses === guard.clauses && sameBindings(entry.guard.bindings, guard.bindings));
+          if (!verdict) {
+            const entries = entriesOf(guard, node, true);
+            verdict = { guard, holds: entries.length === guard.clauses.length && entries.every((entry) => clauseRuledOut([...sequence, failing(entry)]) !== undefined) };
+            established.push(verdict);
+          }
+          return verdict.holds;
+        })) continue;
+        const entries = entriesOf(obligation, node, true);
+        if (entries.length === 0) continue;
+        if (clauseRuledOut([...sequence, ...entries])) {
+          report(entries);
+          return;
+        }
+        sequence.push(...entries);
+      }
+      if (declaration.type === 'TypeAliasDeclaration' && !premises.refused) {
         // #sec-where-clauses: a refinement none of whose values can satisfy it
         // under any argument the enclosing clauses admit.
         const type = openTypeOf(node as unknown as ParseNode.Type);
-        if (type) judgeApplicationOf(node, type, declaration, bindings, { ...premises, clauses: [...premises.clauses, ...obligations.map((clause) => ({ clause, read: reading(clause), places: [] }))] });
+        if (type) judgeApplicationOf(node, type, declaration, bindings, { ...premises, clauses: sequence });
       }
     } finally {
       restoreFlow(before);
       judgingRetainedObligations = false;
     }
   };
+  /** The application in a header whose clauses rule entries of a sequence out, the first that does so alone if one does. */
+  const causeOf = (sequence: readonly SequenceClause[], entries: readonly SequenceClause[]): ParseNode | undefined => {
+    const applications = new Set(sequence.flatMap(({ owedBy }) => owedBy ?? []));
+    return [...applications].find((application) => clauseRuledOut([...sequence.filter(({ owedBy }) => owedBy === application), ...entries])) ?? [...applications][0];
+  };
+  /** Refuse an application for an obligation on enclosing parameters, naming what it is of where the application does not write it. */
+  const reportObligation = (node: ParseNode, obligation: Obligation, failed: ParseNode, beside: ParseNode | undefined): void => {
+    const { declaration } = obligation;
+    const applied = Value((declaration as { BindingIdentifier?: { name?: string } | null }).BindingIdentifier?.name ?? 'the declaration');
+    const textOf = (part: ParseNode): Value => Value((part as { sourceText?: string }).sourceText ?? '');
+    const at = { owner: node, site: node, origin: failed };
+    if (failed.type === 'TypeParameter') {
+      ReportTypeDiagnostic(errors, 'rt-assignability', at, diagnosticPhase, 'no value that $1 can have here is assignable to $2',
+        Value(displayType(obligation.bindings.get(failed.BindingIdentifier.name)!)), Value(displayType(resolveType(failed.TypeParameterConstraint!)!)));
+    } else if (beside) {
+      ReportTypeDiagnostic(errors, 'rt-where-unsatisfied', at, diagnosticPhase, 'a $1 clause of $2 is not satisfied by this application together with $3: $4',
+        Value('where'), applied, textOf(beside), textOf(failed));
+    } else if (!judgedDirectly(node, declaration)) {
+      ReportTypeDiagnostic(errors, 'rt-where-unsatisfied', at, diagnosticPhase, 'a $1 clause of $2, which this application applies, is not satisfied: $3',
+        Value('where'), applied, textOf(failed));
+    } else ReportTypeDiagnostic(errors, 'rt-where-unsatisfied', at, diagnosticPhase, 'a $1 clause is not satisfied by this application', Value('where'));
+  };
+  /** Whether an application names the declaration itself, and not one that a type of its header applies. */
+  const judgedDirectly = (node: ParseNode, declaration: ParseNode): boolean => {
+    const written = node.type === 'TypeReference' ? node.TypeName.IdentifierReference : node.type === 'TypeArgumentsExpression' ? unparenthesized(node.Expression) : null;
+    return written?.type !== 'IdentifierReference' || appliedDeclarationOf(written) === declaration;
+  };
+
   /**
-   * #sec-generic-where: a class applied in an expression, `new V.<M>()` or
-   * `V.<M>.m()`, retains the class's clauses as obligations on the enclosing
-   * parameters its arguments name, as an application in a type position does.
+   * Whether a callee is known to be what a declaration declares: a function by
+   * its name, a member that nothing can have replaced, or the function that an
+   * expression writes, read from it or from the constant that holds it.
    */
-  const judgeClassApplication = (application: ParseNode.TypeArgumentsExpression, classDeclaration: ParseNode): void => {
-    const clauses = (classDeclaration as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } }).ClassTail?.WhereClauses ?? [];
-    const parameters = (classDeclaration as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[] } | null }).TypeParameters?.TypeParameterList ?? [];
-    const written = application.TypeArguments?.TypeArgumentList ?? [];
-    if (!clauses.length || parameters.length === 0 || written.length !== parameters.length) return;
+  const appliesCallable = (callee: ParseNode, declaration: ParseNode): boolean => {
+    if (['FunctionDeclaration', 'AsyncFunctionDeclaration', 'GeneratorDeclaration', 'AsyncGeneratorDeclaration'].includes(declaration.type)) return true;
+    const member = patternExpression(callee);
+    if (['MethodDefinition', 'AbstractMethodDefinition', 'MethodSignature', 'AsyncMethod', 'GeneratorMethod', 'AsyncGeneratorMethod'].includes(declaration.type)) {
+      return member?.type !== 'MemberExpression' || !displacedMethod(member as ParseNode.MemberExpression, declaration);
+    }
+    if (!['FunctionExpression', 'AsyncFunctionExpression', 'GeneratorExpression', 'AsyncGeneratorExpression'].includes(declaration.type)) return false;
+    const core = unparenthesized(callee);
+    if (core.type !== 'IdentifierReference') return core === declaration;
+    const binding = ResolveBindingDeclaration(core, core.name);
+    return binding?.kind === 'const' && !!binding.initializer && unparenthesized(binding.initializer) === declaration;
+  };
+
+  /** The declaration that a name applies where it is written, an imported one included. */
+  const appliedDeclarationOf = (reference: ParseNode.IdentifierReference): ParseNode | undefined => {
+    const { name } = reference;
+    return declarationAt(reference, name, classNodes.get(name) ?? interfaceNodes.get(name) ?? aliasNodes.get(name));
+  };
+  /**
+   * What an application binds the parameters of a declaration to
+   * (#sec-bindtypearguments), for the clauses of that declaration: named
+   * arguments, packs and defaults as anywhere else, and an argument that names
+   * an enclosing value parameter as that parameter, though nothing else
+   * resolves it so. A parameter is left out where its argument is not known.
+   */
+  const argumentsBound = (declaration: ParseNode, written: readonly ParseNode[], given = (argument: Known): Known => argument): Map<string, TypeRecord> => {
+    const parameters = ContractTypeParameters(declaration);
     const bindings = new Map<string, TypeRecord>();
-    parameters.forEach((parameter, index) => {
-      const resolved = (parameter.Arity ?? 0) === 0 ? resolveType(written[index] as ParseNode.Type) : null;
-      if (resolved) bindings.set(parameter.BindingIdentifier.name, resolved);
+    const mark = errors.length;
+    const enclosing = new Map<string, Known | null>();
+    for (let at = written[0]?.parent; at; at = at.parent) {
+      for (const parameter of ContractTypeParameters(at)) {
+        const { name } = parameter.BindingIdentifier;
+        if (!typeParameterInScope(name)) enclosing.set(name, null);
+      }
+    }
+    typeParameterScopes.unshift(enclosing);
+    try {
+      const records = typeParameterRecordsOf(parameters);
+      const argumentOf = (argument: ParseNode): Known => given(captureLexicalTypeParameters(resolveType(argument as ParseNode.Type), argument));
+      const isSpread = (argument: ParseNode): boolean => !!(argument as { IsSpread?: boolean }).IsSpread;
+      let unknown = bindExplicitTypeArguments(records, written, bindings, undefined, false, argumentOf);
+      const at = bindings.size === 0 ? written.findIndex(isSpread) : -1;
+      const pack = parameters.findIndex((parameter) => parameter.IsVariadic);
+      if (at >= 0 && pack >= 0) {
+        // The arguments before a pack that is not known are, and so is a pack
+        // that is nothing but the one it is passed.
+        const before = Math.min(at, pack);
+        bindExplicitTypeArguments(records.slice(0, before), written.slice(0, before), bindings, undefined, false, argumentOf);
+        const passed = at === pack && at === written.length - 1 && parameters[pack]!.IsValueParameter ? argumentOf(written[at]!) : null;
+        if (passed?.Kind === 'parameter') bindings.set(parameters[pack]!.BindingIdentifier.name, passed);
+        unknown = new Set(parameters.map((parameter) => parameter.BindingIdentifier.name).filter((name) => !bindings.has(name)));
+      }
+      // A default can read the parameters before it.
+      const scope = new Map<string, Known | null>(parameters.map((parameter) => [parameter.BindingIdentifier.name, bindings.get(parameter.BindingIdentifier.name) ?? null]));
+      typeParameterScopes.push(scope);
+      try {
+        for (const parameter of parameters) {
+          const { name } = parameter.BindingIdentifier;
+          if (bindings.has(name) || unknown.has(name) || !parameter.TypeParameterDefault
+            || LexicalFreeReferences(parameter.TypeParameterDefault).some((reference) => scope.get(reference.name) === null
+              && parameters.includes(typeParameterDeclarationOf(reference)))) continue;
+          const resolved = captureLexicalTypeParameters(resolveType(parameter.TypeParameterDefault), parameter.TypeParameterDefault);
+          if (!resolved) continue;
+          const bound = admittedValueArgument(parameter, substituteFreeTypeParameters(resolved, bindings, parameters)!);
+          bindings.set(name, bound);
+          scope.set(name, bound);
+        }
+      } finally {
+        typeParameterScopes.pop();
+      }
+    } finally {
+      typeParameterScopes.shift();
+      errors.splice(mark);
+    }
+    return bindings;
+  };
+
+  /**
+   * An application that the header of a declaration writes over the
+   * declaration's parameters. One in a default is made where the parameter
+   * that has it, _omits_, is left out.
+   */
+  interface HeaderApplication {
+    readonly application: ParseNode;
+    readonly declaration: ParseNode;
+    readonly written: readonly ParseNode[];
+    readonly guards: readonly (readonly ParseNode.WhereClause[])[];
+    readonly omits: ParseNode | null;
+  }
+  /** What a declaration holds beside the types of its header: bodies and values, and what is judged where it is written. */
+  const outsideHeader: ReadonlySet<string> = new Set(['parent', 'location', 'sourceText', 'FunctionBody', 'GeneratorBody', 'AsyncBody', 'AsyncGeneratorBody', 'ConciseBody',
+    'AsyncConciseBody', 'ClassStaticBlockBody', 'Initializer', 'TypedInitializer', 'WhereClauses', 'TypeParameterDomain', 'Decorators', 'ClassElementName', 'PropertyName']);
+  /** The parameters that an application leaves to their defaults. A spread shows how many arguments it gives only once it is bound. */
+  const omittedBy = (declaration: ParseNode, written: readonly ParseNode[]): ReadonlySet<ParseNode> => {
+    const parameters = ContractTypeParameters(declaration);
+    if (parameters.some((parameter) => parameter.IsVariadic) || written.some((argument) => (argument as { IsSpread?: boolean }).IsSpread)) return new Set();
+    const names = written.map((argument) => typeArgumentNameOfShared(argument));
+    const named = names.findIndex((name) => name !== undefined);
+    return new Set(parameters.filter((parameter, index) => index >= (named < 0 ? written.length : named) && !names.includes(parameter.BindingIdentifier.name)));
+  };
+  /** The clauses that decide for an application of a declaration whether a member of it can be called at all. The declaration's own clauses are owed themselves. */
+  const decidingClausesOf = (declaration: ParseNode, member: ParseNode, bound: readonly ParseNode.TypeParameter[]): readonly ParseNode.WhereClause[] => (
+    member === declaration || (member.type === 'ClassTail' && member.parent === declaration) ? [] : DecidingClauses(member, bound));
+  /**
+   * What a test answers for the arguments of a specialization, or undefined
+   * where it reads anything but generic parameters that are bound to constants.
+   */
+  const decidedFor = (test: ParseNode, inputs: ReadonlyMap<ParseNode.TypeParameter, TypeRecord>): boolean | undefined => {
+    const constants = new Map<ParseNode.TypeParameter, TypeRecord>();
+    for (const reference of LexicalFreeReferences(test)) {
+      const parameter = typeParameterDeclarationOf(reference);
+      const bound = inputs.get(parameter);
+      if (bound?.Kind !== 'literal') return undefined;
+      constants.set(parameter, bound);
+    }
+    const flow = constants.size > 0 ? readAgain(boundTo(new Map(), constants)({ RefinementPredicate: test } as ParseNode.WhereClause)) : undefined;
+    if (!flow || (flow.whenTrue && flow.whenFalse)) return undefined;
+    return !!flow.whenTrue;
+  };
+  const headerApplications = new WeakMap<ParseNode, readonly HeaderApplication[]>();
+  /**
+   * #sec-generic-where: the applications that every application of a
+   * declaration makes, those that the types of its header write over its
+   * parameters: a class's heritage, interfaces and members, an interface's
+   * bases and members, the type an alias names, and a callable's parameters
+   * and result. A body is not read, which runs, if at all, after the
+   * application is made, and neither is a call that computes a type.
+   */
+  const headerApplicationsOf = (declaration: ParseNode): readonly HeaderApplication[] => {
+    const known = headerApplications.get(declaration);
+    if (known) return known;
+    const found: HeaderApplication[] = [];
+    headerApplications.set(declaration, found);
+    const own = ContractTypeParameters(declaration);
+    // Which body a family with cases has depends on the arguments.
+    if (own.length === 0 || classCasesOf(declaration).length > 0 || aliasCasesOf(declaration).length > 0) return found;
+    const apply = (application: ParseNode, name: ParseNode, list: readonly ParseNode[] | undefined, guards: HeaderApplication['guards'], omits: ParseNode | null): void => {
+      if (name.type !== 'IdentifierReference' || !list?.some((argument) => LexicalFreeReferences(argument).some((reference) => own.includes(typeParameterDeclarationOf(reference))))) return;
+      const applied = appliedDeclarationOf(name);
+      if (applied && ContractTypeParameters(applied).length > 0) found.push({ application, declaration: applied, written: list, guards, omits });
+    };
+    const visit = (node: ParseNode, around: HeaderApplication['guards'], omits: ParseNode | null): void => {
+      if (node.type === 'ComputedType') return;
+      const deciding = decidingClausesOf(declaration, node, own);
+      const guards = deciding.length > 0 ? [...around, deciding] : around;
+      if (node.type === 'TypeReference' && node.TypeName.MemberNames.length === 0) apply(node, node.TypeName.IdentifierReference, node.TypeArguments?.TypeArgumentList, guards, omits);
+      for (const [key, child] of Object.entries(node)) {
+        if (outsideHeader.has(key)) continue;
+        if (key === 'TypeParameterDefault') {
+          // A member's parameter takes its default where the member is applied.
+          if (child && own.includes(node as ParseNode.TypeParameter)) visit(child as ParseNode, guards, node);
+        } else if (key === 'ClassHeritage') {
+          // A base that is not written as an application is an expression.
+          const base = child && unparenthesized(child as ParseNode);
+          if (base?.type === 'TypeArgumentsExpression') {
+            apply(base, unparenthesized(base.Expression), base.TypeArguments.TypeArgumentList, guards, omits);
+            for (const argument of base.TypeArguments.TypeArgumentList) visit(argument, guards, omits);
+          }
+        } else if (Array.isArray(child)) {
+          for (const part of child) if (part && typeof part === 'object' && 'type' in part) visit(part, guards, omits);
+        } else if (child && typeof child === 'object' && 'type' in child) visit(child as ParseNode, guards, omits);
+      }
+    };
+    visit(declaration, [], null);
+    found.sort((a, b) => a.application.location.startIndex - b.application.location.startIndex);
+    return found;
+  };
+  /** Whether an application passes a parameter on to one of another domain, which may refuse values that the parameter admits. */
+  const convertsArgument = (declaration: ParseNode, written: readonly ParseNode[]): boolean => {
+    const domainOf = (parameter: ParseNode.TypeParameter): string | undefined => (parameter.IsValueParameter ? (parameter.TypeParameterConstraint as { sourceText?: string } | null)?.sourceText : undefined);
+    const received = ContractTypeParameters(declaration).map(domainOf);
+    return received.some((domain) => domain !== undefined) && written.some((argument) => {
+      const reference = argument.type === 'TypeReference' ? argument.TypeName.IdentifierReference : null;
+      const supplied = reference && domainOf(typeParameterDeclarationOf(reference));
+      return !!supplied && received.some((domain) => domain !== undefined && domain !== supplied);
     });
-    if ([...bindings.values()].some((type) => mentionsTypeParameter(type))) {
-      judgeRetainedObligations(application, classDeclaration as unknown as GenericWhereCheck['declaration'], clauses, bindings);
+  };
+  const owing = new WeakMap<ParseNode, boolean>();
+  /** Whether an application of a declaration can owe anything. Most declarations reach no clause at all. */
+  const canOwe = (declaration: ParseNode): boolean => {
+    const reached = new Set<ParseNode>([declaration]);
+    let owes = false;
+    for (const at of reached) {
+      const known = owing.get(at);
+      if (known === false) continue;
+      owes = known === true || applicationClausesOf(at).length > 0 || headerApplicationsOf(at).some((application) => convertsArgument(application.declaration, application.written));
+      if (owes) break;
+      for (const application of headerApplicationsOf(at)) reached.add(application.declaration);
+    }
+    if (owes) owing.set(declaration, true);
+    else for (const at of reached) owing.set(at, false);
+    return owes;
+  };
+  /** Whether an application can owe anything, for its declaration or for the arguments it passes on. */
+  const mayOwe = (declaration: ParseNode, written: readonly ParseNode[]): boolean => canOwe(declaration) || convertsArgument(declaration, written);
+  /** Read types as the declaration that writes them does, whatever application of it is judged. */
+  const inOwnScope = <T,>(read: () => T): T => {
+    const outer = typeParameterScopes.splice(0, typeParameterScopes.length);
+    try {
+      return read();
+    } finally {
+      typeParameterScopes.splice(0, typeParameterScopes.length, ...outer);
     }
   };
-  const recordWhereCheck = (application: object, declaration: GenericWhereCheck['declaration'], given: ReadonlyMap<string, TypeRecord>,
+  /** What the arguments of an application in a header are in terms of the parameters of the header's declaration, where all of them are known and none is a pack. */
+  const passedArguments = new WeakMap<HeaderApplication, ReadonlyMap<string, TypeRecord>>();
+  /** What an application in a header binds, with the parameters of the header's declaration bound as an application of it binds them. */
+  const headerBindings = (owner: ParseNode, application: HeaderApplication, given: ReadonlyMap<string, TypeRecord>): Map<string, TypeRecord> => {
+    const parameters = ContractTypeParameters(owner);
+    const received = ContractTypeParameters(application.declaration);
+    const bind = (argument: Known): Known => argument && substituteFreeTypeParameters(argument, given, parameters);
+    let passed = passedArguments.get(application);
+    if (!passed && ![...parameters, ...received].some((parameter) => parameter.IsVariadic)) {
+      passed = inOwnScope(() => argumentsBound(application.declaration, application.written));
+      if (received.every((parameter) => passed!.has(parameter.BindingIdentifier.name))) passedArguments.set(application, passed);
+      else passed = undefined;
+    }
+    const written = passed ?? inOwnScope(() => argumentsBound(application.declaration, application.written, bind));
+    const bindings = new Map<string, TypeRecord>();
+    for (const parameter of received) {
+      const { name } = parameter.BindingIdentifier;
+      const bound = passed ? bind(written.get(name)!) : written.get(name);
+      // An argument of the outer application that is not known leaves this one unknown.
+      if (bound && (bound.Kind !== 'parameter' || given.has(bound.Name) || !parameters.includes((bound as { CapturedDeclaration?: ParseNode.TypeParameter }).CapturedDeclaration!))) bindings.set(name, forwardedArgument(parameter, bound));
+    }
+    return bindings;
+  };
+  /** #sec-bindtypearguments: an argument that a declaration passes on, converted to the domain of the parameter that receives it. */
+  const forwardedArgument = (parameter: ParseNode.TypeParameter, bound: TypeRecord): TypeRecord => {
+    const unconverted = (type: TypeRecord): TypeRecord => {
+      if (type.Kind !== 'literal' || !(type.Value instanceof TypedNumberValue)) return type;
+      const { value } = type.Value;
+      return Number.isSafeInteger(Number(value)) || typeof value === 'number' ? { Kind: 'literal', Value: Value(Number(value)), Base: makePrimitive('number') } as TypeRecord : type;
+    };
+    if (!parameter.IsValueParameter) return bound;
+    return admittedValueArgument(parameter, bound.Kind === 'tuple'
+      ? { ...bound, Elements: bound.Elements.map((element) => ({ ...element, Type: unconverted(element.Type) })) } : unconverted(bound));
+  };
+  const sameBindings = (a: ReadonlyMap<string, TypeRecord>, b: ReadonlyMap<string, TypeRecord>): boolean => a.size === b.size
+    && [...a].every(([name, bound]) => b.has(name) && SameType(bound, b.get(name)!));
+  /**
+   * #sec-generic-where: what an application of a declaration owes for the
+   * applications that its header makes, each read as if it were written where
+   * the declaration is applied. A declaration met again with the arguments it
+   * has already been followed with owes nothing new, and one that is applied to
+   * growing arguments is followed as far as its type is.
+   */
+  const carriedObligations = (declaration: ParseNode, bindings: ReadonlyMap<string, TypeRecord>, omitted?: ReadonlySet<ParseNode>): Obligation[] => {
+    const obligations: Obligation[] = [];
+    const followed = new Map<ParseNode, { bindings: ReadonlyMap<string, TypeRecord>, guards: readonly Obligation[] }[]>();
+    const path: ParseNode[] = [];
+    const follow = (owner: ParseNode, given: ReadonlyMap<string, TypeRecord>, left: ReadonlySet<ParseNode> | undefined, guards: readonly Obligation[], within?: ParseNode): void => {
+      if (!canOwe(owner) || path.filter((at) => at === owner).length >= GROWING_APPLICATION_LIMIT) return;
+      const visits = followed.get(owner) ?? [];
+      if (visits.some((visit) => sameBindings(visit.bindings, given)
+        && visit.guards.every((guard) => guards.some((other) => other.clauses === guard.clauses && sameBindings(other.bindings, guard.bindings))))) return;
+      followed.set(owner, [...visits, { bindings: given, guards }]);
+      path.push(owner);
+      for (const application of headerApplicationsOf(owner)) {
+        if (!mayOwe(application.declaration, application.written) || (application.omits && !left?.has(application.omits))) continue;
+        const bound = headerBindings(owner, application, given);
+        const under = [...guards, ...application.guards.map((clauses) => ({ declaration: owner, clauses, bindings: given, guards: [] }))];
+        const at = within ?? application.application;
+        const obligation = { declaration: application.declaration, clauses: applicationClausesOf(application.declaration), bindings: bound, guards: under, application: at };
+        if (!owedAmong(obligation, obligations)) obligations.push(obligation);
+        follow(application.declaration, bound, omittedBy(application.declaration, application.written), under, at);
+      }
+      path.pop();
+    };
+    follow(declaration, bindings, omitted, []);
+    return obligations;
+  };
+  /** What an application was last found to owe, where every argument was known. The walk meets an application several times. */
+  const carriedFor = new WeakMap<ParseNode, { readonly bindings: ReadonlyMap<string, TypeRecord>, readonly carried: readonly Obligation[] }>();
+  /**
+   * #sec-generic-where: judge an application, whatever it is of. It owes the
+   * clauses of the declaration it applies and those that the declaration's
+   * header carries, on arguments that are known and on those that name
+   * enclosing parameters alike.
+   */
+  const judgeApplication = (application: ParseNode, declaration: ParseNode, written: readonly ParseNode[], given?: ReadonlyMap<string, TypeRecord>,
     outer?: { declaration: ParseNode, parameters: readonly ParseNode.TypeParameter[], bindings: ReadonlyMap<string, TypeRecord> } | null): void => {
+    appliedGenericDeclarations.add(declaration);
+    if (bindingOpenArguments || !mayOwe(declaration, written)) return;
+    const bindings = given ?? argumentsBound(declaration, written);
+    const last = carriedFor.get(application);
+    const met = !!last && sameBindings(last.bindings, bindings);
+    const carried = met ? last.carried : carriedObligations(declaration, bindings, omittedBy(declaration, written));
+    if (!met && [{ declaration, bindings }, ...carried].every((owed) => ContractTypeParameters(owed.declaration).every((parameter) => owed.bindings.has(parameter.BindingIdentifier.name)))) {
+      carriedFor.set(application, { bindings, carried });
+    }
+    recordWhereCheck(application, declaration as GenericWhereCheck['declaration'], bindings, outer, { carried });
+    for (const obligation of carried) {
+      for (const [bound, domain] of obligation.guards.length === 0 ? unfitArguments(obligation) : []) {
+        reportType('rt-assignability', application, '$1 is not assignable to $2', Value(displayType(bound)), Value(displayType(domain)));
+      }
+      if (!met) recordWhereCheck(application, obligation.declaration as GenericWhereCheck['declaration'], obligation.bindings, undefined, { guards: obligation.guards, appliedBy: application });
+    }
+    judgeDefaults(application);
+  };
+  /** The constants that an application passes on to parameters of integer types that do not hold them, each with that type. */
+  const unfitArguments = (obligation: Obligation): (readonly [TypeRecord, TypeRecord])[] => ContractTypeParameters(obligation.declaration).flatMap((parameter) => {
+    const bound = obligation.bindings.get(parameter.BindingIdentifier.name);
+    const domain = bound?.Kind === 'literal' && parameter.IsValueParameter && !parameter.IsVariadic && parameter.TypeParameterConstraint ? resolveType(parameter.TypeParameterConstraint) : null;
+    return domain && integerLimits(domain) && !SameType((bound as { Base: TypeRecord }).Base, domain) ? [[bound!, domain] as const] : [];
+  });
+  const judgedDefaults = new WeakSet<ParseNode>();
+  /**
+   * #sec-generic-where: a default that an application in its declaration's
+   * header rejects can never be taken, as one that a clause of the declaration
+   * rejects cannot. An application that reads a parameter without a default
+   * says nothing of the others.
+   */
+  const judgeDefaults = (application: ParseNode): void => {
+    if (judgedDefaults.has(application)) return;
+    judgedDefaults.add(application);
+    for (const owner of ancestorsOf(application)) {
+      const header = headerApplicationsOf(owner).find((entry) => entry.application === application);
+      if (!header || header.guards.length > 0 || header.omits) continue;
+      const read = ContractTypeParameters(owner).filter((parameter) => header.written.some((argument) => LexicalFreeReferences(argument).some((reference) => typeParameterDeclarationOf(reference) === parameter)));
+      if (!read.every((parameter) => parameter.TypeParameterDefault)) continue;
+      const defaults = inOwnScope(() => argumentsBound(owner, []));
+      if (!read.every((parameter) => defaults.has(parameter.BindingIdentifier.name) && !mentionsTypeParameter(defaults.get(parameter.BindingIdentifier.name)!))) continue;
+      const names = read.map((parameter) => parameter.BindingIdentifier.name);
+      const bindings = headerBindings(owner, header, defaults);
+      const checks = whereChecks.get(application) ?? [];
+      for (const obligation of [{ declaration: header.declaration, clauses: applicationClausesOf(header.declaration), bindings, guards: [] },
+        ...carriedObligations(header.declaration, bindings, omittedBy(header.declaration, header.written))]) {
+        if (obligation.guards.length > 0) continue;
+        for (const [bound, domain] of unfitArguments(obligation)) {
+          reportType('rt-unreachable-default', application, 'the default of $1 can never be taken: $2 is not assignable to $3', Value(names.join(', ')), Value(displayType(bound)), Value(displayType(domain)));
+        }
+        if (obligation.clauses.length === 0 || ContractTypeParameters(obligation.declaration).some((parameter) => !obligation.bindings.has(parameter.BindingIdentifier.name))) continue;
+        checks.push({ declaration: obligation.declaration as GenericWhereCheck['declaration'], clauses: obligation.clauses, bindings: obligation.bindings,
+          sourceModule: importedDeclarationSourceModule(obligation.declaration), unreachableDefault: names });
+      }
+      if (checks.length > 0) whereChecks.set(application, checks);
+    }
+  };
+  /** The types whose applications have been judged, and whether the walk was at them. */
+  const judgedParts = new WeakMap<ParseNode, boolean>();
+  /** Judge the applications within a type that has no record yet. The first part without one ends the reading of the type, and those after it owe as much. */
+  const judgeParts = (type: ParseNode): void => {
+    const known = judgedParts.get(type);
+    const reached = walkIsAt(type);
+    if (known || known === reached) return;
+    judgedParts.set(type, reached);
+    const visit = (node: ParseNode): void => {
+      if (node.type === 'ComputedType') return;
+      if (node !== type && node.type === 'TypeReference' && node.TypeArguments && node.TypeName.MemberNames.length === 0) {
+        const applied = appliedDeclarationOf(node.TypeName.IdentifierReference);
+        if (applied && ContractTypeParameters(applied).length > 0) judgeApplication(node, applied, node.TypeArguments.TypeArgumentList);
+      }
+      for (const [key, child] of Object.entries(node)) {
+        if (['parent', 'location', 'sourceText'].includes(key)) continue;
+        for (const part of Array.isArray(child) ? child : [child]) if (part && typeof part === 'object' && 'type' in part) visit(part as ParseNode);
+      }
+    };
+    visit(type);
+  };
+  /**
+   * Record the clauses of an application for the judgment on their values.
+   * _owing_ says what else the application owes, or for which members and by
+   * which application these clauses are owed. Whoever gives it has bound what
+   * is known, so that an argument _given_ leaves out is not one that the
+   * application left to its default.
+   */
+  const recordWhereCheck = (application: object, declaration: GenericWhereCheck['declaration'], given: ReadonlyMap<string, TypeRecord>,
+    outer?: { declaration: ParseNode, parameters: readonly ParseNode.TypeParameter[], bindings: ReadonlyMap<string, TypeRecord> } | null,
+    owing: { readonly carried?: readonly Obligation[], readonly guards?: readonly Obligation[], readonly appliedBy?: ParseNode } | null = null): void => {
+    const { carried, guards, appliedBy } = owing ?? {};
     appliedGenericDeclarations.add(declaration as object);
-    const ownClauses = (declaration as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses;
-    const clauses = (ownClauses?.length && ContractPartsOf(declaration as ParseNode).entries.length ? ownClauses : undefined)
-      ?? (declaration as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } }).ClassTail?.WhereClauses
-      ?? (InheritedWhereDeclarationOf(declaration as object) as { WhereClauses?: readonly ParseNode.WhereClause[] | null } | undefined)?.WhereClauses
-      ?? ownClauses;
-    // An alias with no clauses of its own can name a type that has some.
-    if (!clauses?.length && declaration.type === 'TypeAliasDeclaration') judgeRetainedObligations(application, declaration, [], given);
-    if (!clauses?.length) return;
+    const clauses = applicationClausesOf(declaration);
+    // An alias with no clauses of its own can name a type that has some, and
+    // so can any declaration in its header. What a header owes, which comes
+    // with its guards, is judged with the application that owes it.
+    if (!clauses.length && (carried || declaration.type === 'TypeAliasDeclaration') && !guards) judgeRetainedObligations(application, declaration, [], given, carried);
+    if (!clauses.length) return;
     // #sec-generic-where: "Omitting an argument list where defaults supply all
     // arguments creates the same checking obligation as an explicit empty
     // argument list." A parameter the application left to its default is
     // bound to that default here, as the explicit path binds it; it used to
     // leave the clause unchecked and the call to the runtime contract.
     const bindings = new Map(given);
-    for (const parameter of declaration.TypeParameters?.TypeParameterList ?? []) {
+    for (const parameter of owing ? [] : declaration.TypeParameters?.TypeParameterList ?? []) {
       const name = parameter.BindingIdentifier.name;
       if (bindings.has(name)) continue;
       const fallback = (parameter as { TypeParameterDefault?: ParseNode.Type | null }).TypeParameterDefault;
@@ -6030,15 +6648,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // happens to have the same spelling supplies no value for the check.
       const sourceOwner = signatureOwners.get(source);
       recordWhereCheck(application, source as GenericWhereCheck['declaration'], inputs,
-        sourceOwner && sourceOwner === outer?.declaration ? outer : undefined);
+        sourceOwner && sourceOwner === outer?.declaration ? outer : undefined, owing);
       return;
     }
-    judgeRetainedObligations(application, declaration, clauses, bindings);
+    if (!guards) judgeRetainedObligations(application, declaration, clauses, bindings, carried);
     const checks = whereChecks.get(application) ?? [];
     for (const [name, bound] of outer?.bindings ?? []) if (!bindings.has(name)) bindings.set(name, bound);
-    if (checks.some((check) => check.declaration === declaration && check.bindings.size === bindings.size
-      && [...bindings].every(([name, bound]) => check.bindings.has(name) && SameType(bound, check.bindings.get(name)!)))) return;
-    checks.push({ declaration, clauses, bindings: new Map(bindings), sourceModule: importedDeclarationSourceModule(declaration),
+    const open = [...bindings.values()].some((bound) => mentionsTypeParameter(bound)) || ContractTypeParameters(declaration).some((parameter) => !bindings.has(parameter.BindingIdentifier.name));
+    if (checks.some((check) => check.declaration === declaration && sameBindings(check.bindings, bindings)
+      && (!check.guards || check.guards.every((guard) => guards?.some((other) => other.clauses === guard.clauses && sameBindings(other.bindings, guard.bindings)))))) return;
+    checks.push({ declaration, clauses, bindings: new Map(bindings), sourceModule: importedDeclarationSourceModule(declaration), ...(open ? { open } : {}), ...(appliedBy ? { appliedBy } : {}),
+      ...(guards?.length ? { guards: guards.map((guard) => ({ declaration: guard.declaration as GenericWhereCheck['declaration'], clauses: guard.clauses, bindings: guard.bindings, sourceModule: importedDeclarationSourceModule(guard.declaration) })) } : {}),
       ...(outer ? { outerDeclaration: outer.declaration, outerParameters: outer.parameters } : {}) });
     whereChecks.set(application, checks);
   };
@@ -8863,7 +9483,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const checkSpecializedDeclarationWork = function* (declaration: ParseNode, bindings: ReadonlyMap<string, TypeRecord>,
-    enclosingInputs?: ReadonlyMap<ParseNode.TypeParameter, TypeRecord>, activeCheck?: TypeArgumentApplicationCheck): Evaluator<void> {
+    enclosingInputs?: ReadonlyMap<ParseNode.TypeParameter, TypeRecord>, activeCheck?: TypeArgumentApplicationCheck, guards?: readonly Obligation[]): Evaluator<void> {
     if (specializationFailure) return;
     BeginTypeEvaluation();
     specializationPath.push(declaration);
@@ -8887,7 +9507,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         activeAliasApplications.set(activeCheck, active);
         entered = active;
       }
-      yield* checkSpecializedDeclarationBody(declaration, bindings, inputs);
+      yield* checkSpecializedDeclarationBody(declaration, bindings, inputs, guards);
       specializationExhausted(declaration);
     } finally {
       if (entered) {
@@ -8900,7 +9520,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const checkSpecializedDeclarationBody = function* (declaration: ParseNode, bindings: ReadonlyMap<string, TypeRecord>,
-    inputs: ReadonlyMap<ParseNode.TypeParameter, TypeRecord>): Evaluator<void> {
+    inputs: ReadonlyMap<ParseNode.TypeParameter, TypeRecord>, outside: readonly Obligation[] = []): Evaluator<void> {
     if (declaration.type === 'ClassDeclaration' && declaration.TypeParameters?.ListKind === 'parameters') {
       const instance = instanceTypeOf(declaration);
       const arguments_ = declaration.TypeParameters.TypeParameterList.map((parameter) => bindings.get(parameter.BindingIdentifier.name));
@@ -8909,8 +9529,45 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
 
-    const visit = function* (node: ParseNode, available: ReadonlyMap<string, TypeRecord>): Evaluator<void> {
+    /** What a branch on the arguments of the specialization alone never reaches, as the dispatch of a generic body on one of its parameters. */
+    const unreachedBy = (node: ParseNode): ParseNode | null | undefined => {
+      const choose = (test: ParseNode, taken: ParseNode | null, otherwise: ParseNode | null) => {
+        const holds = decidedFor(test, inputs);
+        return holds === undefined ? undefined : holds ? otherwise : taken;
+      };
+      switch (node.type) {
+        case 'IfStatement': return choose(node.Expression, node.Statement_a, node.Statement_b);
+        case 'ConditionalExpression': return choose(node.ShortCircuitExpression, node.AssignmentExpression_a, node.AssignmentExpression_b);
+        case 'LogicalANDExpression': return choose(node.LogicalANDExpression, node.BitwiseORExpression, null);
+        case 'LogicalORExpression': return choose(node.LogicalORExpression, null, node.LogicalANDExpression);
+        default: return undefined;
+      }
+    };
+    /** Whether control does not pass a statement for these arguments. */
+    const exits = (statement: ParseNode): boolean => {
+      switch (statement.type) {
+        case 'ReturnStatement': case 'ThrowStatement': case 'BreakStatement': case 'ContinueStatement': return true;
+        case 'Block': return statement.StatementList.some(exits);
+        case 'IfStatement': {
+          const holds = decidedFor(statement.Expression, inputs);
+          return (holds === false || exits(statement.Statement_a)) && (holds === true || (!!statement.Statement_b && exits(statement.Statement_b)));
+        }
+        default: return false;
+      }
+    };
+    /** Whether a test of the arguments leaves the statements after one unreached. Those after an exit that no argument decides are judged as any source is. */
+    const leaves = (statement: ParseNode): boolean => (statement.type === 'Block' ? statement.StatementList.some(leaves)
+      : statement.type === 'IfStatement' && decidedFor(statement.Expression, inputs) !== undefined && exits(statement));
+    const visit = function* (node: ParseNode, available: ReadonlyMap<string, TypeRecord>, around = outside): Evaluator<void> {
       if (specializationFailure) return;
+      // #sec-generic-where: a member that its own clauses keep any caller from
+      // owes nothing, for its signature or for its body.
+      let guards = around;
+      for (const clause of decidingClausesOf(declaration, node, [...inputs.keys()])) {
+        const holds = decidedFor(clause.RefinementPredicate as ParseNode, inputs);
+        if (holds === false) return;
+        if (holds === undefined) guards = [...guards, { declaration, clauses: [clause], bindings, guards: [] }];
+      }
       const scoped = new Map(available);
       typeParameterArguments.set(scoped, inputs);
       if (node !== declaration) for (const name of effectiveTypeParameterNamesOf(node)) scoped.delete(name);
@@ -8942,7 +9599,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const closed = new Map<string, TypeRecord>();
         for (const [name, bound] of describedBindings) {
           const resolved = substituteFreeTypeParameters(bound, applicationScope, undefined, inputs);
-          if (resolved) closed.set(name, resolved);
+          const receiving = check.parameters.find((parameter) => parameter.Name === name);
+          if (resolved) closed.set(name, receiving ? forwardedArgument(receiving.Declaration, resolved) : resolved);
         }
         const signature = substituteFreeTypeParameters({ Kind: 'function', Signatures: [{
           Parameters: [], Return: null, TypeParameters: check.parameters,
@@ -8973,7 +9631,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         if (check.classOrigin) checkSpecializedAccessorRead(check.classOrigin, closed);
         if (!check.declaration) continue;
-        recordWhereCheck(node, check.declaration, closed);
+        recordWhereCheck(node, check.declaration, closed, undefined, { guards });
         // An alias body can apply another alias whose result also erases its
         // arguments. Follow the retained application, not the expanded result.
         // Re-entry into the same active inputs adds no new obligation; it is
@@ -8984,7 +9642,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const bound = closed.get(parameter.Name);
           if (bound) applicationInputs.set(parameter.Declaration, bound);
         }
-        yield* CallEvaluator(checkSpecializedDeclarationWork(check.declaration, new Map([...scoped, ...closed]), applicationInputs, check));
+        yield* CallEvaluator(checkSpecializedDeclarationWork(check.declaration, new Map([...scoped, ...closed]), applicationInputs, check, guards));
         if (specializationFailure) return;
       }
       // An alias can erase its parameters from its result type while its
@@ -8997,7 +9655,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const resolved = substituteTypeParameters(bound, scoped);
           if (resolved) closed.set(name, resolved);
         }
-        if (closed.size === check.bindings.size) recordWhereCheck(node, check.declaration, closed);
+        if (closed.size === check.bindings.size) recordWhereCheck(node, check.declaration, closed, undefined, { guards });
       }
       if (node.type === 'ClassDeclaration' || node.type === 'ClassExpression') {
         checkOwnFieldContracts(node, scoped);
@@ -9077,13 +9735,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           reportType('rt-variadic-contract', node, 'adjacent variadic parameters must not have any element types');
         }
       }
+      const unreached = unreachedBy(node);
       for (const [key, child] of Object.entries(node)) {
         if (['parent', 'location', 'sourceText'].includes(key)) continue;
         if (Array.isArray(child)) {
+          let left = false;
           for (const part of child) {
-            if (part && typeof part === 'object' && 'type' in part) yield* visit(part, scoped);
+            if (!part || typeof part !== 'object' || !('type' in part)) continue;
+            // A function that is declared after the last statement reached is still called.
+            if (!left || /Function|Generator/.test(part.type)) yield* visit(part, scoped, guards);
+            left ||= leaves(part);
           }
-        } else if (child && typeof child === 'object' && 'type' in child) yield* visit(child as ParseNode, scoped);
+        } else if (child && typeof child === 'object' && 'type' in child && child !== unreached) yield* visit(child as ParseNode, scoped, guards);
       }
     };
     yield* visit(declaration, bindings);
@@ -16923,6 +17586,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (isHigherKindedPosition(node)) {
       return resolved;
     }
+    // #sec-generic-where: a list left out is an empty one, and takes the
+    // defaults with what they apply.
+    if (headerApplicationsOf(decl as ParseNode).some(({ omits }) => omits)) judgeApplication(node, decl as ParseNode, []);
     // Fill what can be filled and report what cannot; the report names the
     // first parameter without a default.
     const completed = fillClassDefaults(resolved, [], node as ParseNode.TypeReference);
@@ -20094,6 +20760,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       unresolvedTypes.delete(node);
       return result;
     }
+    if (!result) judgeParts(node);
     // An open generic application still belongs to specialization. A closed
     // failure, in contrast, is an obligation, never evidence for `any`.
     const enclosingParameters = new Set<string>();
@@ -20402,29 +21069,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (genericDeclaration.type === 'TypeAliasDeclaration') {
               recordTypeArgumentApplication(node, parameters, bindings, pendingArguments, genericDeclaration);
             }
-            if (bindings.size !== parameters.length) {
-              // An argument naming an enclosing value parameter binds nothing
-              // yet, so its clause obligations are retained on that parameter
-              // (#sec-generic-where).
-              const open = new Map<string, TypeRecord>();
-              (genericParameters as readonly ParseNode.TypeParameter[]).forEach((parameter, index) => {
-                const argument = rawArgList[index] as { type?: string, TypeName?: ParseNode.TypeName, TypeArguments?: unknown } | undefined;
-                const reference = argument?.type === 'TypeReference' && !argument.TypeArguments && !argument.TypeName?.MemberNames?.length
-                  ? argument.TypeName?.IdentifierReference : undefined;
-                if (reference && enclosingValueParameter(node, reference.name)) {
-                  open.set(parameter.BindingIdentifier.name, { Kind: 'parameter', Name: reference.name, CapturedDeclaration: typeParameterDeclarationOf(reference) });
-                }
-              });
-              if (genericDeclaration.type === 'TypeAliasDeclaration' && open.size > 0) {
-                judgeRetainedObligations(node, genericDeclaration, genericDeclaration.WhereClauses ?? [], new Map([...bindings, ...open]));
-              }
-              if (!bindingOpenArguments || (genericDeclaration.type !== 'TypeAliasDeclaration' && !bindingHeritage)
-                || !parameters.every(({ Name }) => bindings.has(Name) || open.has(Name))) return null;
-              for (const [name, argument] of open) bindings.set(name, argument);
-            }
             // #sec-generic-where: retain the resolved declaration and bound
             // arguments, including named, defaulted and spread arguments.
-            if (genericDeclaration.type === 'TypeAliasDeclaration' && !bindingOpenArguments) recordWhereCheck(node, genericDeclaration, bindings);
+            // An argument naming an enclosing value parameter binds nothing
+            // yet, so its clause obligations are retained on that parameter.
+            judgeApplication(node, genericDeclaration, rawArgList, bindings.size === parameters.length ? bindings : undefined);
+            if (bindings.size !== parameters.length) {
+              if (!bindingOpenArguments || (genericDeclaration.type !== 'TypeAliasDeclaration' && !bindingHeritage)) return null;
+              for (const [name, argument] of argumentsBound(genericDeclaration, rawArgList)) bindings.set(name, argument);
+              if (bindings.size !== parameters.length) return null;
+            }
             // #sec-specialization-lists: a family with CASES selects before either shape
             // is assumed - an alias's right-hand side, an interface's contract.
             // Returning the primary here bypassed case selection entirely.
@@ -20534,6 +21188,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (lexicalBinding?.kind === 'import' && !selected) return null;
           const applicationDeclaration = classDeclaration ?? aliasDeclaration;
           const applicationParameters = (applicationDeclaration as { TypeParameters?: ParseNode.TypeParameters | null } | undefined)?.TypeParameters?.TypeParameterList ?? [];
+          // Round 5 follow-up, Q11: a class's own clauses are judged at an
+          // application in a type position (`let v: V.<1>`) as at one in an
+          // expression.
+          if (classDeclaration && applicationParameters.length > 0) judgeApplication(node, classDeclaration as ParseNode, rawArgList);
           for (const [index, a] of orderedArgList.entries()) {
             const r = (applicationParameters[index]?.Arity ?? 0) > 0 ? kindedArgumentOf(a) : resolveType(a);
             if (!r) {
@@ -20549,29 +21207,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // Source-class arguments must survive substitution through heritage
             // and members. Intrinsic numeric widths have a separate representation.
             args.push(classDeclaration ? r : toNumericArgument(r));
-          }
-          // Round 5 follow-up, Q11: a class's own clauses are judged at an
-          // application in a type position (`let v: V.<1>`) as at one in an
-          // expression.
-          if (classDeclaration && ((classDeclaration as { ClassTail?: { WhereClauses?: readonly unknown[] | null } }).ClassTail?.WhereClauses?.length ?? 0) > 0) {
-            const classParameters = (classDeclaration as ParseNode.ClassDeclaration).TypeParameters?.TypeParameterList ?? [];
-            const classBindings = new Map<string, TypeRecord>();
-            const openBindings = new Map<string, TypeRecord>();
-            classParameters.forEach((parameter, index) => {
-              const written = orderedArgList[index];
-              const resolved = written && (parameter.Arity ?? 0) === 0 ? resolveType(written) : null;
-              if (resolved && !mentionsTypeParameter(resolved)) classBindings.set(parameter.BindingIdentifier.name, resolved);
-              if (resolved) openBindings.set(parameter.BindingIdentifier.name, resolved);
-            });
-            appliedGenericDeclarations.add(classDeclaration as object);
-            if (classParameters.length > 0 && classBindings.size === classParameters.length) {
-              recordWhereCheck(node, classDeclaration as unknown as GenericWhereCheck['declaration'], classBindings);
-            } else if (openBindings.size > classBindings.size) {
-              // Arguments that still name enclosing parameters retain the
-              // class's clauses as obligations on them (#sec-generic-where).
-              judgeRetainedObligations(node, classDeclaration as unknown as GenericWhereCheck['declaration'],
-                (classDeclaration as { ClassTail?: { WhereClauses?: readonly ParseNode.WhereClause[] | null } }).ClassTail?.WhereClauses ?? [], openBindings);
-            }
           }
           // #sec-parameterized-types: a primitive whose one type argument is an
           // object type is a metadata parameterization, `float32.<{ m: 1 }>`.
@@ -21861,7 +22496,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const key = node.type === 'MemberExpression' && place !== null ? memberKey(node) : undefined;
     return node.type === 'ThisExpression' ? thisTypeFrames.at(-1) ?? null : node.type === 'ContractReturn' ? contractReturnFrames.at(-1) ?? null
       : key !== undefined ? lookAhead(() => memberReadType(writtenReceiver(receiverTypes((node as ParseNode.MemberExpression).MemberExpression).declared), key))
-        : node.type === 'IdentifierReference' ? lookupDeclared(place!) : null;
+        : node.type === 'IdentifierReference' && place !== null ? lookupDeclared(place) : null;
   };
   /**
    * The type a member read finds its member in. A member that a test found to
@@ -22263,7 +22898,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
 
-  const bindExplicitTypeArguments = (typeParams: readonly TypeParameterRecord[], argNodes: readonly ParseNode[], into: Map<string, TypeRecord>, validation?: { complete: boolean, application: GenericDefaultCheck['application'] }, describeConstruction = false): ReadonlySet<string> => {
+  const bindExplicitTypeArguments = (typeParams: readonly TypeParameterRecord[], argNodes: readonly ParseNode[], into: Map<string, TypeRecord>, validation?: { complete: boolean, application: GenericDefaultCheck['application'] }, describeConstruction = false,
+    argumentOf = (argument: ParseNode): Known => captureLexicalTypeParameters(resolveType(argument as ParseNode.Type), argument)): ReadonlySet<string> => {
     const pendingArguments = new Set<string>();
     const pendingAssignment = (): ReadonlySet<string> => new Set(typeParams.map((parameter) => parameter.Name));
     if (validation && !validation.complete) requireTypeArgumentArity(argNodes, typeParams, 'the call');
@@ -22271,7 +22907,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const entries: Entry[] = [];
     for (const a of argNodes) {
       if ((a as { IsSpread?: boolean }).IsSpread) {
-        const t = captureLexicalTypeParameters(resolveType(a as ParseNode.Type), a);
+        const t = argumentOf(a);
         if (!t) {
           // A spread whose operand NAMES A VALUE binding
           // (`...xs` with `xs` a local) is refused statically - the checker's
@@ -22313,7 +22949,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (!tp.Variadic) return true;
         if (entry.value !== undefined && entry.value !== (tp.Kind === 'value')) return false;
         const constraint = typeParameterConstraint(tp, into, typeParams);
-        const record = entry.record ?? (entry.node ? resolveType(entry.node as ParseNode.Type) : null);
+        const record = entry.record ?? (entry.node ? argumentOf(entry.node) : null);
         return !constraint || !record || mentionsTypeParameter(constraint) || mentionsTypeParameter(record)
           || packElementAdmits(record, packElementTypeOf(constraint) ?? constraint);
       },
@@ -22366,7 +23002,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const core = describeConstruction && e.node ? typeArgumentCore(e.node as ParseNode.Type) : null;
         return e.record ?? kinded.get(tp.Name)
           ?? (core?.type === 'ComputedType' ? computedConstructionArgument(core) : null)
-          ?? captureLexicalTypeParameters(resolveType(e.node as ParseNode.Type), e.node!);
+          ?? argumentOf(e.node!);
       });
       if (resolvedRun.some((r) => !r)) {
         pendingArguments.add(tp.Name);
@@ -31046,7 +31682,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const parameter = parameterDeclarationOf(node);
           const place = retainedParameterPlaces?.get(parameter);
           const read = place === undefined ? retainedParameterConstants?.get(parameter) : lookup(place);
-          if (read) return read;
+          if (read || place !== undefined) return read ?? null;
         }
         // `undefined` is a VALUE with a type, not an absent one. `lookup` finds
         // no binding for it and answers null, and `requireAssignable` returns
@@ -31200,7 +31836,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const appliedClass = applied.type === 'IdentifierReference' ? classNodes.get((applied as { name: string }).name) : undefined;
           if (appliedClass) {
             appliedGenericDeclarations.add(appliedClass as object);
-            judgeClassApplication(node as ParseNode.TypeArgumentsExpression, appliedClass as ParseNode);
+            // #sec-generic-where: `new V.<M>()` or `V.<M>.m()` retains the
+            // class's clauses as obligations on the enclosing parameters its
+            // arguments name, as an application in a type position does. One
+            // over known arguments is judged below, where the value applied is
+            // known to be the class.
+            const written = node.TypeArguments.TypeArgumentList;
+            if (mayOwe(appliedClass as ParseNode, written)) {
+              const bindings = argumentsBound(appliedClass as ParseNode, written);
+              if ([...bindings.values()].some((type) => mentionsTypeParameter(type))) judgeApplication(node, appliedClass as ParseNode, written, bindings);
+            }
           }
         }
         // #sec-span-type: the explicit extent changes the window's result
@@ -31262,7 +31907,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             recordTypeArgumentApplication(specialization, parameters, bindings, pending,
               typeDeclaration.type === 'TypeAliasDeclaration' ? typeDeclaration : undefined);
             checkSpecializedDeclaration(typeDeclaration, bindings);
-            if (typeDeclaration.type === 'TypeAliasDeclaration') recordWhereCheck(specialization, typeDeclaration, bindings);
+            judgeApplication(specialization, typeDeclaration, specialization.TypeArguments.TypeArgumentList, bindings.size === parameters.length ? bindings : undefined);
             return base ?? makePrimitive('type');
           }
         }
@@ -31300,11 +31945,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
             // A class's own clauses are judged at each application of the
             // class, as an alias's are (round 5 follow-up, Q11).
-            if (established && parameters.every((parameter) => bindings.has(parameter.Name))
-                && ((declaration as { ClassTail?: { WhereClauses?: readonly unknown[] | null } }).ClassTail?.WhereClauses?.length ?? 0) > 0) {
-              recordWhereCheck(specialization, declaration as unknown as GenericWhereCheck['declaration'], bindings);
-            }
-            if (established && parameters.every((parameter) => bindings.has(parameter.Name))) {
+            const complete = parameters.every((parameter) => bindings.has(parameter.Name));
+            if (established) judgeApplication(specialization, declaration as ParseNode, specialization.TypeArguments.TypeArgumentList, complete ? bindings : undefined);
+            if (established && complete) {
               // Selected arguments keep free binder identities below member
               // results too; a context attached only to the instance is lost
               // when a member's constituent type becomes an inferred return.
@@ -31406,6 +32049,25 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             });
             if (check && bindings.size !== parameters.length) pendingApplications.push(check);
           }
+          // Canonicalized member signatures retain their generic parameter
+          // declarations even when they no longer have the original record identity.
+          let genericOwner: ParseNode | undefined = parameters[0]?.Declaration;
+          while (genericOwner && !(genericOwner as { TypeParameters?: unknown }).TypeParameters) genericOwner = genericOwner.parent;
+          const declaration = signatureDeclarations.get(signature) ?? genericOwner;
+          // A method's specialization predicate is judged as a function's is
+          // (round 5, Gap 10); the clause environment at pre-evaluation binds
+          // the declaration's own parameters, and a class's are closed over by
+          // the application's bindings where they are known.
+          // An abstract signature's clause is what a caller holding the base
+          // relies on (round 5 follow-up, Q10): `v.lane.<9>()` through `v: V`
+          // is decided against it, though the implementation may state none.
+          // An argument that names an enclosing parameter retains the callee's
+          // clauses as obligations on it (#sec-generic-where).
+          if (base.Signatures.length === 1 && declaration && appliesCallable(specialization.Expression, declaration)) {
+            const member = patternExpression(specialization.Expression);
+            judgeApplication(node, declaration, specialization.TypeArguments.TypeArgumentList, bindings.size === parameters.length ? bindings : undefined,
+              member?.type === 'MemberExpression' ? receiverClassBindings((member as ParseNode.MemberExpression).MemberExpression as ParseNode) : null);
+          }
           if (bindings.size !== parameters.length) {
             // #sec-generic-specialization: a stored application publishes only
             // after its defaults are complete. Its original signature would
@@ -31418,38 +32080,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
             return [signature];
           }
-          // Canonicalized member signatures retain their generic parameter
-          // declarations even when they no longer have the original record identity.
-          let genericOwner: ParseNode | undefined = parameters[0]?.Declaration;
-          while (genericOwner && !(genericOwner as { TypeParameters?: unknown }).TypeParameters) genericOwner = genericOwner.parent;
-          const declaration = signatureDeclarations.get(signature) ?? genericOwner;
           if (base.Signatures.length > 1 && excludedBySpecialization(parameters, bindings)) return [];
-          if (declaration) checkSpecializedDeclaration(declaration, bindings);
-          // A member without its own entry retains the inherited entry.
-          const ownClauses = (declaration as { WhereClauses?: readonly ParseNode.WhereClause[] } | undefined)?.WhereClauses;
-          const clauses = ownClauses?.length && declaration && ContractPartsOf(declaration).entries.length ? ownClauses
-            : (declaration ? (InheritedWhereDeclarationOf(declaration as object) as { WhereClauses?: readonly ParseNode.WhereClause[] } | undefined)?.WhereClauses : undefined) ?? ownClauses;
-          // A method's specialization predicate is judged as a function's is
-          // (round 5, Gap 10); the clause environment at pre-evaluation binds
-          // the declaration's own parameters, and a class's are closed over by
-          // the application's bindings where they are known.
-          // An abstract signature's clause is what a caller holding the base
-          // relies on (round 5 follow-up, Q10): `v.lane.<9>()` through `v: V`
-          // is decided against it, though the implementation may state none.
-          const whereDeclaration = declaration?.type === 'FunctionDeclaration' || declaration?.type === 'MethodDefinition'
-            || declaration?.type === 'AbstractMethodDefinition' || declaration?.type === 'MethodSignature'
-            || declaration?.type === 'AsyncMethod' || declaration?.type === 'GeneratorMethod' || declaration?.type === 'AsyncGeneratorMethod';
-          if (declaration) appliedGenericDeclarations.add(declaration as object);
-          const member = whereDeclaration && declaration.type !== 'FunctionDeclaration' ? patternExpression(specialization.Expression) : null;
-          const singleEntry = base.Signatures.length === 1 && whereDeclaration && clauses?.length
-            && !(member?.type === 'MemberExpression' && displacedMethod(member as ParseNode.MemberExpression, declaration));
-          if (singleEntry && [...bindings.values()].every((type) => !mentionsTypeParameter(type))) {
-            const outer = member?.type === 'MemberExpression' ? receiverClassBindings((member as ParseNode.MemberExpression).MemberExpression as ParseNode) : null;
-            recordWhereCheck(node, declaration as ParseNode.FunctionDeclaration, bindings, outer);
-          } else if (singleEntry) {
-            // Arguments that still name enclosing parameters retain the
-            // callee's clauses as obligations on them (#sec-generic-where).
-            judgeRetainedObligations(node, declaration as ParseNode.FunctionDeclaration, clauses, bindings);
+          if (declaration) {
+            appliedGenericDeclarations.add(declaration as object);
+            checkSpecializedDeclaration(declaration, bindings);
           }
           // Complete the declaration-owned dependency before copying its
           // signature. The private approximation is instantiated separately;
@@ -35507,8 +36141,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const narrowableName = (e: ParseNode): string | null => {
     if (e.type === 'IdentifierReference') {
       // While a retained obligation is judged, a callee's value parameter
-      // reads as the enclosing place it is bound to (#sec-generic-where).
-      return (retainedParameterPlaces && retainedParameterPlaces.get(parameterDeclarationOf(e))) ?? (e as unknown as { name: string }).name;
+      // reads as the enclosing place it is bound to (#sec-generic-where). One
+      // bound to a constant names no place, and least of all one of its name.
+      const place = retainedParameterPlaces?.get(parameterDeclarationOf(e));
+      return place ?? (boundConstantOf(e) ? null : (e as unknown as { name: string }).name);
     }
     if (e.type === 'TopicReference') {
       return TOPIC_NAME;
@@ -35523,7 +36159,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return CONTRACT_RETURN_PATH;
     }
     if (e.type === 'MemberExpression') {
-      return narrowablePath(e);
+      const element = boundElementOf(e);
+      return element?.Kind === 'parameter' ? element.Name : narrowablePath(e);
     }
     return null;
   };
@@ -37250,8 +37887,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (k === null) continue;
       const written = staticType(m.MemberExpression);
       const root = written && alternativesAtBase(written);
-      const subject = root && root.Kind !== 'any' ? judgedType(root) : null;
-      if (!subject) return undefined;
+      const subject = root && root.Kind !== 'any' && boundLengthOf(core) === undefined ? judgedType(root) : root;
+      if (!subject || subject.Kind === 'any') return undefined;
       const negated = operator === '!==' || operator === '!=';
       return decidedMembersFact(narrowableName(m.MemberExpression), subject, (t) => {
         const length = fixedLength(t);
@@ -37345,11 +37982,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const shape = (t as { Arguments?: readonly unknown[] }).Arguments?.[0] as Known;
     return shape && shape.Kind === 'object' ? shape : null;
   };
+  /** What an element that a node reads of a clause's own pack is bound to. */
+  const boundElementOf = (node: ParseNode.MemberExpression): TypeRecord | undefined => {
+    if (node.MemberExpression.type !== 'IdentifierReference' || !node.Expression) return undefined;
+    const pack = boundConstantOf(node.MemberExpression);
+    const at = pack?.Kind === 'tuple' ? exactIntegerOperand(node.Expression) : null;
+    return at === null || pack?.Kind !== 'tuple' ? undefined : pack.Elements[Number(at)]?.Type;
+  };
+  /** The number of the elements that a clause's own pack is bound to, whether or not they are known, where a node reads it. */
+  const boundLengthOf = (node: ParseNode): number | undefined => {
+    if (node.type !== 'MemberExpression' || node.IdentifierName?.name !== 'length' || node.MemberExpression.type !== 'IdentifierReference') return undefined;
+    const pack = boundConstantOf(node.MemberExpression);
+    return pack?.Kind === 'tuple' ? pack.Elements.length : undefined;
+  };
   // The exact lengths of `v.length` where every member of _v_'s type is a
   // fixed shape (#sec-array-and-tuple-types), and `null` otherwise.
   const exactLengthsOf = (node: ParseNode | null | undefined): number[] | null => {
     const core = node ? unparenthesized(node) ?? node : null;
     if (!core || core.type !== 'MemberExpression') return null;
+    const bound = boundLengthOf(core);
+    if (bound !== undefined) return [bound];
     const m = core as unknown as { MemberExpression?: ParseNode, IdentifierName?: { name?: string } | null };
     if (m.IdentifierName?.name !== 'length' || !m.MemberExpression) return null;
     const written = staticType(m.MemberExpression);
@@ -39931,6 +40583,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     readonly places: readonly CapturedPlace[];
     /** The clauses of refinements it reads, where it is what a check has read. */
     readonly admitted?: number;
+    /** The application in a header around the clause that owes it, where no declaration around it states it. */
+    readonly owedBy?: ParseNode;
+    readonly obligation?: Obligation;
   }
   const emptySequence = (): ClauseSequence => ({ clauses: [], captured: [], refused: false });
   const releaseSequence = (sequence: ClauseSequence): void => sequence.captured.forEach((place) => capturedPlaces.delete(place));
@@ -40359,7 +41014,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // an enclosing generic declaration: its value parameters are subjects
       // at their domains, and its clauses are premises.
       const enclosing = enclosingGenericPremises(signature, clauses[0]!.RefinementPredicate as ParseNode);
-      const premises = walkPremises(enclosing.clauses);
+      const premises = takeOwed(walkPremises(enclosing.clauses), signature, clauses.flatMap(parametersReadBy));
       walkDeclarationClauses(signature, clauses, { formals, valueParameters: new Set([...valueTypeParameterNames(signature), ...enclosing.valueParameters]), returnType: result && result.Kind !== 'void' && !isNeverType(result) ? withoutOpenRefinements(result) : null, thisType: declaredReceiverOf(signature), parameters, declaredResult: result }, premises);
       // Only the real constructor runs its defaults. A view's initializer
       // grants omission and cannot supply a known argument to its predicate.
@@ -41330,11 +41985,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const canHoldAfter = (premises: ClauseSequence, clauses: readonly ParseNode.WhereClause[], reading = asWritten): boolean => premises.refused
     || clauseRuledOut([...premises.clauses, ...clauses.map((clause) => ({ clause, read: reading(clause), places: [] }))]) === undefined;
-  const reportRuledOut = (clause: ParseNode.WhereClause, failed: ParseNode.WhereClause): void => {
-    const textOf = (node: ParseNode.WhereClause) => Value((node as { sourceText?: string }).sourceText ?? 'the clause');
+  const reportRuledOut = (clause: ParseNode.WhereClause, failed: ParseNode.WhereClause, sequence: readonly SequenceClause[] = []): void => {
+    const textOf = (node: ParseNode) => Value((node as { sourceText?: string }).sourceText ?? 'the clause');
     const report = (origin: ParseNode | undefined, message: string, ...args: readonly Formattable[]): void => (
       ReportTypeDiagnostic(errors, 'rt-impossible-test', { owner: clause, site: clause, origin }, diagnosticPhase, message, ...args));
-    if (failed === clause) report(undefined, '$1 can never succeed: no value satisfies it together with the clauses before it', textOf(clause));
+    const type = sequence.some((entry) => entry.owedBy) && !clauseRuledOut(sequence.filter((entry) => !entry.owedBy)) ? causeOf(sequence, sequence.filter((entry) => entry.clause === clause)) : undefined;
+    if (type) report(type, '$1 can never succeed: no value satisfies it together with $2, which is applied around it', textOf(clause), textOf(type));
+    else if (failed === clause) report(undefined, '$1 can never succeed: no value satisfies it together with the clauses before it', textOf(clause));
     else report(failed, '$1 can never succeed: no value satisfies it together with the clauses before it, $2 among them', textOf(clause), textOf(failed));
   };
   const walkDeclarationClauses = (declaration: ParseNode, clauses: readonly ParseNode.WhereClause[], subjects: ClauseSubjects,
@@ -41419,7 +42076,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const failed = withSubjects(subjects, () => clauseRuledOut(sequence.clauses));
         if (failed) {
           sequence.refused = true;
-          reportRuledOut(clause, failed);
+          withSubjects(subjects, () => reportRuledOut(clause, failed, sequence.clauses));
         }
       }
       // What the judgments leave open of a closed clause is evaluated at the
@@ -42022,17 +42679,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     const place = narrowableName(subject);
-    if (place === null) return null;
+    if (place === null || boundLengthOf(subject) !== undefined) return null;
     const read = (): OrderedPlace | null => {
       if (isLengthPlace(subject)) return { place, ...lengths, admits: { ...nothing, intervals: lengths.order.whole }, domainOnly: true };
       const held = lookup(place) ?? constraint ?? staticType(subject);
       const ordered = held ? orderedTypeOf(unrefinedValue(held), recordedOrder(place)) : null;
       return ordered && { place, ...ordered, domainOnly: false, parameter: constraint !== null };
     };
+    return withRefinement(place, read);
+  };
+  /**
+   * Read a place that is declared at a refinement. It holds what the clauses of
+   * the refinement establish, as if a narrowing transfer had just established
+   * it (#sec-refinement-narrowing).
+   */
+  const withRefinement = (place: string, read: () => OrderedPlace | null): OrderedPlace | null => {
     const found = read();
-    // A place declared at a refinement holds what the clauses of the refinement
-    // establish, as if a narrowing transfer had just established it
-    // (#sec-refinement-narrowing).
     if (!found || whereClauseWalkDepth === 0 || lookup(`${place}.\u0000refined`)) return found;
     declareNarrowed(`${place}.\u0000refined`, anyTypeRecord);
     projectRefinementFacts([place]);
@@ -42458,14 +43120,27 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const tested = orderedTestOf(expression, (node) => (node.type === 'IdentifierReference' && node.name === bound
       ? { ...element, place: `${pack}\u0000element`, domainOnly: true } : null));
     if (!tested) return null;
+    const label = `${pack}.${method}(${bound} => ${bound} ${tested.label})`;
+    const elements = boundConstantOf(receiver);
+    if (elements?.Kind === 'tuple') {
+      // Each element that the pack is bound to answers for itself.
+      const answers = elements.Elements.map(({ Type }) => {
+        const cuts = Type.Kind === 'literal' ? cutsOfValue(element, Type.Value) : null;
+        const place = Type.Kind === 'parameter' ? recordedPlace(Type.Name) ?? placeNow({ ...element, place: Type.Name, admits: everything, domainOnly: false }) : null;
+        const set = cuts ? { ...nothing, intervals: [cuts] } : place?.order === element.order ? heldSet(place).set : null;
+        return !set ? undefined : isNothing(intersectSets(set, tested.passes)) ? false : isNothing(intersectSets(set, tested.fails)) ? true : undefined;
+      });
+      const deciding = method === 'some';
+      return { label, verdict: answers.includes(deciding) ? deciding : answers.includes(undefined) ? undefined : !deciding };
+    }
     const passes = !isNothing(intersectSets(element.admits, tested.passes));
     const fails = !isNothing(intersectSets(element.admits, tested.fails));
-    const length = recordedPlace(`${pack}.length`);
+    const length = recordedPlace(`${narrowableName(receiver)}.length`);
     const nonEmpty = !!length && intersectIntervals(heldSet(length).set.intervals, [[null, 1n]]).length === 0;
     const verdict = method === 'some'
       ? (!passes ? false : !fails && nonEmpty ? true : undefined)
       : (!fails ? true : !passes && nonEmpty ? false : undefined);
-    return { label: `${pack}.${method}(${bound} => ${bound} ${tested.label})`, verdict };
+    return { label, verdict };
   };
   /**
    * #sec-narrowing-flow: within a clause sequence a comparison of two places of
@@ -49851,7 +50526,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // The clauses of the enclosing generic declarations, a method's
             // class the nearest, establish the facts this clause is judged
             // under; their own judgments are reported where they are written.
-            const premises = walkPremises(enclosing.clauses);
+            const premises = takeOwed(walkPremises(enclosing.clauses), owner, clauses.flatMap(parametersReadBy));
             walkDeclarationClauses(owner, clauses, { formals, valueParameters, returnType: result && result.Kind !== 'void' && !isNeverType(result) ? result as Known : null, thisType: declaredReceiverOf(owner), parameters: params ?? [], declaredResult }, premises);
             recordDefaultWhereChecks(owner, clauses, params ?? []);
           } finally {
@@ -58036,7 +58711,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               // Each method states its own sequence, under the class's.
               const underClass = captureFlow();
               for (const clauses of memberClauses) {
-                walkDeclarationClauses(n, clauses, { formals: new Set(), valueParameters: classValues }, { ...sequence, clauses: [...sequence.clauses] });
+                walkDeclarationClauses(n, clauses, { formals: new Set(), valueParameters: classValues }, takeOwed({ ...sequence, clauses: [...sequence.clauses] }, clauses[0]!.parent!, clauses.flatMap(parametersReadBy)));
                 restoreFlow(underClass);
               }
               recordDefaultWhereChecks(n, ownClauses, []);
@@ -59171,8 +59846,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const prepared = predicateDefaults.get(initializer);
     if (prepared) sources.set(name, prepared);
   }
-  genericWhereChecks.set(root, [...whereChecks.values()].flat()
-    .filter((check) => [...check.bindings.values()].every((bound) => !mentionsTypeParameter(bound))));
+  genericWhereChecks.set(root, [...whereChecks.values()].flat());
 
   if (root.type === 'Module') {
     const origins = new Map<string, ImportedConstructorOrigin>();

@@ -1,11 +1,12 @@
 import { CheckPartialFamilyMethod, HasPartialFamilyComparison, PublishPartialFamilyMethods } from '../type-system/partial-method-families.mts';
 import { admitNumericPattern } from '../type-system/literal-fit.mts';
 import { SourceWhereType, lookupTypeParameter } from '../type-system/runtime.mts';
+import { CollectOpenApplications, GuardOpenApplications, RetainParameterDomain, type OpenApplication, type RetainedApplication } from '../type-system/open-applications.mts';
 import { RegisterFunctionTypeParameterScope, copyTypeParameterFrame, bindTypeParameter, implicitFalseDefaultMatches } from '../type-system/runtime.mts';
 import { DeclaredMemberImplements } from '../type-system/implements-member.mts';
 import { ApplyGenericMap, GenericMapTypeOf } from '../abstract-ops/generic-map.mts';
 import { CreateGenericAliasRecord } from '../type-system/generic-alias-context.mts';
-import { LexicalFreeReferences, ResolveBindingDeclaration } from '../type-system/compile-time-evaluability.mts';
+import { DecidingClauses, LexicalFreeReferences, ResolveBindingDeclaration } from '../type-system/compile-time-evaluability.mts';
 import { InstallTypeLayoutProperties } from '../type-system/layout-properties.mts';
 import { RememberArrayCapacity } from '../type-system/array-capacity-origin.mts';
 import { IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, MergePartialStructures, RuntimePartialContributions, PartialBindings, type PartialStructureContribution } from '../type-system/partial-types.mts';
@@ -98,7 +99,7 @@ import { MetadataObjectFor } from './ClassDefinitionEvaluation.mts';
 import { classTypeParameterFrame } from './CallExpression.mts';
 import { EnvironmentRecord, RefBindingHolder, Assert, IsConstructor, OrdinaryObjectCreate, CreateDataProperty, InCapturedTypeContext, BindTypeArgumentRecordsInto, specializationDepthExhausted, CompleteSpecializationResult, ClassMethodThisTypeOf, type CapturedTypeContext } from '#self';
 import { ClaimMetaKey, MetaTypeClaiming, OrdinaryFunctionCreate, R, RegisterMetaDefaultSnapshot, RegisterMetaShape, NormalizeMetadataRecord, MetadataSatisfiesShape, RegisterMetaHook, RegisterMetaTypeName, RegisterMetaTypeParameterName, SnapshotMetadataValue, Throw, surroundingAgent } from '#self';
-import { operationBody, appendOperations } from '../type-system/records.mts';
+import { operationBody, appendOperations, type ObjectRecord, type OperationSlots } from '../type-system/records.mts';
 
 /**
  * proposal-runtime-types
@@ -154,6 +155,8 @@ export function IsPendingTypeDeclarationReference(error: unknown): boolean {
 // They are never successful fallback types and leave no evidence on failure.
 const resolvingInterfaces = new WeakMap<object, Map<object, TypeRecord>>();
 const interfaceTypeContexts = new WeakMap<object, CapturedTypeContext>();
+const interfaceOpenApplications = new WeakMap<object, readonly RetainedApplication[]>();
+const interfaceOpenBases = new WeakMap<object, readonly OpenApplication[]>();
 const pendingInterfaceShapes = new WeakSet<TypeRecord>();
 
 export function IsPendingInterfaceShape(shape: TypeRecord): boolean {
@@ -163,6 +166,97 @@ export function IsPendingInterfaceShape(shape: TypeRecord): boolean {
 export function InterfaceTypeContextOf(record: TypeRecord): CapturedTypeContext | undefined {
   return record.Kind === 'nominal' && record.DeclarationIdentity
     ? interfaceTypeContexts.get(record.DeclarationIdentity) : undefined;
+}
+
+/** The applications an interface is made of that its own parameters left to be judged. */
+export function InterfaceOpenApplicationsOf(record: TypeRecord): readonly RetainedApplication[] {
+  return record.Kind === 'nominal' && record.DeclarationIdentity
+    ? interfaceOpenApplications.get(record.DeclarationIdentity) ?? [] : [];
+}
+
+/** The bases of an interface that depend on its parameters, each an application that an application of the interface completes. */
+export function InterfaceOpenBasesOf(record: TypeRecord): readonly OpenApplication[] {
+  return record.Kind === 'nominal' && record.DeclarationIdentity
+    ? interfaceOpenBases.get(record.DeclarationIdentity) ?? [] : [];
+}
+
+type InheritedStructure = {
+  Kind?: string,
+  Properties?: readonly { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean, initial?: Value }[],
+  IndexSignatures?: readonly { Key: TypeRecord, Value: TypeRecord }[],
+  Signatures?: readonly unknown[],
+};
+type InterfaceProperty = { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean, initial?: Value, InitializerNode?: ParseNode };
+interface InterfaceBases {
+  /** The interfaces among them, which the interface refines. */
+  readonly Extends: TypeRecord[];
+  readonly nonObjectBases: TypeRecord[];
+  readonly inheritedStructures: InheritedStructure[];
+}
+
+const isOpenBase = (base: TypeRecord): base is OpenApplication => base.Kind === 'deferred' && (base.Operator as { type?: string }).type === 'OpenApplication';
+
+/** Take a base of an interface. Answers whether it is one: an interface or a type with a structural form. */
+function takeInterfaceBase({ Extends, nonObjectBases, inheritedStructures }: InterfaceBases, base: TypeRecord): boolean {
+  for (const part of (base.Kind === 'intersection' ? base.Members : [base]) as readonly TypeRecord[]) {
+    const isInterface = part.Kind === 'nominal' && (part.Declaration as { type?: string } | undefined)?.type === 'InterfaceDeclaration';
+    if (part.Kind === 'array' || part.Kind === 'tuple') {
+      nonObjectBases.push(part);
+      continue;
+    }
+    if (!isInterface && part.Kind !== 'object' && part.Kind !== 'function') return false;
+    if (isInterface) {
+      Extends.push(part);
+      const nominal = part as TypeRecord & { Structure?: TypeRecord, Declaration: ParseNode, Arguments: readonly (TypeRecord | number)[] };
+      if (nominal.Structure) inheritedStructures.push(SubstituteTypeArguments(nominal.Structure, nominal.Declaration, nominal.Arguments as never) as unknown as InheritedStructure);
+    } else {
+      inheritedStructures.push(part as unknown as InheritedStructure);
+    }
+  }
+  return true;
+}
+
+/**
+ * An own member replaces an inherited one. Where two bases supply one key, the
+ * interface has the member that satisfies the other, which the checking pass
+ * has already required to exist.
+ */
+function joinInheritedMembers(Properties: InterfaceProperty[], IndexSignatures: { Key: TypeRecord, Value: TypeRecord }[], inheritedStructures: readonly InheritedStructure[]): void {
+  const ownKeyCount = Properties.length;
+  for (const structure of inheritedStructures) {
+    if (structure.Kind !== 'object') continue;
+    for (const member of structure.Properties ?? []) {
+      const at = Properties.findIndex((existing) => existing.key === member.key);
+      if (at === -1) {
+        Properties.push(member);
+      } else if (at >= ownKeyCount && !IsSubtype(Properties[at]!.type, member.type, []) && IsSubtype(member.type, Properties[at]!.type, [])) {
+        Properties[at] = member;
+      }
+    }
+    for (const signature of structure.IndexSignatures ?? []) {
+      if (!IndexSignatures.some((own) => SameType(own.Key, signature.Key) && SameType(own.Value, signature.Value))) IndexSignatures.push(signature);
+    }
+  }
+}
+
+/** An applied interface with the bases that its arguments have determined. */
+export function ExtendAppliedInterface(applied: TypeRecord, bases: readonly TypeRecord[]): TypeRecord | undefined {
+  Assert(applied.Kind === 'nominal' && applied.Structure !== undefined);
+  const found: InterfaceBases = { Extends: [...((applied as { Extends?: readonly TypeRecord[] }).Extends ?? [])], nonObjectBases: [], inheritedStructures: [] };
+  if (!bases.every((base) => takeInterfaceBase(found, base))) return undefined;
+  const parts = applied.Structure.Kind === 'intersection' ? [...applied.Structure.Members] : [applied.Structure];
+  const body = parts.pop()!;
+  const own = body.Kind === 'object' ? body : { Kind: 'object' as const, Properties: [], IndexSignatures: [] };
+  const slots: OperationSlots = body.Kind === 'function' ? { Call: body } : { Call: own.Call, Construct: own.Construct, ConstructFamilies: own.ConstructFamilies };
+  for (const inherited of found.inheritedStructures) appendOperations(slots, inherited as TypeRecord, true);
+  const Properties = [...own.Properties] as InterfaceProperty[];
+  const IndexSignatures = [...own.IndexSignatures];
+  joinInheritedMembers(Properties, IndexSignatures, found.inheritedStructures);
+  const joined = operationBody({ Kind: 'object', Properties, IndexSignatures, ...slots } as ObjectRecord);
+  const structural = [...parts, ...found.nonObjectBases];
+  const determined = [...bases];
+  const Bases = (applied as { Bases?: readonly TypeRecord[] }).Bases?.map((base) => (isOpenBase(base) ? determined.shift() ?? base : base));
+  return { ...applied, Extends: found.Extends, Bases, Structure: structural.length > 0 ? { Kind: 'intersection', Members: [...structural, joined] } : joined } as TypeRecord;
 }
 
 /** Resolve an interface graph in its declaration environment without initializing its binding. */
@@ -189,6 +283,8 @@ export function* ResolveInterfaceDeclaration(node: ParseNode.InterfaceDeclaratio
   });
   const outer = context.LexicalEnvironment;
   context.LexicalEnvironment = environment;
+  const open: RetainedApplication[] = [];
+  const endCollection = CollectOpenApplications(open);
   try {
     Q(yield* Evaluate_RuntimeTypesBindingDeclaration(node, true, (resolved) => {
       Assert(resolved.Kind === 'nominal' && resolved.Structure !== undefined);
@@ -201,8 +297,10 @@ export function* ResolveInterfaceDeclaration(node: ParseNode.InterfaceDeclaratio
       if (written) (record as { Bases?: readonly TypeRecord[] }).Bases = written;
     }));
     completed = true;
+    if (open.length) interfaceOpenApplications.set(identity, open);
     return record;
   } finally {
+    endCollection();
     context.LexicalEnvironment = outer;
     pendingInterfaceShapes.delete(structure);
     if (!completed) interfaceTypeContexts.delete(identity);
@@ -579,14 +677,16 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
     for (const tp of ifaceParams) {
       const pname = (tp as { BindingIdentifier?: { name?: string } })?.BindingIdentifier?.name;
       if (typeof pname === 'string') {
-        ifaceFrame.set(pname, { Kind: 'parameter', Name: pname } as TypeRecord);
+        const parameterRecord = { Kind: 'parameter', Name: pname } as TypeRecord;
+        RetainParameterDomain(parameterRecord, tp as ParseNode.TypeParameter, ifaceFrame);
+        ifaceFrame.set(pname, parameterRecord);
       }
     }
     if (ifaceFrame.size > 0) {
       pushTypeParameterFrame(ifaceFrame);
     }
     try {
-    const Properties: { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean, initial?: Value, InitializerNode?: ParseNode }[] = [];
+    const Properties: InterfaceProperty[] = [];
     // An interface's INDEX SIGNATURES. The structure below hardcoded
     // `IndexSignatures: []` and this walk skipped every non-TypeMember, so a
     // declared signature was dropped HERE as well as in the checker - which is
@@ -611,39 +711,25 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
     // #sec-interface-declaration-identity: the bases an interface extends are
     // resolved where its declaration is evaluated. Each is an interface or a
     // type with a structural form; the interface has their members and
-    // refines each one that is an interface.
-    type InheritedStructure = {
-      Kind?: string,
-      Properties?: readonly { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean, initial?: Value }[],
-      IndexSignatures?: readonly { Key: TypeRecord, Value: TypeRecord }[],
-      Signatures?: readonly unknown[],
-    };
-    const Extends: TypeRecord[] = [];
+    // refines each one that is an interface. One that depends on a parameter
+    // is resolved by each application of the interface.
     // Every base as written, in order, which is what reflection reports.
     const Bases: TypeRecord[] = [];
-    const nonObjectBases: TypeRecord[] = [];
-    const inheritedStructures: InheritedStructure[] = [];
+    const taken: InterfaceBases = { Extends: [], nonObjectBases: [], inheritedStructures: [] };
+    const { Extends, nonObjectBases, inheritedStructures } = taken;
+    const openBases: OpenApplication[] = [];
     for (const entry of (node as { Heritage?: readonly ParseNode.Type[] }).Heritage ?? []) {
       const base = Q(yield* TypeNodeToTypeRecord(entry)) as TypeRecord;
       Bases.push(base);
-      for (const part of (base.Kind === 'intersection' ? base.Members : [base]) as readonly TypeRecord[]) {
-        const isInterface = part.Kind === 'nominal' && (part.Declaration as { type?: string } | undefined)?.type === 'InterfaceDeclaration';
-        if (part.Kind === 'array' || part.Kind === 'tuple') {
-          nonObjectBases.push(part);
-          continue;
-        }
-        if (!isInterface && part.Kind !== 'object' && part.Kind !== 'function') {
-          return Throw.TypeError('$1 cannot extend $2: it is not an interface or a type with a structural form', name, Value((entry as { sourceText?: string }).sourceText ?? 'this type'));
-        }
-        if (isInterface) {
-          Extends.push(part);
-          const nominal = part as TypeRecord & { Structure?: TypeRecord, Declaration: ParseNode, Arguments: readonly (TypeRecord | number)[] };
-          if (nominal.Structure) inheritedStructures.push(SubstituteTypeArguments(nominal.Structure, nominal.Declaration, nominal.Arguments as never) as unknown as InheritedStructure);
-        } else {
-          inheritedStructures.push(part as unknown as InheritedStructure);
-        }
+      if (isOpenBase(base)) {
+        openBases.push(base);
+      } else if (!takeInterfaceBase(taken, base)) {
+        return Throw.TypeError('$1 cannot extend $2: it is not an interface or a type with a structural form', name, Value((entry as { sourceText?: string }).sourceText ?? 'this type'));
       }
     }
+    // A member can apply the interface before its declaration is complete.
+    const identity = DeclarativeBindingIdentity(env, name);
+    if (identity) interfaceOpenBases.set(identity, openBases);
     const slots = Q(yield* operationSlotsFromMembers(node.InterfaceMemberList));
     for (const inherited of inheritedStructures) appendOperations(slots, inherited as TypeRecord, true);
     for (const member of node.InterfaceMemberList) {
@@ -734,6 +820,8 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
             methodFrame.set(pname, { Kind: 'any' } as TypeRecord);
           }
         }
+        const endGuards = GuardOpenApplications(DecidingClauses(method, ifaceParams as readonly ParseNode.TypeParameter[]),
+          ifaceParams as readonly ParseNode.TypeParameter[], ifaceFrame);
         if (methodFrame.size > 0) {
           pushTypeParameterFrame(methodFrame);
         }
@@ -751,6 +839,7 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
             methodTypeParameters as readonly ParseNode.TypeParameter[],
           ));
         } finally {
+          endGuards();
           if (methodFrame.size > 0) {
             popTypeParameterFrame();
           }
@@ -840,24 +929,7 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       return undefined;
     }
 
-    // An own member replaces an inherited one. Where two bases supply one
-    // key, the interface has the member that satisfies the other, which the
-    // checking pass has already required to exist.
-    const ownKeyCount = Properties.length;
-    for (const structure of inheritedStructures) {
-      if (structure.Kind !== 'object') continue;
-      for (const member of structure.Properties ?? []) {
-        const at = Properties.findIndex((existing) => existing.key === member.key);
-        if (at === -1) {
-          Properties.push(member);
-        } else if (at >= ownKeyCount && !IsSubtype(Properties[at]!.type, member.type, []) && IsSubtype(member.type, Properties[at]!.type, [])) {
-          Properties[at] = member;
-        }
-      }
-      for (const signature of structure.IndexSignatures ?? []) {
-        if (!IndexSignatures.some((own) => SameType(own.Key, signature.Key) && SameType(own.Value, signature.Value))) IndexSignatures.push(signature);
-      }
-    }
+    joinInheritedMembers(Properties, IndexSignatures, inheritedStructures);
     const record: TypeRecord = {
       Kind: 'nominal',
       Declaration: node,
@@ -3687,14 +3759,31 @@ function* SpecializeGenericClass(declaration: ParseNode.ClassDeclaration,
       names.push(name);
     }
   }
+  return yield* SpecializeClassForArguments(declaration, args, names, ctor, kinds);
+}
+
+/** Bind evaluated arguments to a class's parameters in its own context, and build the specialization they name. */
+function* SpecializeClassForArguments(declaration: ParseNode.ClassDeclaration, args: readonly TypeRecord[],
+  names: readonly (string | undefined)[], ctor: Value, kinds?: readonly (boolean | undefined)[]): ValueEvaluator {
   const family = ClassFamilyOf(ctor);
   const captured = classTypeContexts.get(family);
   if (!captured) return undefined as never;
   return yield* InCapturedTypeContext(captured, function* apply(): ValueEvaluator {
     const frame = new Map<string, TypeRecord>();
-    const bound = Q(yield* BindTypeArgumentRecordsInto(params, args, names, frame, declaration.BindingIdentifier?.name ?? 'a class', undefined, undefined, kinds));
+    const bound = Q(yield* BindTypeArgumentRecordsInto(declaration.TypeParameters?.TypeParameterList ?? [], args, names, frame,
+      declaration.BindingIdentifier?.name ?? 'a class', undefined, undefined, kinds));
     return yield* SpecializeBoundClass(declaration, frame, bound, family);
   });
+}
+
+/** The class type an application over evaluated arguments denotes; *undefined* where _ctor_ is no generic class. */
+export function* ApplyClassToRecords(ctor: Value, args: readonly TypeRecord[],
+  names: readonly (string | undefined)[]): PlainEvaluator<TypeRecord | undefined> {
+  const declaration = GenericClassDeclarationOf(ctor);
+  if (!declaration) return undefined;
+  const specialized = Q(yield* SpecializeClassForArguments(declaration, args, names, ctor));
+  const type = LookupClassType(specialized);
+  return isTypeObject(type) ? type.TypeRecord : undefined;
 }
 
 function* SpecializeBoundClass(declaration: ParseNode.ClassDeclaration, frame: Map<string, TypeRecord>,

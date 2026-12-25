@@ -4,6 +4,7 @@ import {
 } from '../type-system/runtime.mts';
 import { parameterTypeRecord, type TypeRecord } from '../type-system/records.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
+import { RetainParameterDomain } from '../type-system/open-applications.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { Evaluate_PropertyName } from './PropertyName.mts';
@@ -85,6 +86,13 @@ export const ClassFieldDefinitionRecord = function ClassFieldDefinitionRecord(va
   [Symbol.hasInstance](instance: unknown): instance is ClassFieldDefinitionRecord;
 };
 
+/** The record that stands for a parameter where nothing has bound it. */
+function unboundParameter(parameter: ParseNode.TypeParameter, name: string, arity: number, bindings: ReadonlyMap<string, TypeRecord>): TypeRecord {
+  const record = parameterTypeRecord(name, undefined, arity);
+  RetainParameterDomain(record, parameter, bindings);
+  return record;
+}
+
 export function* ClassFieldDefinitionEvaluation(FieldDefinition: ParseNode.FieldDefinition, homeObject: ObjectValue): PlainEvaluator<ClassFieldDefinitionRecord> {
   const { ClassElementName, Initializer } = FieldDefinition;
   // 1. Let name be the result of evaluating ClassElementName.
@@ -157,7 +165,7 @@ export function* ClassFieldDefinitionEvaluation(FieldDefinition: ParseNode.Field
           if (bound !== null) {
             frame.set(name, bound);
           } else {
-            frame.set(name, parameterTypeRecord(name, undefined, arity));
+            frame.set(name, unboundParameter(p as ParseNode.TypeParameter, name, arity, frame));
           }
         }
       }
@@ -187,7 +195,7 @@ export function* ClassFieldDefinitionEvaluation(FieldDefinition: ParseNode.Field
         const name = (p as unknown as { BindingIdentifier?: { name: string } }).BindingIdentifier?.name;
         if (name) {
           const arity = (p as unknown as { Arity?: number }).Arity ?? 0;
-          unboundFrame.set(name, parameterTypeRecord(name, undefined, arity));
+          unboundFrame.set(name, unboundParameter(p as ParseNode.TypeParameter, name, arity, unboundFrame));
         }
       }
       pushTypeParameterFrame(unboundFrame);

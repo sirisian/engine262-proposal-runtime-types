@@ -1,10 +1,12 @@
+import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value } from '../value.mts';
 import { joinTypes } from './logical-types.mts';
 import { CanonicalizeType } from './intern.mts';
 import { iterationInterfaceRecord, protocolNameOf } from './iteration-types.mts';
 import { makePrimitive, substituteTypeParameters, type TypeRecord } from './records.mts';
-import { IsAssignable, SameType } from './relations.mts';
+import { InterfaceApplicationsOf, IsAssignable, SameType } from './relations.mts';
 import { WithoutFound } from './narrowing.mts';
+import type { OpenApplication, OpenApplicationOperator } from './open-applications.mts';
 
 /**
  * proposal-runtime-types #sec-computed-constraints, #sec-variadic-parameters:
@@ -77,6 +79,41 @@ export function elementTypeOfIterable(t: TypeRecord | null): TypeRecord | null {
   return null;
 }
 
+const openApplicationOf = (t: TypeRecord): OpenApplicationOperator | undefined => (
+  t.Kind === 'deferred' && (t.Operator as { type?: string }).type === 'OpenApplication' ? t.Operator as OpenApplicationOperator : undefined);
+
+/**
+ * #sec-computed-constraints: the applications of the declaration that _param_
+ * applies which _arg_ is, or reaches through `extends` and `implements`. So an
+ * instance of `class C extends A.<3>` supplies 3 to the `N` of an `A.<N>`.
+ */
+function applicationsFor(param: TypeRecord, arg: TypeRecord): readonly TypeRecord[] {
+  const applied = openApplicationOf(param)?.Callee ?? param;
+  if (applied.Kind !== 'nominal' || arg.Kind !== 'nominal' || !applied.Declaration) return [];
+  return arg.Declaration === applied.Declaration ? [arg] : InterfaceApplicationsOf(arg, applied.Declaration);
+}
+
+/**
+ * What an application that waits for some of its arguments
+ * (#sec-bindtypearguments) gives each parameter of its declaration.
+ */
+function waitingArguments(param: TypeRecord): (TypeRecord | undefined)[] | undefined {
+  const operator = openApplicationOf(param);
+  if (!operator || operator.Callee.Kind !== 'nominal') return undefined;
+  const parameters = (operator.Callee.Declaration as { TypeParameters?: ParseNode.TypeParameters | null }).TypeParameters?.TypeParameterList ?? [];
+  const pack = parameters.findIndex((parameter) => parameter.IsVariadic);
+  const received: (TypeRecord | undefined)[] = [];
+  for (const [i, operand] of ((param as OpenApplication).Operands as readonly TypeRecord[]).entries()) {
+    const name = operator.Names[i];
+    const at = name === undefined ? i : parameters.findIndex((parameter) => parameter.BindingIdentifier.name === name);
+    if (operator.Spreads[i]) {
+      // A pack that is passed on whole is the pack that receives it.
+      if (at === pack && i === operator.Spreads.length - 1 && operand.Kind === 'tuple') received[at] = operand.Elements[0]?.Type;
+    } else if (pack < 0 || at < pack) received[at] = operand;
+  }
+  return received;
+}
+
 /** The generic `mentions` a caller without its own can use. */
 export function mentionsParameterNamed(t: TypeRecord | null, names: ReadonlySet<string>, seen: Set<object> = new Set()): boolean {
   if (!t || seen.has(t)) {
@@ -85,6 +122,9 @@ export function mentionsParameterNamed(t: TypeRecord | null, names: ReadonlySet<
   seen.add(t);
   if (t.Kind === 'parameter') {
     return names.has((t as { Name: string }).Name);
+  }
+  if (openApplicationOf(t)) {
+    return (t as OpenApplication).Operands.some((operand) => mentionsParameterNamed(operand as TypeRecord, names, seen));
   }
   const r = t as {
     Members?: readonly TypeRecord[],
@@ -260,7 +300,10 @@ export function unifyTypeParameters(
         // is what several arguments contribute - that fits it." An
         // UNCONSTRAINED parameter still widens, which is the case the ladder's
         // own example describes.
-        const literalConstrained = computedConstraint || deferredKeyof || !!constraint;
+        // A VALUE parameter binds a value: the 3 of an `A.<3>` matched with
+        // `A.<N>` (#sec-parameter-kinds).
+        const { Declaration, CapturedDeclaration } = param as { Declaration?: ParseNode.TypeParameter, CapturedDeclaration?: ParseNode.TypeParameter };
+        const literalConstrained = computedConstraint || deferredKeyof || !!constraint || !!(Declaration ?? CapturedDeclaration)?.IsValueParameter;
         // THE JOIN OF EVERY ARGUMENT CONTRIBUTION, not the first. A parameter
         // in two positions was fixed by whichever argument came first and every
         // later one checked against it, so `add(200, 100)` for
@@ -351,6 +394,11 @@ export function unifyTypeParameters(
     if (param.Kind === 'union') {
       const members = (param as { Members?: readonly TypeRecord[] }).Members ?? [];
       const argLibrary = (arg as { LibraryName?: string }).LibraryName;
+      const declared = members.find((arm) => helpers.mentionsTypeParameter(arm) && applicationsFor(arm, arg).length > 0);
+      if (declared) {
+        match(declared, arg);
+        return;
+      }
       for (const arm of members) {
         if (helpers.mentionsTypeParameter(arm) && arm.Kind === arg.Kind
             && (arm.Kind !== 'nominal' || (arm as { LibraryName?: string }).LibraryName === argLibrary)) {
@@ -373,15 +421,18 @@ export function unifyTypeParameters(
       }
       return;
     }
-    const pArgs = (param as { Arguments?: readonly (TypeRecord | number)[] }).Arguments;
-    const aArgs = (arg as { Arguments?: readonly (TypeRecord | number)[] }).Arguments;
-    if (pArgs && aArgs) {
-      pArgs.forEach((pa, i) => {
-        const aa = aArgs[i];
-        if (typeof pa !== 'number' && aa !== undefined && typeof aa !== 'number') {
-          match(pa, aa);
-        }
-      });
+    const pArgs = waitingArguments(param) ?? (param as { Arguments?: readonly (TypeRecord | number)[] }).Arguments;
+    if (pArgs && (arg as { Arguments?: readonly (TypeRecord | number)[] }).Arguments) {
+      const reached = applicationsFor(param, arg);
+      for (const application of reached.length > 0 ? reached : [arg]) {
+        const aArgs = (application as { Arguments?: readonly (TypeRecord | number)[] }).Arguments ?? [];
+        pArgs.forEach((pa, i) => {
+          const aa = aArgs[i];
+          if (pa !== undefined && typeof pa !== 'number' && aa !== undefined && typeof aa !== 'number') {
+            match(pa, aa);
+          }
+        });
+      }
       return;
     }
     const pEl = (param as { Element?: TypeRecord }).Element;

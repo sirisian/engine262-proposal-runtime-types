@@ -5,7 +5,8 @@ import { evaluated, observeScript } from '../harness.mts';
  * #sec-generic-where: the clauses of a generic declaration the program
  * applies are decided by its applications. An application with bound
  * arguments reports what evaluating them finds; one with unbound arguments
- * defers them. A declaration nothing applies keeps its declaration-time
+ * defers the clauses that read those, and any evaluation that does not
+ * complete. A declaration nothing applies keeps its declaration-time
  * judgments.
  */
 

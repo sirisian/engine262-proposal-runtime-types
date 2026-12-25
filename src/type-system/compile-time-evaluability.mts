@@ -428,3 +428,27 @@ export function CompileTimeEvaluabilityChecker(context: EvaluabilityContext) {
   };
   return violation;
 }
+
+/** Whether a predicate reads a receiver or a result, which only a call has. */
+const readsCallSubject = (value: unknown): boolean => {
+  if (Array.isArray(value)) return value.some(readsCallSubject);
+  if (!isNode(value) || /Function|Method|Class/.test(value.type)) return false;
+  return ['ThisExpression', 'SuperProperty', 'SuperCall', 'ContractReturn'].includes(value.type)
+    || Object.entries(value).some(([key, child]) => !['parent', 'location', 'sourceText'].includes(key) && readsCallSubject(child));
+};
+
+/**
+ * #sec-generic-where: the clauses of a member that read no generic parameters
+ * but those among _bound_, and nothing that only a call has. They answer alike
+ * for every call, so for one application of the declaration around the member
+ * they decide whether it can be called at all.
+ */
+export function DecidingClauses(member: ParseNode, bound: readonly ParseNode.TypeParameter[]): readonly ParseNode.WhereClause[] {
+  const clauses = (member as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses ?? [];
+  return clauses.filter(({ RefinementPredicate }) => !readsCallSubject(RefinementPredicate) && LexicalFreeReferences(RefinementPredicate as ParseNode).every((reference) => {
+    const binding = ResolveBindingDeclaration(reference, reference.name);
+    const list = (binding?.node as { TypeParameters?: { TypeParameterList?: readonly ParseNode.TypeParameter[], Captures?: readonly ParseNode.TypeParameter[] } | null } | undefined)?.TypeParameters;
+    return binding?.kind !== 'parameter' && (binding?.kind !== 'type-parameter'
+      || [...(list?.TypeParameterList ?? []), ...(list?.Captures ?? [])].some((parameter) => parameter.BindingIdentifier.name === reference.name && bound.includes(parameter)));
+  }));
+}

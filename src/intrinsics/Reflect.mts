@@ -1245,7 +1245,12 @@ function recordToNode(t: TypeRecord, realm: Realm, constructSlot = false): Objec
       // Before this arm both fell to the default below and reported
       // `kind: "primitive"`, which is a leaf, and a deferred record is not one.
       set('kind', Value('deferred'));
-      set('operator', typeof t.Operator === 'string' ? Value(t.Operator) : t.Operator as Value);
+      // An application over a parameter reflects the declaration it applies. A
+      // call that waits for its arguments has no function to show yet.
+      const operator = t.Operator as { type?: string, Callee?: TypeRecord };
+      set('operator', typeof t.Operator === 'string' ? Value(t.Operator)
+        : operator.type === 'OpenApplication' && operator.Callee!.Kind === 'nominal' ? typeObj(operator.Callee!)
+          : t.Operator instanceof Value ? t.Operator : Value.undefined);
       set('operands', CreateArrayFromList(t.Operands.map((a) => (
         a && typeof a === 'object' && 'Kind' in a ? typeObj(a as TypeRecord) : a as Value))));
       break;

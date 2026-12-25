@@ -24,14 +24,14 @@ import { BeginRequiredModuleInputs, RequireModuleInputs, RequiredModuleInputFail
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
 import { SetMetResolution, CanonicalizeType } from './intern.mts';
 import { GetTypeObject } from './intern.mts';
-import { propertyKeyValue, displayType, builtinTypeRecord, BoundTypeRecordForName, neverType } from './records.mts';
+import { propertyKeyValue, displayType, builtinTypeRecord, BoundTypeRecordForName, mentionsTypeParameter, neverType } from './records.mts';
 import { isIntegerTypeName, isFloatTypeName } from './numeric-signatures.mts';
 import {
   DeclarationGroup, RecheckAfterTypeEvaluation, HasDeferredGuardChecks, ImportedMemberKeysOf, HasDeferredStructuralKeys, HasPendingLiteralContexts, DeferredTypeChecksOf, SetComputedArgumentKind, SetEvaluatedTypeNode, SetEvaluatedEnum,
   TakeDeferredMetadataChecks, TakeDeferredCrossingChecks, TakeDeferredMeetChecks, TakeUnclaimedKeyChecks, TakeNarrowingRequests, SetNarrowingResolutions,
   SourceMetaClaimKeysOf,
   DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, TakeDefaultRequirements, GenericWhereChecksOf, DefaultConversionChecksOf, GenericDefaultChecksOf, SetEvaluatedGenericDefault,
-  type DeferredTypeCheck, type DeferredMetadataCheck, type NarrowingRequest, type NarrowingResolution, type GenericDefaultCheck,
+  type DeferredTypeCheck, type DeferredMetadataCheck, type NarrowingRequest, type NarrowingResolution, type GenericDefaultCheck, type GenericWhereCheck,
 } from './check.mts';
 import { BeginTypeEvaluation, BudgetExhaustionKind, EndTypeEvaluation, IsBudgetExhausted } from './budget.mts';
 import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
@@ -866,11 +866,13 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
   // enumerations of this source text have been processed, so that a clause
   // or a constant that names an enumerator can read it.
   const decideWhereChecks = function* decideWhereChecks(): PlainEvaluator {
-    for (const check of GenericWhereChecksOf(root)) {
+    /** Fails where a clause of a check does, and otherwise answers whether each of them could be decided. */
+    const decide = function* decide(check: GenericWhereCheck): PlainEvaluator<boolean> {
+      let decided = true;
       const sourceContext = surroundingAgent.runningExecutionContext;
       const callerEnvironment = sourceContext.LexicalEnvironment;
       if (check.sourceModule) {
-        if (!check.sourceModule.Environment) continue;
+        if (!check.sourceModule.Environment) return false;
         sourceContext.LexicalEnvironment = check.sourceModule.Environment;
       }
       const endRequiredInputs = check.sourceModule ? RequireModuleInputs() : () => {};
@@ -880,8 +882,13 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
         const parameters = check.closed ? [] : [...new Map([...(check.outerParameters ?? []), ...(check.declaration.TypeParameters?.TypeParameterList ?? [])]
           .map((parameter) => [parameter.BindingIdentifier.name, parameter] as const)).values()]
           // A constant argument or return can decide a clause without closing
-          // every method parameter. Bind only the inputs this check established.
-          .filter((parameter) => check.bindings.has(parameter.BindingIdentifier.name));
+          // every method parameter. Bind only the inputs this check established,
+          // and leave a clause that reads one bound to an enclosing parameter to
+          // the specialization that binds it.
+          .filter((parameter) => {
+            const bound = check.bindings.get(parameter.BindingIdentifier.name);
+            return bound && !mentionsTypeParameter(bound);
+          });
         const frame = new Map<string, TypeRecord>();
         for (const parameter of parameters) {
           const name = parameter.BindingIdentifier.name;
@@ -895,7 +902,11 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
         const available = new Set([...frame.keys(), ...(check.values?.keys() ?? [])]);
         for (const clause of check.clauses) {
           const predicate = clause.RefinementPredicate;
-          if (GenericWhereVerified(clause, frame) || FirstNonEvaluableForm(predicate)) continue;
+          if (GenericWhereVerified(clause, frame)) continue;
+          if (FirstNonEvaluableForm(predicate)) {
+            decided = false;
+            continue;
+          }
           // Free names must denote available source bindings, never a same-spelled
           // outer value in place of an uninstantiated nested declaration.
           const admitted = new Set(available);
@@ -909,8 +920,11 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
                 // An enumeration this pass has processed is an input it can read.
                 || ((binding?.node as { type?: string } | undefined)?.type === 'EnumDeclaration' && preEvaluatedTypeDeclarations.has(binding!.node))) admitted.add(reference.name);
           }
-          if (references.some((reference) => !admitted.has(reference.name))) continue;
-          if (references.some((reference) => frame.has(reference.name) && whereInputNeedsRuntimeValue(frame.get(reference.name)!))) continue;
+          if (references.some((reference) => !admitted.has(reference.name)
+            || (frame.has(reference.name) && whereInputNeedsRuntimeValue(frame.get(reference.name)!)))) {
+            decided = false;
+            continue;
+          }
           // Inspect transitive lexical captures before calling helpers. A caught
           // premature TDZ read is no more evidence than an uncaught one. Imported
           // inputs retain the module boundary's required-failure rule.
@@ -938,7 +952,10 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
             // An enumeration the pass has processed is readable, as an alias is.
             if ((binding.node as { type?: string } | undefined)?.type === 'EnumDeclaration') return !preEvaluatedTypeDeclarations.has(binding.node);
             return true;
-          }, check.sourceModule)) continue;
+          }, check.sourceModule)) {
+            decided = false;
+            continue;
+          }
           // Runtime subjects and writes require their evaluation-time environment.
           const missingRuntimeSubject = (node: ParseNode): boolean => {
             if (node.type === 'SuperProperty') return true; // A receiver alone cannot supply the method's home.
@@ -952,7 +969,10 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
                 : child && typeof child === 'object' && 'type' in child && missingRuntimeSubject(child as ParseNode);
             });
           };
-          if (missingRuntimeSubject(predicate)) continue;
+          if (missingRuntimeSubject(predicate)) {
+            decided = false;
+            continue;
+          }
           const context = surroundingAgent.runningExecutionContext;
           const outer = context.LexicalEnvironment;
           const scope = new DeclarativeEnvironmentRecord(outer);
@@ -1005,7 +1025,10 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
             }
             returned = Q(yield* asHeld(returned, check.returnType));
           }
-          if (undecided) continue;
+          if (undecided) {
+            decided = false;
+            continue;
+          }
           context.LexicalEnvironment = scope;
           pushTypeParameterFrame(frame);
           // An imported helper can read this consumer again through a cycle.
@@ -1051,8 +1074,12 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
           if (result.Type === 'throw') {
             if (IsBudgetExhausted()) return result;
             // An application of the same arguments reports the evaluation; the
-            // specialization's declaration is given no verdict by it.
-            if (check.unreachableSpecialization) continue;
+            // specialization's declaration is given no verdict by it, and
+            // neither is an application that has not all of them.
+            if (check.unreachableSpecialization || check.open) {
+              decided = false;
+              continue;
+            }
             return CreateTypeDiagnostic('rt-type-evaluation', clause, 'pre-evaluation',
               'a $1 clause could not be evaluated: $2', Value('where'), inspect(result.Value));
           }
@@ -1073,6 +1100,11 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
           if (check.unreachableDefault && !result.Value) {
             return CreateTypeDiagnostic('rt-unreachable-default', clause, 'pre-evaluation', 'the default of $2 can never be taken: this $1 clause rejects it',
               Value('where'), Value(check.unreachableDefault.join(', ')));
+          }
+          if (check.appliedBy && !result.Value) {
+            return CreateTypeDiagnostic('rt-where-unsatisfied', { owner: check.appliedBy, site: check.appliedBy, origin: clause }, 'pre-evaluation',
+              'a $1 clause of $2, which this application applies, is not satisfied: $3', Value('where'),
+              Value((check.declaration as { BindingIdentifier?: { name?: string } | null }).BindingIdentifier?.name ?? 'the declaration'), Value((clause as { sourceText?: string }).sourceText ?? 'the clause'));
           }
           if (!result.Value) {
             return check.values
@@ -1097,6 +1129,19 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
         sourceContext.LexicalEnvironment = callerEnvironment;
         endRequiredInputs();
       }
+      return decided;
+    };
+    for (const check of GenericWhereChecksOf(root)) {
+      // #sec-generic-where: a member that its own clauses keep any caller from
+      // owes nothing for its signature, and one they do not decide here leaves
+      // it to the specialization.
+      let owed = true;
+      for (const guard of check.guards ?? []) {
+        const verdict = EnsureCompletion(yield* decide(guard));
+        if (IsBudgetExhausted()) return verdict.Type === 'normal' ? undefined : verdict;
+        owed &&= verdict.Type === 'normal' && verdict.Value;
+      }
+      if (owed) Q(yield* decide(check));
     }
     return undefined;
   };

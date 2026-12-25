@@ -155,6 +155,30 @@ export const uniteIntervals = (intervals: readonly Interval[]): Interval[] => {
 export const intersectIntervals = (a: readonly Interval[], b: readonly Interval[]): Interval[] => uniteIntervals(a.flatMap(
   ([from, to]) => b.map(([start, end]): Interval => [compareStarts(from, start) >= 0 ? from : start, compareEnds(to, end) <= 0 ? to : end]),
 ));
+/**
+ * The integers that intervals of an integer order hold, as values of another
+ * order: each of them where they are few, and otherwise what lies between the
+ * first and the last. An end that the other order does not hold is left open.
+ */
+export const integersIn = (intervals: readonly Interval[], order: Order): Interval[] => {
+  if (order.keys === 'integer') return intersectIntervals(intervals, order.whole);
+  const at = (n: bigint): readonly [Cut, Cut] | null => {
+    const cuts = cutsOf(order, { kind: 'finite', n, d: 1n });
+    return cuts && compareCuts(cuts[0], cuts[1]) < 0 ? cuts : null;
+  };
+  return uniteIntervals(intervals.flatMap(([from, to]): readonly Interval[] => {
+    const bounded = typeof from === 'bigint' && typeof to === 'bigint';
+    const each = bounded && to - from <= 256n ? Array.from({ length: Number(to - from) }, (_, index) => at(from + BigInt(index))) : [null];
+    if (each.every((cuts) => cuts !== null)) return each;
+    return [[typeof from === 'bigint' ? at(from)?.[0] ?? null : null, typeof to === 'bigint' ? at(to - 1n)?.[1] ?? null : null]];
+  }));
+};
+/** Whether an order holds every integer that intervals of an integer order do. */
+export const holdsIntegers = (intervals: readonly Interval[], { keys }: Order): boolean => {
+  if (typeof keys !== 'object') return keys !== 'text';
+  const exact = BigInt(keys.radix) ** BigInt(keys.digits);
+  return intervals.every(([from, to]) => typeof from === 'bigint' && typeof to === 'bigint' && from >= -exact && to <= exact + 1n);
+};
 /** The values of an order outside some intervals. */
 export const outsideIntervals = (intervals: readonly Interval[]): Interval[] => {
   const outside: Interval[] = [];
