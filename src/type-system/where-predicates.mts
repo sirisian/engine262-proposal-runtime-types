@@ -288,6 +288,27 @@ function inspectBodyNodes(root: ParseNode, nodes: ParseNode[], fn: { Environment
   return undefined;
 }
 
+/**
+ * #sec-iscompiletimeevaluable: whether a clause of an evaluated module, or a
+ * function that it calls, can reach an object which a binding of that module
+ * holds. What the object holds when the clause runs is not what it holds
+ * while types are checked, and the clause itself can change it.
+ */
+export function ReachesCapturedObject(root: ParseNode, environment: EnvironmentRecord, seen = new Set<ParseNode>()): boolean {
+  if (seen.has(root)) return false;
+  seen.add(root);
+  return LexicalFreeReferences(root).some((reference) => {
+    const declaration = ResolveBindingDeclaration(reference, reference.name);
+    if (!declaration || declaration.kind === 'parameter' || declaration.kind === 'type-parameter') return false;
+    const value = ResolveInitializedBinding(environment, reference.name)?.value;
+    if (!(value instanceof ObjectValue) || isTypeObject(value)) return false;
+    if (!isECMAScriptFunctionObject(value)) return true;
+    if (value.IsClassConstructor === Value.true) return reference.parent?.type === 'MemberExpression';
+    const source = value.ECMAScriptCode?.parent;
+    return !source || ReachesCapturedObject(source, value.Environment, seen);
+  });
+}
+
 export function* AdmitWherePredicate(value: Value): PlainEvaluator<ObjectValue> {
   if (!(value instanceof ObjectValue)) return Throw.TypeError('metadata where requires a unary ordinary synchronous predicate');
   const prior = predicates.get(value);

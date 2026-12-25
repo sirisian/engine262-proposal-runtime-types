@@ -157,10 +157,11 @@ test.each([false, true])('a result binding supplies no preference over a competi
   expect(evaluated(arms(fallback, predicate) + call.replace(key, typed))).toBe('/9');
 });
 
-test('an executable predicate is checked at entry, with no speculative invocation', () => {
+test('an executable predicate is judged where the call is known, and at entry otherwise', () => {
   const guard = (type: string) => group.replace('>{log', `> where Reflect.isAssignable(T,${type}) {log`);
   expect(evaluated(guard('uint8') + call)).toBe(result);
-  expect(observeScript(guard('uint16') + call)).toMatchObject(failed);
+  expect(observeScript(guard('uint16') + call)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
+  expect(observeScript(`${guard('uint16')}const g:any=f;g(${typed},"ok");`)).toMatchObject(failed);
 });
 
 test('reference evidence checks the declared slot and cannot keep an element alive', () => {

@@ -1,7 +1,7 @@
-import { SameType } from './relations.mts';
-import { PublishedConstructContract } from './runtime.mts';
+import { RefinedBaseOf, SameType } from './relations.mts';
+import { EvaluatedRefinement, PublishedConstructContract } from './runtime.mts';
 import type { FunctionRecord, TypeRecord } from './records.mts';
-import { resolvedDeclaration, declarationModuleEnvironment } from './resolving-aliases.mts';
+import { resolvedDeclaration, declarationModuleEnvironment, tieAliasKnot } from './resolving-aliases.mts';
 import {
   type EnvironmentRecord, LexicalClassFamily, ClassFamilyIdentityOf, ClassTypeEnvironmentOf,
   SpecializedClassConstructor, LookupClassType, isTypeObject, IsSymbolicPropertyKey, InitializedSymbolKey,
@@ -12,8 +12,8 @@ import {
  * specialization evaluation or mutable source-name lookup supplies an identity.
  */
 export function InstantiateCheckedBindings(bindings: ReadonlyMap<string, TypeRecord>,
-  environment: EnvironmentRecord, application?: TypeRecord): Map<string, TypeRecord> {
-  return instantiateDependencies(bindings, environment, application, false);
+  environment: EnvironmentRecord, application?: TypeRecord, unevaluated?: Extract<TypeRecord, { Kind: 'nominal' }>[]): Map<string, TypeRecord> {
+  return instantiateDependencies(bindings, environment, application, false, unevaluated);
 }
 
 /** Close retained key declarations without changing nominal result evidence. */
@@ -23,7 +23,7 @@ export function InstantiateLexicalSymbolKeys(type: TypeRecord, environment: Envi
 }
 
 function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, environment: EnvironmentRecord,
-  application: TypeRecord | undefined, keysOnly: boolean): Map<string, TypeRecord> {
+  application: TypeRecord | undefined, keysOnly: boolean, unevaluated?: Extract<TypeRecord, { Kind: 'nominal' }>[]): Map<string, TypeRecord> {
   const contexts = new Map<EnvironmentRecord, Map<TypeRecord, TypeRecord>>();
   const walk = (type: TypeRecord, context = environment): TypeRecord => {
     let seen = contexts.get(context);
@@ -48,6 +48,18 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
       case 'nominal': {
         copy.Arguments = copy.Arguments.map((argument) => typeof argument === 'number' ? argument : walk(argument, context));
         if (keysOnly) break;
+        // A refinement is the type its alias has here, which carries the
+        // predicates that a declaration mentioning it was evaluated with.
+        if (RefinedBaseOf(copy)) {
+          const refined = EvaluatedRefinement(copy, context, (base) => walk(base, context));
+          if (refined) {
+            // A member that names an application holds the copy of it already.
+            if (copy.Arguments.length) tieAliasKnot(copy, refined);
+            else seen.set(type, refined);
+            return seen.get(type)!;
+          }
+          if (context === environment) unevaluated?.push(copy);
+        }
         // A higher-kinded alias argument carries the identity of the
         // declaration's activation. Looking it up never applies the alias.
         if (copy.Declaration.type === 'InterfaceDeclaration'

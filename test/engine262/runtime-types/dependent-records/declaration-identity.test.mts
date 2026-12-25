@@ -29,5 +29,7 @@ test('a value of the refinement is usable wherever its base object type is', () 
 
 test('a value of the base is checked, not assumed, where the refinement is required', () => {
   expect(evaluated(`${P} function g(x: P): uint8 { return x.b; } let ok: { a: uint8, b: uint8 } = { a: 1, b: 2 }; String(g(ok));`)).toBe('2');
-  expectThrownKind(`${P} function g(x: P): uint8 { return x.b; } let bad: { a: uint8, b: uint8 } = { a: 5, b: 1 }; g(bad);`, 'TypeError');
+  expectThrownKind(`${P} function g(x: P): uint8 { return x.b; } let bad: { a: uint8, b: uint8 } = { a: 1, b: 2 }; bad.a = 5; g(bad);`, 'TypeError');
+  // One that is still what its literal wrote is judged where it is written.
+  expectStaticTypeError(`${P} function g(x: P): uint8 { return x.b; } let bad: { a: uint8, b: uint8 } = { a: 5, b: 1 }; g(bad);`);
 });

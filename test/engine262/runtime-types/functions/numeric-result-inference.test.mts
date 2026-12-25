@@ -125,12 +125,15 @@ test('no destination, an inferred return and a union view cannot supply this bin
   expect(observeScript(group + site('2', 'uint8', 'f.<uint16>'))).toMatchObject({ bodyEntered: false });
 });
 
-test('a specialization may be excluded, and an executable predicate still runs on entry', () => {
+test('a specialization may be excluded, and an executable predicate is judged for the one selected', () => {
   const guard = (condition: string) => group.replace('):T{', `):T where ${condition} {`);
   expect(evaluated(guard('T===uint8') + simple)).toBe(byte);
   expect(observeScript(guard('T===uint16') + simple)).toMatchObject(refused);
   expect(evaluated(guard('T===uint16').replace(sibling, 'function f(v):uint8{log+="C";return 7;}') + simple)).toBe('C/7');
-  expect(observeScript(guard('Reflect.isAssignable(T,uint16)') + simple)).toMatchObject(failed);
+  const executable = guard('Reflect.isAssignable(T,uint16)');
+  expect(observeScript(executable + simple)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
+  // Through a value of any type the predicate runs on entry.
+  expect(observeScript(`${executable}const g:any=f;g((2:=uint8));`)).toMatchObject(failed);
 });
 
 test('the declared location is invariant and the result cannot keep an element alive', () => {

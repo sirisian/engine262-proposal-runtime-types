@@ -1,7 +1,8 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { EnsureCompletion, NormalCompletion, Q, X, type PlainCompletion } from '../completion.mts';
 import { FirstFreeReference } from '../static-semantics/PreprocessorEvaluability.mts';
-import { ModuleEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, RefBindingHolder } from '../execution-context/Environment.mts';
+import { ModuleEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, RefBindingHolder, type EnvironmentRecord } from '../execution-context/Environment.mts';
+import type { AbstractModuleRecord } from '../modules.mts';
 import { BoundNames } from '../static-semantics/BoundNames.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
 import { MakeOverloadedFunction, collectOverloadGroups, RequireType, ConvertValue, PushContractReturn, PopContractReturn, CheckedConvertValue, ApplyMetaHook, GoverningMetaTypes, LookupMetaHook, SnapshotMetadataValue, HasMetaHooks, MetaTypeClaiming, MetaTypeGoverns, MetadataPortion, LookupTypeDefault, PlanBareImplicitCasts, PlanParameterizationConversion } from '../abstract-ops/runtime-types.mts';
@@ -31,12 +32,13 @@ import {
   TakeDeferredMetadataChecks, TakeDeferredCrossingChecks, TakeDeferredMeetChecks, TakeUnclaimedKeyChecks, TakeNarrowingRequests, SetNarrowingResolutions,
   SourceMetaClaimKeysOf,
   DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, TakeDefaultRequirements, GenericWhereChecksOf, DefaultConversionChecksOf, GenericDefaultChecksOf, SetEvaluatedGenericDefault,
-  type DeferredTypeCheck, type DeferredMetadataCheck, type NarrowingRequest, type NarrowingResolution, type GenericDefaultCheck, type GenericWhereCheck,
+  type DeferredTypeCheck, type DeferredMetadataCheck, type NarrowingRequest, type NarrowingResolution, type GenericDefaultCheck, type GenericWhereCheck, type EvaluatedConstant,
 } from './check.mts';
 import { BeginTypeEvaluation, BudgetExhaustionKind, EndTypeEvaluation, IsBudgetExhausted } from './budget.mts';
 import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
 import { LexicalFreeReferences, ResolveBindingDeclaration, ModuleBindingDeclaration } from './compile-time-evaluability.mts';
 import { TypeExpressionEvaluabilityViolation } from './builder-evaluability.mts';
+import { ReachesCapturedObject } from './where-predicates.mts';
 import { resolvedAlias } from './resolving-aliases.mts';
 import { CreateGenericAliasRecord } from './generic-alias-context.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-library.mts';
@@ -862,6 +864,45 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
     const converted = EnsureCompletion(yield* CheckedConvertValue(constant, type));
     return converted.Type === 'normal' ? converted.Value : constant;
   };
+  /**
+   * #sec-iscompiletimeevaluable: the value of a constant, or undefined where
+   * something that it names cannot be read yet. It is evaluated as the program
+   * evaluates it, in a scope of what its names hold. Each other name that it
+   * reads is an enumeration's, in the source text that writes the constant.
+   */
+  const constantValue = function* constantValue(constant: TypeRecord, own: EnvironmentRecord, module: AbstractModuleRecord | undefined, copy?: ParseNode): PlainEvaluator<Value | undefined> {
+    const { Source, Names, HeldAs, EvaluatedSource } = constant as TypeRecord & EvaluatedConstant;
+    const raw = (constant as { Value: unknown }).Value;
+    const source = copy ?? Source;
+    let value = EvaluatedSource ? undefined : raw instanceof Value ? raw : Value(raw as string | number | boolean | bigint);
+    if (source) {
+      let text = source;
+      while (text.parent) text = text.parent;
+      const environment = text === root || text.type !== 'Module' ? own
+        : module && 'ECMAScriptCode' in module && module.ECMAScriptCode === text ? module.Environment : undefined;
+      if (!environment || LexicalFreeReferences(source).some((reference) => {
+        const binding = Names?.has(reference.name) ? undefined : ResolveBindingDeclaration(reference, reference.name);
+        return binding && !(binding.node.type === 'EnumDeclaration' && preEvaluatedTypeDeclarations.has(binding.node));
+      })) return value;
+      const context = surroundingAgent.runningExecutionContext;
+      const outer = context.LexicalEnvironment;
+      const scope = new DeclarativeEnvironmentRecord(environment);
+      for (const [name, held] of Names ?? []) {
+        const each = Q(yield* constantValue(held, own, module));
+        if (each === undefined) return value;
+        X(scope.CreateImmutableBinding(Value(name), Value.true));
+        X(scope.InitializeBinding(Value(name), each));
+      }
+      context.LexicalEnvironment = scope;
+      const reference = EnsureCompletion(yield* Evaluate(source as never));
+      const built = reference.Type === 'normal' ? EnsureCompletion(yield* GetValue(reference.Value as never)) : reference;
+      context.LexicalEnvironment = outer;
+      if (built.Type === 'normal') value = built.Value as Value;
+    }
+    if (value === undefined || !HeldAs) return value;
+    const held = EnsureCompletion(yield* CheckedConvertValue(value, HeldAs));
+    return held.Type === 'normal' ? held.Value : undefined;
+  };
   // #sec-type-errors: the clauses a constant decides are evaluated once the
   // enumerations of this source text have been processed, so that a clause
   // or a constant that names an enumerator can read it.
@@ -956,13 +997,17 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
             decided = false;
             continue;
           }
+          if (check.sourceModule && (check.values || check.returnValue) && ReachesCapturedObject(predicate, check.sourceModule.Environment!)) {
+            decided = false;
+            continue;
+          }
           // Runtime subjects and writes require their evaluation-time environment.
           const missingRuntimeSubject = (node: ParseNode): boolean => {
             if (node.type === 'SuperProperty') return true; // A receiver alone cannot supply the method's home.
-            if (node.type === 'ThisExpression') return !check.thisLiteral && !check.thisConstant;
+            if (node.type === 'ThisExpression') return !check.thisConstant;
             if (node.type === 'ContractReturn') return !check.returnValue;
             if ((node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' || (node.type === 'UnaryExpression' && node.operator === 'delete'))
-              && !check.returnValue && !check.thisLiteral && !check.thisConstant) return true;
+              && !check.returnValue && !check.thisConstant) return true;
             return Object.entries(node).some(([key, child]) => {
               if (['parent', 'location', 'sourceText'].includes(key)) return false;
               return Array.isArray(child) ? child.some((part) => part && typeof part === 'object' && 'type' in part && missingRuntimeSubject(part))
@@ -991,39 +1036,31 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
             X(scope.CreateImmutableBinding(Value(name), Value.true));
             X(scope.InitializeBinding(Value(name), value));
           }
-          // A constant that is evaluated where the clause is, an enumerator or
-          // a fresh aggregate of constants, gives no verdict where it cannot be
-          // read.
+          // A constant that cannot be read yet gives no verdict.
           let undecided = false;
-          for (const [name, literal] of check.values ?? []) {
-            const raw = (literal as { Value: unknown }).Value;
-            let value = raw instanceof Value ? raw : Value(raw as string | number | boolean | bigint);
-            // #sec-generic-where: a written literal argument is the value the call
+          for (const [name, constant] of check.values ?? []) {
+            // #sec-generic-where: a constant argument is the value the call
             // binds, built at its parameter's type as the call builds it.
-            const source = check.sources?.get(name) ?? (literal as { Source?: ParseNode }).Source;
-            if (source) {
-              const reference = EnsureCompletion(yield* Evaluate(source as never));
-              const built = reference.Type === 'normal' ? EnsureCompletion(yield* GetValue(reference.Value as never)) : reference;
-              if (built.Type === 'normal') value = built.Value as Value;
-              else if ((literal as { EvaluatedSource?: boolean }).EvaluatedSource) undecided = true;
-            } else if ((literal as { EvaluatedSource?: boolean }).EvaluatedSource) {
+            const value = Q(yield* constantValue(constant, callerEnvironment, check.sourceModule, check.sources?.get(name)));
+            if (value === undefined) {
               undecided = true;
+              break;
             }
-            value = Q(yield* asHeld(value, check.valueTypes?.get(name)));
+            const held = Q(yield* asHeld(value, check.valueTypes?.get(name)));
             X(scope.CreateImmutableBinding(Value(name), Value.true));
-            X(scope.InitializeBinding(Value(name), value));
+            X(scope.InitializeBinding(Value(name), held));
           }
           let returned: Value | undefined;
-          if (check.returnValue) {
-            const raw = (check.returnValue as { Value: unknown }).Value;
-            returned = raw instanceof Value ? raw : Value(raw as string | number | boolean | bigint);
-            if (check.returnSource) {
-              const reference = EnsureCompletion(yield* Evaluate(check.returnSource as never));
-              const built = reference.Type === 'normal' ? EnsureCompletion(yield* GetValue(reference.Value as never)) : reference;
-              if (built.Type === 'normal') returned = built.Value as Value;
-              else undecided = true;
-            }
-            returned = Q(yield* asHeld(returned, check.returnType));
+          if (check.returnValue && !undecided) {
+            returned = Q(yield* constantValue(check.returnValue, callerEnvironment, check.sourceModule));
+            if (returned === undefined) undecided = true;
+            else returned = Q(yield* asHeld(returned, check.returnType));
+          }
+          let self: Value | undefined = Value.undefined;
+          if (check.thisConstant && !undecided) {
+            self = Q(yield* constantValue(check.thisConstant, callerEnvironment, check.sourceModule));
+            if (self === undefined) undecided = true;
+            else self = Q(yield* asHeld(self, check.thisType));
           }
           if (undecided) {
             decided = false;
@@ -1039,28 +1076,8 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
           let result;
           try {
             if (check.returnValue) PushContractReturn(returned!);
-            let self: Value = Value.undefined;
-            if (check.thisConstant) {
-              const raw = (check.thisConstant as { Value: unknown }).Value;
-              self = raw instanceof Value ? raw : Value(raw as string | number | boolean | bigint);
-            }
-            let unread = false;
-            if (check.thisLiteral) {
-              const reference = EnsureCompletion(yield* Evaluate(check.thisLiteral as never));
-              const evaluated = reference.Type === 'normal' ? EnsureCompletion(yield* GetValue(reference.Value as never)) : reference;
-              if (evaluated.Type !== 'normal') {
-                // An enumerator that cannot be read yet decides nothing here.
-                if (!check.thisDeferrable) {
-                  return CreateTypeDiagnostic('rt-type-evaluation', clause, 'pre-evaluation', 'a $1 clause could not be evaluated: $2', Value('where'), inspect(evaluated.Value));
-                }
-                unread = true;
-              } else {
-                self = evaluated.Value as Value;
-              }
-            }
             try {
-              if (!unread) self = Q(yield* asHeld(self, check.thisType));
-              result = unread ? EnsureCompletion(Value.true) : EnsureCompletion(yield* EvaluateRefinementPredicate(predicate, self));
+              result = EnsureCompletion(yield* EvaluateRefinementPredicate(predicate, self!));
             } finally {
               if (check.returnValue) PopContractReturn();
             }
@@ -1108,14 +1125,14 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
           }
           if (!result.Value) {
             return check.values
-              ? CreateTypeDiagnostic('rt-where-unsatisfied', clause, 'pre-evaluation', 'a $1 clause is not satisfied by this call: $2', Value('where'), Value((clause as { sourceText?: string }).sourceText ?? 'the clause'))
+              ? CreateTypeDiagnostic('rt-where-unsatisfied', check.calledBy ? { owner: check.calledBy, site: check.calledBy, origin: clause } : clause, 'pre-evaluation', 'a $1 clause is not satisfied by this call: $2', Value('where'), Value((clause as { sourceText?: string }).sourceText ?? 'the clause'))
               : check.returnValue
                 ? CreateTypeDiagnostic('rt-return-contract', clause, 'pre-evaluation', 'a result contract is not satisfied by this return: $1', Value((clause as { sourceText?: string }).sourceText ?? 'the clause'))
               : check.missingDefault
                 ? CreateTypeDiagnostic('rt-missing-default', clause, 'pre-evaluation', '$1 has no default value, so a declaration of it needs an initializer: the default of its base fails $2',
                   Value(check.targetName ?? 'the refined type'), Value((clause as { sourceText?: string }).sourceText ?? 'its predicate'))
-              : check.thisLiteral || check.thisConstant
-                ? CreateTypeDiagnostic('rt-assignability', clause, 'pre-evaluation', 'this value is not a $1: it fails the refinement $2', Value(check.targetName ?? 'refined type'), Value((clause as { sourceText?: string }).sourceText ?? 'the clause'))
+              : check.thisConstant
+                ? CreateTypeDiagnostic('rt-assignability', check.thisLiteral ? { owner: check.thisLiteral, site: check.thisLiteral, origin: clause } : clause, 'pre-evaluation', 'this value is not a $1: it fails the refinement $2', Value(check.targetName ?? 'refined type'), Value((clause as { sourceText?: string }).sourceText ?? 'the clause'))
               : CreateTypeDiagnostic('rt-where-unsatisfied', clause, 'pre-evaluation', 'a $1 clause is not satisfied by this application', Value('where'));
           }
           // The memo answers for every later use of the clause under this frame,
@@ -1123,7 +1140,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
           // specialization's bindings or a closed clause. A verdict for one
           // call's arguments, one return or one literal source, or for a
           // default, says nothing about the next one.
-          if (!check.values && !check.returnValue && !check.thisLiteral && !check.thisConstant && !check.unreachableDefault) MarkGenericWhereVerified(clause, frame);
+          if (!check.values && !check.returnValue && !check.thisConstant && !check.unreachableDefault) MarkGenericWhereVerified(clause, frame);
         }
       } finally {
         sourceContext.LexicalEnvironment = callerEnvironment;
@@ -1132,6 +1149,25 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
       return decided;
     };
     for (const check of GenericWhereChecksOf(root)) {
+      if (check.anyOf) {
+        // A constant that a union takes is a value of one alternative of it.
+        let refused = true;
+        for (const alternative of check.anyOf) {
+          let holds = true;
+          for (const each of alternative) {
+            const verdict = EnsureCompletion(yield* decide(each));
+            if (IsBudgetExhausted()) return verdict.Type === 'normal' ? undefined : verdict;
+            if (verdict.Type !== 'normal') holds = false;
+          }
+          if (holds) refused = false;
+        }
+        const constant = check.anyOf[0]?.[0]?.thisLiteral;
+        if (refused) {
+          return CreateTypeDiagnostic('rt-assignability', constant ? { owner: constant, site: constant } : check.declaration, 'pre-evaluation',
+            'this value is of no alternative of $1: it fails the refinement of each that could take it', Value(check.targetName ?? 'the union'));
+        }
+        continue;
+      }
       // #sec-generic-where: a member that its own clauses keep any caller from
       // owes nothing for its signature, and one they do not decide here leaves
       // it to the specialization.

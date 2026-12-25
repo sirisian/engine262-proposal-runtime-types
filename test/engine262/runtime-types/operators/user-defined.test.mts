@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown, expectThrownKind } from '../harness.mts';
+import { evaluated, expectThrown, expectThrownKind, observeScript } from '../harness.mts';
 
 /**
  * Spec: #sec-user-defined-operators. The operator rules are worked through a math library. On a class the
@@ -38,6 +38,14 @@ test('operators: relational operators dispatch (receiver is the left operand)', 
 test('operators: == and != dispatch to operator==', () => {
   expect(evaluated('class V { constructor(x) { this.x = x; } operator==(rhs) { return this.x === rhs.x; } } let a = new V(3); let b = new V(3); (a == b) ? "eq" : "ne";')).toBe('eq');
   expect(evaluated('class V { constructor(x) { this.x = x; } operator==(rhs) { return this.x === rhs.x; } } let a = new V(3); let b = new V(4); (a != b) ? "ne" : "eq";')).toBe('ne');
+});
+
+test('operators: an equality is checked by the operator of its left operand', () => {
+  const V = 'class V { operator==(rhs: uint8): boolean { return true; } } const v = new V(); ';
+  expect(observeScript(`${V}v == 'a';`)).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError' });
+  expect(observeScript(`${V}v != 300;`)).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError' });
+  expect(evaluated(`${V}String(v == 5);`)).toBe('true');
+  expect(evaluated(`${V}String('a' == v);`)).toBe('false');
 });
 
 test('operators: strict equality does not dispatch to operator==', () => {

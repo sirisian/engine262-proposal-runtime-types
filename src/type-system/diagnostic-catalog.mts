@@ -1,5 +1,5 @@
 // Generated from proposal-runtime-types/diagnostics.json.
-// Catalog SHA-256: c97fd8f69a1db2c58b98e8e7f35422ea6f8e4fe5dfbbcad82e675a3abe27d333
+// Catalog SHA-256: 7ce3820d7c2796e5dc20ff6cd6d72bd204b58b78b889ff55f79376aefcd85161
 export const TypeDiagnosticCatalog = [
   {
     "code": "RT_DEFAULT_EVALUATION",
@@ -62,9 +62,10 @@ export const TypeDiagnosticCatalog = [
     ],
     "errorClass": "StaticTypeError",
     "specification": [
-      "sec-generic-where"
+      "sec-generic-where",
+      "sec-constant-arguments"
     ],
-    "explanation": "The application fails a declared constraint.",
+    "explanation": "The application or the call fails a declared constraint.",
     "arguments": {
       "type": "array",
       "items": {
@@ -3021,4 +3022,4 @@ export const TypeDiagnosticCatalog = [
 ] as const;
 export type TypeDiagnosticCode = typeof TypeDiagnosticCatalog[number]['code'];
 export type TypeDiagnosticRule = typeof TypeDiagnosticCatalog[number]['rule'];
-export const TypeDiagnosticCatalogHash = 'c97fd8f69a1db2c58b98e8e7f35422ea6f8e4fe5dfbbcad82e675a3abe27d333';
+export const TypeDiagnosticCatalogHash = '7ce3820d7c2796e5dc20ff6cd6d72bd204b58b78b889ff55f79376aefcd85161';

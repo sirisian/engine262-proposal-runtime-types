@@ -5,7 +5,7 @@ import { ObjectValue, Value, wellKnownSymbols } from '../value.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { AddWrittenNames, intrinsicData, intrinsicSourceIsStable } from './intrinsic-origin.mts';
 import { intrinsicEffectOrigin } from './intrinsic-effect-origin.mts';
-import { GlobalEffectValues, type MethodLookup, TransparentInstanceElements, TransparentlyConstructedClass } from './global-effect-values.mts';
+import { GlobalEffectValues, type MethodLookup, type PropertyLookup, TransparentInstanceElements, TransparentlyConstructedClass } from './global-effect-values.mts';
 import { OrdinaryPrototypeLacks } from './literal-prototype.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { ForPatternPositions } from './pattern-scopes.mts';
@@ -88,6 +88,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   primitiveConversion: (node: ParseNode.TypedConversionExpression) => boolean,
   bindingIsStableAtKnownInvocations: (read: ParseNode.IdentifierReference) => boolean,
   mayReplaceMethod: (lookup: MethodLookup, read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean) => boolean,
+  mayReplaceProperty: (lookup: PropertyLookup, read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean) => boolean,
   mayPrecede: (operation: ParseNode, observation?: ParseNode) => boolean,
   mayInvokeExternalCode: (observation: ParseNode | undefined, transparent: (operation: ParseNode) => boolean) => boolean,
   admissionsAreTransparent: (observation: ParseNode | undefined, proof: (source: ParseNode | undefined, type: ParseNode.Type, admitted?: ParseNode.Type) => boolean) => boolean,
@@ -124,6 +125,10 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     inputs.set(binding, [...inputs.get(binding) ?? [], source]);
   };
   const collect = (node: Node): void => {
+    // A call runs the clauses of the function that it calls. That of a type
+    // runs where a value is checked, and can store to nothing that outlives it
+    // (#sec-iscompiletimeevaluable).
+    if (node.type === 'WhereClause' && !functionKeys.some((key) => key in node.parent!)) return;
     nodes.push(node);
     if (node.type === 'LexicalBinding' || node.type === 'VariableDeclaration') input(node.BindingIdentifier ?? node.BindingPattern, node.Initializer);
     if (node.type === 'AssignmentExpression' && node.AssignmentOperator === '=') input(node.LeftHandSideExpression, node.AssignmentExpression);
@@ -940,14 +945,17 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   };
   // Lookup follows the evaluation of the base and key and precedes
   // argument evaluation. A source helper can run inside either expression.
+  const beforeLookup = (read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean) => (site: ParseNode): boolean => {
+    if (site.type === 'NewExpression' && inertNew(site)) return false;
+    if (mayPrecede(site, read)) return true;
+    if (!read) return false;
+    const owner = activationOwner(read);
+    if (contains(read, site) && owner === activationOwner(site)) return true;
+    return (values.executionSites(site, owner) ?? []).some((point) => contains(read, point));
+  };
   const mayReplaceMethod = (lookup: MethodLookup, read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean): boolean =>
-    values.mayReplaceMethod(lookup, (site) => {
-      if (site.type === 'NewExpression' && inertNew(site)) return false;
-      if (mayPrecede(site, read)) return true;
-      if (!read) return false;
-      const owner = activationOwner(read);
-      if (contains(read, site) && owner === activationOwner(site)) return true;
-      return (values.executionSites(site, owner) ?? []).some((point) => contains(read, point));
-    });
-  return { dynamicSourceCalls, mayReplaceMethod, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, affectsTypeArgument, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+    values.mayReplaceMethod(lookup, beforeLookup(read, inertNew));
+  const mayReplaceProperty = (lookup: PropertyLookup, read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean): boolean =>
+    values.mayReplaceProperty(lookup, beforeLookup(read, inertNew));
+  return { dynamicSourceCalls, mayReplaceMethod, mayReplaceProperty, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, affectsTypeArgument, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

@@ -77,6 +77,10 @@ export function ProvenLibraryOperations(root: ParseNode, realm: Realm, inertAnno
     }
     if (!value || typeof value !== 'object' || !('type' in value)) return;
     const node = value as ParseNode;
+    // A `where` clause runs nothing where it stands. A call runs that of a
+    // function, and that of a type can store to nothing that outlives it
+    // (#sec-iscompiletimeevaluable).
+    if (node.type === 'WhereClause') return;
     nodes.push(node);
     if (node.type === 'BindingIdentifier' && node.parent) {
       definitions.set(node.name, [...(definitions.get(node.name) ?? []), node.parent]);

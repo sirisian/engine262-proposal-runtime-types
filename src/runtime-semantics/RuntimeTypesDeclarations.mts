@@ -382,6 +382,8 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
       }
       if (node.WhereClauses && node.WhereClauses.length > 0) {
         aliasContext = Q(yield* SourceWhereType(record, node.WhereClauses));
+        // A self-reference names the refinement, not the type that it refines.
+        tieAliasKnot(placeholder, aliasContext);
         value = GetTypeObject(aliasContext);
       } else {
         value = GetTypeObject(record);
@@ -3579,6 +3581,7 @@ function* SpecializeFromFrame(
   if (underWay !== undefined) {
     return underWay.ctor as never;
   }
+  Q(yield* RequireClassClauses(declaration, frame));
   // Phase 5: the application selects its body - a case's, complete, or the
   // primary's - once per family and binding tuple (the cache above), and the
   // case's captures join the frame. Identity stays the family's.
@@ -3786,44 +3789,50 @@ export function* ApplyClassToRecords(ctor: Value, args: readonly TypeRecord[],
   return isTypeObject(type) ? type.TypeRecord : undefined;
 }
 
-function* SpecializeBoundClass(declaration: ParseNode.ClassDeclaration, frame: Map<string, TypeRecord>,
+function SpecializeBoundClass(declaration: ParseNode.ClassDeclaration, frame: Map<string, TypeRecord>,
   bound: TypeRecord[], family: Value): ValueEvaluator {
-  // A class's own `where` clauses hold of every specialization (round 5
-  // follow-up, Q11): evaluated with each parameter bound to its argument,
-  // as a function specialization's are.
+  return SpecializeFromFrame(declaration, frame, bound, bound.map(specializationKeyOf).join(','), family);
+}
+
+/**
+ * #sec-generic-where: a class's own `where` clauses hold of every
+ * specialization, whether its arguments are written or a construction infers
+ * them. They are evaluated with each parameter bound to its argument, as a
+ * function specialization's are.
+ */
+function* RequireClassClauses(declaration: ParseNode.ClassDeclaration, frame: ReadonlyMap<string, TypeRecord>): PlainEvaluator {
   const clauses = (declaration.ClassTail as { WhereClauses?: readonly ParseNode.WhereClause[] | null }).WhereClauses;
-  if (clauses?.length) {
-    const context = surroundingAgent.runningExecutionContext;
-    const outer = context.LexicalEnvironment;
-    const scope = new DeclarativeEnvironmentRecord(outer);
-    for (const parameter of declaration.TypeParameters!.TypeParameterList) {
-      const name = parameter.BindingIdentifier.name;
-      const binding = frame.get(name);
-      if (!binding) continue;
-      const value = Q(yield* TypeParameterValue(binding));
-      X(scope.CreateImmutableBinding(Value(name), Value.true));
-      X(scope.InitializeBinding(Value(name), value));
-    }
-    context.LexicalEnvironment = scope;
-    try {
-      for (const clause of clauses) {
-        // #sec-generic-where: evaluated within the fragment (#sec-fragment-library).
-        BeginFragmentEvaluation();
-        let verdict;
-        try {
-          verdict = Q(yield* GetValue(Q(yield* Evaluate(clause.RefinementPredicate as never))));
-        } finally {
-          EndFragmentEvaluation();
-        }
-        if (ToBoolean(verdict) === Value.false) {
-          return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
-        }
-      }
-    } finally {
-      context.LexicalEnvironment = outer;
-    }
+  if (!clauses?.length) return undefined;
+  const context = surroundingAgent.runningExecutionContext;
+  const outer = context.LexicalEnvironment;
+  const scope = new DeclarativeEnvironmentRecord(outer);
+  for (const parameter of declaration.TypeParameters!.TypeParameterList) {
+    const name = parameter.BindingIdentifier.name;
+    const binding = frame.get(name);
+    if (!binding) continue;
+    const value = Q(yield* TypeParameterValue(binding));
+    X(scope.CreateImmutableBinding(Value(name), Value.true));
+    X(scope.InitializeBinding(Value(name), value));
   }
-  return yield* SpecializeFromFrame(declaration, frame, bound, bound.map(specializationKeyOf).join(','), family);
+  context.LexicalEnvironment = scope;
+  try {
+    for (const clause of clauses) {
+      // #sec-generic-where: evaluated within the fragment (#sec-fragment-library).
+      BeginFragmentEvaluation();
+      let verdict;
+      try {
+        verdict = Q(yield* GetValue(Q(yield* Evaluate(clause.RefinementPredicate as never))));
+      } finally {
+        EndFragmentEvaluation();
+      }
+      if (ToBoolean(verdict) === Value.false) {
+        return Throw.TypeError('a $1 clause is not satisfied by this application', Value('where'));
+      }
+    }
+  } finally {
+    context.LexicalEnvironment = outer;
+  }
+  return undefined;
 }
 
 /**

@@ -65,7 +65,7 @@ import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-libra
 import type { ParameterRecord, SignatureRecord, TupleElementRecord, TypeRecord } from './records.mts';
 import { joinTypes } from './logical-types.mts';
 import { literalFitsNumericType, scalarContribution, scalarDomain, keyAdmittedBy } from './literal-fit.mts';
-import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, orderKey, typeParameterRecordsOf, setCompositeInterfaceForm, compositeTreeShape, ArgumentWeight, GROWING_APPLICATION_LIMIT, setDeferredOperatorImpl, isOpenType, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
+import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, numericArgumentValue, orderKey, typeParameterRecordsOf, setCompositeInterfaceForm, compositeTreeShape, ArgumentWeight, GROWING_APPLICATION_LIMIT, setDeferredOperatorImpl, isOpenType, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
 import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
 } from './budget.mts';
@@ -99,7 +99,7 @@ import { PublishedClassDenotation, NamespaceClassDenotation } from './class-deno
 import { TypeResultContextOf } from './type-result-context.mts';
 import { ReflectionContextRecordOf } from './reflection-contexts.mts';
 import { isRangeShapeName, rangeMatchesBoundArguments, rangeShapeMatches } from './range-bounds-match.mts';
-import { IsAssignable, COLLECTION_LIBRARY_NAMES } from './relations.mts';
+import { IsAssignable, COLLECTION_LIBRARY_NAMES, RefinedBaseOf } from './relations.mts';
 import { SelfThisTypeRecord } from './check.mts';
 import { SameType } from './relations.mts';
 import { IsConstructViewSubtype, IsSubtype } from './relations.mts';
@@ -4639,6 +4639,48 @@ export function* SourceWhereType(base: TypeRecord, clauses: readonly ParseNode.W
     base = { Kind: 'parameterized', Base: base, Metadata: Object.freeze({ where: predicate }) };
   }
   return base;
+}
+
+type NamedType = Extract<TypeRecord, { Kind: 'nominal' }>;
+/** What the declaration of an alias is in an environment, or where the alias was imported from. */
+const publishedAlias = (declaration: ParseNode.TypeAliasDeclaration, environment: EnvironmentRecord): TypeRecord | undefined => {
+  const published = resolvedDeclaration(environment, declaration);
+  if (published) return published;
+  const home = declarationModuleEnvironment(environment, declaration);
+  return home && resolvedDeclaration(home, declaration);
+};
+/**
+ * The type that a refinement named by its alias has in an environment. The
+ * checker knows it by the alias alone. A declaration that mentions it there has
+ * made its predicates already, so this finds them and evaluates nothing.
+ * Undefined is an application that nothing has evaluated yet.
+ */
+export function EvaluatedRefinement(type: NamedType, environment: EnvironmentRecord,
+  instantiate: (base: TypeRecord) => TypeRecord): TypeRecord | undefined {
+  const declaration = type.Declaration as ParseNode.TypeAliasDeclaration;
+  const published = publishedAlias(declaration, environment);
+  if (!declaration.TypeParameters) return published;
+  const made = sourceWhereCache.get(GenericAliasContextOf(published)?.Environment ?? environment);
+  const parameters = declaration.TypeParameters.TypeParameterList;
+  let refined = instantiate(RefinedBaseOf(type)!);
+  for (const clause of declaration.WhereClauses!.filter((each) => mentionsThis([each]))) {
+    const entry = made?.get(clause)?.find(({ frame }) => parameters.every((parameter, i) => {
+      const bound = frame.get(parameter.BindingIdentifier.name);
+      const argument = type.Arguments[i];
+      if (!bound || argument === undefined) return false;
+      const value = numericArgumentValue(argument);
+      return value === undefined ? typeof argument !== 'number' && SameType(instantiate(argument), bound) : String(value) === String(numericArgumentValue(bound));
+    }));
+    if (!entry) return undefined;
+    refined = { Kind: 'parameterized', Base: refined, Metadata: Object.freeze({ where: entry.predicate }) };
+  }
+  return refined;
+}
+/** Evaluate such an application, as a declaration that mentions it does. */
+export function* EvaluateRefinementApplication(type: NamedType, environment: EnvironmentRecord): PlainEvaluator<TypeRecord> {
+  const declaration = type.Declaration as ParseNode.TypeAliasDeclaration;
+  return yield* InstantiateGenericAlias(declaration, type.Arguments.map((argument) => typeof argument === 'number'
+    ? { Kind: 'literal', Value: Value(argument), Base: makePrimitive('number') } as TypeRecord : argument), publishedAlias(declaration, environment));
 }
 
 /**

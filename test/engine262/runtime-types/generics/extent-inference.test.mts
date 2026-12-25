@@ -22,7 +22,7 @@ test('a value parameter infers from an argument\'s stated extent', () => {
 
 test('a where clause over an inferred extent is judged, and disagreeing extents are refused', () => {
   expect(evaluated('function g<N: uint32>(x: [N].<uint8>) where N > 2 { return N; } const t: [3].<uint8> = [1, 2, 3]; String(g(t));')).toBe('3');
-  expect(observeScript('function g<N: uint32>(x: [N].<uint8>) where N > 2 { return N; } const t: [1].<uint8> = [1]; g(t);')).toMatchObject({ errorClass: 'TypeError' });
+  expect(observeScript('function g<N: uint32>(x: [N].<uint8>) where N > 2 { return N; } const t: [1].<uint8> = [1]; g(t);')).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
   expect(observeScript('function g<N: uint32>(x: [N].<uint8>) where N > 2 { return N; } const t: [1].<uint8> = [1]; g.<1>(t);')).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
   expect(observeScript('function g<N: uint32>(x: [N].<uint8>, y: [N].<uint8>): uint32 { return N; } const a: [2].<uint8> = [1, 2]; const b: [3].<uint8> = [1, 2, 3]; g(a, b);')).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-assignability' } });
 });

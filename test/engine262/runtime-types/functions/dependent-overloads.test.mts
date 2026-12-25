@@ -332,7 +332,8 @@ test('closed and executable specialization predicates keep their own checks', ()
   expect(evaluated(guarded('T===uint16').replace(rival, 'function f(k,tag):uint8{return 3;}')
     + readResult(`${typed},"ok"`))).toBe('/3');
   expect(evaluated(guarded('Reflect.isAssignable(T,uint8)') + readSmall)).toBe(small);
-  expect(evaluated(guarded('Reflect.isAssignable(T,uint16)') + `try{${readSmall}}catch(e){seen+=e.name;}seen;`)).toBe('TypeError');
+  expect(observeScript(guarded('Reflect.isAssignable(T,uint16)') + readSmall)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-where-unsatisfied' } });
+  expect(evaluated(`${guarded('Reflect.isAssignable(T,uint16)')}const g:any=f;try{g(${typed},"ok");}catch(e){seen+=e.name;}seen;`)).toBe('TypeError');
 });
 
 test('the original group is available through an earlier copy and unavailable after replacement', () => {

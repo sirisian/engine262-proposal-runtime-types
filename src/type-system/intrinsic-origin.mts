@@ -68,6 +68,10 @@ export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode:
     }
     const node = value as ParseNode;
     if (typeof node.type !== 'string') return;
+    // A `where` clause runs nothing where it stands. A call runs that of a
+    // function, and that of a type can store to nothing that outlives it
+    // (#sec-iscompiletimeevaluable).
+    if (node.type === 'WhereClause') return;
     nodes.push(node);
     placement.set(node, { item, declarations });
     const inner = FUNCTION_DECLARATION_TYPES.has(node.type) ? [...declarations, node] : declarations;

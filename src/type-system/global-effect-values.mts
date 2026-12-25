@@ -26,6 +26,15 @@ export interface MethodLookup {
   isStatic: boolean;
   key?: string;
 }
+/** A property that an object literal gives an object, and the function the literal puts there. */
+export interface PropertyLookup {
+  access: ParseNode;
+  receiver: ParseNode;
+  declaration: ParseNode;
+  key?: string;
+  /** Whether the access stores to the property, which calls the function as its setter. */
+  store: boolean;
+}
 type PropertyWrite = { key: string | undefined, source: Flow, site?: ParseNode };
 type PrototypeChange = { source: Flow, site: ParseNode };
 type Aggregate = { kind: 'aggregate', sourceClass?: ClassNode, classPrototype?: ClassNode, instanceClass?: ClassNode, classOperators?: boolean, indexHooks?: IndexHook[], typedKeys: Set<string | undefined>, writes: PropertyWrite[], writeUsers: Set<() => void>, ordinaryPrototypeMutation: boolean, initialPrototypeEffects?: boolean, ownKeys: Set<string>, prototypes: PrototypeChange[], prototypeUsers: Set<() => void>, deletions: { key?: string, site: ParseNode }[], deletionUsers: Set<() => void>, hooks: Hook[], hookUsers: Set<() => void>, enumerability: { key: string | undefined, site: ParseNode, value?: boolean }[], slots: Map<string | undefined, Flow>, all: Flow, native?: ObjectValue, prototype?: ObjectValue, prototypeFlow?: Flow, mutations: Set<string | undefined>, array?: boolean,
@@ -144,6 +153,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   opaqueEffects: () => ReadonlySet<ParseNode>,
   externalCalls: () => ReadonlySet<ParseNode>,
   mayReplaceMethod: (lookup: MethodLookup, earlier: (site: ParseNode) => boolean) => boolean,
+  mayReplaceProperty: (lookup: PropertyLookup, earlier: (site: ParseNode) => boolean) => boolean,
   constructorRelinks: (declaration: ParseNode) => readonly ParseNode[],
   admissionEffects: () => readonly AdmissionEffect[],
   executionSites: (site: ParseNode, within?: ParseNode, canProject?: (site: ParseNode, callable: ParseNode) => boolean) => readonly ParseNode[] | undefined,
@@ -2311,6 +2321,32 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
       const writes = key === undefined ? methodWrites.values() : [methodWrites.get(key), methodWrites.get(undefined)];
       for (const group of writes) for (const { target, site } of group ?? []) {
         if (--budget < 0 || (intersects(target, false) && precedesLookup(site))) return true;
+      }
+      return exhausted;
+    },
+    // Every write to a property that this graph follows adds its value to the
+    // reads of the property, whatever way it is written. What is left is a
+    // write through an object the graph does not know, and external source.
+    mayReplaceProperty: ({ access, receiver, declaration, key, store: stores }, earlier) => {
+      if (exhausted || constructionBudget < 0 || key === undefined) return true;
+      let budget = 4096;
+      const only = (flow: Flow): boolean => [...flow.values].every((value) => typeof value !== 'string' && value.kind === 'callable' && value.definition === declaration);
+      const objects = expressions.get(receiver)?.values;
+      const read = expressions.get(access);
+      if (!stores && read?.values.size ? !only(read) : !objects?.size) return true;
+      if (stores || !read?.values.size) for (const object of objects!) {
+        if (typeof object === 'string' || object.kind !== 'aggregate' || object.native || !object.ownKeys.has(key)
+          || object.deletions.some((deletion) => matchingKey(deletion.key, key))) return true;
+        // An ordinary store calls the setter and leaves it where it is.
+        if (stores ? object.hooks.some((hook) => matchingKey(hook.key, key) && !only(hook.set))
+          || object.writes.some((write) => matchingKey(write.key, key) && write.site?.type !== 'AssignmentExpression' && write.site?.type !== 'UpdateExpression')
+          : object.hooks.some((hook) => matchingKey(hook.key, key)) || !only(slot(object, key))) return true;
+      }
+      for (const site of externalCalls) if (--budget < 0 || earlier(site)) return true;
+      for (const group of [methodWrites.get(key), methodWrites.get(undefined)]) for (const { target, site } of group ?? []) {
+        if (--budget < 0) return true;
+        const known = target.values.size > 0 && [...target.values].every((value) => value !== 'opaque-value' && value !== 'external-proxy');
+        if (!known && !(stores && (site.type === 'AssignmentExpression' || site.type === 'UpdateExpression')) && earlier(site)) return true;
       }
       return exhausted;
     },

@@ -387,6 +387,9 @@ export function typeParameterRecordsOf(list: readonly ParseNode.TypeParameter[] 
 // subtyping read the signature's contracts, independently of this origin.
 export const AbstractMethodDeclaration = Symbol('AbstractMethodDeclaration');
 export const MethodContractDeclaration = Symbol('MethodContractDeclaration');
+// The function, constructor or operator a signature is of, for a call that
+// selects the signature to read its clauses. Substitution keeps it.
+export const SignatureDeclaration = Symbol('SignatureDeclaration');
 // Private provenance of a replaceable binding's view. This is neither a
 // result type nor a part of signature identity, subtyping or reflection.
 export const FunctionStorageDeclaration = Symbol('FunctionStorageDeclaration');
@@ -407,6 +410,7 @@ export interface SignatureRecord {
   /** An ordinary JavaScript invocation admits extra or omitted positional arguments. */
   readonly Untyped?: boolean;
   readonly [MethodContractDeclaration]?: ParseNode;
+  readonly [SignatureDeclaration]?: ParseNode;
   readonly [FunctionStorageDeclaration]?: ParseNode.FunctionDeclaration;
   readonly [ImplementedAbstractMethods]?: readonly ParseNode.AbstractMethodDefinition[];
   readonly [AbstractMethodDeclaration]?: ParseNode.AbstractMethodDefinition;
@@ -2659,6 +2663,9 @@ const substituteTypeParametersUncached = (t: Known, bindings: ReadonlyMap<string
   }
   const withArgs = t as { Arguments?: readonly (TypeRecord | number)[] };
   if (withArgs.Arguments && withArgs.Arguments.length > 0) {
+    // A refinement whose arguments are closed is itself in its own members.
+    if (t.Kind === 'nominal' && t.Declaration.type === 'TypeAliasDeclaration' && !captures.classBodySelf
+      && !withArgs.Arguments.some((a) => typeof a !== 'number' && mentionsTypeParameter(a))) return t;
     if (t.Kind === 'primitive' && t.Name === 'Composite' && mentionsTypeParameter(t)) {
       // An application can first acquire an interface or a structural
       // member when the enclosing alias or generic function closes.

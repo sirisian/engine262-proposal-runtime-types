@@ -5,7 +5,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { ClassTypeContextOf, InterfaceTypeContextOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { LookupClassType, RequireType } from '../abstract-ops/runtime-types.mts';
 import { HasCompletedSequence } from './result-dependencies.mts';
-import { type StructuralValueObservations, type SequenceObservation, IsOfType, BindTypeArgumentRecords, currentTypeParameterFrame, InCapturedTypeContext, instantiateTypeInFrame } from './runtime.mts';
+import { type StructuralValueObservations, type SequenceObservation, IsOfType, BindTypeArgumentRecords, EvaluateRefinementApplication, currentTypeParameterFrame, InCapturedTypeContext, instantiateTypeInFrame } from './runtime.mts';
 import { InferredConstTypeOf } from './check.mts';
 import { SameArgumentList } from './relations.mts';
 import { makePrimitive, type TypeRecord } from './records.mts';
@@ -38,6 +38,21 @@ export function* NormalizeInferredClassArguments(target: TypeRecord): PlainEvalu
     }
   }
   return target;
+}
+
+/** The type the checker inferred, with the dependencies that the running context gives it. */
+export function* CompleteCheckedType(target: TypeRecord): PlainEvaluator<TypeRecord> {
+  const environment = surroundingAgent.runningExecutionContext.LexicalEnvironment;
+  const checked = new Map([['result', target]]);
+  const unevaluated: Extract<TypeRecord, { Kind: 'nominal' }>[] = [];
+  const completed = InstantiateCheckedBindings(checked, environment, undefined, unevaluated).get('result')!;
+  if (!unevaluated.length) return completed;
+  // A function evaluates its annotations when its type is first asked for, so
+  // an alias that is applied only in one of them may have no evaluated type yet.
+  for (const application of unevaluated) {
+    Q(yield* EvaluateRefinementApplication(application, environment));
+  }
+  return InstantiateCheckedBindings(checked, environment).get('result')!;
 }
 
 /**
@@ -79,7 +94,7 @@ export function* EnforceInferredBinding(node: object, value: Value, initializer?
   // Knowing P does not establish the local C in an inferred P<C> result.
   if (completion) target = InstantiateReturnDependency(target, ForwardResultDependency(completion, completion, initializer));
   target = Q(yield* NormalizeInferredClassArguments(target));
-  target = InstantiateCheckedBindings(new Map([['result', target]]), surroundingAgent.runningExecutionContext.LexicalEnvironment).get('result')!;
+  target = Q(yield* CompleteCheckedType(target));
   // Const stabilizes its destination, not a replaceable callee or property
   // used by the initializer. Keep the initialization boundary.
   let writtenInitializer = initializer;

@@ -51,6 +51,10 @@ export function ProvenArrayMembers(root: ParseNode, realm: Realm,
     }
     if (!value || typeof value !== 'object' || !('type' in value)) return;
     const node = value as ParseNode;
+    // A `where` clause runs nothing where it stands. A call runs that of a
+    // function, and that of a type can store to nothing that outlives it
+    // (#sec-iscompiletimeevaluable).
+    if (node.type === 'WhereClause') return;
     nodes.push(node);
     AddWrittenNames(node, written);
     if (IsDirectEvalCall(node)) directEval = true;
