@@ -304,7 +304,7 @@ test('independent awaits are interrupted without cancelling the input they share
   expect(h.cluster.agents).toHaveLength(1);
 });
 
-test('a pending second acquisition does not hide the active owner’s ordinary suspension', () => {
+test('a pending second acquisition does not hide the ordinary suspension of the active owner', () => {
   const h = startOwner(`
     lock.asyncHold().catch(e => log.push('queued ' + (e === reason)));
     await gate;
@@ -313,6 +313,7 @@ test('a pending second acquisition does not hide the active owner’s ordinary sus
   h.cluster.runUntilIdle();
   const events = h.log().split(' | ');
   expect(events).toContain('out');
+  expect(events).toContain('queued true');
   expect(events).toContain('aborted');
   expect(events).toContain('next repaired');
   expect(events.indexOf('out')).toBeLessThan(events.indexOf('next repaired'));
