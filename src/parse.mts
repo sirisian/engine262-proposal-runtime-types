@@ -26,6 +26,7 @@ import { ParseJSON } from './intrinsics/JSON.mts';
 import { avoid_using_children } from './parser/utils.mts';
 import { ReplacementDecoratorNames } from './static-semantics/ReplacementDecoratorNames.mts';
 import { FirstReplacementEarlyError } from './static-semantics/ReplacementEarlyErrors.mts';
+import { IsFragmentExclusionError, WithFragmentEvaluation } from './type-system/fragment-library.mts';
 import { FirstEvaluabilityViolation } from './static-semantics/PreprocessorEvaluability.mts';
 import { DECLINED, EXPANSION_LIMIT, ExpandSource, Expansion } from './static-semantics/Expansion.mts';
 import { CreateTokenStream, TokenRecordsFrom, TokenStreamText } from './intrinsics/TokenStream.mts';
@@ -38,7 +39,7 @@ import { OverloadSignatureOf, SignaturesOf } from './abstract-ops/runtime-types.
 import { resolveOverload, type OverloadSignature } from './type-system/overloads.mts';
 import { KindOfDecoratedNode, LabelOfDecoratedNode, SyntaxContextFor } from './syntax-context.mts';
 import {
-  ClearPreprocessorRefusal, LoadPreprocessorModule, PreprocessorExport, TakePreprocessorRefusal,
+  ClearPreprocessorRefusal, LoadPreprocessorModule, PreprocessorExport, RecordPreprocessorRefusal, TakePreprocessorRefusal,
 } from './preprocessor-loading.mts';
 import { surroundingAgent, type GCMarker, Realm } from '#self';
 import {
@@ -86,18 +87,8 @@ export function ResolveReplacementDecorator(
   if (imported !== undefined) {
     const realm = surroundingAgent.currentRealmRecord;
     const module = LoadPreprocessorModule(realm, realm as never, imported.Specifier);
-    // A REFUSAL propagates; a miss does not. Turning every failure into "no
-    // macro" is right for a host with no loader - it gets the parse it would
-    // have got anyway - and wrong for a cycle, whose whole point is to be
-    // reported. Swallowing it let compilation carry on into the assertion this
-    // rule exists to replace.
-    // A REFUSAL is recorded; a miss is not. Turning every failure into "no
-    // macro" is right for a host with no loader - it gets the parse it would
-    // have got anyway - and wrong for a cycle, whose whole point is to be
-    // reported.
-    // A failure here leaves the decoration alone. Only a CYCLE refuses, and it
-    // records itself where it is detected - a host with no loader must still get
-    // the parse it would have got.
+    // A cycle or a rejected preprocessor records a parse error at the
+    // loader. An unavailable module leaves the decoration alone.
     if ((module as { Type?: string }).Type === 'throw') {
       return undefined;
     }
@@ -582,8 +573,7 @@ function ParseModuleInRealm(sourceText: string, realm: Realm, hostDefined: Modul
   // A module whose names are EMPTY observes no phase at all: same parse, same
   // errors, same positions. That is the common case and it is what makes the
   // gate worth computing rather than always expanding.
-  // A refusal recorded while resolving a decorator - a preprocessor cycle - is a
-  // parse error, and this is where a parse answers with one.
+  // A cycle or an evaluability refusal during decorator resolution is a parse error.
   const refusal = TakePreprocessorRefusal();
   if (refusal !== undefined) {
     return [refusal];
@@ -654,21 +644,12 @@ function ParseModuleInRealm(sourceText: string, realm: Realm, hostDefined: Modul
         return CreateTokenStream(tokenizeText(slice, source), realm);
       },
       (fn) => {
-        // The macro's own source is on the function object, so evaluability is
-        // checkable without loading anything. Parsed as a Script because a
-        // function expression is not a Module.
-        const source = (fn as { SourceText?: string })?.SourceText;
-        if (typeof source !== 'string') {
-          return undefined;
-        }
-        const parsed = wrappedParse<ParseNode.Script>({ source: `(${source})`, specifier: 'preprocessor' }, (pp) => pp.parseScript());
-        if (Array.isArray(parsed)) {
-          return undefined;
-        }
-        const violation = FirstEvaluabilityViolation(parsed);
+        // Keep the module's lexical scope, including shadowing declarations.
+        const declaration = (fn as { ECMAScriptCode?: { parent?: ParseNode } }).ECMAScriptCode?.parent;
+        const violation = declaration && FirstEvaluabilityViolation(declaration);
         return violation ? `${violation.name} (${violation.why})` : undefined;
       },
-      (fn, tokens, args, target) => {
+      (fn, tokens, args, target) => WithFragmentEvaluation(() => {
         // `skipDebugger` drives the evaluator synchronously: expansion happens
         // before anything is running, so there is no context to suspend into.
         //
@@ -710,13 +691,19 @@ function ParseModuleInRealm(sourceText: string, realm: Realm, hostDefined: Modul
           return DECLINED;
         }
         const result = EnsureCompletion(skipDebugger(Call(fn as ObjectValue, Value.undefined, callArgs)));
+        if (result.Type === 'throw' && IsFragmentExclusionError(result.Value)) {
+          const refusal = Throw.SyntaxError('a replacement decorator is not compile-time evaluable: it invoked an excluded built-in');
+          RecordPreprocessorRefusal(refusal.Value as ObjectValue);
+        }
         return result.Type === 'normal' ? result.Value : undefined;
-      },
+      }),
       (tokens) => {
         const records = tokens === undefined ? undefined : TokenRecordsFrom(tokens as Value);
         return records === undefined ? undefined : TokenStreamText(records);
       },
     );
+    const expansionRefusal = TakePreprocessorRefusal();
+    if (expansionRefusal !== undefined) return [expansionRefusal];
     if (expandedOnce.failures.length > 0) {
       const failure = expandedOnce.failures[0];
       const scriptId = hostDefined.doNotTrackScriptId ? undefined : surroundingAgent.addDynamicParsedSource(realm, sourceText);

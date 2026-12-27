@@ -1,3 +1,4 @@
+import { ExcludeFromFragment } from '../type-system/fragment-library.mts';
 import { NoDefaultValueError } from '../type-system/intern.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import { RequireType } from '../abstract-ops/runtime-types.mts';
@@ -181,6 +182,7 @@ function CreateLockGuard(lock: LockObject, holding: LockHolding): ObjectValue {
     grantNextWaiter(lock);
     return Value.undefined;
   } as never, 0, Value('[Symbol.dispose]'), [], realm);
+  ExcludeFromFragment(dispose);
   X(guard.DefineOwnProperty(wellKnownSymbols.dispose, {
     Value: dispose,
     Writable: Value.true,
@@ -277,7 +279,7 @@ function withdrawWait(waiter: LockWaiter): void {
 
 function createRelease(lock: LockObject, holding: LockHolding, realm: Realm): Value {
   let released = false;
-  return CreateBuiltinFunction(function* releaseFn(): ValueEvaluator {
+  const release = CreateBuiltinFunction(function* releaseFn(): ValueEvaluator {
     if (released || lock.LockOwner !== holding) {
       return Throw.TypeError('$1 is not assignable to $2', Value('this release function'), Value('an active holding'));
     }
@@ -290,6 +292,8 @@ function createRelease(lock: LockObject, holding: LockHolding, realm: Realm): Va
     grantNextWaiter(lock);
     return Value.undefined;
   } as never, 0, Value('release'), [], realm);
+  ExcludeFromFragment(release);
+  return release;
 }
 
 function grantNextWaiter(lock: LockObject): void {

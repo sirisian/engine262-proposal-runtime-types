@@ -1819,9 +1819,8 @@ export abstract class ExpressionParser extends FunctionParser {
     // cannot tell how many times it ran, except through the identity of what it
     // returns, which is the point of the form.
     //
-    // The same analysis a replacement decorator's body is held to, reused rather
-    // than restated, so the two cannot drift into disagreeing about what
-    // "evaluable" means.
+    // Closure is a separate condition from the library check made while
+    // evaluating the block. A local function can inherit callThread.
     const violation = FirstFreeReference(node.Block);
     if (violation !== undefined) {
       this.addEarlyError(
@@ -2708,18 +2707,9 @@ export abstract class ExpressionParser extends FunctionParser {
             // times, and a value that could observe or mutate the program would
             // make those thousand copies distinguishable.
             //
-            // PARTIAL, and deliberately so. `FirstEvaluabilityViolation` answers
-            // the PREPROCESSOR's question - it flags a fixed set of ambient
-            // names like `Date` and `globalThis` - while
-            // #sec-iscompiletimeevaluable asks something stricter: a reference
-            // to a binding is evaluable only where the binding "is immutable and
-            // its initializer is compile-time evaluable". That needs the
-            // binding's MUTABILITY, which is a scope fact the parser does not
-            // have, and the engine has no IsCompileTimeEvaluable to ask.
-            //
-            // So `static default = (Date.now(), …)` is refused and
-            // `let c = 0; static default = (c += 1, …)` is not. The check is a
-            // floor rather than the rule.
+            // Here only the syntax and the legacy ambient-name checks are
+            // available. The checker resolves bindings on the linked tree,
+            // including an enclosing declaration named Lock or Thread.
             const initializer = (m as { Initializer?: ParseNode | null }).Initializer;
             // A WRITE inside the zero, caught syntactically. The clause's rule
             // needs a binding's MUTABILITY - "the binding is immutable and its
@@ -2739,7 +2729,7 @@ export abstract class ExpressionParser extends FunctionParser {
                 m,
               );
             }
-            const violation = initializer ? FirstEvaluabilityViolation(initializer) : undefined;
+            const violation = initializer ? FirstEvaluabilityViolation(initializer, { deferThreading: true }) : undefined;
             if (violation) {
               this.addEarlyError(
                 () => Throw.SyntaxError(

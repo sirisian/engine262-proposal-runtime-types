@@ -1,9 +1,11 @@
+import { IsFragmentExclusionError, IsThreadingGlobal, WithFragmentEvaluation } from './type-system/fragment-library.mts';
+import { LexicalFreeReferences } from './type-system/compile-time-evaluability.mts';
 import { HostLoadImportedModule } from './host-defined/engine.mts';
-import { EnsureCompletion, X, type PlainCompletion } from './completion.mts';
+import { EnsureCompletion, ThrowCompletion, X, type PlainCompletion } from './completion.mts';
 import { skipDebugger } from './evaluator.mts';
 import { Get, GetModuleNamespace } from './abstract-ops/all.mts';
 import { ObjectValue, JSStringValue } from './value.mts';
-import type { AbstractModuleRecord, CyclicModuleRecord } from './modules.mts';
+import type { AbstractModuleRecord, CyclicModuleRecord, SourceTextModuleRecord } from './modules.mts';
 import type { ModuleRequestRecord } from './static-semantics/ModuleRequests.mts';
 import {
   surroundingAgent,
@@ -58,6 +60,17 @@ const inFlight = new Set<string>();
  */
 let pendingRefusal: ObjectValue | undefined;
 
+// A loaded module is cached before it is evaluated. Remember a refusal too,
+// so the next import cannot treat the failed module as a successful load.
+const refusedModules = new WeakMap<AbstractModuleRecord, ObjectValue>();
+function refuseModule(module: AbstractModuleRecord, reason: string): PlainCompletion<AbstractModuleRecord> {
+  const refusal = Throw.SyntaxError('a preprocessor module is not compile-time evaluable: $1', Value(reason));
+  const value = refusal.Value as ObjectValue;
+  refusedModules.set(module, value);
+  RecordPreprocessorRefusal(value);
+  return refusal;
+}
+
 export function RecordPreprocessorRefusal(value: ObjectValue): void {
   pendingRefusal ??= value;
 }
@@ -103,10 +116,8 @@ export function LoadPreprocessorModule(
   // this feature cannot wait for, the importing module's PARSE being what is
   // waiting.
   if (inFlight.has(specifier)) {
-    // A CYCLE is recorded, and it is the only thing that is. Every other failure
-    // to resolve leaves the decoration alone - a host with no loader gets the
-    // parse it would have got anyway, which is what the removed hook promised
-    // and what recording a generic "did not load" would take away.
+    // Like an evaluability error, a cycle is a refusal. A loader miss is
+    // different and leaves the decoration alone.
     const refusal = Throw.SyntaxError('a preprocessor module cannot import itself, directly or otherwise: $1', Value(specifier));
     const value = (refusal as { Value?: unknown }).Value;
     if (value instanceof ObjectValue) {
@@ -123,6 +134,11 @@ export function LoadPreprocessorModule(
   // while the grammar lookup, which ran first, resolved from the module.
   const already = referrer.LoadedModules.find((r) => r.Specifier === specifier);
   if (already !== undefined) {
+    const refusal = refusedModules.get(already.Module);
+    if (refusal) {
+      RecordPreprocessorRefusal(refusal);
+      return ThrowCompletion(refusal);
+    }
     return already.Module as AbstractModuleRecord;
   }
 
@@ -163,11 +179,19 @@ function LoadAndEvaluate(
     // outermost generic message survived.
     if (pendingRefusal !== undefined) {
       const refusal = pendingRefusal;
-      return { Type: 'throw', Value: refusal } as never;
+      return ThrowCompletion(refusal);
     }
     return Throw.Error('a preprocessor module must load synchronously: $1', Value(specifier));
   }
   const module = record.Module as AbstractModuleRecord;
+
+  // Module initialization, including bindings a decorator closes over, is
+  // part of expansion. Check this before running even its first statement.
+  const body = (module as SourceTextModuleRecord).ECMAScriptCode;
+  if (body?.type === 'Module') {
+    const read = LexicalFreeReferences(body).find((ref) => IsThreadingGlobal(ref.name));
+    if (read) return refuseModule(module, `it names ${read.name} (cross-agent state)`);
+  }
 
   // Its OWN imports resolve here, which is where a preprocessor written with a
   // preprocessor recurses - and where a cycle must be refused, having no
@@ -187,10 +211,11 @@ function LoadAndEvaluate(
   // gives it nothing asynchronous to name. So a promise that is not already
   // fulfilled means something the gate should have caught, and saying so is
   // better than proceeding with a module that has not run.
-  const evaluated = EnsureCompletion(skipDebugger((module as CyclicModuleRecord).Evaluate()));
-  if (evaluated.Type !== 'normal') {
-    return evaluated as never;
-  }
+  const evaluated = WithFragmentEvaluation(() => EnsureCompletion(skipDebugger((module as CyclicModuleRecord).Evaluate())));
+  const failure = evaluated.Type === 'normal'
+    ? (evaluated.Value as { PromiseResult?: unknown }).PromiseResult : evaluated.Value;
+  if (IsFragmentExclusionError(failure)) return refuseModule(module, 'an excluded built-in was invoked');
+  if (evaluated.Type !== 'normal') return evaluated as never;
   if (!PromiseIsFulfilled(evaluated.Value)) {
     return Throw.Error('a preprocessor module must evaluate synchronously: $1', Value(specifier));
   }

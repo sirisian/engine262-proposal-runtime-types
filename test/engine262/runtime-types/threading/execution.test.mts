@@ -36,9 +36,9 @@ interface Harness {
   runAttributed(): string[];
 }
 
-function makeCluster(setup: string): Harness {
+function makeCluster(setup: string, trace = true): Harness {
   const main = new Agent({ features: ['runtime-types'], eventLoopRunType: 'manual' });
-  const cluster = new ThreadCluster(main);
+  const cluster = new ThreadCluster(main, { trace });
   main.hostDefinedOptions.threadCluster = cluster;
   setSurroundingAgent(main);
   const realm = new ManagedRealm();
@@ -82,6 +82,110 @@ function makeCluster(setup: string): Harness {
     cluster, main, realm, evaluate, runAttributed,
   };
 }
+
+// Deterministic interleaving is a property of the simulator. The language
+// constrains queue ownership and publication, without fixing a global order.
+for (const driver of ['runOneJob', 'runOneThreadJob'] as const) {
+  test(`${driver} continues past an agent that parks on every turn`, () => {
+    const h = makeCluster(`
+      let wake;
+      function busy() {
+        let i = 0;
+        function again() {
+          log.push("A");
+          if (wake) wake();
+          if (++i < 12) Promise.resolve().then(again);
+        }
+        again();
+      }
+      async function parking() {
+        for (let i = 0; i < 12; i++) {
+          log.push("B");
+          if (i < 11) await new Promise(r => { wake = r; });
+        }
+      }
+      function ready() { log.push("C"); }
+      busy.callThread(); parking.callThread(); ready.callThread();
+    `);
+    const workers = h.cluster.agents.slice(1);
+    for (let i = 0; i < 3; i += 1) expect(h.cluster[driver]()).toBe(true);
+    expect(h.cluster.executionOrder.map((a) => workers.indexOf(a))).toEqual([0, 1, 2]);
+    expect(h.evaluate('log.join("")')).toBe('ABC');
+    h.cluster.runUntilIdle();
+    expect(h.evaluate('String(log.length)')).toBe('25');
+    expect(h.cluster.agents.length).toBe(1);
+  });
+
+  test(`${driver} finishes a pass while workers exit and append successors`, () => {
+    const h = makeCluster(`
+      function busy() {
+        log.push("A");
+        Promise.resolve().then(() => log.push("again"));
+      }
+      function chain(n) {
+        log.push("B");
+        if (n > 0) chain.callThread(n - 1);
+      }
+      function ready() { log.push("C"); }
+      busy.callThread(); chain.callThread(16); ready.callThread();
+    `);
+    for (let i = 0; i < 3; i += 1) expect(h.cluster[driver]()).toBe(true);
+    expect(h.evaluate('log.join("")')).toBe('ABC');
+    // At most one main-agent turn precedes A in the next pass.
+    for (let i = 0; i < 2; i += 1) expect(h.cluster[driver]()).toBe(true);
+    expect(h.evaluate('log[3]')).toBe('again');
+    h.cluster.runUntilIdle();
+    expect(h.evaluate('String(log.length)')).toBe('20');
+    expect(h.cluster.agents.length).toBe(1);
+  });
+
+  test(`${driver} cannot extend the current pass indefinitely by spawning`, () => {
+    const h = makeCluster(`
+      function busy() {
+        log.push("start");
+        Promise.resolve().then(() => log.push("again"));
+      }
+      function chain(n) {
+        log.push("child");
+        if (n > 0) chain.callThread(n - 1);
+        return Promise.resolve();
+      }
+      busy.callThread(); chain.callThread(12);
+    `);
+    for (let i = 0; i < 3; i += 1) expect(h.cluster[driver]()).toBe(true);
+    expect(h.evaluate('log.join(",")')).toBe('start,child,again');
+    h.cluster.runUntilIdle();
+    expect(h.evaluate('String(log.length)')).toBe('15');
+    expect(h.cluster.agents.length).toBe(1);
+  });
+}
+
+test('retaining a scheduler trace is opt-in and independent of worker progress', () => {
+  const run = (trace: boolean) => {
+    const h = makeCluster(`
+      function short() { log.push("done"); }
+      function producer() {
+        let count = 0;
+        function turn() {
+          short.callThread();
+          if (++count < 32) Promise.resolve().then(turn);
+        }
+        turn();
+      }
+      function observer() { log.push("ready"); }
+      producer.callThread(); short.callThread(); observer.callThread();
+    `, trace);
+    h.cluster.runUntilIdle();
+    expect(h.cluster.agents.length).toBe(1);
+    expect(h.cluster.hasWork).toBe(false);
+    expect(h.cluster.executionOrder.length > 0).toBe(trace);
+    return h.evaluate('log.join(",")');
+  };
+  const plain = run(false);
+  expect(run(true)).toBe(plain);
+  expect(plain.split(',')).toHaveLength(34);
+  expect(plain.split(',')[1]).toBe('ready');
+});
 
 // -- The cluster ---------------------------------------------------------------
 test('agent cluster: a spawned thread is a new agent of the cluster sharing one heap', () => {

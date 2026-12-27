@@ -1,6 +1,6 @@
 import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, InTypeComputation, IsBudgetExhausted, CurrentTypeComputationSubject } from '../type-system/budget.mts';
-import { InFragmentEvaluation } from '../type-system/fragment-library.mts';
+import { FragmentExclusionError, InFragmentEvaluation, IsExcludedFromFragment } from '../type-system/fragment-library.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
 import { directReferenceBindings, RetainFunctionTypeParameterEnvironment, FunctionTypeParameterDeclarations } from '../type-system/runtime.mts';
 import { AdoptedReceiverTypeOf, SelfThisTypeRecord } from '../type-system/check.mts';
@@ -47,7 +47,6 @@ import {
   pushContextualType, popContextualType, contextualTypeFor, SubstituteTypeArguments, TakePendingCalleeContext, SetPendingCalleeContext, SetBodyContext, TakeBodyContext,
 } from '../type-system/runtime.mts';
 import { resolveOverloadChecked } from '../type-system/overloads.mts';
-import { IsExcludedFromFragment } from '../type-system/fragment-library.mts';
 import { AdoptTypeParameters, AdoptedTypeParametersOf, functionTypeParameters, InferGenericCallBindings, SignaturesOf } from './runtime-types.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { LookupTypeDefault, RequireType } from './runtime-types.mts';
@@ -1144,7 +1143,7 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
   // Outside a fragment evaluation this is a depth test that returns at once.
   if (IsExcludedFromFragment(F)) {
     surroundingAgent.executionContextStack.pop(calleeContext);
-    return Throw.TypeError('$1 is outside the compile-time-evaluable fragment, so a type cannot be computed from it', F);
+    return FragmentExclusionError(F);
   }
 
   const isNew = thisArgument === 'uninitialized';

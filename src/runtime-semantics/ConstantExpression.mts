@@ -1,3 +1,4 @@
+import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
 import { Value } from '../value.mts';
 import {
   EnsureCompletion, type Completion, type ValueCompletion, type ValueEvaluator,
@@ -35,7 +36,15 @@ export function* Evaluate_ConstantExpression(node: ParseNode.ConstantExpression)
       return entry.Value;
     }
   }
-  const completion = EnsureCompletion(yield* Evaluate_Block(node.Block)) as Completion<Value | void>;
+  // A closed block can still reach a built-in through a local function's
+  // prototype. Check only the evaluation, leaving a cache hit untouched.
+  let completion: Completion<Value | void>;
+  BeginFragmentEvaluation();
+  try {
+    completion = EnsureCompletion(yield* Evaluate_Block(node.Block));
+  } finally {
+    EndFragmentEvaluation();
+  }
   if (completion.Type !== 'normal') {
     // An abrupt completion is NOT recorded: nothing was produced, so a later
     // evaluation reaching the same site tries again rather than replaying a

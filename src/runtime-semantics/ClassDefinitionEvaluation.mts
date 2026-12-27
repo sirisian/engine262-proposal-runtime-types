@@ -1,4 +1,5 @@
 import { CheckEvaluatedPartialMethods, PrepareClassMethodFamily, RecordMethodReplacement } from '../type-system/partial-method-families.mts';
+import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
 import { operatorTableKey } from '../type-system/overloads.mts';
 import { OwnOrdinaryConversions, type OrdinaryConversionDeclaration } from '../type-system/ordinary-conversions.mts';
 import type { OverloadSignature } from '../type-system/overloads.mts';
@@ -1013,6 +1014,10 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       abstract: false,
     } as MemberDeclaration);
   }
+  // Bind the declared zero to its exact field record, including on a generic
+  // specialization. Ordinary static initializers still run unrestricted.
+  const declaredZero = (ClassTail as { DeclaredZero?: ParseNode }).DeclaredZero;
+  let zeroField: ClassFieldDefinitionRecord | ClassElementDefinitionRecord | undefined;
   if (surroundingAgent.feature('decorators')) {
     const instanceElements: ClassElementDefinitionRecord[] = [];
     // 24. Let staticElements be a new empty List.
@@ -1050,6 +1055,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
         if (!IsStatic(e)) {
           instanceElements.push(element);
         } else {
+          if (e === declaredZero) zeroField = element;
           staticElements.push(element);
         }
       } else {
@@ -1162,7 +1168,12 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       // a. If elementRecord is a ClassFieldDefinition Record, then
       if (elementRecord instanceof ClassElementDefinitionRecord && (elementRecord.Kind === 'field' || elementRecord.Kind === 'accessor')) {
         // a. Let result be DefineField(F, elementRecord).
-        result = yield* InitializeFieldOrAccessor(F, elementRecord);
+        if (elementRecord === zeroField) BeginFragmentEvaluation();
+        try {
+          result = yield* InitializeFieldOrAccessor(F, elementRecord);
+        } finally {
+          if (elementRecord === zeroField) EndFragmentEvaluation();
+        }
       } else if (elementRecord instanceof ClassStaticBlockDefinitionRecord) {
         result = yield* Call(elementRecord.BodyFunction, F);
       }
@@ -1447,6 +1458,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
         if (IsStatic(e) === false) {
           instanceFields.push(field);
         } else { // ii. Else, append field to staticElements.
+          if (e === declaredZero) zeroField = field;
           staticElements.push(field);
         }
       } else if (field instanceof ClassStaticBlockDefinitionRecord) { // g. Else if element is a ClassStaticBlockDefinition Record, then
@@ -1649,7 +1661,12 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       // a. If elementRecord is a ClassFieldDefinition Record, then
       if (elementRecord instanceof ClassFieldDefinitionRecord) {
         // a. Let result be DefineField(F, elementRecord).
-        result = yield* DefineField(F, elementRecord);
+        if (elementRecord === zeroField) BeginFragmentEvaluation();
+        try {
+          result = yield* DefineField(F, elementRecord);
+        } finally {
+          if (elementRecord === zeroField) EndFragmentEvaluation();
+        }
         // #sec-typed-classes: "A `readonly` field may be assigned only in its
         // own initializer and in a body of a constructor of the declaring
         // class... Every other assignment is a type error: at compile time

@@ -105,7 +105,7 @@ import { ProjectRefinement, RefinementPath, RefinementProjectionSize } from './r
 import { SourceWhereOrigin } from './runtime.mts';
 import { GlobalBindingMutations, simpleErrorConstructorNames } from './global-binding-mutations.mts';
 import { NondeterministicMember } from './evaluable-fragment.mts';
-import { ExcludedGlobalReach } from './fragment-library.mts';
+import { ExcludedGlobalReach, IsThreadingGlobal } from './fragment-library.mts';
 import { TypeExpressionEvaluabilityViolation } from './builder-evaluability.mts';
 import { LexicalMutationAnalysis } from './lexical-mutations.mts';
 import { needsComputedArgumentKinds, typeArgumentCore, writtenArgumentParameter } from './type-argument-order.mts';
@@ -5417,17 +5417,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const node = value as ParseNode;
       if (typeof node.type !== 'string') return;
       if (node.type === 'MemberExpression') {
-        const m = node as unknown as { MemberExpression?: ParseNode, IdentifierName?: { name?: string } | null };
-        if (m.MemberExpression?.type === 'IdentifierReference' && m.IdentifierName?.name
-            && unchangedGlobal(m.MemberExpression as ParseNode.IdentifierReference)) {
-          found = ExcludedGlobalReach(realm, (m.MemberExpression as ParseNode.IdentifierReference).name, m.IdentifierName.name);
+        const member = node.IdentifierName?.name
+          ?? (node.Expression?.type === 'StringLiteral' ? node.Expression.value : undefined);
+        if (node.MemberExpression?.type === 'IdentifierReference' && member !== undefined
+            && unchangedGlobal(node.MemberExpression)) {
+          found = ExcludedGlobalReach(realm, node.MemberExpression.name, member);
           if (found !== undefined) return;
         }
       }
       if (node.type === 'IdentifierReference') {
         const reference = node as ParseNode.IdentifierReference;
         if (unchangedGlobal(reference)) {
-          found = ExcludedGlobalReach(realm, reference.name);
+          // A bare namespace read (including a const holding it) can be
+          // established too. For a member access judge the actual member
+          // above, so a replaced method is not mistaken for the original.
+          const base = reference.parent?.type === 'MemberExpression' && reference.parent.MemberExpression === reference;
+          found = !base && IsThreadingGlobal(reference.name) ? reference.name : ExcludedGlobalReach(realm, reference.name);
           if (found !== undefined) return;
         } else if (!assignedNames.has(reference.name)) {
           const binding = ResolveBindingDeclaration(reference, reference.name);
@@ -20113,9 +20118,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * floor alone admitted `let k = 5; type T = [uint8 = k];`. Resolved
    * lexically, so it answers the same whenever the walk reaches it.
    */
-  const evaluabilityViolation = CompileTimeEvaluabilityChecker({
-    assigned: (name) => assignedNames.has(name) || hasDirectEval,
-  });
+  const assignedForEvaluation = (name: string) => assignedNames.has(name) || hasDirectEval;
+  const evaluabilityViolation = CompileTimeEvaluabilityChecker({ assigned: assignedForEvaluation });
+  const enumEvaluabilityViolation = CompileTimeEvaluabilityChecker({ assigned: assignedForEvaluation, enumInitializer: true });
 
   const checkDefaultEvaluability = (initializer: ParseNode): void => {
     const outside = evaluabilityViolation(initializer);
@@ -20150,10 +20155,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const checkTypePositionEvaluability = (root: ParseNode): void => {
     if (sweptTypePositions.has(root)) return;
     sweptTypePositions.add(root);
-    for (const reference of FreeReferences(root)) {
+    for (const reference of LexicalFreeReferences(root)) {
       if (checkedSeparately(reference, root)) continue;
       const declaration = ResolveBindingDeclaration(reference, reference.name);
-      if (!declaration || !['let', 'var', 'const', 'function'].includes(declaration.kind)) continue;
+      // A builder argument can read the ambient binding directly, without
+      // passing through a declaration. Leave bare type names to type lookup.
+      if (declaration ? !['let', 'var', 'const', 'function'].includes(declaration.kind)
+        : reference.parent?.type === 'TypeName' || !IsThreadingGlobal(reference.name)) continue;
       const outside = evaluabilityViolation(reference);
       if (outside !== undefined) {
         reportType('rt-compile-time-evaluability', root, 'a type must be compile-time evaluable, and $1 is not', Value(outside));
@@ -56812,7 +56820,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // program." Every enumerator name is passed as bound: the earlier
           // ones are evaluable by #sec-iscompiletimeevaluable's enumerator
           // case, and the rest were reported just above.
-          const outside = evaluabilityViolation(member.Initializer, new Set(names));
+          const outside = enumEvaluabilityViolation(member.Initializer, new Set(names));
           if (outside !== undefined) {
             reportType('rt-enum-initializer', (node as ParseNode), 'an enumerator initializer must be compile-time evaluable, and $1 is not', Value(outside));
           } else {

@@ -1,4 +1,4 @@
-import { surroundingAgent, BigIntValue, JSStringValue, NumberValue, ObjectValue, Value } from '#self';
+import { surroundingAgent, Throw, BigIntValue, JSStringValue, NumberValue, ObjectValue, Value } from '#self';
 import type { PropertyKeyValue, Realm } from '#self';
 
 /**
@@ -28,7 +28,7 @@ import type { PropertyKeyValue, Realm } from '#self';
  * no property excludes the intrinsic itself, for the ones reached by
  * construction rather than by call.
  */
-const EXCLUDED: readonly (readonly [string, string?])[] = [
+const EXCLUDED: readonly (readonly [keyof Realm['Intrinsics'], string?])[] = [
   // "Excluded by the same rule: `Math.random` ..."
   ['%Math%', 'random'],
   // "... Date ...": the constructor, its own methods, and the reading methods of
@@ -61,47 +61,99 @@ const EXCLUDED: readonly (readonly [string, string?])[] = [
   ['%Atomics%', 'exchange'],
   ['%Atomics%', 'compareExchange'],
   ['%Atomics%', 'wait'],
+  ['%Atomics%', 'waitAsync'],
   ['%Atomics%', 'notify'],
   ['%Atomics%', 'isLockFree'],
   ['%SharedArrayBuffer%'],
+  // #sec-threading: construction, operations on existing objects, and
+  // scheduling work on other agents are all outside the fragment.
+  ['%Lock%'],
+  ['%Lock.prototype%', 'hold'],
+  ['%Lock.prototype%', 'acquire'],
+  ['%Lock.prototype%', 'asyncHold'],
+  ['%Condition%'],
+  ['%Condition.prototype%', 'wait'],
+  ['%Condition.prototype%', 'asyncWait'],
+  ['%Condition.prototype%', 'notify'],
+  ['%Condition.prototype%', 'notifyAll'],
+  ['%ThreadLocal%'],
+  ['%ThreadLocal.prototype%', 'value'],
+  ['%Thread%', 'parallelFor'],
+  ['%Thread%', 'parallelReduce'],
+  ['%Function.prototype%', 'callThread'],
   // "... and weak references and finalization."
   ['%WeakRef%'],
   ['%FinalizationRegistry%'],
 ];
 
-const excludedByRealm = new WeakMap<object, WeakSet<ObjectValue>>();
+// Remember each original before program code can replace a property.
+// Weak membership also recognizes a function passed between realms.
+const excluded = new WeakSet<ObjectValue>();
 
-function excludedSetFor(realm: Realm): WeakSet<ObjectValue> {
-  const cached = excludedByRealm.get(realm as unknown as object);
-  if (cached) {
-    return cached;
-  }
-  const set = new WeakSet<ObjectValue>();
+/** A release or disposer is created for one holding, after bootstrap. */
+export function ExcludeFromFragment(fn: ObjectValue): void {
+  excluded.add(fn);
+}
+
+function rememberExcludedBuiltIns(realm: Realm): void {
   // Resolved from the realm's intrinsics rather than from its global object, so
   // a program that reassigns `Math` does not change what the rule decides.
   for (const [intrinsic, property] of EXCLUDED) {
-    // Through `unknown`: `Intrinsics` is a interface of named slots rather than
-    // an index signature, so a direct cast is the one the compiler rejects as
-    // insufficiently overlapping. The lookup is by a key from EXCLUDED, and the
-    // `instanceof` below is what makes it safe.
-    const holder = (realm.Intrinsics as unknown as Record<string, ObjectValue | undefined>)[intrinsic];
+    const holder = realm.Intrinsics[intrinsic];
     if (!(holder instanceof ObjectValue)) {
       continue;
     }
     if (property === undefined) {
-      set.add(holder);
+      excluded.add(holder);
       continue;
     }
-    // A direct own-property read: a getter here would be host state of its own,
-    // and every entry above names a data property.
-    const descriptor = holder.properties.get(Value(property) as PropertyKeyValue);
-    const value = descriptor?.Value;
-    if (value instanceof ObjectValue) {
-      set.add(value);
+    // Reading the descriptor invokes neither half of ThreadLocal.value.
+    const d = holder.properties.get(Value(property) as PropertyKeyValue);
+    if (d) {
+      for (const value of [d.Value, d.Getter, d.Setter]) {
+        if (value instanceof ObjectValue) excluded.add(value);
+      }
     }
   }
-  excludedByRealm.set(realm as unknown as object, set);
-  return set;
+}
+
+const threadingGlobals = new Map<string, keyof Realm['Intrinsics']>([
+  ['Lock', '%Lock%'], ['Condition', '%Condition%'], ['ThreadLocal', '%ThreadLocal%'],
+  ['Thread', '%Thread%'], ['Atomics', '%Atomics%'],
+]);
+
+/** Only after lexical resolution has ruled out a source binding. */
+export function IsThreadingGlobal(name: string): boolean {
+  const key = threadingGlobals.get(name);
+  if (!key) return false;
+  // The standalone parser's syntax check has no execution context. Its
+  // environment is the standard set of globals for the enabled features.
+  if (!surroundingAgent.hasRunningExecutionContext) return name === 'Atomics' || surroundingAgent.feature('runtime-types');
+  const realm = surroundingAgent.currentRealmRecord;
+  const id = Value(name);
+  return !!realm.Intrinsics[key] && !realm.GlobalEnv.DeclarativeRecord.bindings.has(id)
+    && realm.GlobalObject.properties.get(id)?.Value === realm.Intrinsics[key];
+}
+
+/**
+ * The excluded built-in a global name, or a named member of it, holds in
+ * _realm_ now, as the display the diagnostic names (`Math.random`, `Date`), or
+ * undefined. The answer is by identity against the excluded intrinsics, as
+ * IsExcludedFromFragment's is, so a replaced global or member answers for what
+ * it now holds rather than for its name; the caller supplies the proof that the
+ * program does not replace it before the reach is evaluated.
+ */
+export function ExcludedGlobalReach(realm: Realm, name: string, member?: string): string | undefined {
+  if (realm.GlobalEnv.DeclarativeRecord.bindings.has(Value(name))) return undefined;
+  const global = realm.GlobalObject.properties.get(Value(name) as PropertyKeyValue)?.Value;
+  if (!(global instanceof ObjectValue)) {
+    return undefined;
+  }
+  const target = member === undefined ? global : global.properties.get(Value(member) as PropertyKeyValue)?.Value;
+  if (!(target instanceof ObjectValue) || !excluded.has(target)) {
+    return undefined;
+  }
+  return member === undefined ? name : `${name}.${member}`;
 }
 
 /**
@@ -115,26 +167,6 @@ function excludedSetFor(realm: Realm): WeakSet<ObjectValue> {
  * fragment check running twice, once with a frame open and once without. A rule
  * keyed on that frame would have missed the site that runs without one.
  */
-/**
- * The excluded built-in a global name, or a named member of it, holds in
- * _realm_ now, as the display the diagnostic names (`Math.random`, `Date`), or
- * undefined. The answer is by identity against the excluded intrinsics, as
- * IsExcludedFromFragment's is, so a replaced global or member answers for what
- * it now holds rather than for its name; the caller supplies the proof that the
- * program does not replace it before the reach is evaluated.
- */
-export function ExcludedGlobalReach(realm: Realm, name: string, member?: string): string | undefined {
-  const global = realm.GlobalObject.properties.get(Value(name) as PropertyKeyValue)?.Value;
-  if (!(global instanceof ObjectValue)) {
-    return undefined;
-  }
-  const target = member === undefined ? global : global.properties.get(Value(member) as PropertyKeyValue)?.Value;
-  if (!(target instanceof ObjectValue) || !excludedSetFor(realm).has(target)) {
-    return undefined;
-  }
-  return member === undefined ? name : `${name}.${member}`;
-}
-
 const fragmentDepths = new WeakMap<object, number>();
 
 export function BeginFragmentEvaluation(): void {
@@ -143,6 +175,16 @@ export function BeginFragmentEvaluation(): void {
 
 export function EndFragmentEvaluation(): void {
   fragmentDepths.set(surroundingAgent, Math.max(0, (fragmentDepths.get(surroundingAgent) ?? 0) - 1));
+}
+
+/** For synchronous evaluation, including expansion before the importer is parsed. */
+export function WithFragmentEvaluation<T>(run: () => T): T {
+  BeginFragmentEvaluation();
+  try {
+    return run();
+  } finally {
+    EndFragmentEvaluation();
+  }
 }
 
 export function InFragmentEvaluation(): boolean {
@@ -158,11 +200,21 @@ export function IsExcludedFromFragment(F: ObjectValue): boolean {
   if (!InFragmentEvaluation()) {
     return false;
   }
-  const realm = (F as unknown as { Realm?: Realm }).Realm ?? surroundingAgent.currentRealmRecord;
-  if (!realm) {
-    return false;
-  }
-  return excludedSetFor(realm).has(F);
+  return excluded.has(F);
+}
+
+// An expansion can propagate this failure as a syntax error without treating
+// a decorator's deliberate throw or a missing module as a library violation.
+const exclusions = new WeakSet<ObjectValue>();
+
+export function FragmentExclusionError(fn: ObjectValue) {
+  const error = Throw.TypeError('$1 is outside the compile-time-evaluable fragment, so a type cannot be computed from it', fn);
+  if (error.Value instanceof ObjectValue) exclusions.add(error.Value);
+  return error;
+}
+
+export function IsFragmentExclusionError(value: unknown): boolean {
+  return value instanceof ObjectValue && exclusions.has(value);
 }
 
 /**
@@ -179,6 +231,7 @@ const FRAGMENT_HOLDERS = ['%String%', '%String.prototype%', '%Number%', '%Number
 const originalsByRealm = new WeakMap<object, WeakMap<ObjectValue, Map<string, Value>>>();
 
 export function RememberFragmentBuiltIns(realm: Realm): void {
+  rememberExcludedBuiltIns(realm);
   const originals = new WeakMap<ObjectValue, Map<string, Value>>();
   for (const key of FRAGMENT_HOLDERS) {
     const holder = (realm.Intrinsics as unknown as Record<string, ObjectValue | undefined>)[key];

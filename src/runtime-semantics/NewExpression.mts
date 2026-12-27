@@ -167,6 +167,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
   // callee node is in hand, and handed over as a pending value for the same
   // reason the placement backing is: a constructor takes value arguments, and
   // these are not values.
+  let threadLocalTypes: TypeRecord[] | undefined;
   if (surroundingAgent.feature('runtime-types') && constructExpr.type === 'TypeArgumentsExpression') {
     const spec = constructExpr as unknown as ParseNode.TypeArgumentsExpression;
     const baseName = spec.Expression.type === 'IdentifierReference'
@@ -193,14 +194,14 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     // proposal-runtime-types #sec-threadlocal-objects: `ThreadLocal.<T>` needs
     // its T for the same reason - "an agent that has not written the storage
     // reads DefaultValueOf(_T_)", and the constructor cannot ask for a default
-    // of a type it was never given. The intercept above already has the name in
-    // hand, so this is a second branch rather than a second interception.
-    if (baseName === 'ThreadLocal') {
+    // of a type it was never given. Check the constructor itself so a saved
+    // binding works and an unrelated constructor named ThreadLocal is ignored.
+    if (constructor === surroundingAgent.currentRealmRecord.Intrinsics['%ThreadLocal%']) {
       const tlArgs: TypeRecord[] = [];
       for (const argNode of spec.TypeArguments.TypeArgumentList) {
         tlArgs.push(Q(yield* TypeNodeToTypeRecord(argNode)));
       }
-      SetPendingThreadLocalTypeArguments(tlArgs);
+      threadLocalTypes = tlArgs;
     }
   }
   // The placement is VALIDATED before the constructor runs: the extent depends
@@ -259,11 +260,14 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
       }
     }
     if (numberView) SetCheckedNumberView(argList, actualConstructor, numberView);
+    // An excluded constructor can fail before its body takes these inputs.
+    if (threadLocalTypes) SetPendingThreadLocalTypeArguments(threadLocalTypes);
     completion = EnsureCompletion(yield* Construct(actualConstructor, argList));
     if (completion.Type !== 'normal') return completion;
   } finally {
     // Cleared whatever happened, so a failed construction cannot leave a
     // placement waiting for the next unrelated one.
+    if (threadLocalTypes) SetPendingThreadLocalTypeArguments(undefined);
     SetPendingPlacement(undefined);
     if (surroundingAgent.feature('runtime-types')) {
       SetPendingCalleeContext(undefined);

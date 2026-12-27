@@ -10,8 +10,6 @@ import { isRationalObject, rationalWidthOf } from '../intrinsics/Rational.mts';
 import { ApplyClassToRecords, ExtendAppliedInterface, FamilyCasesOf, InterfaceOpenApplicationsOf, InterfaceOpenBasesOf, SpecializedClassConstructor, ResolveInterfaceDeclaration, InterfaceTypeContextOf, IsPendingInterfaceShape } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { sourceTextOf } from '../parser/TokensOf.mts';
 import { FirstEvaluabilityViolation } from '../static-semantics/PreprocessorEvaluability.mts';
-import { wrappedParse } from '../parse.mts';
-import type { Parser } from '../parser/Parser.mts';
 import { OutOfRange } from '../utils/language.mts';
 import { StampTypedArray } from '../abstract-ops/array-view.mts';
 import { SoAStorageOf, SoAElementBackingOf } from '../intrinsics/SoA.mts';
@@ -8992,37 +8990,12 @@ function* evaluateBuilderArguments(node: ParseNode.ComputedType): PlainEvaluator
 }
 
 function* callBuilder(callee: Value, args: readonly Value[], receiver: Value | undefined, argumentResult: boolean, invoke = Call): ValueEvaluator {
-  // #sec-iscompiletimeevaluable puts
-  // the discipline on what the code can NAME: a compile-time-evaluable function
-  // "reads only its parameters, its own local bindings, immutable bindings whose
-  // initializers are compile-time evaluable, and other compile-time-evaluable
-  // functions ... which is why the discipline is a property of what the code can
-  // name rather than a wall around what it does".
-  //
-  // The engine applied that to a REPLACEMENT DECORATOR (parse.mts, through
-  // FirstEvaluabilityViolation) and not to a BUILDER, so `type R = r();` for an
-  // `r` naming `Math.random` or writing through `globalThis` evaluated happily
-  // at check time - one surface short of the same rule. A builder is the other
-  // place user code runs during checking, so it is the other place the rule has
-  // to hold.
-  // The builder's own source is on the function object, as a macro's is, so
-  // this needs nothing loaded and no second parse of the program.
-  const source = (callee as { SourceText?: string } | undefined)?.SourceText;
-  if (typeof source === 'string') {
-    const parsed = wrappedParse<ParseNode.Script>(
-      { source: `(${source})`, specifier: 'builder' },
-      (pp: Parser) => pp.parseScript(),
-    );
-    if (!Array.isArray(parsed)) {
-      const violation = FirstEvaluabilityViolation(parsed);
-      if (violation !== undefined) {
-        return Throw.TypeError(
-          'a builder is not compile-time evaluable: it names $1 ($2)',
-          Value(violation.name),
-          Value(violation.why),
-        );
-      }
-    }
+  // Keep the declaration's original lexical and module context. Reparsing
+  // source text here loses captured bindings and can reject a local homonym.
+  const declaration = (callee as { ECMAScriptCode?: { parent?: ParseNode } }).ECMAScriptCode?.parent;
+  const violation = declaration && FirstEvaluabilityViolation(declaration);
+  if (violation) {
+    return Throw.TypeError('a builder is not compile-time evaluable: it names $1 ($2)', Value(violation.name), Value(violation.why));
   }
   return yield* WithBuilderCalls(callee, argumentResult, invoke(callee as never, receiver ?? Value.undefined, args));
 }

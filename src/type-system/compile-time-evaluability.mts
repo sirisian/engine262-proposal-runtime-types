@@ -1,5 +1,5 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
+import { IsThreadingGlobal } from './fragment-library.mts';
 import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
 
 /**
@@ -36,15 +36,9 @@ import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
  * reference is resolved by climbing the Parse Node's parents to the scope that
  * declares it.
  *
- * What it leaves alone, deliberately:
- *   - a name no enclosing scope declares is a global, and whether a global
- *     built-in is in the fragment is the LIBRARY half of the annex, decided at
- *     the call by `fragment-library.mts` (`Math.max` is in, `Math.random` out);
- *   - a parameter of an enclosing function, a `catch` parameter and an import
- *     are not refused here. The first is the case the specification's
- *     "function under evaluation" is about, and refusing it needs the checker
- *     to know which function a type position is evaluated under; the last is
- *     immutable and its initializer lives in another source text.
+ * The library boundary also checks actual built-in identities on invocation.
+ * A known threading global is already an inadmissible read, including in
+ * an uncalled signature or an untaken branch of a builder.
  */
 
 export type BindingDeclaration =
@@ -355,6 +349,8 @@ export function LexicalFreeReferences(root: ParseNode): readonly (ParseNode & { 
 export interface EvaluabilityContext {
   /** Whether the source text assigns to _name_ anywhere; a reassigned function is not the one read. */
   readonly assigned: (name: string, reference: ParseNode) => boolean;
+  /** Enum initializers have a separate source-stability proof for built-ins. */
+  readonly enumInitializer?: boolean;
   /** A linked evaluator may follow imports to their original declarations. */
   readonly resolve?: (reference: ParseNode, name: string) => BindingDeclaration | undefined;
   /** An admitted declaration can still require an environment not yet instantiated. */
@@ -387,13 +383,15 @@ export function CompileTimeEvaluabilityChecker(context: EvaluabilityContext) {
   const violation = (expr: ParseNode, bound: ReadonlySet<string> = new Set()): string | undefined => {
     const floor = FirstNonEvaluableForm(expr);
     if (floor !== undefined) return floor;
-    // The conservative name scan suffices to refuse known forbidden captures.
-    // Establishing availability requires the actual lexical free references.
-    for (const reference of context.unavailable ? LexicalFreeReferences(expr) : FreeReferences(expr)) {
+    // A binding in a sibling scope cannot hide an ambient read.
+    for (const reference of LexicalFreeReferences(expr)) {
       const name = reference.name;
       if (bound.has(name)) continue;
       const declaration = (context.resolve ?? ResolveBindingDeclaration)(reference, name);
-      if (!declaration) continue;
+      if (!declaration) {
+        if (!context.enumInitializer && IsThreadingGlobal(name)) return `a read of the threading intrinsic ${name}`;
+        continue;
+      }
       if (context.unavailable?.(declaration, reference)) return `a read of the unavailable binding ${name}`;
       switch (declaration.kind) {
         case 'let':
@@ -404,7 +402,16 @@ export function CompileTimeEvaluabilityChecker(context: EvaluabilityContext) {
           while (initializer?.type === 'ParenthesizedExpression') {
             initializer = (initializer as unknown as { Expression: ParseNode }).Expression;
           }
-          if (!initializer) continue;
+          if (!initializer) {
+            // A pattern binds a projection, so its RHS is not the value of
+            // any one binding. Its evaluation (including computed keys and
+            // defaults) is still required to establish the binding.
+            if (declaration.node.type === 'LexicalBinding' && declaration.node.BindingPattern) {
+              const inner = judged(declaration.node, () => violation(declaration.node));
+              if (inner !== undefined) return `a read of ${name}, whose binding pattern holds ${inner}`;
+            }
+            continue;
+          }
           // `const C = class {}` names a class exactly as a class declaration
           // does. The floor excludes a class EXPRESSION because a builder that
           // evaluated one would mint a new nominal type per evaluation; reading

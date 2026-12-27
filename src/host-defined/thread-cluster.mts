@@ -65,10 +65,17 @@ export class ThreadCluster {
 
   #threads: Agent[] = [];
 
-  #order: Agent[] = [];
+  // Slot zero is the main agent. Freeze the end of each pass so an
+  // unbounded sequence of spawns cannot keep earlier agents from running.
+  // Idle agents keep their place. Neither cursor holds an exited agent.
+  #next = 0;
+  #end = 0;
 
-  constructor(mainAgent: Agent) {
+  readonly #order?: Agent[];
+
+  constructor(mainAgent: Agent, { trace = false } = {}) {
     this.mainAgent = mainAgent;
+    if (trace) this.#order = [];
   }
 
   /** Every agent of the cluster, main thread first, in creation order. */
@@ -86,6 +93,10 @@ export class ThreadCluster {
     const index = this.#threads.indexOf(agent);
     if (index < 0) return;
     this.#threads.splice(index, 1);
+    // Compact both boundaries before withdrawal can cause another exit.
+    const slot = index + 1;
+    if (slot < this.#next) this.#next -= 1;
+    if (slot < this.#end) this.#end -= 1;
     // Seal the queue before withdrawal can reject a promise with a local
     // reaction. Observers on other agents must still receive that rejection.
     agent.threadClosed = true;
@@ -113,7 +124,7 @@ export class ThreadCluster {
 
   /** Whether any agent of the cluster has a job waiting. */
   get hasWork(): boolean {
-    return this.agents.some((a) => a.jobQueue.length > 0);
+    return this.mainAgent.jobQueue.length > 0 || this.hasThreadWork;
   }
 
   /**
@@ -124,25 +135,7 @@ export class ThreadCluster {
    * Returns false when no agent had work.
    */
   runOneJob(): boolean {
-    const ready = this.agents.filter((a) => a.jobQueue.length > 0);
-    if (ready.length === 0) {
-      return false;
-    }
-    // Continue past whoever ran last, so the turn moves on even when the agent
-    // that just ran queued more work for itself.
-    const last = this.#order[this.#order.length - 1];
-    const startAt = last === undefined ? 0 : (ready.indexOf(last) + 1) % ready.length;
-    const agent = ready[startAt === -1 ? 0 : startAt];
-    this.#order.push(agent);
-    const job = agent.jobQueue.shift()!;
-    // Suspended code observes cancellation through its own resumption.
-    // Only an idle agent with no delivery in progress abandons its queue.
-    if (agent.threadAbortSignal?.AbortSignalAborted === true && agent.threadAbortDelivered !== true) {
-      agent.jobQueue.clearForAbort?.();
-      return true;
-    }
-    runJobOn(agent, job);
-    return true;
+    return this.#runOneJob(true);
   }
 
   /** Whether any SPAWNED thread has a job waiting; the main agent is not one. */
@@ -157,21 +150,36 @@ export class ThreadCluster {
    * own jobs here would re-enter it.
    */
   runOneThreadJob(): boolean {
-    const ready = this.#threads.filter((a) => a.jobQueue.length > 0);
-    if (ready.length === 0) {
-      return false;
+    return this.#runOneJob(false);
+  }
+
+  #runOneJob(includeMain: boolean): boolean {
+    // Finish the current pass, then try a complete pass. Advance before
+    // dispatch, since running the job can remove this or another worker.
+    for (let pass = 0; pass < 2; pass += 1) {
+      if (pass === 1) {
+        this.#next = 0;
+        this.#end = this.#threads.length + 1;
+      }
+      if (!includeMain && this.#next === 0) this.#next = 1;
+      while (this.#next < this.#end) {
+        const slot = this.#next;
+        this.#next += 1;
+        const agent = slot === 0 ? this.mainAgent : this.#threads[slot - 1];
+        if (agent.jobQueue.length === 0) continue;
+        this.#order?.push(agent);
+        const job = agent.jobQueue.shift()!;
+        // Suspended code observes cancellation through its own resumption.
+        // Only an idle agent with no delivery in progress abandons its queue.
+        if (agent.threadAbortSignal?.AbortSignalAborted === true && agent.threadAbortDelivered !== true) {
+          agent.jobQueue.clearForAbort?.();
+        } else {
+          runJobOn(agent, job);
+        }
+        return true;
+      }
     }
-    const last = this.#order[this.#order.length - 1];
-    const at = last === undefined ? 0 : Math.max(0, (ready.indexOf(last) + 1) % ready.length);
-    const agent = ready[at];
-    this.#order.push(agent);
-    const job = agent.jobQueue.shift()!;
-    if (agent.threadAbortSignal?.AbortSignalAborted === true && agent.threadAbortDelivered !== true) {
-      agent.jobQueue.clearForAbort?.();
-      return true;
-    }
-    runJobOn(agent, job);
-    return true;
+    return false;
   }
 
   /**
@@ -187,9 +195,9 @@ export class ThreadCluster {
     }
   }
 
-  /** The order jobs ran in, by agent, for a test that asserts on interleaving. */
+  /** With { trace: true }, retain the agents in dispatch order for tests. */
   get executionOrder(): readonly Agent[] {
-    return this.#order;
+    return this.#order ?? [];
   }
 }
 
