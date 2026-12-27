@@ -1,4 +1,3 @@
-import { kAsyncContext } from '../utils/internal.mts';
 import {
   HostEnqueuePromiseJob,
   HostMakeJobCallback,
@@ -377,10 +376,11 @@ function NewPromiseReactionJob(reaction: PromiseReactionRecord, argument: Value)
         handlerResult = ThrowCompletion(argument);
       }
     } else {
-      // A fresh grant is observed when this agent receives its release
-      // function. A different job on the same agent cannot consume it.
+      // Only a consumer receives the grant. Internal reactions with no
+      // result capability include Await (which checks normal delivery at
+      // resumption) and the completion observer installed by CreateThread.
       if (type === 'Fulfill' && reaction.Agent.threadUnusedGrants?.size
-          && !handler.Callback[kAsyncContext] && !adoptionResolvers.has(handler.Callback)) {
+          && promiseCapability !== Value.undefined && !adoptionResolvers.has(handler.Callback)) {
         reaction.Agent.threadUnusedGrants.delete(argument);
       }
       // f. Else, let handlerResult be HostCallJobCallback(handler, undefined, « argument »).

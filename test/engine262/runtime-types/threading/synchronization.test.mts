@@ -472,7 +472,7 @@ test('Condition: a selected reacquisition can still deliver the abort with the l
   expect(h.evaluate('lock.hold(() => "free");')).toBe('free');
 });
 
-test('Lock: exit withdrawing a selected unobserved grant leaves the next request live', () => {
+test('Lock: a queued grant runs during drain and an unused holding returns at exit', () => {
   const h = makeCluster(`
     globalThis.lock = new Lock();
     globalThis.pending = null;
@@ -481,7 +481,9 @@ test('Lock: exit withdrawing a selected unobserved grant leaves the next request
   `);
   h.cluster.runUntilIdle();
   h.evaluate(`
-    pending.catch(e => log.push(e instanceof TypeError));
+    pending.then(release => {
+      try { release(); } catch (e) { log.push('stale ' + (e instanceof TypeError)); }
+    }, () => log.push('withdrawn'));
     (async () => {
       const release = await lock.asyncHold();
       log.push('next');
@@ -489,7 +491,75 @@ test('Lock: exit withdrawing a selected unobserved grant leaves the next request
     })();
   `);
   h.cluster.runUntilIdle();
-  expect(h.log()).toBe('true | next');
+  expect(h.log()).toBe('stale true | next');
+});
+
+test('Lock: an owner can use and release a grant from a trailing continuation', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    function start() {
+      lock.asyncHold().then(release => {
+        log.push('acquired');
+        Promise.resolve().then(() => { release(); log.push('released'); });
+      });
+    }
+    start.callThread().then(() => log.push('joined'));
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('acquired | released | joined');
+  expect(h.evaluate('lock.hold(() => "free")')).toBe('free');
+});
+
+test('Lock: the last trailing job can leave a blocked request to withdraw on exit', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    globalThis.guard = lock.acquire();
+    globalThis.pending = null;
+    function start() { Promise.resolve().then(() => { pending = lock.asyncHold(); }); }
+    start.callThread();
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate(`
+    pending.catch(e => log.push(e instanceof TypeError));
+    guard[Symbol.dispose]();
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('true');
+  expect(h.evaluate('lock.hold(() => "free")')).toBe('free');
+});
+
+for (const prefix of ['', 'async ']) {
+  test(`Lock: returning an unused grant cannot strand the holding (${prefix}function)`, () => {
+    const h = makeCluster(`
+      globalThis.lock = new Lock();
+      ${prefix}function start() { return lock.asyncHold(); }
+      start.callThread().then(release => {
+        try { release(); }
+        catch (e) { log.push(e instanceof TypeError); }
+      });
+    `);
+    h.cluster.runUntilIdle();
+    expect(h.log()).toBe('true');
+    expect(h.evaluate('lock.hold(() => "free")')).toBe('free');
+  });
+}
+
+test('Lock: an abort during drain still withdraws a pending request with its own reason', () => {
+  const h = makeCluster(`
+    globalThis.lock = new Lock();
+    globalThis.guard = lock.acquire();
+    globalThis.c = new AbortController();
+    function f() {
+      lock.asyncHold().catch(e => log.push(e));
+      Promise.resolve().then(() => c.abort('stop'));
+      return 'done';
+    }
+    f.callThread({ signal: c.signal }).then(v => log.push(v));
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('stop | done');
+  h.evaluate('guard[Symbol.dispose]();');
+  expect(h.evaluate('lock.hold(() => "free")')).toBe('free');
 });
 
 // -- The blocking forms where an agent cannot block ------------------------------

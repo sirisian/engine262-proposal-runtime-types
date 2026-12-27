@@ -176,7 +176,7 @@ test('a contract of an imported declaration is read where that is written', asyn
     const realm = realmWithPreprocessors({ base });
     const completion = EnsureCompletion(await new Promise<unknown>((resolve) => realm.evaluateModule(`import { B, I } from "base"; ${source}`, 'main', resolve)) as never) as { Type: string, Value: { PromiseState?: string, PromiseResult?: unknown } };
     const error = completion.Type === 'throw' ? completion.Value : completion.Value.PromiseState === 'rejected' ? completion.Value.PromiseResult : undefined;
-    return error && TypeDiagnosticOf(error as never)?.rule;
+    return TypeDiagnosticOf(error)?.rule;
   };
   expect(await ruleOf(`class D extends B { ${m('< 5')} }`)).toBe(OVERRIDE);
   expect(await ruleOf(`class D implements I.<10> { ${m('< 5')} }`)).toBe(IMPLEMENTS);

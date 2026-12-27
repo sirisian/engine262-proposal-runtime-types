@@ -1,4 +1,5 @@
 import type { Realm } from '../execution-context/Realm.mts';
+import { enqueueThreadSettlement } from '../host-defined/thread-cluster.mts';
 import { RuntimeTypeOf } from '../type-system/runtime.mts';
 import { ConvertValue } from '../abstract-ops/runtime-types.mts';
 import { displayType, type TypeRecord } from '../type-system/records.mts';
@@ -11,7 +12,7 @@ import {
   Get,
   GetValue,
   ObjectValue,
-  Set,
+  Set as SetProperty,
   ToPropertyKey,
   type PropertyKeyValue,
   OrdinaryObjectCreate,
@@ -25,7 +26,6 @@ import {
   NumberValue,
   NewPromiseCapability,
   Call,
-  HostEnqueuePromiseJob,
   ToNumber,
   surroundingAgent,
   type Agent,
@@ -164,7 +164,7 @@ function* AtomicWrite(target: AtomicTarget, value: Value): PlainEvaluator<void> 
     Q(yield* PutValue(target.Reference.Location, converted));
     return;
   }
-  Q(yield* Set(target.Object, target.Key, converted, Value.true));
+  Q(yield* SetProperty(target.Object, target.Key, converted, Value.true));
 }
 
 function* Atomics_load(args: Arguments): ValueEvaluator {
@@ -283,13 +283,14 @@ interface Waiter {
   readonly agent: Agent;
   readonly capability: PromiseCapabilityRecord;
   readonly realm: Realm;
-  notified: boolean;
+  readonly list: Set<Waiter>;
+  withdrawOnExit?: () => void;
   cancelAbort?: () => void;
 }
 
-const waiterLists = new WeakMap<object, Map<string, Waiter[]>>();
+const waiterLists = new WeakMap<object, Map<string, Set<Waiter>>>();
 
-function waiterListFor(target: AtomicTarget): Waiter[] {
+function waiterListFor(target: AtomicTarget): Set<Waiter> {
   // Keyed by the STORAGE, not by the reference that reached it. Every `ref a`
   // expression makes a new Reference Record, so keying on the record would give
   // the waiter and the notifier different lists for one binding - which is the
@@ -312,7 +313,7 @@ function waiterListFor(target: AtomicTarget): Waiter[] {
   }
   let list = byKey.get(key);
   if (list === undefined) {
-    list = [];
+    list = new Set();
     byKey.set(key, list);
   }
   return list;
@@ -336,8 +337,7 @@ function* Atomics_wait(args: Arguments): ValueEvaluator {
 
 /**
  * `Atomics.waitAsync` parks until a notify, returning a promise. Its reactions
- * run on the agent that created them, as every reaction does
- * (#sec-threading-scheduling), which here is the agent that called it.
+ * run on their respective attaching agents (#sec-threading-scheduling).
  *
  * A wait is a cancellation checkpoint (#sec-thread-cancellation): a signal
  * aborted while the wait is parked WAKES it, and the wait then completes with the
@@ -358,18 +358,25 @@ function* Atomics_waitAsync(args: Arguments): ValueEvaluator {
     agent: surroundingAgent,
     capability,
     realm: surroundingAgent.currentRealmRecord,
-    notified: false,
+    list: waiterListFor(target),
   };
   surroundingAgent.threadPendingWaits = (surroundingAgent.threadPendingWaits ?? 0) + 1;
   surroundingAgent.threadWaitingOn?.add(capability.Promise);
-  waiterListFor(target).push(waiter);
+  waiter.list.add(waiter);
+  if (waiter.agent.threadWaitWithdrawals) {
+    waiter.withdrawOnExit = () => {
+      finishWait(waiter);
+      const reason = Throw.TypeError('$1 is not assignable to $2', Value('an ended thread'), Value('a live atomic waiter')).Value;
+      X(Call(capability.Reject, Value.undefined, [reason]));
+    };
+    waiter.agent.threadWaitWithdrawals.add(waiter.withdrawOnExit);
+  }
   const signal = surroundingAgent.threadAbortSignal;
   if (signal !== undefined) {
     waiter.cancelAbort = OnAbort(signal as never, () => {
-      if (waiter.notified) {
+      if (!waiter.list.has(waiter)) {
         return;
       }
-      waiter.notified = true;
       // The abort is delivered THROUGH this wait, so the thread is now unwinding
       // and its remaining jobs are that unwinding. Nothing may abandon them.
       waiter.agent.threadAbortDelivered = true;
@@ -379,13 +386,26 @@ function* Atomics_waitAsync(args: Arguments): ValueEvaluator {
   return capability.Promise;
 }
 
-/** Settle a waiter on ITS OWN agent's queue, which is where its reactions live. */
+// The list preserves arrival order and lets notification, cancellation and
+// exit all retire the same registration without leaving a dead waiter.
+function finishWait(waiter: Waiter): void {
+  const { agent } = waiter;
+  const removed = waiter.list.delete(waiter);
+  Assert(removed);
+  waiter.cancelAbort?.();
+  if (waiter.withdrawOnExit) agent.threadWaitWithdrawals!.delete(waiter.withdrawOnExit);
+  agent.threadWaitingOn?.delete(waiter.capability.Promise);
+  Assert(agent.threadPendingWaits !== undefined && agent.threadPendingWaits > 0);
+  agent.threadPendingWaits -= 1;
+}
+
+// Once selected, this result survives even if the requesting agent
+// abandons its queue between notification and the settlement job.
 function settleWaiter(waiter: Waiter, settle: Value, value: Value): void {
-  waiter.agent.threadWaitingOn?.delete(waiter.capability.Promise);
-  waiter.agent.threadPendingWaits = Math.max(0, (waiter.agent.threadPendingWaits ?? 1) - 1);
-  HostEnqueuePromiseJob(function* settleJob(): PlainEvaluator {
+  finishWait(waiter);
+  enqueueThreadSettlement(waiter.agent, waiter.realm, () => {
     X(Call(settle, Value.undefined, [value]));
-  }, waiter.realm, waiter.agent);
+  });
 }
 
 /** `Atomics.notify` wakes up to `count` waiters and answers how many it woke. */
@@ -395,13 +415,8 @@ function* Atomics_notify(args: Arguments): ValueEvaluator {
   const count = countValue === Value.undefined ? Infinity : Number(Q(yield* ToNumber(countValue)).numberValue()); // eslint-disable-line @engine262/mathematical-value -- the stored payload is the Number, and R would normalize a negative zero away
   const list = waiterListFor(target);
   let woken = 0;
-  while (list.length > 0 && woken < count) {
-    const waiter = list.shift()!;
-    if (waiter.notified) {
-      continue;
-    }
-    waiter.notified = true;
-    waiter.cancelAbort?.();
+  for (const waiter of list) {
+    if (Number.isNaN(count) || woken >= count) break;
     settleWaiter(waiter, waiter.capability.Resolve, Value('ok'));
     woken += 1;
   }

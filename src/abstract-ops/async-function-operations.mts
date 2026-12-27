@@ -51,6 +51,8 @@ export function* AsyncBlockStart(promiseCapability: PromiseCapabilityRecord, asy
     }
     // Assert: If we return here, the async function either threw an exception or performed an implicit or explicit return; all awaiting is done.
     surroundingAgent.executionContextStack.pop(acAsyncContext);
+    // An interrupted body is done even if its return value needs adoption.
+    surroundingAgent.threadCancellation?.complete(promiseCapability.Promise);
     if (result.Type === 'normal') {
       // proposal-runtime-types: the console echoes a module entry's last value,
       // which `ExecuteModule` stashes - but only on its SYNCHRONOUS branch. A

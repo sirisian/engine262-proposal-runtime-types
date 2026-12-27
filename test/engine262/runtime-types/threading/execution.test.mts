@@ -220,11 +220,7 @@ test('scheduling: a reaction created on main runs on main, though a thread settl
   ]);
 });
 
-test('scheduling: the callThread handle is not a special case', () => {
-  // The handle settles on the spawning thread for the same reason every other
-  // promise does - its reactions were created there - so the clause needs no
-  // carve-out for it. Attaching to the same handle from the thread would run
-  // there; there is one rule, not two.
+test('scheduling: a handle reaction runs on the agent that attached it', () => {
   const h = makeCluster(`
     function body() { return 1; }
     globalThis.handle = body.callThread();
@@ -235,20 +231,493 @@ test('scheduling: the callThread handle is not a special case', () => {
 });
 
 // -- Lifetime --------------------------------------------------------------------
-test('lifetime: a thread drains its own microtasks before its result is observed', () => {
-  // #sec-createthread drains the thread's queue before posting the settlement, so
-  // everything the thread did - trailing microtasks included - happens-before the
-  // spawner observes the result.
+// A missing event has index -1. Assert presence, order and agent together.
+const tail = `
+  function tail() {
+    Promise.resolve().then(() => {
+      log.push('first');
+      Promise.resolve().then(() => log.push('second'));
+    });
+  }
+`;
+
+for (const [label, body, expected] of [
+  ['synchronous return', 'function f() { tail(); return "done"; }', 'done'],
+  ['throw', 'function f() { tail(); throw "bad"; }', 'caught bad'],
+  ['async return', 'async function f() { await 0; tail(); return "done"; }', 'done'],
+  ['async throw', 'async function f() { await 0; tail(); throw "bad"; }', 'caught bad'],
+  ['fulfilled promise', 'function f() { tail(); return Promise.resolve("done"); }', 'done'],
+  ['rejected promise', 'function f() { tail(); return Promise.reject("bad"); }', 'caught bad'],
+  ['thenable', 'function f() { return { then(resolve) { resolve("done"); tail(); } }; }', 'done'],
+  ['throwing then', 'function f() { return { then() { tail(); throw "bad"; } }; }', 'caught bad'],
+  ['throwing getter', 'function f() { return { get then() { tail(); throw "bad"; } }; }', 'caught bad'],
+  ['throwing constructor', `function f() {
+    const result = Promise.resolve(0);
+    Object.defineProperty(result, "constructor", { get() { tail(); throw "bad"; } });
+    return result;
+  }`, 'caught bad'],
+]) {
+  test(`lifetime: recursive worker jobs finish before the caller observes the result (${label})`, () => {
+    const h = makeCluster(`
+      ${tail}
+      ${body}
+      f.callThread().then(v => log.push(v), e => log.push('caught ' + e));
+    `);
+    const worker = h.cluster.agents[1];
+    expect(h.runAttributed()).toEqual(['first @ THREAD', 'second @ THREAD', `${expected} @ MAIN`]);
+    expect(worker.jobQueue.length).toBe(0);
+    expect(h.cluster.agents).toEqual([h.main]);
+  });
+}
+
+test('lifetime: each tail job has a turn and the handle is posted only after the last one', () => {
   const h = makeCluster(`
-    function body() {
-      Promise.resolve().then(() => { log.push('thread microtask'); });
-      return 'result';
-    }
-    body.callThread().then(() => { log.push('spawner observes result'); });
+    ${tail}
+    function f() { tail(); return "done"; }
+    f.callThread().then(v => log.push(v));
   `);
-  const attributed = h.runAttributed();
-  expect(attributed.indexOf('thread microtask @ THREAD'))
-    .toBeLessThan(attributed.indexOf('spawner observes result @ MAIN'));
+  for (const expected of ['', 'first']) {
+    expect(h.cluster.runOneThreadJob()).toBe(true);
+    expect(h.evaluate('log.join()')).toBe(expected);
+    expect(h.cluster.agents).toHaveLength(2);
+    expect(h.main.jobQueue.length).toBe(0);
+  }
+  expect(h.cluster.runOneThreadJob()).toBe(true);
+  expect(h.evaluate('log.join()')).toBe('first,second');
+  expect(h.cluster.agents).toHaveLength(1);
+  expect(h.runAttributed()).toEqual(['done @ MAIN']);
+});
+
+test('lifetime: a job admitted from another agent before close participates in the drain', () => {
+  const h = makeCluster(`
+    globalThis.gate = new Promise(r => { globalThis.open = r; });
+    function f() {
+      gate.then(() => log.push('in time'));
+      Promise.resolve().then(() => log.push('local'));
+    }
+    f.callThread().then(() => log.push('done'));
+  `);
+  expect(h.cluster.runOneThreadJob()).toBe(true);
+  h.evaluate('open();');
+  expect(h.runAttributed()).toEqual(['local @ THREAD', 'in time @ THREAD', 'done @ MAIN']);
+});
+
+test('lifetime: an unrelated pending promise cannot keep or revive a worker', () => {
+  const h = makeCluster(`
+    globalThis.gate = new Promise(r => { globalThis.open = r; });
+    function f() { gate.then(() => log.push('too late')); return 'done'; }
+    f.callThread().then(v => log.push(v));
+    gate.then(() => log.push('main'));
+  `);
+  const worker = h.cluster.agents[1];
+  expect(h.runAttributed()).toEqual(['done @ MAIN']);
+  expect(h.cluster.agents).toHaveLength(1);
+  h.evaluate('open();');
+  expect(h.runAttributed()).toEqual(['main @ MAIN']);
+  expect(worker.jobQueue.length).toBe(0);
+});
+
+test('lifetime: the worker stays alive while its returned thenable is pending', () => {
+  const h = makeCluster(`
+    function f() {
+      return { get then() {
+        log.push('lookup');
+        return resolve => { globalThis.finish = () => resolve("done"); };
+      } };
+    }
+    f.callThread().then(v => log.push(v));
+  `);
+  expect(h.runAttributed()).toEqual(['lookup @ THREAD']);
+  expect(h.cluster.agents).toHaveLength(2);
+  h.evaluate('finish();');
+  expect(h.runAttributed()).toEqual(['done @ MAIN']);
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: publishing an adopted object does not read then again on the caller', () => {
+  const h = makeCluster(`
+    const result = { get then() { log.push("lookup"); return undefined; } };
+    function f() { return result; }
+    f.callThread().then(v => log.push(v === result));
+  `);
+  expect(h.runAttributed()).toEqual(['lookup @ THREAD', 'true @ MAIN']);
+});
+
+test('lifetime: a worker cannot adopt its own handle', () => {
+  const h = makeCluster(`
+    ${tail}
+    function f() { tail(); return handle; }
+    const handle = f.callThread();
+    handle.catch(e => log.push(e instanceof TypeError));
+  `);
+  expect(h.runAttributed()).toEqual(['first @ THREAD', 'second @ THREAD', 'true @ MAIN']);
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: a separate rejection during drain cannot replace the function result', () => {
+  const h = makeCluster(`
+    function f() {
+      Promise.resolve().then(() => { throw 'local'; }).catch(e => log.push(e));
+      return 'done';
+    }
+    f.callThread().then(v => log.push(v));
+  `);
+  expect(h.runAttributed()).toEqual(['local @ THREAD', 'done @ MAIN']);
+});
+
+test('lifetime: cancellation cleanup drains its own jobs before publishing the reason', () => {
+  const h = makeCluster(`
+    ${tail}
+    globalThis.c = new AbortController();
+    globalThis.lock = new Lock();
+    async function f() {
+      const release = await lock.asyncHold();
+      try { await new Promise(() => {}); }
+      finally { release(); tail(); }
+    }
+    f.callThread({ signal: c.signal }).catch(e => log.push(e));
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate('c.abort("stop");');
+  expect(h.runAttributed()).toEqual(['first @ THREAD', 'second @ THREAD', 'stop @ MAIN']);
+  expect(h.evaluate('lock.hold(() => "free")')).toBe('free');
+});
+
+test('lifetime: abort after return cannot erase queued work or replace the recorded outcome', () => {
+  const h = makeCluster(`
+    ${tail}
+    globalThis.c = new AbortController();
+    function f() { tail(); return 'done'; }
+    f.callThread({ signal: c.signal }).then(v => log.push(v), e => log.push(e));
+  `);
+  expect(h.cluster.runOneThreadJob()).toBe(true);
+  h.evaluate('c.abort("late");');
+  expect(h.runAttributed()).toEqual(['first @ THREAD', 'second @ THREAD', 'done @ MAIN']);
+});
+
+// A combinator has its own reaction timing. Once cancellation has reached
+// a suspended body, closing its queue cannot cut short that body's cleanup.
+for (const operation of ['all', 'race', 'any', 'allSettled', 'detached']) {
+  test(`lifetime: an interrupted lock owner can finish cleanup (${operation})`, () => {
+    const h = makeCluster(`
+      const lock = new Lock();
+      const c = new AbortController();
+      const pending = new Promise(() => {});
+      const cleanup = new Promise(r => { globalThis.finish = r; });
+      async function branch() {
+        const release = await lock.asyncHold();
+        try { log.push('active'); await pending; }
+        finally {
+          log.push('cleanup');
+          await cleanup;
+          await 0;
+          release();
+          Promise.resolve().then(() => log.push('released'));
+        }
+      }
+      async function outer() {
+        try {
+          ${operation === 'detached' ? 'branch().catch(() => {}); await pending;' : `await Promise.${operation}([branch()]);`}
+        } catch (e) { return 'caught ' + e; }
+      }
+      outer.callThread({ signal: c.signal }).then(v => log.push(v));
+    `);
+    expect(h.runAttributed()).toEqual(['active @ THREAD']);
+    h.evaluate('c.abort("stop");');
+    expect(h.runAttributed()).toEqual(['cleanup @ THREAD']);
+    expect(h.cluster.agents).toHaveLength(2);
+    h.evaluate('finish();');
+    expect(h.runAttributed()).toEqual(['released @ THREAD', 'caught stop @ MAIN']);
+    expect(h.evaluate('lock.hold(() => "free")')).toBe('free');
+    expect(h.cluster.agents).toHaveLength(1);
+  });
+}
+
+test('lifetime: interrupted branches finish separately even after the outcome is recorded', () => {
+  const h = makeCluster(`
+    const c = new AbortController();
+    const pending = new Promise(() => {});
+    const a = new Promise(r => { globalThis.openA = r; });
+    const b = new Promise(r => { globalThis.openB = r; });
+    async function side(gate, label) {
+      try { await pending; }
+      catch (e) {
+        await gate;
+        log.push(label);
+        // This new task and the returned promise are both unjoined.
+        (async () => { await pending; })();
+        return pending;
+      }
+    }
+    function f() {
+      side(a, 'a');
+      side(b, 'b');
+      Promise.resolve().then(() => c.abort('stop'));
+      return 'done';
+    }
+    f.callThread({ signal: c.signal }).then(v => log.push(v));
+  `);
+  expect(h.runAttributed()).toEqual([]);
+  h.evaluate('openB();');
+  expect(h.runAttributed()).toEqual(['b @ THREAD']);
+  expect(h.cluster.agents).toHaveLength(2);
+  h.evaluate('openA();');
+  expect(h.runAttributed()).toEqual(['a @ THREAD', 'done @ MAIN']);
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: interrupting a generator keeps only the current request alive', () => {
+  const h = makeCluster(`
+    const c = new AbortController();
+    const pending = new Promise(() => {});
+    const gate = new Promise(r => { globalThis.open = r; });
+    async function* values() {
+      try { await pending; }
+      catch (e) { await gate; yield 'recovered'; }
+      await pending;
+    }
+    async function f() {
+      const it = values();
+      it.next().then(r => log.push(r.value));
+      it.next();
+      await pending;
+    }
+    f.callThread({ signal: c.signal }).catch(e => log.push(e));
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate('c.abort("stop");');
+  expect(h.runAttributed()).toEqual([]);
+  expect(h.cluster.agents).toHaveLength(2);
+  h.evaluate('open();');
+  expect(h.runAttributed()).toEqual(['recovered @ THREAD', 'stop @ MAIN']);
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: cancellation through a condition still waits for an independent owner to reacquire', () => {
+  const h = makeCluster(`
+    const c = new AbortController();
+    const lock = new Lock();
+    const condition = new Condition();
+    async function branch() {
+      const release = await lock.asyncHold();
+      try { await condition.asyncWait(lock); }
+      finally { release(); log.push('released'); }
+    }
+    async function outer() { await Promise.race([branch()]); }
+    outer.callThread({ signal: c.signal }).catch(e => log.push(e));
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate('globalThis.guard = lock.acquire(); c.abort("stop");');
+  expect(h.runAttributed()).toEqual([]);
+  expect(h.cluster.agents).toHaveLength(2);
+  h.evaluate('guard[Symbol.dispose]();');
+  expect(h.runAttributed()).toEqual(['released @ THREAD', 'stop @ MAIN']);
+  expect(h.evaluate('lock.hold(() => "free")')).toBe('free');
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: without an abort an unjoined await does not delay close', () => {
+  const h = makeCluster(`
+    const c = new AbortController();
+    const gate = new Promise(r => { globalThis.open = r; });
+    async function side() { try { await gate; } finally { log.push('late'); } }
+    function f() { side(); return 'done'; }
+    f.callThread({ signal: c.signal }).then(v => log.push(v));
+  `);
+  expect(h.runAttributed()).toEqual(['done @ MAIN']);
+  expect(h.cluster.agents).toHaveLength(1);
+  h.evaluate('c.abort("late"); open();');
+  expect(h.runAttributed()).toEqual([]);
+});
+
+test('lifetime: nested worker results remain observable after their spawning agent exits', () => {
+  const h = makeCluster(`
+    ${tail}
+    globalThis.childHandle = undefined;
+    function child() { tail(); return 'child'; }
+    function parent() { childHandle = child.callThread(); return 'parent'; }
+    parent.callThread().then(v => log.push(v));
+  `);
+  const parent = h.cluster.agents[1];
+  expect(h.cluster.runOneThreadJob()).toBe(true);
+  h.evaluate('childHandle.then(v => log.push(v));');
+  const events = h.runAttributed();
+  expect(events).toContain('parent @ MAIN');
+  expect(events.filter((e) => e !== 'parent @ MAIN')).toEqual(['first @ THREAD', 'second @ THREAD', 'child @ MAIN']);
+  expect(parent.jobQueue.length).toBe(0);
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: an unjoined atomic wait withdraws at close before a live waiter is notified', () => {
+  const h = makeCluster(`
+    let x: shared int32 = 0;
+    globalThis.pending = null;
+    function f() { pending = Atomics.waitAsync(ref x, 0); }
+    f.callThread();
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate(`
+    pending.catch(e => log.push(e instanceof TypeError));
+    Atomics.waitAsync(ref x, 0).then(v => log.push(v));
+    log.push(Atomics.notify(ref x, 1));
+    log.push(Atomics.notify(ref x, 1));
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.evaluate('log.join()')).toBe('1,0,true,ok');
+});
+
+for (const result of ['pending', 'wait']) {
+  test(`lifetime: abort after notify preserves a selected wait for live observers (return ${result})`, () => {
+    const h = makeCluster(`
+      const c = new AbortController();
+      let x: shared int32 = 0;
+      const pending = new Promise(() => {});
+      function f() {
+        globalThis.wait = Atomics.waitAsync(ref x, 0);
+        wait.then(() => log.push('closed worker'));
+        return ${result};
+      }
+      f.callThread({ signal: c.signal }).catch(e => log.push(e));
+    `);
+    expect(h.cluster.runOneThreadJob()).toBe(true);
+    h.evaluate(`
+      wait.then(v => log.push(v), e => log.push('unexpected ' + e));
+      log.push(Atomics.notify(ref x, 1));
+      c.abort('stop');
+      log.push(Atomics.notify(ref x, 1));
+    `);
+    expect(h.evaluate('log.join()')).toBe('1,0');
+    expect(h.runAttributed().sort()).toEqual(['ok @ MAIN', 'stop @ MAIN']);
+    expect(h.cluster.agents).toHaveLength(1);
+  });
+}
+
+test('lifetime: aborting the middle atomic waiter preserves the order of the others', () => {
+  const h = makeCluster(`
+    let x: shared int32 = 0;
+    const c = new AbortController();
+    function park(label) {
+      return Atomics.waitAsync(ref x, 0).then(v => label + ' ' + v);
+    }
+    park.callThread('a').then(v => log.push(v));
+    park.callThread({ signal: c.signal }, 'b').catch(e => log.push(e));
+    park.callThread('c').then(v => log.push(v));
+  `);
+  h.cluster.runUntilIdle();
+  h.evaluate('c.abort("cancel b");');
+  expect(h.runAttributed()).toEqual(['cancel b @ MAIN']);
+  for (const label of ['a', 'c']) {
+    expect(h.evaluate('String(Atomics.notify(ref x, 1))')).toBe('1');
+    expect(h.runAttributed()).toEqual([`${label} ok @ MAIN`]);
+  }
+  expect(h.evaluate('String(Atomics.notify(ref x, 1))')).toBe('0');
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: cancellation cannot discard an already queued child handle settlement', () => {
+  const h = makeCluster(`
+    globalThis.c = new AbortController();
+    globalThis.childHandle = undefined;
+    function child() { return 'child'; }
+    function parent() {
+      childHandle = child.callThread();
+      childHandle.then(() => log.push('closed parent'));
+      return new Promise(() => {});
+    }
+    parent.callThread({ signal: c.signal }).catch(e => log.push(e));
+  `);
+  expect(h.cluster.runOneThreadJob()).toBe(true);
+  h.evaluate('childHandle.then(v => log.push(v));');
+  expect(h.cluster.runOneThreadJob()).toBe(true);
+  h.evaluate('c.abort("stop");');
+  expect(h.runAttributed().sort()).toEqual(['child @ MAIN', 'stop @ MAIN']);
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: an awaited child publishes on the live parent and both queues drain', () => {
+  const h = makeCluster(`
+    function child() { Promise.resolve().then(() => log.push('child job')); return 4; }
+    async function parent() {
+      const value = await child.callThread();
+      log.push('parent');
+      Promise.resolve().then(() => log.push('parent job'));
+      return value + 1;
+    }
+    parent.callThread().then(v => log.push(v));
+  `);
+  expect(h.runAttributed()).toEqual(['child job @ THREAD', 'parent @ THREAD', 'parent job @ THREAD', '5 @ MAIN']);
+  expect(h.cluster.agents).toHaveLength(1);
+});
+
+test('lifetime: draining workers share turns without one consuming the entire queue', () => {
+  const h = makeCluster(`
+    function f(label) {
+      log.push(label);
+      Promise.resolve().then(() => {
+        log.push(label);
+        Promise.resolve().then(() => log.push(label));
+      });
+    }
+    f.callThread("a");
+    f.callThread("b");
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.evaluate('log.join()')).toBe('a,b,a,b,a,b');
+});
+
+test('lifetime: a rejected worker retains the exact reason through the final drain', () => {
+  const h = makeCluster(`
+    globalThis.reason = {};
+    globalThis.c = new AbortController();
+    function f() {
+      Promise.resolve().then(() => {
+        c.abort("late");
+        Promise.resolve().then(() => log.push("cleanup"));
+      });
+      throw reason;
+    }
+    f.callThread({signal: c.signal}).catch(e => log.push(e === reason));
+  `);
+  expect(h.runAttributed()).toEqual(['cleanup @ THREAD', 'true @ MAIN']);
+});
+
+test('lifetime: further jobs do not revive an invalidated reference', () => {
+  const h = makeCluster(`
+    value class Row { n: uint8; }
+    const rows = SoA.withCapacity.<Row>(1);
+    rows.push({ n: 2 });
+    function f() {
+      const ref row = rows[0];
+      Promise.resolve().then(() => {
+        try { row.n = 4; } catch (e) { log.push(e instanceof TypeError); }
+      });
+      rows.reserve(64);
+    }
+    f.callThread().then(() => log.push(rows[0].n));
+  `);
+  expect(h.runAttributed()).toEqual(['true @ THREAD', '2 @ MAIN']);
+});
+
+test('lifetime: the self-driven cluster drains recursively without a second launch', () => {
+  const main = new Agent({ features: ['runtime-types'], eventLoopRunType: 'manual' });
+  setSurroundingAgent(main);
+  const realm = new ManagedRealm();
+  const setup = EnsureCompletion(realm.evaluateScriptSkipDebugger(`
+    globalThis.log = [];
+    ${tail}
+    function f() { tail(); return "done"; }
+    f.callThread().then(v => log.push(v));
+  `));
+  expect(setup.Type).toBe('normal');
+  for (let n = 0; n < 20 && main.jobQueue.length; n += 1) {
+    runSingleJobInQueue(main.jobQueue.shift()!, () => {
+      throw new Error('driver failed');
+    }, () => {});
+  }
+  expect(main.jobQueue.length).toBe(0);
+  const result = realm.evaluateScriptSkipDebugger('log.join()') as unknown as { Value: { stringValue(): string } };
+  expect(result.Value.stringValue()).toBe('first,second,done');
+  expect(main.hostDefinedOptions.threadCluster!.agents).toHaveLength(1);
 });
 
 test('lifetime: the thread is removed from the cluster when it ends', () => {
@@ -333,7 +802,7 @@ test('callThread works in a host that configured no cluster', () => {
   // The devtools case. Every agent is an agent of a cluster, possibly of one, so
   // a host that has configured none is not a host without threads - it is one
   // that has not been asked yet. A cluster created on demand drives itself from
-  // the spawning agent's own job queue, one job per pump, so the threads are
+  // the main agent's job queue, one job per pump, so the threads are
   // interleaved by the host's existing event loop and callThread works in an
   // embedder that has done nothing to enable it.
   const agent = new Agent({ features: ['runtime-types'], eventLoopRunType: 'manual' });

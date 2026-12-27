@@ -1,12 +1,39 @@
 import {
   Agent,
   Assert,
+  ExecutionContext,
+  HostEnqueuePromiseJob,
   type Job,
+  type PlainEvaluator,
+  type Realm,
   runSingleJobInQueue,
   setSurroundingAgent,
   surroundingAgent,
   type Value,
 } from '#self';
+
+/**
+ * #sec-threading-scheduling. A child result or an atomic notification has
+ * already been decided. Its promise can have observers on other agents.
+ * Only the internal settlement can move if this queue closes or is abandoned.
+ */
+export function enqueueThreadSettlement(target: Agent, realm: Realm, settle: () => void): void {
+  const main = target.hostDefinedOptions.threadCluster?.mainAgent;
+  const forward = main && main !== target ? () => HostEnqueuePromiseJob(settleJob, realm, main) : undefined;
+  function* settleJob(): PlainEvaluator {
+    if (forward) target.threadPendingSettlements?.delete(forward);
+    settle();
+  }
+  if (forward) {
+    if (target.threadClosed) {
+      forward();
+      return;
+    }
+    target.threadPendingSettlements ??= new Set();
+    target.threadPendingSettlements.add(forward);
+  }
+  HostEnqueuePromiseJob(settleJob, realm, target);
+}
 
 /**
  * proposal-runtime-types #sec-threading-agent-cluster: the threads of one program
@@ -28,7 +55,7 @@ export class ThreadCluster {
   readonly mainAgent: Agent;
 
   /**
-   * Whether this cluster drives itself from the spawning agent's job queue,
+   * Whether this cluster drives itself from the main agent's job queue,
    * which is the case when no host configured one. A cluster the host owns is
    * driven by the host, and this is false.
    */
@@ -50,21 +77,38 @@ export class ThreadCluster {
   }
 
   addThread(agent: Agent): void {
-    agent.threadLockRequests = new Set();
+    agent.threadWaitWithdrawals = new Set();
     agent.threadUnusedGrants = new Map();
     this.#threads.push(agent);
   }
 
-  removeThread(agent: Agent): void {
-    const i = this.#threads.indexOf(agent);
-    if (i >= 0) {
-      this.#threads.splice(i, 1);
-      agent.threadCancellation?.close();
-      // No future job can accept a reservation or use an untouched grant.
-      agent.threadLockRequests?.forEach((withdraw) => withdraw());
-      agent.threadUnusedGrants?.forEach((release) => release());
-      agent.threadUnusedGrants?.clear();
+  removeThread(agent: Agent, realm?: Realm): void {
+    const index = this.#threads.indexOf(agent);
+    if (index < 0) return;
+    this.#threads.splice(index, 1);
+    // Seal the queue before withdrawal can reject a promise with a local
+    // reaction. Observers on other agents must still receive that rejection.
+    agent.threadClosed = true;
+    agent.threadOnDrain = undefined;
+    agent.threadCancellation?.close();
+    if (agent.threadWaitWithdrawals?.size) {
+      // The last job has already popped its context. Withdrawal constructs
+      // TypeErrors in the worker's realm and may enqueue foreign reactions.
+      const context = new ExecutionContext();
+      context.Realm = realm ?? surroundingAgent.currentRealmRecord;
+      surroundingAgent.executionContextStack.push(context);
+      try {
+        agent.threadWaitWithdrawals.forEach((withdraw) => withdraw());
+      } finally {
+        surroundingAgent.executionContextStack.pop(context);
+      }
     }
+    agent.threadUnusedGrants?.forEach((release) => release());
+    agent.threadUnusedGrants?.clear();
+    // Forward outstanding internal publications before discarding this
+    // agent. User reactions remain bound to the original agent.
+    agent.threadPendingSettlements?.forEach((forward) => forward());
+    agent.threadPendingSettlements?.clear();
   }
 
   /** Whether any agent of the cluster has a job waiting. */
@@ -164,6 +208,11 @@ export function runJobOn(agent: Agent, job: Job): void {
     }, () => {
       // A self-abort cannot tear down the job that is still registering its await.
       agent.threadCancellation?.checkpoint();
+      // This is the single empty-queue check for both cluster drivers.
+      // No marker job can sit ahead of work posted by an earlier reaction.
+      if (agent.threadOnDrain && agent.jobQueue.length === 0 && !agent.threadCancellation?.isUnwinding) {
+        agent.threadOnDrain();
+      }
     });
   } finally {
     setSurroundingAgent(previous);

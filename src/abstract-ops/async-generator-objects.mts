@@ -171,6 +171,8 @@ function AsyncGeneratorCompleteStep(generator: AsyncGeneratorObject, completion:
   const next = queue.shift()!;
   // 5. Let promiseCapability be next.[[Capability]].
   const promiseCapability = next.Capability;
+  // One cancellation applies to this request, including a recovery yield.
+  surroundingAgent.threadCancellation?.complete(promiseCapability.Promise);
   // 6. Let value be completion.[[Value]].
   const value = completion instanceof Value ? completion : completion.Value;
   // 7. If completion.[[Type]] is throw, then

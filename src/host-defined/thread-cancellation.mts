@@ -83,6 +83,18 @@ export class ThreadCancellation {
   // explicit Await. Only follow actual intrinsic adoption on this worker.
   private readonly adoptions = new WeakMap<PromiseObject, PromiseObject>();
 
+  // The result promise identifies a body or the current generator request.
+  // Its settlement can be much later than the end of the interrupted body.
+  private unwinding?: Set<PromiseObject>;
+
+  get isUnwinding(): boolean {
+    return !!this.unwinding?.size;
+  }
+
+  complete(result: PromiseObject): void {
+    this.unwinding?.delete(result);
+  }
+
   private readonly unsubscribe: () => void;
 
   private closed = false;
@@ -121,7 +133,9 @@ export class ThreadCancellation {
     }
     this.requested = false;
     const { agent } = this;
-    if (this.pending.size === 0 && !agent.threadPendingWaits && !agent.threadAbortDelivered) {
+    // Once the result is recorded, an abort can still wake pending waits.
+    // It cannot replace that result or discard the rest of the queue.
+    if (!agent.threadOnDrain && this.pending.size === 0 && !agent.threadPendingWaits && !agent.threadAbortDelivered) {
       this.abandon();
       return;
     }
@@ -131,6 +145,10 @@ export class ThreadCancellation {
     for (const wait of this.pending) {
       if (wait.result) producers.set(wait.result, wait);
     }
+    // Interruption can reach several independent bodies. A combinator can
+    // settle before a branch finishes its asynchronous cleanup. Keep each
+    // body alive through return, throw or completion of this request only.
+    this.unwinding = new Set(producers.keys());
     agent.threadAbortDelivered = true;
     const visited = new Set<Suspension>();
     const batch = new Map<PromiseObject, Set<Value>>();
@@ -167,5 +185,6 @@ export class ThreadCancellation {
     for (const wait of this.pending) wait.detach(batch);
     unlinkReactions(batch);
     this.pending.clear();
+    this.unwinding = undefined;
   }
 }

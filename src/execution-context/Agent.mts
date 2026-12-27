@@ -196,9 +196,18 @@ export class Agent {
    */
   threadPendingWaits?: number;
 
-  // Outstanding Lock and Condition requests belong to the requesting agent.
+  // A recorded outcome starts the drain. Close only at a job boundary,
+  // after the last runnable job, including any jobs it has just queued.
+  threadOnDrain?: () => void;
+
+  threadClosed?: boolean;
+
+  // Pending child results and selected atomic notifications survive cancellation.
+  threadPendingSettlements?: Set<() => void>;
+
+  // Outstanding synchronization requests belong to the requesting agent.
   // Unobserved grants are keyed by the actual release function.
-  threadLockRequests?: Set<() => void>;
+  threadWaitWithdrawals?: Set<() => void>;
 
   threadUnusedGrants?: Map<Value, () => void>;
 

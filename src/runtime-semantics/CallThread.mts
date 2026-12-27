@@ -4,7 +4,7 @@ import type { TypeRecord } from '../type-system/records.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { AnnotatedFunction } from '../abstract-ops/runtime-types.mts';
 import { DispatchSignaturesOf } from '../abstract-ops/runtime-types.mts';
-import { ThreadCluster } from '../host-defined/thread-cluster.mts';
+import { enqueueThreadSettlement, ThreadCluster } from '../host-defined/thread-cluster.mts';
 import {
   AbortReasonOf, IsAborted, isAbortSignal, type AbortSignalObject,
 } from '../intrinsics/AbortController.mts';
@@ -17,7 +17,7 @@ import {
   Get,
   HostEnqueuePromiseJob,
   IsCallable,
-  skipDebugger,
+  FulfillPromise,
   NewPromiseCapability,
   ObjectValue,
   Q,
@@ -147,9 +147,9 @@ function* FirstParameterTypes(func: FunctionObject): PlainEvaluator<TypeRecord[]
  * proposal-runtime-types #sec-createthread: create an agent of the surrounding
  * agent's cluster, call `func` on it, and return a promise for the result.
  *
- * The capability is created on the CALLING thread, so its reactions are that
- * thread's reactions and the handle settles there - which is the general rule of
- * #sec-threading-scheduling and not a carve-out for this one promise.
+ * The spawner creates the capability. SettleFromThread publishes the
+ * result there while the spawner is live. Each observer still runs on the
+ * agent where it attached its reaction (#sec-threading-scheduling).
  */
 export function CreateThread(func: FunctionObject, args: Arguments, signal: AbortSignalObject | undefined): Value {
   const capability = X(NewPromiseCapability(surroundingAgent.currentRealmRecord.Intrinsics['%Promise%']));
@@ -176,11 +176,9 @@ export function CreateThread(func: FunctionObject, args: Arguments, signal: Abor
     jobQueue: new BasicJobQueue(),
     startEventLoop: false,
   });
-  thread.executionContextStack.push(...[]);
   cluster.addThread(thread);
 
-  // The thread's work is one job on its own queue. Everything it does - the call,
-  // the adoption of a thenable result, its trailing microtasks - happens there.
+  // The call, adoption and any trailing jobs run on the worker.
   const realm = surroundingAgent.currentRealmRecord;
   const spawner = surroundingAgent;
   if (cluster.selfDriven) {
@@ -188,80 +186,68 @@ export function CreateThread(func: FunctionObject, args: Arguments, signal: Abor
     // cluster. The driver belongs to its main agent, even for a nested spawn.
     thread.jobQueue.onNewJob.add(() => SchedulePump(cluster, realm));
   }
+  const publish = (completion: ValueCompletion) => {
+    cluster.removeThread(thread, realm);
+    SettleFromThread(spawner, realm, capability, completion);
+  };
   if (signal !== undefined) {
     thread.threadAbortSignal = signal;
     thread.threadWaitingOn = new WeakSet();
     thread.threadCancellation = new ThreadCancellation(thread, signal, () => {
       thread.jobQueue.clearForAbort?.();
-      SettleFromThread(spawner, realm, capability, ThrowCompletion(AbortReasonOf(signal)));
-      cluster.removeThread(thread);
+      publish(ThrowCompletion(AbortReasonOf(signal)));
     });
   }
+  const record = (completion: ValueCompletion) => {
+    thread.threadOnDrain = () => publish(completion);
+  };
   enqueueOn(thread, realm, function* threadBody(): PlainEvaluator {
     const result = EnsureCompletion(yield* Call(func, Value.undefined, args));
-    const finish = (completion: ValueCompletion) => {
-      SettleFromThread(spawner, realm, capability, completion);
-      cluster.removeThread(thread);
-    };
-    // #sec-createthread: "If result is a normal completion and result.[[Value]]
-    // is an Object with a callable "then" property ... set result to the
-    // completion with which that thenable settles."
-    //
-    // An ASYNC thread function returns a pending promise the moment it reaches
-    // its first await, so settling the handle with that value and removing the
-    // thread would end the thread while it is suspended - the body's remaining
-    // work never runs, and its handle resolves with a promise rather than with
-    // the result. Adopting the thenable is what makes the thread live as long as
-    // its function does, which is the lifetime the clause states.
-    if (!(result instanceof AbruptCompletion) && IsThenable(result.Value)) {
-      const inner = Q(yield* PromiseResolve(realm.Intrinsics['%Promise%'] as ObjectValue, result.Value));
-      const onSettled = (settle: (completion: ValueCompletion) => void) => CreateBuiltinFunction(function* reaction(reactionArgs: Arguments): ValueEvaluator {
-        settle(reactionArgs[0] ?? Value.undefined);
-        return Value.undefined;
-      } as never, 1, Value(''), [], realm);
-      // The reactions are created HERE, on the thread, so they are the thread's
-      // reactions and run on it (#sec-threading-scheduling). That is what keeps
-      // the thread alive and running its own continuation until the adoption
-      // completes, rather than handing its tail to the spawner.
-      PerformPromiseThen(
-        inner,
-        onSettled((value) => finish(NormalCompletion(value as Value))),
-        onSettled((reason) => finish(ThrowCompletion(reason as Value))),
-      );
+    if (result instanceof AbruptCompletion || !(result.Value instanceof ObjectValue)) {
+      record(result);
       return;
     }
-    finish(result);
+    if (result.Value === capability.Promise) {
+      record(Throw.TypeError('Cannot resolve a promise $1 with itself', result.Value));
+      return;
+    }
+    // Normalize once, on the worker. A preliminary Get of "then" would
+    // run user code twice. PromiseResolve itself can throw on "constructor".
+    const inner = EnsureCompletion(yield* PromiseResolve(realm.Intrinsics['%Promise%'] as ObjectValue, result.Value));
+    if (inner instanceof AbruptCompletion) {
+      record(inner);
+      return;
+    }
+    const onSettled = (settle: (value: Value) => ValueCompletion) => CreateBuiltinFunction(function* reaction([value = Value.undefined]: Arguments): ValueEvaluator {
+      record(settle(value));
+      return Value.undefined;
+    }, 1, Value(''), [], realm);
+    PerformPromiseThen(inner.Value, onSettled(NormalCompletion), onSettled(ThrowCompletion));
   });
 
   return capability.Promise;
 }
 
 /**
- * Settle the handle. The settle runs on the SPAWNING agent's queue, which is
- * where the capability's reactions live: #sec-threading-scheduling routes a
- * reaction to the agent that created it, and this capability was created by the
- * caller of callThread.
- *
- * The thread's own microtask queue is drained before this runs, because the
- * cluster driver runs a thread's queued jobs in order and this settle is enqueued
- * behind them - which is #sec-createthread's "drain the microtask queue of thread"
- * step, and the reason everything the thread did happens-before the observation
- * of its result.
+ * The handle belongs to an intrinsic capability created by CreateThread.
+ * The worker has already adopted its result. Resolving the handle again
+ * could execute a getter on the spawner and change the recorded outcome.
  */
-function SettleFromThread(spawner: Agent, spawnerRealm: Agent['currentRealmRecord'], capability: PromiseCapabilityRecord, result: ValueCompletion): void {
-  const isAbrupt = result instanceof AbruptCompletion;
-  const settle = isAbrupt ? capability.Reject : capability.Resolve;
-  const value = EnsureCompletion(result).Value;
-  HostEnqueuePromiseJob(function* settleJob(): PlainEvaluator {
-    X(Call(settle, Value.undefined, [value]));
-  }, spawnerRealm, spawner);
+function SettleFromThread(spawner: Agent, realm: Agent['currentRealmRecord'], capability: PromiseCapabilityRecord, result: ValueCompletion): void {
+  enqueueThreadSettlement(spawner, realm, () => {
+    if (result instanceof AbruptCompletion) {
+      X(Call(capability.Reject, Value.undefined, [result.Value]));
+    } else {
+      FulfillPromise(capability.Promise, EnsureCompletion(result).Value);
+    }
+  });
 }
 
 /**
  * The cluster the surrounding agent belongs to, created on first use.
  *
  * A cluster created here has no external driver - the tests drive theirs - so it
- * is pumped from the spawning agent's own job queue: each pump runs one job of
+ * is pumped from the main agent's own job queue: each pump runs one job of
  * one thread and re-schedules itself while any thread still has work. The threads
  * are therefore interleaved by the host's existing event loop rather than by a
  * scheduler the host has to know about, and `callThread` works in an embedder
@@ -325,17 +311,4 @@ export function* FunctionProto_callThread(args: Arguments, { thisValue }: { this
     }
   }
   return CreateThread(func, callArgs, signal);
-}
-
-/**
- * Whether a value is a thenable, which is what #sec-createthread adopts: "an
- * Object with a callable "then" property". Read without running user code beyond
- * the property access itself, as PromiseResolve does immediately afterwards.
- */
-function IsThenable(value: Value): boolean {
-  if (!(value instanceof ObjectValue)) {
-    return false;
-  }
-  const then = EnsureCompletion(skipDebugger(Get(value, Value('then'))));
-  return then.Type === 'normal' && IsCallable(then.Value);
 }

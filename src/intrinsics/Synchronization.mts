@@ -207,13 +207,13 @@ function* Lock_asyncHold(_args: Arguments, { thisValue }: FunctionCallContext): 
 
 function registerWait(waiter: LockWaiter): void {
   const { agent } = waiter.holding;
-  if (agent.threadLockRequests !== undefined) {
+  if (agent.threadWaitWithdrawals !== undefined) {
     waiter.withdrawOnExit = () => {
       withdrawWait(waiter);
       const reason = Throw.TypeError('$1 is not assignable to $2', Value('an ended thread'), Value('a live Lock requester')).Value;
       X(Call(waiter.capability.Reject, Value.undefined, [reason]));
     };
-    agent.threadLockRequests.add(waiter.withdrawOnExit);
+    agent.threadWaitWithdrawals.add(waiter.withdrawOnExit);
   }
   const signal = agent.threadAbortSignal;
   if (signal === undefined) {
@@ -260,7 +260,7 @@ function finishWait(waiter: LockWaiter): void {
     agent.threadPendingWaits -= 1;
   }
   if (waiter.withdrawOnExit !== undefined) {
-    agent.threadLockRequests!.delete(waiter.withdrawOnExit);
+    agent.threadWaitWithdrawals!.delete(waiter.withdrawOnExit);
   }
 }
 

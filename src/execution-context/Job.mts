@@ -52,6 +52,9 @@ export function HostEnqueuePromiseJob(job: () => PlainEvaluator, realm: Realm | 
     return;
   }
 
+  const target = agent ?? surroundingAgent;
+  // A later settlement of a shared input cannot reopen an exited worker.
+  if (target.threadClosed) return;
   const callerRealm = realm || surroundingAgent.currentRealmRecord;
   const scriptOrModule = GetActiveScriptOrModule();
   // proposal-runtime-types #sec-threading-scheduling: "HostEnqueuePromiseJob
@@ -59,7 +62,6 @@ export function HostEnqueuePromiseJob(job: () => PlainEvaluator, realm: Realm | 
   // caller that knows the home agent of a reaction passes it; everything else
   // enqueues on the surrounding agent, which is the single-threaded behaviour
   // and is also correct for a reaction attached by the agent now running.
-  const target = agent ?? surroundingAgent;
   target.jobQueue.enqueuePromiseJob({
     queueName: 'PromiseJobs',
     job,
