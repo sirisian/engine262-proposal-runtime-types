@@ -18,9 +18,14 @@
  * directly, so the harness does no special handling; it just evaluates and
  * checks truthiness.
  */
-import { expect } from 'vitest';
+import { setImmediate } from 'node:timers/promises';
+import { afterEach, expect } from 'vitest';
 import { STD_TYPES_SOURCE } from '../../../../../src/type-system/std-types.mts';
 import { Agent, ManagedRealm, setSurroundingAgent } from '#self';
+
+// A challenge can create several realms, each with the entire kit. End the
+// host turn between challenges so weak targets from earlier runs can expire.
+afterEach(() => setImmediate());
 
 /**
  * proposal-runtime-types `annex-standard-kit`: THE REAL KIT, as a script

@@ -25,12 +25,12 @@ import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumeri
 import { Value } from '../value.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { MetadataEntries, MetadataStorageKey } from './metadata-keys.mts';
-import { builtinTypeRecord, declarationParameterCount, makePrimitive, CanonicalWidthArgument, declaredDefaultOf, substituteTypeParameters, type TypeRecord, type MetadataRecord } from './records.mts';
-import { SameType, IsAssignable } from './relations.mts';
+import { builtinTypeRecord, displayType, declarationParameterCount, makePrimitive, CanonicalWidthArgument, declaredDefaultOf, substituteTypeParameters, type TypeRecord, type MetadataRecord } from './records.mts';
+import { SameType, IsAssignable, IsSubtype } from './relations.mts';
 import { literalFitsNumericType } from './literal-fit.mts';
 import {
   MatchSpecializationList, MatchSpecializationPattern, PrimitiveDeclaresParameters, PrimitiveParameterKinds, PrimitiveParameterDefault,
-  SpecializationPatternsOf, SpecializationPatternError, type PatternSlotParameter, type SpecializationMatchHost,
+  SpecializationPatternsOf, SpecializationPatternError, ValidateSpecializationList, type PatternSlotParameter, type SpecializationMatchHost,
 } from './specialization-patterns.mts';
 import type { CallableGroupHost } from './specialization-selection.mts';
 import { MetadataObjectFromType, packElementTypeOf, packElementAdmits, sameValuePackElement, valuePackDomains } from './runtime.mts';
@@ -39,6 +39,26 @@ import { assignTypeArguments, libraryTypeParameterNames, orderTypeArguments, typ
 import { intrinsicParameters } from './intrinsic-generics.mts';
 
 type Argument = TypeRecord | number;
+
+/** #sec-matchtypepattern. Resolve a slot in its constructor's parameter
+ * order, including named arguments. Use the same domains in both phases. */
+export function TypeSubjectPattern(pattern: ParseNode.MatchExtendsPattern, resolve: (n: ParseNode) => TypeRecord | null) {
+  const host = CallableGroupHostFor(resolve, (a, b) => IsSubtype(a, b, []));
+  const slots = new Map<ParseNode.CaptureBinding, PatternSlotParameter<Argument>>();
+  const diagnostics = ValidateSpecializationList(pattern, host, undefined, (r) => displayType(r as TypeRecord),
+    builtinTypeRecord('uint32', [])!, {
+      isTypeDomain: (d) => typeof d === 'object' && d.Kind === 'primitive' && d.Name === 'type',
+      onSlot: (capture, slot) => {
+        slots.set(capture, slot);
+      },
+    });
+  const domainOf = (capture: ParseNode.CaptureBinding) => {
+    if (capture.TypeParameterDomain) return resolve(capture.TypeParameterDomain);
+    const domain = slots.get(capture)?.Domain;
+    return typeof domain === 'object' ? domain : makePrimitive('type');
+  };
+  return { host, slots, diagnostics, domainOf };
+}
 
 const unknownMetadata = new WeakSet<object>();
 export function IsUnknownMetadataCapture(value: Argument): boolean {

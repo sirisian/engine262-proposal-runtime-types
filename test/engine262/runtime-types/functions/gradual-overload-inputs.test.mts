@@ -149,6 +149,20 @@ for (const entry of ['producer', 'consumer']) {
     });
   }
 
+  test(`a renamed cyclic import only supplies any with independent evidence through ${entry}`, async () => {
+    const graph = (annotation: string, local = '') => linked(entry,
+      'import {x as item} from "producer";export const y=item;', 'item',
+      local + 'const copy=ARG;const v=f(copy);const s:string=v;',
+      `import {y} from "consumer";export const x${annotation}=y;`);
+    const pending = await observeModuleGraph(graph(''));
+    expect(pending).toMatchObject({
+      status: 'rejected', errorClass: 'ReferenceError', bodyEntries: [entry === 'producer' ? 'consumer' : 'producer'],
+    });
+    expect(pending.diagnostic).toBeUndefined();
+    expect(await observeModuleGraph(graph(':any'))).toMatchObject(rejected('RT_ASSIGNABILITY'));
+    expect(await observeModuleGraph(graph('', 'const item:any="s";'))).toMatchObject(rejected('RT_ASSIGNABILITY'));
+  });
+
   for (const [kind, imports, id] of [
     ['named', 'import {x} from "producer";', 'x'],
     ['namespace', 'import * as ns from "producer";', 'ns.x'],

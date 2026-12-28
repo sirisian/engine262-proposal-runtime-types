@@ -11,7 +11,7 @@ export const ProposalNodeTypes: ReadonlySet<string> = new Set([
   'ConstantExpression', 'ContractReturn', 'DecoratedExpression', 'Decorator', 'DoExpression', 'EnumDeclaration',
   'EnumMember', 'FunctionType', 'FunctionTypeParameter', 'IndexSignature', 'IndexedAccessType',
   'InterfaceDeclaration', 'IntersectionType', 'IsExpression', 'KeyOfType', 'LiteralType', 'MatchAndPattern',
-  'MatchArrayPattern', 'MatchBindingPattern', 'MatchClause', 'MatchExpression', 'MatchExtractorPattern',
+  'MatchArrayPattern', 'MatchBindingPattern', 'MatchClause', 'MatchExpression', 'MatchExtendsPattern', 'MatchExtractorPattern',
   'MatchInterpolationPattern', 'MatchJuxtapositionPattern', 'MatchLiteralPattern', 'MatchNotPattern',
   'MatchObjectPattern', 'MatchOrPattern', 'MatchProperty', 'MatchRangePattern', 'MatchRegExpPattern',
   'MatchTypePattern', 'MatchWildcardPattern', 'MetaDeclaration', 'MetaDefaultHook', 'MethodSignature',

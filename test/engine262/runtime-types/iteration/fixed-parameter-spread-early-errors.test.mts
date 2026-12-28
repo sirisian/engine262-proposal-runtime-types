@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, expectThrownKind, ok } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrownKind, observeScript, ok } from '../harness.mts';
 
 test("one element unused", () => {
   expectStaticTypeError("function take(n:uint8):void{globalThis.hookRan=true;}function f(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){take(...s);}function* words():Generator.<string,void,void>{yield \"bad\";}");
@@ -39,11 +39,19 @@ test("constructor executed", () => {
   expectStaticTypeError(constructorSpread + 'f({[Symbol.iterator]:words});');
 });
 
+const mutableConstructor = (modifier: string) => 'let result="";class C{constructor(n:uint8){}}'
+  + `function f(s:{${modifier}[Symbol.iterator]:()=>Generator.<string,void,void>}){new C(...s);}`
+  + 'function* words():Generator.<string,void,void>{yield "s";}'
+  + 'f({get [Symbol.iterator](){C=class{constructor(s:string){result=s;}};return words;}});result;';
+
 test('a mutable constructor is read after admitting the iterable', () => {
-  expect(evaluated('let result="";class C{constructor(n:uint8){}}'
-    + 'function f(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){new C(...s);}'
-    + 'function* words():Generator.<string,void,void>{yield "s";}'
-    + 'f({get [Symbol.iterator](){C=class{constructor(s:string){result=s;}};return words;}});result;')).toBe('s');
+  expect(evaluated(mutableConstructor('readonly '))).toBe('s');
+});
+
+test('the getter alone cannot supply a writable iterator slot', () => {
+  expect(observeScript(mutableConstructor(''))).toMatchObject({
+    bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { code: 'RT_ASSIGNABILITY', phase: 'static' },
+  });
 });
 
 test("optional permits empty", () => {

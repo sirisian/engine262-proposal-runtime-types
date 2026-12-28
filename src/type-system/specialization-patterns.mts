@@ -553,7 +553,7 @@ export interface SpecializationDiagnostic {
  * _extentDomain_, the index type, to a captured array extent.
  */
 export function ValidateSpecializationList<S>(
-  list: ParseNode.TypeParameters,
+  list: ParseNode.TypeParameters | ParseNode.MatchExtendsPattern,
   host: Pick<SpecializationMatchHost<S>, 'constructorOf' | 'resolveFixed' | 'sameArgument'>,
   primary?: readonly PatternSlotParameter<S>[],
   describe: (domain: S) => string = String,
@@ -561,6 +561,8 @@ export function ValidateSpecializationList<S>(
   options?: {
     /** Whether a slot's domain is `type`, so that a capture standing in it binds a type rather than a value. */
     readonly isTypeDomain?: (domain: S) => boolean,
+    /** The matched position supplies the domain of an unannotated pattern slot. */
+    readonly onSlot?: (capture: ParseNode.CaptureBinding, position: PatternSlotParameter<S>) => void,
     /**
      * #sec-specialization-lists: a FIXED entry of the list at the top level,
      * judged against the primary parameter at _index_. Answers a diagnostic
@@ -577,6 +579,7 @@ export function ValidateSpecializationList<S>(
     if (item.type !== 'CaptureBinding') {
       return;
     }
+    options?.onSlot?.(item, parameter);
     const name = item.BindingIdentifier.name;
     if ((item.Arity ?? 0) !== (parameter.Arity ?? 0)) {
       diagnostics.push({
@@ -659,8 +662,8 @@ export function ValidateSpecializationList<S>(
     }
     children(n).forEach(visit);
   };
-  const entries = SpecializationPatternsOf(list);
-  if (primary && list.ListKind === 'specialization') {
+  const entries = list.type === 'MatchExtendsPattern' ? [list.Type] : SpecializationPatternsOf(list);
+  if (primary && list.type !== 'MatchExtendsPattern' && list.ListKind === 'specialization') {
     try {
       const runs = assignRuns(primary, entries, entries.map(() => undefined), 'the primary declaration', list);
       runs.forEach((run, q) => {

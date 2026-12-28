@@ -161,7 +161,7 @@ function* PropertyDefinitionEvaluation_PropertyDefinition(PropertyDefinition: Pa
     // written for the undecorated-owner case can find.
     Q(yield* ApplySubTargetDecorators(PropertyDefinition as never, kind, name, object as Value));
     if (decorators?.length) {
-      const replacement = Q(yield* ApplyDecorators(decorators, Q(yield* ObjectMemberDecoratorContext(kind, name, object as Value, PropertyDefinition as never)), true));
+      const replacement = Q(yield* ApplyDecorators(decorators, Q(yield* ObjectMemberDecoratorContext(kind, name, object as Value, PropertyDefinition as never))));
       // The table gives ObjectMethod, ObjectGetter and ObjectSetter a
       // replacement and gives ObjectField none - "the field's initial value" is
       // a CLASS row, and an object literal's field is already its value, so

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, expectThrownKind, ok } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrownKind, observeScript, ok } from '../harness.mts';
 
 test.each([
   [
@@ -81,11 +81,6 @@ test.each([
     "ok"
   ],
   [
-    "undeclared exotic can exist",
-    "function f(x:{toString:()=>object,valueOf:()=>object}){return `${x}`;}globalThis.settled=f({[Symbol.toPrimitive](){return \"ok\";},toString(){return {};},valueOf(){return {};}});",
-    "ok"
-  ],
-  [
     "unknown result",
     "function f(x:{[Symbol.toPrimitive]:null,toString:()=>any,valueOf:()=>object}){return `${x}`;}globalThis.settled=f({[Symbol.toPrimitive]:null,toString(){return \"ok\";},valueOf(){return {};}});",
     "ok"
@@ -97,6 +92,16 @@ test.each([
   ]
 ])('preserves values and effects: %s', (_name, source, expected) => {
   expect(evaluated(source + 'String(globalThis.settled);')).toBe(expected);
+});
+
+test('an existing object can supply an undeclared exotic method', () => {
+  const convert = 'function f(x:{toString:()=>object,valueOf:()=>object}){return `${x}`;}';
+  const object = '{[Symbol.toPrimitive](){return "ok";},toString(){return {};},valueOf(){return {};}}';
+  expect(evaluated(`${convert}const value=${object};f(value);`)).toBe('ok');
+  // The same symbol is an excess property on a contextually typed fresh literal.
+  expect(observeScript(`${convert}f(${object});`)).toMatchObject({
+    bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { code: 'RT_UNDECLARED_MEMBER', phase: 'static' },
+  });
 });
 
 test.each([

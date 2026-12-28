@@ -76,8 +76,8 @@ test.each([
     }
   ],
   [
-    "using-class-unused",
-    "value class Bad{[Symbol.dispose]:uint8=1;}function f(){using x=new Bad();}",
+    "using-captured-class-unused",
+    "value class Bad{[Symbol.dispose]:uint8=1;}const Captured=Bad;function f(){using x=new Captured();}",
     {
       "completion": "throw",
       "bodyRan": "false",
@@ -393,4 +393,19 @@ test.each([
   ]
 ])('%s', (_name, source, expected) => {
   expect(observeProtocol(source as string)).toMatchObject(expected);
+});
+
+const deferredResource = 'value class Bad{[Symbol.dispose]:uint8=1;}function f(){using x=new Bad();}';
+
+test('a deferred using declaration reads its mutable constructor on entry', () => {
+  expect(observeProtocol(deferredResource)).toMatchObject({
+    completion: 'normal', bodyRan: 'true', kind: null, hookRan: 'false',
+  });
+  expect(observeProtocol(deferredResource + 'f();')).toMatchObject({
+    completion: 'throw', bodyRan: 'true', kind: 'TypeError', hookRan: 'false',
+  });
+  const replace = 'Bad=class{[Symbol.dispose](){globalThis.hookRan=true;}};';
+  expect(observeProtocol(deferredResource + replace + 'f();')).toMatchObject({
+    completion: 'normal', bodyRan: 'true', kind: null, hookRan: 'true',
+  });
 });

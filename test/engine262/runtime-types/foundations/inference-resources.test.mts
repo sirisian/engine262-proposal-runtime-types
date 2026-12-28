@@ -37,13 +37,20 @@ for (const kind of ['evaluations', 'results', 'depth'] as const) {
 
 test('finite projection can exhaust a small allowance and succeed with a larger one', () => {
   const nested = '{value:'.repeat(16) + 'node' + '}'.repeat(16);
-  const source = `class Leaf { get value():Leaf { return this; } }
-    function f(n:uint32,node:Leaf){return n>1?f(n,node).value:${nested};} "ok";`;
+  // Recursive reads must reach this declaration. A mutable Script-global
+  // callee can lose its origin before the recursive call and end the query.
+  const declarations = `class Leaf { get value():Leaf { return this; } }
+    function f(n:uint32,node:Leaf){return n>1?f(n,node).value:${nested};}`;
+  const source = `{ ${declarations} } "ok";`;
   const small = context({ results: 3 });
   expect(small.run(source)).toMatchObject({ completion: 'throw', bodyEntered: false,
     diagnostic: { code: 'RT_INFERENCE_LIMIT' } });
   (small.realm.HostDefined as { returnInferenceBudget: InferenceLimits }).returnInferenceBudget = { results: 128 };
   expect(small.run(source)).toMatchObject({ completion: 'normal', bodyEntered: true, value: 'ok' });
+  // Success must publish the finite result, even for a dormant consumer.
+  const bad = `{ ${declarations} function use(node:Leaf){const s:string=f(0,node);} }`;
+  expect(small.run(bad)).toMatchObject({ completion: 'throw', bodyEntered: false,
+    diagnostic: { code: 'RT_RETURN_CONTRACT', phase: 'static' } });
 });
 
 test('an unproved growing component reports resource exhaustion without an invented result', () => {

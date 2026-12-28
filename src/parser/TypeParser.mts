@@ -887,6 +887,19 @@ export abstract class TypeParser extends ExpressionParser {
     }
   }
 
+  protected parseMatchExtendsPattern(): ParseNode.MatchExtendsPattern {
+    const node = this.startNode<ParseNode.MatchExtendsPattern>();
+    this.expect(Token.EXTENDS);
+    this.specializationEntryDepth += 1;
+    try {
+      node.Type = this.parseType();
+      node.Captures = CollectCaptures([node.Type]);
+      return this.finishNode(node, 'MatchExtendsPattern');
+    } finally {
+      this.specializationEntryDepth -= 1;
+    }
+  }
+
   // CaptureBinding :
   //   `const` BindingIdentifier TypeParameterHoles? TypeParameterDomain? TypeParameterConstraint?
   protected parseCaptureBinding(variadic: boolean): ParseNode.CaptureBinding {
@@ -908,7 +921,7 @@ export abstract class TypeParser extends ExpressionParser {
     const finished = this.finishNode(node, 'CaptureBinding');
     const name = finished.BindingIdentifier.name;
     // #sec-specialization-lists-static-semantics-early-errors: a capture
-    // belongs to a specialization entry. An ordinary application supplies
+    // belongs to a specialization entry or type pattern. An ordinary application supplies
     // arguments and never introduces a name.
     if (this.specializationEntryDepth === 0) {
       this.addEarlyError(() => Throw.SyntaxError('$1', `a capture, \`const ${name}\`, belongs in a declaration's specialization list; supply an argument here`), finished);

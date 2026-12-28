@@ -37,11 +37,7 @@ import { evaluated, ok, expectStaticTypeError } from '../harness.mts';
  * pattern tests live in this file rather than in a pattern-matching one. They are membership wearing
  * different syntax.
  *
- * THE `when extends` FORM, over a type object: `match (type Map.<string, uint8>) { when extends Map.<K:
- * type, V: type>: ... }`. Divergence: the form is specified (#sec-matchtypepattern) and the engine does
- * not parse it - `when extends uint8:` and `when extends string:` fail with the same "Unexpected token".
- * It is a pattern-matching gap and not a collections one, recorded here as a `test.fails` so the finding
- * is not lost.
+ * `when extends` asks about a reified type. A bare type pattern still tests membership.
  */
 
 // ---------------------------------------------------------------------------
@@ -97,16 +93,25 @@ test('a typed catch selects on the specialization', () => {
 });
 
 // ---------------------------------------------------------------------------
-// The `when extends` form, recorded and NOT owned by the collections work
+// Type subjects (#sec-matchtypepattern)
 // ---------------------------------------------------------------------------
 
-test.fails('`when extends` over a type object is unimplemented (not collection-specific)', () => {
-  // The collection spelling...
-  expect(ok('match (type Map.<string, uint8>) { when extends Map.<K: type, V: type>: 1; default: 0; }')).toBe(true);
-  // ...and the two non-collection spellings that fail identically, which is what
-  // places the defect outside the collections work.
-  expect(ok('match (type uint8) { when extends uint8: 1; default: 0; }')).toBe(true);
-  expect(ok('match (type string) { when extends string: 1; default: 0; }')).toBe(true);
+test('extends tests assignability of a Type Object and rejects ordinary values', () => {
+  expect(evaluated('match (type uint8) { when extends uint8: "yes"; default: "no"; }')).toBe('yes');
+  expect(evaluated('match (type string) { when extends uint8: "bad"; when extends string: "yes"; default: "no"; }')).toBe('yes');
+  expect(evaluated('match (type "hi") { when extends string: "yes"; default: "no"; }')).toBe('yes');
+  expect(evaluated('function f(x: any) { return match (x) { when extends string: "type"; default: "value"; }; } f("s");')).toBe('value');
+});
+
+test('only a const slot captures a component, including in a named argument', () => {
+  // K: type and V: type supply fixed type arguments. Neither binds a name.
+  const named = ' { when extends Map.<K: type, V: type>: "yes"; default: "no"; }';
+  expect(evaluated('match (type Map.<string, uint8>)' + named)).toBe('no');
+  expect(evaluated('match (type Map.<type, type>)' + named)).toBe('yes');
+  expect(evaluated('match (type Map.<string, uint8>) { when extends Map.<const K, const V>: '
+    + 'String(K === type string) + "/" + String(V === type uint8); default: "no"; }')).toBe('true/true');
+  expect(evaluated('match (type Map.<string, uint8>) { when extends Map.<V: const E, K: string>: String(E === type uint8); default: "no"; }')).toBe('true');
+  expect(evaluated('match (type Map.<string, Set.<uint8>>) { when extends Map.<string, Set.<const V>>: String(V === type uint8); default: "no"; }')).toBe('true');
 });
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, ok, expectStaticTypeError } from '../harness.mts';
+import { evaluated, ok, expectStaticTypeError, expectThrownKind } from '../harness.mts';
 
 /**
  * ITERATION AND THE REMAINING MEMBERS.
@@ -33,8 +33,8 @@ import { evaluated, ok, expectStaticTypeError } from '../harness.mts';
  * it stays true, since the table's own comment calls each entry "a claim kept
  * true by hand, which is why every one has a test".
  *
- * NOT A COLLECTIONS DEFECT: a `for`-`of` binding has no type. See the tests at
- * the foot of this file.
+ * A loop binding receives the iteration contribution. Destructuring an
+ * entry performs a second iteration, with its own contribution.
  */
 
 const M = 'let m: Map.<string, uint8> = new Map(); ';
@@ -194,8 +194,7 @@ test('an UNTYPED collection reports the bare nominal', () => {
 });
 
 // ---------------------------------------------------------------------------
-// for-of binding types. FIXED for the receivers below; the remainder is
-// recorded as expected failures rather than folded into the passing test.
+// for-of binding types
 // ---------------------------------------------------------------------------
 
 test('a for-of binding takes the element type (general, not collections)', () => {
@@ -234,18 +233,30 @@ test('the range-counter bound still composes with the binding type', () => {
   expect(evaluated('let t = 0; for (const i of 0..<4) t = i; String(t);')).toBe('3');
 });
 
-test.fails('the remainder: a range counter and a destructuring head are still untyped', () => {
-  // Three receivers the fix does not reach, kept as expected failures so they
-  // convert when it is extended rather than being quietly absorbed into the
-  // passing test above.
-  //
-  // A RANGE has no element type to read: its Static Type is the range, and the
-  // counter's type would have to come from the endpoints.
-  expect(ok('for (const i of 0..<4) { let x: string = i; }')).toBe(false);
-  // A DESTRUCTURING head binds through a pattern rather than a single name, so
-  // it takes the existing pattern path and the element type does not reach it.
-  expect(ok(`${M} for (const [k, v] of m) { let x: uint8 = k; }`)).toBe(false);
-  expect(ok('let a: [].<[uint8, string]> = []; for (const [n, s2] of a) { let x: string = n; }')).toBe(false);
+test('a range counter retains its numeric type alongside its bound', () => {
+  expectStaticTypeError('for (const i of 0..<4) { let x: string = i; }');
+  expect(ok('for (const i of 0..<4) { let x: number = i; }')).toBe(true);
+});
+
+test('a destructuring head uses the inner iterator, including replacements', () => {
+  // #sec-static-iteration-contribution. Both a Map entry and a mutable
+  // tuple have replaceable iterators. Their storage cannot type the head.
+  const entries = `${M} m.set("key", 5); `;
+  const loop = 'for (const [k, v] of m) { let x: uint8 = k; String(x); }';
+  expect(ok(`${M}${loop}`)).toBe(true);
+  expectThrownKind(entries + loop, 'TypeError');
+  expect(evaluated(entries + 'Array.prototype[Symbol.iterator] = function* () { yield 7; }; ' + loop)).toBe('7');
+  const tuples = 'let a: [].<[uint8, string]> = [[7, "s"]]; ';
+  const read = 'for (const [n, s2] of a) { let x: string = n; x; }';
+  expect(evaluated(tuples + read)).toBe('7');
+  expect(evaluated(tuples + 'a[0][Symbol.iterator] = function* () { yield "custom"; }; ' + read)).toBe('custom');
+});
+
+test('destructuring an immutable tuple in a loop retains each position', () => {
+  const head = 'function f(xs: [].<Composite.<[uint8, string]>>) { for (const [n, s] of xs) { ';
+  expectStaticTypeError(head + 'let x: string = n; } }');
+  expectStaticTypeError(head + 'let x: uint8 = s; } }');
+  expect(ok(head + 'let x: uint8 = n; let y: string = s; } }')).toBe(true);
 });
 
 test('a spread uses its iteration contract and checks unknown values at the boundary', () => {

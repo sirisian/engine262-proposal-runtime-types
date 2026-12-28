@@ -82,7 +82,7 @@ export function ValueArityAdmits(declaration: unknown, count: number | undefined
   return count >= required && (rest || count <= fixed.length);
 }
 
-function* ResolveCallableList(list: ParseNode.TypeParameters, resolved: Map<object, TypeRecord>): PlainEvaluator<void> {
+export function* ResolvePatternTypes(list: ParseNode.TypeParameters | ParseNode.MatchExtendsPattern, resolved: Map<object, TypeRecord>): PlainEvaluator<void> {
   const resolveAll = function* resolveAll(nodes: readonly ParseNode[]): PlainEvaluator<void> {
     for (const node of nodes) {
       if (resolved.has(node)) continue;
@@ -98,7 +98,9 @@ function* ResolveCallableList(list: ParseNode.TypeParameters, resolved: Map<obje
   };
   const written: ParseNode[] = [];
   const captureNames = new Set((list.Captures ?? []).map((c) => c.BindingIdentifier.name));
-  if (list.ListKind === 'parameters') {
+  if (list.type === 'MatchExtendsPattern') {
+    written.push(...FixedTypeSubtrees(list.Type, captureNames));
+  } else if (list.ListKind === 'parameters') {
     written.push(...(list.TypeParameterList ?? []).flatMap((tp) => [tp.TypeParameterDomain, tp.TypeParameterConstraint].filter(Boolean) as unknown as ParseNode[]));
   } else {
     for (const entry of SpecializationPatternsOf(list)) {
@@ -106,11 +108,10 @@ function* ResolveCallableList(list: ParseNode.TypeParameters, resolved: Map<obje
     }
     // A mixed list's binders: their domains, bounds, and defaults.
     written.push(...(list.TypeParameterList ?? []).flatMap((tp) => [tp.TypeParameterDomain, tp.TypeParameterConstraint, tp.TypeParameterDefault].filter(Boolean) as unknown as ParseNode[]));
-    // A capture's `extends` bound as well as its domain: an unresolved bound
-    // read as satisfied, so `const T: type extends [].<any>` admitted `string`.
-    const bounds = (list.Captures ?? []).flatMap((c) => [c.TypeParameterDomain, c.TypeParameterConstraint]).filter(Boolean) as ParseNode[];
-    written.push(...bounds.flatMap((bound) => [...FixedTypeSubtrees(bound, captureNames), bound]));
   }
+  // Resolve a capture's bound as well as its domain before matching.
+  const bounds = (list.Captures ?? []).flatMap((c) => [c.TypeParameterDomain, c.TypeParameterConstraint]).filter(Boolean) as ParseNode[];
+  written.push(...bounds.flatMap((bound) => [...FixedTypeSubtrees(bound, captureNames), bound]));
   return yield* resolveAll(written);
 }
 
@@ -127,7 +128,7 @@ function* AnalyzeGroupAtRuntime(members: readonly { fn: Value, declaration: Decl
   for (const { fn, declaration } of members) {
     const list = declaration.TypeParameters;
     if (!list) continue;
-    const resolve = () => ResolveCallableList(list, resolved);
+    const resolve = () => ResolvePatternTypes(list, resolved);
     if (fn === Value.undefined) Q(yield* resolve());
     else Q(yield* InCallableDeclarationContext(fn, new Map(), classFrame, resolve));
   }
@@ -255,7 +256,7 @@ export function* MatchInheritedCallableList(declaration: ParseNode, inputs: read
     }
   }
   const resolved = new Map<object, TypeRecord>();
-  Q(yield* ResolveCallableList(list, resolved));
+  Q(yield* ResolvePatternTypes(list, resolved));
   const match = MatchStandaloneCase(list, inputs, (node) => resolved.get(node) ?? null, (a, b) => IsSubtype(a, b, []), displayType);
   if (match.Kind !== 'match') return undefined;
   return Q(yield* TypedFrameOfBindings(declaration, match.Bindings.map((b) => ({ Capture: { Name: b.Name }, Value: b.Value })), true));

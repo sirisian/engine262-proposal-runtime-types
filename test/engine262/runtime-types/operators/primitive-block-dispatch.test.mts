@@ -62,10 +62,17 @@ test('#sec-primitive-operator-blocks: two blocks at one level declaring one oper
 });
 
 test('operands that differ are not duplicates', () => {
-  // Overloads by operand type.
-  expect(evaluated(`primitive uint<const W> { operator *(rhs: string): string { return 'a'; } }
-    primitive uint<const V> { operator *(rhs: number): string { return 'b'; } }
-    String((3 := uint16) * 'x') + String((3 := uint16) * 2);`)).toBe('ab');
+  const blocks = `primitive uint<const W> { operator *(rhs: string): string { return 'a'; } }
+    primitive uint<const V> { operator *(rhs: number): string { return 'b'; } }`;
+  // Both overloads are reachable with operands of their declared types.
+  expect(evaluated(`${blocks}
+    const a:string = (3 := uint16) * 'x';
+    const b:string = (3 := uint16) * (2 := number);
+    a + b;`)).toBe('ab');
+  // #sec-arithmetic-never-promotes. A literal adopts uint16 before dispatch.
+  expect(evaluated(`${blocks}
+    const product:uint16 = (3 := uint16) * 2;
+    String(product);`)).toBe('6');
   // The receiver's own metadata is not one fixed metadata: `float64.<X>` names
   // a capture, `float64.<{ m: 1 }>` none, although the checker resolves an open
   // metadata argument away. (A plain `float64` operand would redeclare addition.)

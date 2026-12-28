@@ -561,6 +561,31 @@
       "checking": "forced"
     },
     {
+      "name": "a later Boolean argument can still prevent normal completion",
+      "source": "function stop():never{throw 1;}function f(b:boolean):string{if(Boolean(b,stop())){}}",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true
+      }
+    },
+    {
+      "name": "a shadowed Boolean can itself return never",
+      "source": "function f(b:boolean):string{function Boolean(x:boolean):never{throw 1;}if(Boolean(b)){}}",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true
+      }
+    },
+    {
+      "name": "the intrinsic Boolean call alone permits fallthrough",
+      "source": "function f(b:boolean):string{if(Boolean(b)){}}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "SyntaxError"
+      }
+    },
+    {
       "name": "legacy call checking remains automatic",
       "source": "function outer(){if(f()){}if(typeof f()===\"number\"){}function f():string{return \"s\";}}",
       "expected": {

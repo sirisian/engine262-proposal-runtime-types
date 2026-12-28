@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { expect, test } from 'vitest';
 import { STD_TYPES_SOURCE } from '../../../src/type-system/std-types.mts';
 import {
@@ -22,7 +23,7 @@ import {
  *
  * Four groups, and only the first is about individual helpers:
  *
- *   1. per-export, one test each, 71 of them
+ *   1. per-export, one test each
  *   2. the AGREEMENT obligations - "Where the kit and the core describe one
  *      operation, they must agree" - which is the annex's own requirement and
  *      the reason a kit written over the primitives is safe at all
@@ -62,12 +63,16 @@ function settle(completion: unknown): string {
 }
 
 /** Evaluate _body_ as a module with the kit in scope as `std`. */
-function run(body: string): Promise<string> {
+async function run(body: string): Promise<string> {
+  // Each evaluation loads the entire kit in a fresh realm. Settled promises
+  // alone can keep all the evaluations in one job and retain weak targets
+  // from earlier realms. Let Node finish the turn before starting another.
+  await setImmediate();
   setSurroundingAgent(new Agent({ features: ['runtime-types'] }));
   const realm = new ManagedRealm({ resolverCache: new ModuleCache() });
   const parsed = realm.compileModule(`import * as std from "std:types";${NL}${body}`, { specifier: 'main' } as never);
   if ((parsed as { Type?: string }).Type === 'throw') {
-    return Promise.resolve('compile threw');
+    return 'compile threw';
   }
   return new Promise<string>((resolve) => {
     const timer = setTimeout(() => resolve('NEVER SETTLED'), 15_000);
@@ -389,24 +394,23 @@ test('anchor: `type (A | B)["k"]` does not parse', async () => {
     'type AB = { a: uint8 } | { a: string };')).toBe('ok');
 });
 
-test('agreement: the round trip, over every kind the READ side emits', async () => {
-  // `makeType(getReflection(T)) === T`. The failure this guards is a kind added
-  // to one side only, which is how `enum` and `parameterized` came to be
-  // emitted and rejected.
-  const kinds: ReadonlyArray<readonly [string, string]> = [
-    ['primitive', 'uint8'],
-    ['literal', 'type "a"'],
-    ['union', 'type "a" | "b"'],
-    ['intersection', 'type { a: uint8 } & { b: string }'],
-    ['tuple', 'type [uint8, string]'],
-    ['array', 'type [].<uint8>'],
-    ['object', 'type { a: uint8, b?: string }'],
-    ['object with an index signature', 'type { [key: string]: uint8 }'],
-    ['function', 'type (uint8) => string'],
-  ];
-  for (const [kind, spelling] of kinds) {
-    expect(await holds(`Reflect.makeType(Reflect.getReflection(${spelling})) === ${spelling}`), kind).toBe('ok');
-  }
+// Each row imports the full kit. Give each round trip its own failure
+// location and timeout, including the parameterized and enum cases.
+test.each([
+  ['primitive', 'uint8'],
+  ['literal', 'type "a"'],
+  ['union', 'type "a" | "b"'],
+  ['intersection', 'type { a: uint8 } & { b: string }'],
+  ['tuple', 'type [uint8, string]'],
+  ['array', 'type [].<uint8>'],
+  ['object', 'type { a: uint8, b?: string }'],
+  ['object with an index signature', 'type { [key: string]: uint8 }'],
+  ['function', 'type (uint8) => string'],
+])('agreement: %s round-trips through reflection', async (_kind, spelling) => {
+  expect(await holds(`Reflect.makeType(Reflect.getReflection(${spelling})) === ${spelling}`)).toBe('ok');
+});
+
+test('agreement: parameterized types round-trip through reflection', async () => {
   // `parameterized` round-trips, brand and pattern alike. It was asserted here
   // as an EXCEPTION so that closing it would break this test; it was closed,
   // and then the rewrite recorded that a pattern was still only
@@ -426,6 +430,9 @@ test('agreement: the round trip, over every kind the READ side emits', async () 
   // fix handling one leaf kind and not the mix.
   expect(await holds('Reflect.makeType(Reflect.getReflection(M)) === M',
     "type M = string.<{ brand: 'Name', pattern: /^a$/ }>;")).toBe('ok');
+});
+
+test('agreement: an enum round-trips as a primitive with its family', async () => {
   // `enum` was the last exception, and it closed by removing the kind rather
   // than by adding a write-side case. An enum reflects as the `primitive` leaf
   // #table-reflection-nodes assigns it, so it round-trips by the first row of
@@ -493,8 +500,8 @@ test('the polyfill claim: the same source loads as an ordinary user module', asy
 // code has a reasoned surface. The bounds are the variance each builder actually has - a widening makes the
 // argument assignable to the result, a narrowing the reverse - and #sec-checked-contracts verifies them at every
 // concrete evaluation, which is the half that crosses a module boundary.
-test('the kit states its own bounds, and they hold', async () => {
-  const T = 'type T = { a: uint8, b: string }; ';
+const T = 'type T = { a: uint8, b: string }; ';
+test('the kit respects widening and narrowing bounds', async () => {
   // Widenings: the argument is assignable to the result.
   expect(await holds('Reflect.isAssignable(T, std.partial(T))', T)).toBe('ok');
   expect(await holds('Reflect.isAssignable(T, std.readonly(T))', T)).toBe('ok');
@@ -503,6 +510,9 @@ test('the kit states its own bounds, and they hold', async () => {
   // Narrowings: the result is assignable to the argument.
   expect(await holds('Reflect.isAssignable(std.required(std.partial(T)), std.partial(T))', T)).toBe('ok');
   expect(await holds('Reflect.isAssignable(std.mutable(std.readonly(T)), std.readonly(T))', T)).toBe('ok');
+});
+
+test('the kit respects union and property selection bounds', async () => {
   // Filtering arms leaves a subtype of the union filtered.
   const U = 'type U = uint8 | string | void; ';
   expect(await holds('Reflect.isAssignable(std.exclude(U, type void), U)', U)).toBe('ok');
@@ -524,10 +534,9 @@ test('the kit states its own bounds, and they hold', async () => {
 // downstream builder that walks it needs to know it walks a tuple. Measured
 // stable at the edges - an empty tuple still reflects as `tuple`, an object with
 // only an index signature still as `object`.
+const kind = (expr: string, want: string, decl = '') =>
+  holds(`Reflect.getReflection(${expr}).kind === "${want}"`, decl);
 test('the kit states the kind it produces where it can', async () => {
-  const kind = (expr: string, want: string, decl = '') =>
-    holds(`Reflect.getReflection(${expr}).kind === "${want}"`, decl);
-  const T = 'type T = { a: uint8, b: string }; ';
   const F = 'type F = (uint8, string) => void; ';
   expect(await kind('std.parameters(F)', 'tuple', F)).toBe('ok');
   expect(await kind('std.concat(type [uint8], type [string])', 'tuple')).toBe('ok');
@@ -538,6 +547,9 @@ test('the kit states the kind it produces where it can', async () => {
   // And where none is true it states none: `flatten` unwraps an array to its
   // element, so its result is whatever the element was.
   expect(await kind('std.flatten(type [].<uint8>)', 'primitive')).toBe('ok');
+});
+
+test('the kit accounts for canonicalization to never in its kind bounds', async () => {
   // The facts are stated as a disjunction with `never` because canonicalization
   // collapses a composite whose required component is uninhabited. Both of these
   // reach the builder and come back `never`, and the contract holds.

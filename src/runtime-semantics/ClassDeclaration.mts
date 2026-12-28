@@ -222,7 +222,7 @@ function* EvaluateClassDeclarationImpl(ClassDeclaration: ParseNode.ClassDeclarat
     // The outer binding initializes only after decorators succeed. Its value
     // can be a replacement subclass; its type still names the declared class.
     // A partial declaration reopens an existing binding instead.
-    const replacement = Q(yield* ApplyDecorators(runtimeDecorators, Q(yield* ClassDecoratorContext(name, ctor)), true));
+    const replacement = Q(yield* ApplyDecorators(runtimeDecorators, Q(yield* ClassDecoratorContext(name, ctor))));
     if (replacement !== undefined && binding !== undefined) {
       Q(yield* PutValue(binding, replacement));
     }

@@ -66,7 +66,7 @@ export function* Evaluate_ClassExpression(ClassExpression: ParseNode.ClassExpres
     }
     if (Decorators?.length) {
       const name = BindingIdentifier ? StringValue(BindingIdentifier) : Value.undefined;
-      const replacement = Q(yield* ApplyDecorators(Decorators, Q(yield* ClassDecoratorContext(name, value)), true));
+      const replacement = Q(yield* ApplyDecorators(Decorators, Q(yield* ClassDecoratorContext(name, value))));
       if (replacement !== undefined) {
         return replacement;
       }

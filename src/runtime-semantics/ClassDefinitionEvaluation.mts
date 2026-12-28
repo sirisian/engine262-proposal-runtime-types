@@ -174,7 +174,7 @@ function* ClassElementEvaluation(node: ParseNode.MethodDefinition | ParseNode.Ge
             currentClassName ?? Value.undefined,
             object as Value,
             node,
-          )), true));
+          ))));
           if (replacement !== undefined) {
             const memberKey = key;
             if (memberKey !== Value.undefined && !(memberKey instanceof PrivateName)) {
@@ -224,7 +224,7 @@ function* ClassElementEvaluation(node: ParseNode.MethodDefinition | ParseNode.Ge
             ? (k: Value, n: ParseNode, cn: Value, cc: Value) => ClassAccessorDecoratorContext(k, n, cn, cc, accessorPair)
             : ClassFieldDecoratorContext)(
             key as Value, node, currentClassName ?? Value.undefined, object as Value, ctor,
-          )), true));
+          ))));
           if (memberReplacement !== undefined) {
             if (isAccessor) {
               // An accessor's replacement is a `{ get, set }` PAIR, installed
@@ -468,11 +468,10 @@ export function readFieldControls(decorators: readonly ParseNode.Decorator[] | n
  * is what `a` replaces in turn; the CONTEXT is unchanged throughout, which is
  * what decorators.md means by both decorators seeing the same thing.
  *
- * The table is closed: sub-target and structural contexts "do not support
- * return replacement", so their callers pass `replaceable` false and a returned
- * value is discarded rather than silently applied somewhere.
+ * #sec-replacement-values gives a closed table. Read the context kind once,
+ * before any decorator can modify the public reflection object.
  */
-export function* ApplyDecorators(decorators: readonly ParseNode.Decorator[] | null | undefined, context: Value, replaceable = false, replacementType?: TypeRecord): PlainEvaluator<Value | undefined> {
+export function* ApplyDecorators(decorators: readonly ParseNode.Decorator[] | null | undefined, context: Value, replacementType?: TypeRecord): PlainEvaluator<Value | undefined> {
   const list = decorators ?? [];
   const applicable: ParseNode.Decorator[] = [];
   const evaluated: Value[] = [];
@@ -488,7 +487,9 @@ export function* ApplyDecorators(decorators: readonly ParseNode.Decorator[] | nu
   const contextKind = context instanceof ObjectValue
     ? Q(yield* Get(context, Value('kind')))
     : Value.undefined;
-  const initializable = contextKind instanceof JSStringValue && INITIALIZABLE_CONTEXTS.includes(contextKind.stringValue());
+  const kind = contextKind instanceof JSStringValue ? contextKind.stringValue() : '';
+  const replaceable = REPLACEABLE_CONTEXTS.includes(kind);
+  const initializable = INITIALIZABLE_CONTEXTS.includes(kind);
   if (initializable && context instanceof ObjectValue) {
     const addInitializer = CreateBuiltinFunction(function* addInitializerSteps([initializer = Value.undefined]: Arguments): ValueEvaluator {
       if (!IsCallable(initializer)) {
@@ -568,7 +569,8 @@ export function* ApplyDecorators(decorators: readonly ParseNode.Decorator[] | nu
     } finally {
       CloseDecorationContext(context);
     }
-    if (replaceable && returned !== Value.undefined && !(returned instanceof UndefinedValue)) {
+    if (returned !== Value.undefined && !(returned instanceof UndefinedValue)) {
+      if (!replaceable) return Throw.TypeError('decorators on $1 cannot return a replacement', contextKind);
       if (replacementType) {
         const admitted = Q(yield* IsOfType(returned, replacementType));
         if (!admitted) return Throw.TypeError('a function decorator replacement must preserve the function contract');
@@ -600,6 +602,12 @@ export function* ApplyDecorators(decorators: readonly ParseNode.Decorator[] | nu
 const INITIALIZABLE_CONTEXTS: readonly string[] = [
   'Class', 'ClassField', 'ClassAccessor', 'ClassGetter', 'ClassSetter',
   'ClassMethod', 'ClassOperator', 'ObjectMethod', 'ObjectGetter', 'ObjectSetter',
+];
+
+// #table-replacement-values. The two tables are independent.
+const REPLACEABLE_CONTEXTS: readonly string[] = [
+  'Class', 'ClassField', 'ClassAccessor', 'ClassGetter', 'ClassSetter', 'ClassMethod', 'ClassOperator',
+  'Function', 'ObjectGetter', 'ObjectSetter', 'ObjectMethod', 'DoBlock', 'DoGeneratorBlock',
 ];
 
 /** The constructor each class node last evaluated to (#sec-typed-classes). */
@@ -1372,7 +1380,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
             // context had neither because this call site alone withheld it.
             const replacement = Q(yield* ApplyDecorators(ownDecorators, Q(yield* ClassMemberDecoratorContext(
               ownerKind, ownerName, e.static === true, currentClassName ?? Value.undefined, home, e as ParseNode,
-            )), true));
+            ))));
             if (replacement !== undefined && isOperator) {
               RegisterClassOperator(e.static ? F : proto, operatorTableKey(e), replacement as never);
             }

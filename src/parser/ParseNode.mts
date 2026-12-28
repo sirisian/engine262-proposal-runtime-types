@@ -3047,6 +3047,7 @@ export namespace ParseNode {
     | MatchRegExpPattern
     | MatchExtractorPattern
     | MatchJuxtapositionPattern
+    | MatchExtendsPattern
     | MatchTypePattern;
 
   export interface MatchOrPattern extends BaseParseNode {
@@ -3093,6 +3094,12 @@ export namespace ParseNode {
     readonly Expression: ParseNode;
   }
   /** A type, tested by IsOfType - the form every existing `is` already had. */
+  /** `extends TypePattern` tests a Type Object, not membership of a value. */
+  export interface MatchExtendsPattern extends BaseParseNode {
+    readonly type: 'MatchExtendsPattern';
+    readonly Type: Type;
+    readonly Captures: readonly CaptureBinding[];
+  }
   export interface MatchTypePattern extends BaseParseNode {
     readonly type: 'MatchTypePattern';
     readonly Type: Type;
@@ -4080,6 +4087,7 @@ export type ParseNode =
   | ParseNode.MatchBindingPattern
   | ParseNode.MatchLiteralPattern
   | ParseNode.MatchInterpolationPattern
+  | ParseNode.MatchExtendsPattern
   | ParseNode.MatchTypePattern;
 
 /**

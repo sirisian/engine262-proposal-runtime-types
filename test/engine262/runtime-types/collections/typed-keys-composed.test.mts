@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, ok, expectStaticTypeError } from '../harness.mts';
+import { evaluated, ok, observeScript } from '../harness.mts';
 
 /**
  * The remaining key families.
@@ -117,7 +117,23 @@ test('`any` admits anything, and a collection of `any` is still a collection', (
   expect(ok('function f(x: Set.<any>) {} let s: Set.<uint8> = new Set(); f(s);')).toBe(true);
 });
 
-test('a class instance and an interface-shaped value as keys', () => {
+test('an ordinary class instance is its own Map key', () => {
   expect(evaluated('class C { x: uint8; o: object | null = null; } const k = new C(); const m = new Map.<C, string>(); m.set(k, "hit"); String(m.get(k));')).toBe('hit');
-  expectStaticTypeError('value class C { x: uint8; } value class D { x: uint8; } let m: Map.<C, string> = new Map(); m.set(new D(), "x");');
+});
+
+const classes = 'value class C { x: uint8; } value class D { x: uint8; } ';
+const map = 'let m: Map.<C, string> = new Map(); ';
+
+test('a captured constructor proves the wrong nominal key before body entry', () => {
+  expect(observeScript(classes + 'const Other = D; ' + map + 'm.set(new Other(), "x");')).toMatchObject({
+    bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { code: 'RT_ASSIGNABILITY', phase: 'static' },
+  });
+});
+
+test('a mutable constructor is read after the method lookup and the key is still checked', () => {
+  expect(observeScript(classes + map + 'm.set(new D(), "x");')).toMatchObject({
+    bodyEntered: true, errorClass: 'TypeError',
+  });
+  const replace = 'Object.defineProperty(m,"set",{get(){D=C;return Map.prototype.set;}});';
+  expect(evaluated(classes + map + replace + 'm.set(new D(), "x");String(m.get(new C()));')).toBe('x');
 });

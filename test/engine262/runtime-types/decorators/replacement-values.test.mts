@@ -58,29 +58,32 @@ test('replacements CHAIN, innermost first', () => {
   expect(evaluated(`${stacked} (new A()).m() + "|" + l.join(",");`)).toBe('outer|inner,outer');
 });
 
-test('the positions the table EXCLUDES do not replace', () => {
-  // Divergence from #sec-replacement-values: a value returned from a context that admits no
-  // replacement is a *TypeError*, and the engine discards it instead. These assertions pin what
-  // the engine does today - the value is discarded rather than applied somewhere plausible,
-  // which is the failure mode a permissive implementation would have - and the specified
-  // TypeError is asserted as an expected failure after this test.
-  expect(evaluated('function rep(c) { return 99; } class A { m(@rep p: uint8) { return "original"; } } (new A()).m(1);')).toBe('original');
-  expect(evaluated('function rep(c) { return 99; } class A { m(p: uint8): @rep uint8 { return 1; } } String((new A()).m(1));')).toBe('1');
-  expect(evaluated('let n = 0; function rep(c) { return 99; } @rep let x = 5; String(x);')).toBe('5');
-  expect(evaluated('function rep(c) { return 99; } @rep { let a = 1; } "block ran";')).toBe('block ran');
+test('an excluded position accepts an omitted return or explicit undefined', () => {
+  const nop = 'function rep(c) { return undefined; } ';
+  expect(evaluated(nop + 'class A { m(@rep p: uint8) { return "original"; } } (new A()).m(1);')).toBe('original');
+  expect(evaluated(nop + 'class A { m(p: uint8): @rep uint8 { return 1; } } String((new A()).m(1));')).toBe('1');
+  expect(evaluated(nop + '@rep let x = 5; String(x);')).toBe('5');
+  expect(evaluated('function rep(c) {} @rep { let a = 1; } "block ran";')).toBe('block ran');
 });
 
-// Pinned as `test.fails`: #sec-replacement-values makes a value returned from a context that
-// admits no replacement a TypeError, and the engine discards it. Flips to `test` when the
-// TypeError is raised.
-test.fails('a value returned from a context that admits no replacement is a TypeError', () => {
+test('a value returned from a context that admits no replacement is a TypeError', () => {
   const outcome = (source: string) => evaluated(
     `function rep(c) { return 99; } try { eval(${JSON.stringify(source)}); "ACCEPTED"; } catch (e) { e.constructor.name; }`,
   );
   expect(outcome('class A { m(@rep p: uint8) {} }')).toBe('TypeError');
   expect(outcome('class A { m(p: uint8): @rep uint8 { return 1; } }')).toBe('TypeError');
   expect(outcome('@rep let x = 5;')).toBe('TypeError');
+  expect(outcome('@rep enum D { a, b }')).toBe('TypeError');
   expect(outcome('@rep { let a = 1; }')).toBe('TypeError');
+  expect(outcome('const o = { @rep a: 1 };')).toBe('TypeError');
+  expect(outcome('const o = @rep { a: 1 };')).toBe('TypeError');
+  expect(outcome('const t = @rep Composite([1]);')).toBe('TypeError');
+});
+
+test('an invalid inner result stops the stack before the block executes', () => {
+  expect(evaluated('let log = ""; function outer(c) { log += "outer"; } '
+    + 'function inner(c) { log += "inner"; c.kind = "ClassField"; return false; } '
+    + 'try { @outer @inner { log += "body"; } } catch (e) { log += "/" + e.constructor.name; } log;')).toBe('inner/TypeError');
 });
 
 test('the FIELD row: the return is the initial VALUE, not an initializer', () => {
@@ -126,7 +129,7 @@ test('the FUNCTION and OBJECT rows', () => {
     + 'const o = { @rep get v() { return 1; } }; String(o.v);')).toBe('42');
   // `Reflect.ObjectField` has NO row in the table - "the field's initial value"
   // is a CLASS row, and an object literal's field is already its value.
-  expect(evaluated('function rep(c) { return 99; } const o = { @rep a: 1 }; String(o.a);')).toBe('1');
+  expect(evaluated('function nop(c) {} const o = { @nop a: 1 }; String(o.a);')).toBe('1');
 });
 
 test('the ELEVENTH row: an operator is replaced by re-registration', () => {

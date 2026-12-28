@@ -57,7 +57,7 @@ import { IsArraySearchMethod, IsArrayStoreMethod, ProvenArrayMembers } from './a
 import { specializedVectorMethod, vectorSpecialization, SetVectorConstantIndex, vectorIndexOf } from './vector-specialization.mts';
 import { BlockCapturesOf, MatchSpecializationList, SpecializationPatternError, NestedComponentCapturesOf, PrimitiveDeclaresParameters, SpecializationPatternsOf, ValidateSpecializationList } from './specialization-patterns.mts';
 import { AnalyzeCallableGroup, CompareSpecificity, type SelectionResult, SelectApplicableSpecialization, RecordOwnerClauseRejection, RecordDisjointCases } from './specialization-selection.mts';
-import { IsUnknownMetadataCapture, MatchComponentListRaw, MatchComponentOperand, SelectorDefaultOf, InstantiateComponentType, BindMetadataCaptures, CallableGroupHostFor, FixedValuePatternResolver, PrimitiveSlotParameters, MatchStandaloneCase, FixedTypeSubtrees } from './component-patterns.mts';
+import { TypeSubjectPattern, IsUnknownMetadataCapture, MatchComponentListRaw, MatchComponentOperand, SelectorDefaultOf, InstantiateComponentType, BindMetadataCaptures, CallableGroupHostFor, FixedValuePatternResolver, PrimitiveSlotParameters, MatchStandaloneCase, FixedTypeSubtrees } from './component-patterns.mts';
 import { StaticIterationContribution, AsyncIterationContribution, StaticDelegationContribution, StaticFlatteningContribution } from './iteration-contribution.mts';
 import { FirstClassInlineCycle, type InlineField } from './inline-layout.mts';
 import { LiteralContributions, type LiteralEntry } from './literal-contributions.mts';
@@ -27813,10 +27813,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * What a numeric constant operand is beside an integer of type _peer_, which
    * is its context (#sec-contextual-types): the integer it folds to there,
    * with `/` the integer's division, or the reason it is not a value of the
-   * type - the text of the value it has. Null where it is not such an operand
-   * or its value is not read here.
+   * type. The comparison uses the signed value. Only a contextual fold also
+   * records the core before an enclosing sign for evaluation.
    */
-  const constantBesideInteger = (operand: ParseNode, peer: TypeRecord, outerNegative = false): { core: ParseNode, value: bigint } | { refused: string } | null => {
+  const constantBesideInteger = (operand: ParseNode, peer: TypeRecord, outerNegative = false):
+    { signed: bigint, core: ParseNode, value: bigint } | { signed: bigint } | { refused: string } | null => {
     const constant = constantOperandCore(operand);
     if (!constant) return null;
     // _outerNegative_: the operand is an arm of a selection under a sign,
@@ -27829,13 +27830,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const folded = literal ?? foldConstantAt(constant.core, peer);
     if (folded !== null) {
       const signed = negative ? -folded : folded;
-      return fitsNumericType(signed, prim.Name, prim.Arguments) ? { core: constant.core, value: folded } : { refused: String(signed) };
+      return fitsNumericType(signed, prim.Name, prim.Arguments) ? { signed, core: constant.core, value: folded } : { refused: String(signed) };
     }
     const number = numberOfConstant(constant.core);
     if (number === null) return null;
     const signed = negative ? -number : number;
     // A value that is an integer of the type is taken as the Number is.
-    return Number.isInteger(signed) && fitsNumericType(BigInt(signed), prim.Name, prim.Arguments) ? null : { refused: String(signed) };
+    return Number.isInteger(signed) && fitsNumericType(BigInt(signed), prim.Name, prim.Arguments)
+      ? { signed: BigInt(signed) } : { refused: String(signed) };
   };
   /** The integer type _type_ is read at as an operand, an enum at its underlying type; or null. */
   const integerPeerOf = (type: Known): TypeRecord | null => {
@@ -27871,8 +27873,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (peer) {
       const beside = constantBesideInteger(node, peer);
       if (beside && 'refused' in beside) return beside;
-      if (beside) {
-        const signed = constant.negative ? -beside.value : beside.value;
+      if (beside && 'core' in beside) {
+        const { signed } = beside;
         return signed >= -(2n ** 53n) && signed <= 2n ** 53n ? { value: Number(signed) } : null;
       }
     }
@@ -37295,6 +37297,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       match: t ? narrowToTested(s, t) : s, miss: s, matchStable: !!t && stablyDisjoint(s, t), missStable: false,
     });
     switch (p.type) {
+      case 'MatchExtendsPattern':
+        // Any one extends test can miss a Type Object.
+        return partial(makePrimitive('type'));
       case 'MatchTypePattern':
         return exact(resolveType(p.Type));
       case 'MatchWildcardPattern':
@@ -44738,6 +44743,20 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         declare(pattern.Name, type);
         return type;
       }
+      case 'MatchExtendsPattern': {
+        const type = makePrimitive('type');
+        if (!pattern.Captures.length) resolveType(pattern.Type);
+        else {
+          const { diagnostics, domainOf } = TypeSubjectPattern(pattern, (n) => resolveType(n as ParseNode.Type));
+          for (const problem of diagnostics) {
+            reportType('rt-specialization-contract', problem.node ?? pattern, '$1', Value(problem.message));
+          }
+          for (const capture of pattern.Captures) {
+            declare(capture.BindingIdentifier.name, capture.IsVariadic ? null : domainOf(capture));
+          }
+        }
+        return narrow(type, subPattern);
+      }
       case 'MatchTypePattern':
         recordTypePatternLiterals(pattern.Type, positionType);
         return narrow(resolveType(pattern.Type), subPattern);
@@ -45092,6 +45111,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   const neverCallResults = new WeakMap<ParseNode.CallExpression, boolean>();
   const establishedNeverCall = (node: ParseNode.CallExpression): boolean => {
+    // The intrinsic always returns a boolean if its operands complete. Looking
+    // up their truthiness here would add a spurious inference dependency when
+    // revisiting an earlier test. nonReturningEvaluation checks each operand.
+    if (originalBooleanCall(node)) return false;
     // A provisional inference seed is not a published non-returning contract.
     if (inferenceDepth > 0) {
       const callee = callableForm(staticType(node.CallExpression));
@@ -57283,12 +57306,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 reportType('rt-impossible-test', (node as ParseNode), 'the $1 test can never succeed, so the branch it guards is dead code', Value(LiteralOperandText(label)));
                 continue;
               }
-              // Question O, O1: and one the integer type holds is the literal
-              // of the value it folds to there, as the `v === e` row reads it,
-              // so `case 100 + 100` after `case 200` is a label whose value an
-              // earlier label tested.
-              const read = peer ? constantTestValue(label, subject as Known) : null;
-              if (read && 'value' in read) labelType = { Kind: 'literal', Base: makePrimitive('number'), Value: Value(read.value) } as TypeRecord;
+              // Match the comparison key integerTestValue gives a literal.
+              // Going through Number here both loses wide integers and makes
+              // `case 100 + 100` compare unequal to a typed `case 200`.
+              if (peer && beside) {
+                labelType = { Kind: 'literal', Base: peer, Value: new TypedNumberValue(wrapToType(beside.signed, peer), peer) };
+              }
             }
             if (labelType && labelType.Kind === 'nominal'
                 && ['Range', 'RangeFrom', 'RangeTo', 'RangeFull', 'RangeBounds']
@@ -59738,8 +59761,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // The linker follows renames and re-exports to the declaration. Seed the
   // same evidence in ordinary checks and after evaluating type expressions.
   for (const [name, source] of moduleCheckInputs.get(root)?.importCompletions ?? []) {
-    if (typeof source !== 'object') continue;
+    // Even a pending or gradual import owns a local cell. During
+    // pre-evaluation the module environment also appears in outerConstants.
+    // Falling through to that frame loses the dependency on a pending producer.
     sourceFrame.declaredNames.add(name);
+    if (typeof source !== 'object') continue;
     sourceFrame.immutableNames.add(name);
     sourceFrame.constLiterals.add(name);
     sourceFrame.constClosedInitializers.set(name, source.initializer);

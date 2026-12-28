@@ -54,6 +54,20 @@ test('a constant the type holds is the literal of its value', () => {
   expect(evaluated('function f(x: decimal64) { if (x === 0.1 + 0.2) return "T"; return "F"; } [f(0.3), f(0.4)].join();')).toBe('T,F');
 });
 
+test('integer switch labels compare their contextual values in either order', () => {
+  impossible('function f(x:uint8){switch(x){case 1/2:break;case 0:break;}}', 'the "0" test can never succeed');
+  impossible('function f(x:int8){switch(x){case -5:break;case -(2+3):break;}}', 'the "-5" test can never succeed');
+  impossible('function f(x:uint8){switch(x){case 2:break;case 1.5+0.5:break;}}', 'the "2" test can never succeed');
+  impossible('function f(x:uint8){switch(x){case ~0:break;case 255:break;}}', 'the "255" test can never succeed');
+});
+
+test('folded integer labels retain all bits above the safe Number range', () => {
+  const source = (first: string) => `const K=9007199254740992+1;
+    function f(x:uint64){switch(x){case ${first}:return "first";case K:return "second";}return "miss";}`;
+  impossible(source('9007199254740993'), 'the "9007199254740993" test can never succeed');
+  expect(evaluated(source('9007199254740992') + '[f(9007199254740992),f(9007199254740993)].join();')).toBe('first,second');
+});
+
 test('beside an integer, a constant is the integer it folds to, as the comparison reads it', () => {
   // `1 / 2` beside a `uint8` is 0, so the test succeeds for 0.
   expect(evaluated('function f(x: uint8) { if (x === 1 / 2) return "T"; return "F"; } [f(0), f(1)].join();')).toBe('T,F');

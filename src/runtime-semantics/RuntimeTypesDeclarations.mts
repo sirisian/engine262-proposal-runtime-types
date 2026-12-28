@@ -31,7 +31,7 @@ import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
 import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedConstructSignaturesOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
-import { SelectClassCase, CaseGroupMembers, ExplicitOrdinaryOverload, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
+import { ResolvePatternTypes, SelectClassCase, CaseGroupMembers, ExplicitOrdinaryOverload, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
 import { StampTypedArray } from '../abstract-ops/array-view.mts';
 import { IsOrdinaryOverloadGroup, CallOverloadBody, CheckedConvertValue, LookupClassOperator, OverloadSignatureOf, MethodContractRevision, functionWhereClauses, SpecializationWhereHolds, functionTypeParameters, classFrameOfObject, classFrameOfMethod } from '../abstract-ops/runtime-types.mts';
 import { CreateDecimalValue, decimalAdd, isDecimalObject, type DecimalObject, DecimalFromResult, CreateDecimalSpecial } from '../intrinsics/Decimal.mts';
@@ -71,10 +71,12 @@ import { BindTypeParameterTyped, toNumericArgument,
   SubstituteTypeArguments, GenericAliasDeclarationShape, ApplyGenericTypeDeclaration, IsOfType, TypeNodeToTypeRecord, evaluateTypeInitializer, spreadElementsOf,
   pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, operationSlotsFromMembers, RegisterSpecializedFunctionType, ResolveWrittenTypeArgument } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvironment, BindPartialClassSelf, BindTypeArgumentsInto, MetadataObjectFromType, publishedReturnTypeOfFunction, WithClassInterfaceChecks } from '../type-system/runtime.mts';
-import { InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
+import { CallableCaptureAtDomain, MetadataCaptureView, RuntimeTypeOf, InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { bindLibraryTypeArguments, RememberLibraryApplication } from '../type-system/library-type-arguments.mts';
 import { assignTypeArguments, needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf } from '../type-system/type-argument-order.mts';
-import { builtinTypeRecord, displayType, propertyKeyValue, validateCompositeShape } from '../type-system/records.mts';
+import { TypeSubjectPattern } from '../type-system/component-patterns.mts';
+import { MatchSpecializationPattern, SpecializationPatternError } from '../type-system/specialization-patterns.mts';
+import { builtinTypeRecord, displayType, makePrimitive, propertyKeyValue, validateCompositeShape } from '../type-system/records.mts';
 import { markBuiltinFunctionAsConstructor } from '../abstract-ops/function-operations.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import { anyType, ArgumentWeight, GROWING_APPLICATION_LIMIT } from '../type-system/records.mts';
@@ -1113,55 +1115,6 @@ export function MatchConstant(a: Value, b: Value): boolean {
  * exhaustiveness rules make that throw statically impossible exactly where the
  * types can prove it", which is phase five's half.
  */
-/** The names a clause's pattern binds, with whether each is `const`. */
-function MatchClauseBoundNames(clause: ParseNode.MatchClause): { name: string, isConst: boolean }[] {
-  return MatchPatternBoundNames(clause.Pattern);
-}
-
-/** The names a pattern binds, with whether each is `const`. */
-function MatchPatternBoundNames(pattern: ParseNode.MatchPattern | null): { name: string, isConst: boolean }[] {
-  const names: { name: string, isConst: boolean }[] = [];
-  const walk = (p: ParseNode.MatchPattern | null): void => {
-    if (!p) {
-      return;
-    }
-    switch (p.type) {
-      case 'MatchBindingPattern':
-        names.push({ name: p.Name, isConst: p.IsConst });
-        break;
-      case 'MatchOrPattern':
-      case 'MatchAndPattern':
-        walk(p.Left);
-        walk(p.Right);
-        break;
-      case 'MatchNotPattern':
-        walk(p.Operand);
-        break;
-      case 'MatchObjectPattern':
-        p.Properties.forEach((prop) => walk(prop.Pattern));
-        walk(p.Rest ?? null);
-        break;
-      case 'MatchArrayPattern':
-        p.Elements.forEach(walk);
-        break;
-      case 'MatchExtractorPattern':
-        p.Elements.forEach(walk);
-        break;
-      // A juxtaposition binds through its SHAPE; the head is a type and binds
-      // nothing. Three walks over a pattern's bindings exist - this one, the
-      // scope walker, and the checker's - and a form missing from any of them
-      // is a form whose bindings are declared in one place and read in another.
-      case 'MatchJuxtapositionPattern':
-        walk(p.Shape as ParseNode.MatchPattern);
-        break;
-      default:
-        break;
-    }
-  };
-  walk(pattern);
-  return names;
-}
-
 export function* Evaluate_MatchExpression(node: ParseNode.MatchExpression): ValueEvaluator {
   const subjectRef = Q(yield* Evaluate(node.Expression as never));
   const subject = Q(yield* GetValue(subjectRef as never));
@@ -1179,7 +1132,7 @@ export function* Evaluate_MatchExpression(node: ParseNode.MatchExpression): Valu
     // binding is immutable where a `let` one is not.
     const outerEnv = surroundingAgent.runningExecutionContext.LexicalEnvironment;
     const clauseEnv = new DeclarativeEnvironmentRecord(outerEnv);
-    const names = new Map(MatchClauseBoundNames(clause).map((binding) => [binding.name, binding.isConst]));
+    const names = new Map(PatternBindingNames(clause.Pattern).map((binding) => [binding.Name, binding.IsConst]));
     for (const [name, isConst] of names) {
       if (isConst) {
         X(clauseEnv.CreateImmutableBinding(Value(name), Value.true));
@@ -1338,6 +1291,55 @@ function StructuralMemberTypes(t: TypeRecord): readonly { key: string, type: Typ
     members.push({ key: p.key, type: p.type as TypeRecord });
   }
   return members.length > 0 ? members : undefined;
+}
+
+// #sec-matchtypepattern. A closed pattern asks about assignability. A
+// slotted one must expose the components in exactly the requested positions.
+function* MatchTypeSubject(pattern: ParseNode.MatchExtendsPattern, subject: Value): PlainEvaluator<boolean> {
+  if (!isTypeObject(subject)) return false;
+  if (!pattern.Captures.length) {
+    return IsAssignable(subject.TypeRecord, Q(yield* TypeNodeToTypeRecord(pattern.Type)));
+  }
+  const resolved = new Map<object, TypeRecord>();
+  Q(yield* ResolvePatternTypes(pattern, resolved));
+  const { host, slots, domainOf, diagnostics } = TypeSubjectPattern(pattern, (node) => resolved.get(node) ?? null);
+  const [problem] = diagnostics;
+  if (problem) return Throw.TypeError('$1', Value(problem.message));
+  let bindings;
+  try {
+    bindings = MatchSpecializationPattern(pattern.Type, pattern.Captures, subject.TypeRecord, host, 'type-subject');
+  } catch (error) {
+    if (error instanceof SpecializationPatternError) return Throw.TypeError('$1', Value(error.message));
+    throw error;
+  }
+  if (bindings === 'no-match' || bindings.length !== pattern.Captures.length) return false;
+  // Check all domains before publishing any capture, including in an or-pattern.
+  const values = new Map<string, Value>();
+  for (const { Capture, Value: bound } of bindings) {
+    const capture = Capture.Declaration;
+    const domain = domainOf(capture);
+    if (!domain) return false;
+    let value: Value;
+    if (typeof bound === 'number') {
+      value = Value(bound);
+      const converted = Q(yield* CallableCaptureAtDomain({ Kind: 'literal', Value: value, Base: RuntimeTypeOf(value) }, domain, false));
+      value = Q(yield* TypeParameterValue(converted));
+    } else if (slots.get(capture)?.Metadata && bound.Kind === 'object') {
+      value = Q(yield* MetadataCaptureView(bound));
+    } else if (!(domain.Kind === 'primitive' && domain.Name === 'type') && bound.Kind === 'literal') {
+      value = bound.Value;
+    } else {
+      value = GetTypeObject(bound);
+    }
+    // A reified type contributes `type`, independent of the public shape of its wrapper.
+    if (!IsAssignable(isTypeObject(value) ? makePrimitive('type') : RuntimeTypeOf(value), domain)) return false;
+    values.set(Capture.Name, value);
+  }
+  const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
+  for (const [name, value] of values) {
+    X(env.InitializeBinding(Value(name), value));
+  }
+  return true;
 }
 
 export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache: MatchCacheRecord = NewMatchCache()): PlainEvaluator<boolean> {
@@ -1630,6 +1632,8 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
       }
       return Q(yield* PatternMatches(P.Shape as ParseNode.MatchPattern, subject, cache));
     }
+    case 'MatchExtendsPattern':
+      return yield* MatchTypeSubject(P, subject);
     case 'MatchTypePattern': {
       // A bare name that resolves to a VALUE with a custom matcher is a
       // MEMBERSHIP TEST through it - the parenthesis-free form `Composite`

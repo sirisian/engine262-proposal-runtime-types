@@ -800,11 +800,68 @@
     },
     {
       "name": "delegation carries declared anchor",
-      "source": "function* inner():string{yield \"s\";} function* g(){yield* inner();} const q:Generator.<string,undefined,void>=g(); \"ok\";",
+      "source": "function* inner():string{yield \"s\";} const captured=inner; function* g(){yield* captured();} const q:Generator.<string,undefined,void>=g(); String(q.next().value);",
       "expected": {
         "completion": "normal",
         "bodyEntered": true,
-        "value": "ok"
+        "value": "s"
+      }
+    },
+    {
+      "name": "delegation through a mutable global cannot promise its original yield type",
+      "source": "function* inner():string{yield \"s\";} function* g(){yield* inner();} const q:Generator.<string,undefined,void>=g(); \"ok\";",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "rule": "rt-return-contract",
+          "phase": "static",
+          "errorClass": "StaticTypeError"
+        }
+      }
+    },
+    {
+      "name": "delegation reads a replaced global on first resume",
+      "source": "function* inner():string{yield \"s\";} function* g(){yield* inner();} const q=g();globalThis.inner=function*(){yield 42;};String(q.next().value);",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "value": "42"
+      }
+    },
+    {
+      "name": "a declaration in another clause shadows a global on first resume",
+      "source": "switch(0){case 0: function* g(){yield* inner();} const q:Generator.<string,undefined,void>=g();globalThis.inner=function*(){yield 42;};String(q.next().value);break;default:function* inner():string{yield \"s\";}}",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "value": "s"
+      }
+    },
+    {
+      "name": "a generator in another clause supplies its declared yield type",
+      "source": "switch(0){case 0: function* g(){yield* inner();} const q:Generator.<number,undefined,void>=g();globalThis.inner=function*(){yield 42;};String(q.next().value);break;default:function* inner():string{yield \"s\";}}",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "rule": "rt-return-contract",
+          "phase": "static",
+          "errorClass": "StaticTypeError"
+        }
+      }
+    },
+    {
+      "name": "a var inside a case still names the global on first resume",
+      "source": "switch(0){case 0:var inner=function*(){yield \"s\";};function* g(){yield* inner();}const q=g();globalThis.inner=function*(){yield 42;};String(q.next().value);}",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "value": "42"
       }
     },
     {

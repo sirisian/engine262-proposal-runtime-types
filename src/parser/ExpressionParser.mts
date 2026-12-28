@@ -293,6 +293,13 @@ export abstract class ExpressionParser extends FunctionParser {
     };
     switch (pattern.type) {
       case 'MatchBindingPattern': names.add(pattern.Name); break;
+      case 'MatchExtendsPattern':
+        for (const capture of pattern.Captures) {
+          const { name } = capture.BindingIdentifier;
+          if (names.has(name)) this.addEarlyError(() => Throw.SyntaxError('duplicate pattern binding $1', Value(name)), capture);
+          names.add(name);
+        }
+        break;
       case 'MatchOrPattern': {
         const left = this.validateMatchBindings(pattern.Left);
         const right = this.validateMatchBindings(pattern.Right);
@@ -382,6 +389,8 @@ export abstract class ExpressionParser extends FunctionParser {
   protected abstract parseTypeReference(): ParseNode.TypeReference;
 
   protected abstract parseType(): ParseNode.Type;
+
+  protected abstract parseMatchExtendsPattern(): ParseNode.MatchExtendsPattern;
 
   /** proposal-runtime-types #sec-specialization-lists: `const` BindingIdentifier ... */
   protected abstract parseCaptureBinding(variadic: boolean): ParseNode.CaptureBinding;
@@ -2923,6 +2932,7 @@ export abstract class ExpressionParser extends FunctionParser {
       node.Operand = this.parseMatchUnaryPattern(colonTerminates);
       return this.finishNode(node, 'MatchNotPattern');
     }
+    if (this.test(Token.EXTENDS)) return this.parseMatchExtendsPattern();
     // `let x` / `const x`, with an optional annotation. "An unadorned name is a
     // CONSTANT to compare against, not a binding site", which is why the
     // keyword is required rather than inferred from the name being fresh.

@@ -391,8 +391,8 @@ ${' '.repeat(startIndex - lineStart)}${'^'.repeat(Math.max(endIndex - startIndex
 
   /**
    * proposal-runtime-types #sec-specialization-lists: positive while a
-   * |SpecializationEntry| is being parsed, which is the only place a
-   * |CaptureBinding| may stand (#sec-specialization-lists-static-semantics-early-errors).
+   * |SpecializationEntry| or a type-subject pattern is being parsed.
+   * Both permit |CaptureBinding| in a component position.
    * A nested declaration's own list resets it, since that list is not an entry.
    */
   protected specializationEntryDepth = 0;

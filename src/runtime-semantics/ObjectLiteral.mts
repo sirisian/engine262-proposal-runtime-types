@@ -123,7 +123,7 @@ export function* Evaluate_DecoratedExpression({ Decorators, Expression }: ParseN
       const context = Q(yield* FunctionDecoratorContext(name === undefined ? Value.undefined : Value(name), value, target, {
         ...signature, ReturnType: signature.ReturnType ?? publishedReturnTypeOfFunction(value),
       }));
-      const replacement = Q(yield* ApplyDecorators(Decorators, context, true, RuntimeTypeOf(value)));
+      const replacement = Q(yield* ApplyDecorators(Decorators, context, RuntimeTypeOf(value)));
       // Only the original producing completion owns its construction choice.
       // Even returning the same value as a replacement is a new contribution.
       return replacement ?? result;

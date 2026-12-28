@@ -66,7 +66,7 @@ export function* Evaluate_FunctionDeclaration(
     if (decorators?.length) {
       const replacement = Q(yield* ApplyDecorators(decorators, Q(yield* FunctionDecoratorContext(
         typeof name === 'string' ? Value(name) : Value.undefined, fn, FunctionDeclaration as never,
-      )), true));
+      ))));
       // decorators.md's table: a `Reflect.Function` decorator's return "replaces
       // the function". The binding is already initialized by the time the
       // decorators run - hoisting sees to that - so the replacement is WRITTEN

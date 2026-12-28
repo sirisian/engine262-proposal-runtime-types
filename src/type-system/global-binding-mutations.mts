@@ -236,7 +236,8 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     if (root.type !== 'Script' || !(objectOnly ? ['function', 'var'] : ['function', 'var', 'let', 'class']).includes(binding.kind)) return false;
     for (let at = binding.node.parent; at && at !== root; at = at.parent) {
       if (functionKeys.some((key) => key in at) || ['ClassDeclaration', 'ClassExpression', 'ClassStaticBlock'].includes(at.type)) return false;
-      if (binding.kind !== 'var' && (at.type === 'Block'
+      // All clauses share a lexical scope. Only var escapes it to the Script.
+      if (binding.kind !== 'var' && (at.type === 'Block' || at.type === 'CaseBlock'
         || ['ForStatement', 'ForInStatement', 'ForOfStatement', 'ForAwaitStatement'].includes(at.type))) return false;
     }
     return true;

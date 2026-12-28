@@ -127,7 +127,7 @@ function* NamedEvaluation_ClassExpression(ClassExpression: ParseNode.ClassExpres
     }
     if (Decorators?.length) {
       const className = typeof name === 'object' && name !== null && 'stringValue' in name ? name as unknown as Value : Value.undefined;
-      const replacement = Q(yield* ApplyDecorators(Decorators, Q(yield* ClassDecoratorContext(className, value)), true));
+      const replacement = Q(yield* ApplyDecorators(Decorators, Q(yield* ClassDecoratorContext(className, value))));
       if (replacement !== undefined) {
         return replacement as typeof value;
       }

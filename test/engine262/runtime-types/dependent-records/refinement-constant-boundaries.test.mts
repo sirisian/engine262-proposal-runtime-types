@@ -149,6 +149,6 @@ test('an enumerator that fails a refinement is refused where it is written', () 
 });
 
 test('an enumerator of an enumeration that is not processed ahead of the program is left to the boundary', () => {
-  expect(observeScript("@d enum D { a, b } function d(v) { return v; } type Late2 = D where this > D.a; function f(x: Late2) { return x; } 'ok';"))
+  expect(observeScript("@d enum D { a, b } function d(v) {} type Late2 = D where this > D.a; function f(x: Late2) { return x; } 'ok';"))
     .toMatchObject({ completion: { Type: 'normal' } });
 });

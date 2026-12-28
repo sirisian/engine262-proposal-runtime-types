@@ -435,6 +435,8 @@ function vueOptions(D: type, C: type, M: type): type {
   ]);
 }
 function simpleVue<D: type, C: type, M: type>(options: vueOptions(D, C, M)): any { /* implementation elsewhere */ return undefined; }\nString(std.mapPropertyTypes(type { fullname(): string, amount(): uint32 }, std.returnType)
+  === type { readonly fullname: string, readonly amount: uint32 }
+  && std.mapPropertyTypes(type { fullname: () => string, amount: () => uint32 }, std.returnType)
   === type { fullname: string, amount: uint32 });`));
 });
 

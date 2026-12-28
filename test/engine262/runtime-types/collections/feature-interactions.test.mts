@@ -18,9 +18,8 @@ import { evaluated, ok, expectStaticTypeError } from '../harness.mts';
  * Rows NOT asserted, and why:
  *   - VALUE TYPE CLASS keys are `value-type-keys.test.mts`, blocked on value
  *     equality for such classes.
- *   - `for`-`of` BINDING types are asserted as expected failures in
- *     `iteration.test.mts`, for every receiver rather than only collections.
- *   - `when extends` is a pattern-matching gap the collections do not own.
+ *   - `for`-`of` binding types are covered in `iteration.test.mts`.
+ *   - `when extends` is covered in `membership-and-patterns.test.mts`.
  */
 
 // ---------------------------------------------------------------------------

@@ -40,7 +40,7 @@ export function* Evaluate_DoExpression(node: ParseNode.DoExpression): ValueEvalu
   const decorators = (node.Block as { Decorators?: readonly ParseNode.Decorator[] | null } | undefined)?.Decorators;
   if (surroundingAgent.feature('runtime-types') && decorators?.length) {
     const context = Q(yield* BlockDecoratorContext('DoBlock', Value.undefined));
-    const replacement = Q(yield* ApplyDecorators(decorators, context, true));
+    const replacement = Q(yield* ApplyDecorators(decorators, context));
     if (replacement !== undefined && replacement !== Value.undefined) {
       return replacement;
     }
@@ -79,7 +79,7 @@ function* EvaluateDoGenerator(node: ParseNode.DoExpression): ValueEvaluator {
   const decorated = node.GeneratorBody as { Decorators?: readonly ParseNode.Decorator[] | null } | undefined;
   if (surroundingAgent.feature('runtime-types') && decorated?.Decorators?.length) {
     const context = Q(yield* BlockDecoratorContext('DoGeneratorBlock', Value.undefined));
-    const replacement = Q(yield* ApplyDecorators(decorated.Decorators, context, true));
+    const replacement = Q(yield* ApplyDecorators(decorated.Decorators, context));
     if (replacement !== undefined && replacement !== Value.undefined) {
       // What a `do *` decorator replaces is an ITERATOR, and wrapping one -
       // filtering, limiting, buffering a sequence - is what a decorator over a

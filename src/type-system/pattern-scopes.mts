@@ -1,10 +1,12 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 
 /** #sec-is-pattern: binding sites, including the bindings of structural patterns. */
-export function PatternBindingNames(pattern: ParseNode.MatchPattern | null): ParseNode.MatchBindingPattern[] {
+export function PatternBindingNames(pattern: ParseNode.MatchPattern | null): Pick<ParseNode.MatchBindingPattern, 'Name' | 'IsConst'>[] {
   if (!pattern) return [];
   switch (pattern.type) {
     case 'MatchBindingPattern': return [pattern];
+    case 'MatchExtendsPattern':
+      return pattern.Captures.map((capture) => ({ Name: capture.BindingIdentifier.name, IsConst: true }));
     case 'MatchAndPattern':
     case 'MatchOrPattern': return [...PatternBindingNames(pattern.Left), ...PatternBindingNames(pattern.Right)];
     case 'MatchNotPattern': return PatternBindingNames(pattern.Operand);
