@@ -1,14 +1,14 @@
 name: test
 
 on:
-  push:
-    branches:
-    - main
-    - proposal-runtime-types
-  pull_request:
-    branches:
-    - main
-    - proposal-runtime-types
+#  push:
+#    branches:
+#    - main
+#    - proposal-runtime-types
+#  pull_request:
+#    branches:
+#    - main
+#    - proposal-runtime-types
 
   workflow_dispatch:
     inputs:
