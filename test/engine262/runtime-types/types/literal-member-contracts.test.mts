@@ -225,6 +225,52 @@ test.each([generic + literal('[k](v:T):T{return v;},...r'), fn + literal('[k]:(v
   },
 );
 
+test.each(['[k](v:T):T{return v;}', '[k]:((v:T):T=>v)', '[k]:function(v:T):T{return v;}'])(
+  'a definite data write after an uncertain write displaces %s', async (member) => {
+    const prefix = local + 'const r:any={};' + fn;
+    const last = '[k]:function<U:type>(v:U):U{return v;}';
+    expect(await run(prefix + literal(member + ',...r') + invoke)).toMatchObject(ok('main'));
+    for (const replacement of [last, '...{' + last + '}']) {
+      const body = literal(member + ',...r,' + replacement) + invoke;
+      expect(await run(prefix + body)).toMatchObject({
+        status: 'rejected', bodyEntries: [], errorClass: 'StaticTypeError',
+        diagnostic: { code: 'RT_TYPE_EVALUATION', phase: 'pre-evaluation' },
+      });
+      expect(await run('type T=number;' + prefix + body)).toMatchObject(ok('main'));
+    }
+  },
+);
+
+test.each([
+  ['V', '(0,{[k](v:T):T{return v;}})', ''],
+  ['V', 'do { ({[k](v:T):T{return v;}}); }', ''],
+  ['V', 'false || {[k](v:T):T{return v;}}', ''],
+  ['V', 'b ? {[k](v:T):T{return v;}} : {[k](v:T):T{return v;}}', ''],
+  ['[].<V>', '[{[k](v:T):T{return v;}}]', '[0]'],
+  ['[string,V]', '["s",{[k](v:T):T{return v;}}]', '[1]'],
+  ['[V,...[].<string>]', '[{[k](v:T):T{return v;}},...["s"]]', '[0]'],
+  ['[string,V]', '[...["s"],{[k](v:T):T{return v;}}]', '[1]'],
+  ['[...[].<V>]', '[...[],{[k](v:T):T{return v;}},...[]]', '[0]'],
+])('a possible writer retains nested creation scope through %s in %s', async (type, value, path) => {
+  const body = local + 'const b:any=true;const r:any={};' + fn
+    + `const box:{child:${type}}={child:${value},...r};const x=box.child${path};` + invoke;
+  expect(await run(body)).toMatchObject(ok('main'));
+});
+
+test('an uncertain tuple alignment cannot borrow the suffix binder', async () => {
+  const body = local + 'const r:any={};const tail:any=[];' + fn
+    + 'const box:{child:[...[].<string>,V]}={child:[{[k](v:T):T{return v;}},...tail],...r};';
+  expect(await run(body)).toMatchObject({
+    status: 'rejected', bodyEntries: [], errorClass: 'StaticTypeError', diagnostic: { code: 'RT_TYPE_EVALUATION' },
+  });
+});
+
+test('only the surviving nested value must satisfy the receiving property', async () => {
+  const body = 'const box:{child:{x:number}}={child:{x:"s"},...r};if(box.child.x!==3)throw 0;';
+  expect(await run('const r:any={child:{x:3}};' + body)).toMatchObject(ok('main'));
+  expect(await run('const r:any={};' + body)).toMatchObject(runtime);
+});
+
 test('residual value checks do not require a named writable slot', async () => {
   const source = local + 'type V={[p:symbol]:string};';
   expect(await run(source + literal('get [k]():string{return "ok";}'))).toMatchObject(ok('main'));

@@ -700,7 +700,63 @@
     {
       "name": "nested-logical-rhs",
       "modules": {
-        "main": "function make(seed:number){const box={x:\"s\"};return (box.x=(box.x=0)||1)&&box.x;}const n:number=make(0);"
+        "main": "function make(seed:number){const box={x:\"s\"};return (box.x=(box.x=0)||1)&&box.x;}const n:number=make(0);if(n!==1)throw new Error(\"value\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "nested-logical-rhs-reversed",
+      "modules": {
+        "main": "function make(seed:number){const box={x:\"s\"};return (box.x=(box.x=1)&&0)||box.x;}const n:number=make(0);if(n!==0)throw new Error(\"value\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "nested-logical-rhs-wrong-result",
+      "modules": {
+        "main": "function make(seed:number){const box={x:\"s\"};return (box.x=(box.x=0)||1)&&box.x;}const n:string=make(0);"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT"
+        }
+      }
+    },
+    {
+      "name": "nested-logical-rhs-dead-inner",
+      "modules": {
+        "main": "function make(seed:number){const box={x:\"s\"};return (box.x=(box.x=1)||1)&&box.x;}const n:number=make(0);"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_UNREACHABLE_OPERAND"
+        }
+      }
+    },
+    {
+      "name": "nested-logical-rhs-dead-outer",
+      "modules": {
+        "main": "function make(seed:number){const box={x:\"s\"};return (box.x=(box.x=0)||0)&&box.x;}const n:number=make(0);"
       },
       "script": true,
       "expected": {

@@ -11,6 +11,7 @@ export interface LiteralEntry {
   prototypeSetter?: boolean;
   spread?: readonly PropertyTypeRecord[];
   exactSpread?: boolean;
+  spreadReadAnchors?: ReadonlyMap<Key, boolean>;
 }
 type Writer = {
   last: Member;
@@ -37,11 +38,21 @@ export function LiteralContributions(entries: readonly LiteralEntry[]) {
   // but cannot create a new getter or setter. An unknown accessor key can.
   const uncertainGet = new Set<Key>();
   const uncertainSet = new Set<Key>();
+  // An unknown key can hide a descriptor without proving it was replaced.
+  // Retain the explicit contributors until a later known write settles that
+  // question. Only methods can survive another method as overloads.
+  let pending: Map<Key, Writer[]> | undefined;
   let unknownGet = false;
   let unknownSet = false;
   const forget = (key: Key, writer: Writer | undefined) => {
     if (writer?.get || writer?.possibleGet) uncertainGet.add(key);
     if (writer?.set || writer?.possibleSet) uncertainSet.add(key);
+    if (writer && !writer.get && !writer.set && (writer.last.type !== 'PropertyDefinition' || writer.last.PropertyName)) {
+      pending ??= new Map();
+      const prior = pending.get(key);
+      if (prior) prior.push(writer);
+      else pending.set(key, [writer]);
+    }
     writers.delete(key);
   };
   const displace = (prior: Writer | undefined) => {
@@ -51,6 +62,15 @@ export function LiteralContributions(entries: readonly LiteralEntry[]) {
     if (prior.methods) for (const arm of prior.methods) displaced.add(arm);
     // A spread contributes separately to each key.
     if (prior.last.type !== 'PropertyDefinition' || prior.last.PropertyName) displaced.add(prior.last);
+  };
+  const displacePending = (key: Key, method = false) => {
+    if (!pending) return;
+    const prior = pending.get(key);
+    // A data write clears the list. A method clears a pending data write,
+    // so only method groups can accumulate here across multiple gaps.
+    if (!prior || (method && prior[0].methods)) return;
+    for (const writer of prior) displace(writer);
+    pending.delete(key);
   };
   for (const { member, key, spread, exactSpread, prototypeSetter } of entries) {
     if (prototypeSetter) continue;
@@ -63,6 +83,7 @@ export function LiteralContributions(entries: readonly LiteralEntry[]) {
           forget(property.key, writers.get(property.key));
           continue;
         }
+        if (exactSpread) displacePending(property.key);
         displace(writers.get(property.key));
         uncertainGet.delete(property.key);
         uncertainSet.delete(property.key);
@@ -80,6 +101,7 @@ export function LiteralContributions(entries: readonly LiteralEntry[]) {
     }
     const prior = writers.get(key);
     if (member.type === 'MethodDefinition' && !member.UniqueFormalParameters) {
+      displacePending(key);
       const accessor = prior?.get || prior?.set ? prior : undefined;
       if (!accessor) displace(prior);
       const part = member.PropertySetParameterList ? 'set' : 'get';
@@ -90,6 +112,7 @@ export function LiteralContributions(entries: readonly LiteralEntry[]) {
         ...accessor, last: member, [part]: member,
       });
     } else if ('ClassElementName' in member) {
+      displacePending(key, true);
       const typed = DeclaresLiteralOverload(member);
       if (prior?.methods && (prior.typed || typed)) {
         prior.methods.push(member);
@@ -101,6 +124,7 @@ export function LiteralContributions(entries: readonly LiteralEntry[]) {
         writers.set(key, { last: member, typed, methods: [member] });
       }
     } else {
+      displacePending(key);
       displace(prior);
       writers.set(key, { last: member });
     }

@@ -45,7 +45,7 @@ import { both, chosenBy, comparedIntervals, comparePlaces, composeStandings, cut
   type Compared, type Cut, type Interval, type Order, type Standing, type TestSets, type ValueSet } from './ordered-sets.mts';
 import { DeclaredMemberImplements } from './implements-member.mts';
 import { contextualParameters } from './contextual-parameters.mts';
-import { TupleReplacementTypes, TupleSearchTypes, TupleStorageShapeOf, TupleSequenceLengthRange, TupleStorageTypeAt, TupleLengthRange, TupleIndexType, TuplePrefixElement, TuplePrefixLength, TupleDefaultPlacementError } from './tuple-storage.mts';
+import { TupleReplacementTypes, TupleSearchTypes, TupleStorageShapeOf, TupleSequenceLengthRange, TupleStorageTypeAt, TupleConstructionTypeAt, TupleLengthRange, TupleIndexType, TuplePrefixElement, TuplePrefixLength, TupleDefaultPlacementError } from './tuple-storage.mts';
 import { MetadataKeys, MetadataEntries, MetadataKey } from './metadata-keys.mts';
 import { RawOperatorResultType } from './operator-result.mts';
 import { TypeDiagnosticOf, CreateTypeDiagnostic, ReportTypeDiagnostic } from './diagnostics.mts';
@@ -35553,7 +35553,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const primitive = primitiveSpreadShape(type);
         const shape = primitive ?? type;
         const exactSpread = !!primitive || (shape?.Kind === 'object' && patternExpression(source)?.type === 'ObjectLiteral');
-        entries.push({ member, spread: shape?.Kind === 'object' ? shape.Properties : undefined, exactSpread });
+        // Capture per-key read provenance in the source's incoming flow.
+        // Re-querying after the spread's effects could describe another value.
+        const spreadReadAnchors = exactSpread && !primitive && shape ? literalMemberReadAnchors.get(shape) : undefined;
+        entries.push({ member, spread: shape?.Kind === 'object' ? shape.Properties : undefined, exactSpread, spreadReadAnchors });
         previewFlowEffects(source);
         if (!primitive) {
           invalidateCapturedReads();
@@ -35959,6 +35962,50 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return selected;
   };
 
+  // A possible writer still creates its callables. Give them their binder
+  // scope without checking this entire initializer as the final property.
+  // A later spread may supply a different value at admission.
+  const retainPossibleMemberContext = (source: ParseNode, context: TypeRecord): void => {
+    for (const value of producedOperands(source)) {
+      if (value.type === 'ObjectLiteral') {
+        contextualObjectTypes.set(value, context);
+        // The enclosing expression's shape query can stop at an unknown
+        // spread before reaching this literal. Resolve its methods here.
+        objectLiteralShape(value);
+      } else if (isFunctionLiteral(value) && context.Kind === 'function' && context.Signatures.length === 1) {
+        adoptContextualSignature(value, context.Signatures[0]);
+      } else if (value.type === 'DoExpression' && !value.star) {
+        for (const result of CompletionValues([value.Block!], switchCoversDiscriminant, nonReturningEvaluation)) {
+          if (typeof result !== 'string') retainPossibleMemberContext(result.Expression, context);
+        }
+      } else if (value.type === 'ArrayLiteral' && (context.Kind === 'array' || context.Kind === 'tuple')) {
+        const elements = value.ElementList;
+        const shape = context.Kind === 'tuple' ? TupleStorageShapeOf(context) : undefined;
+        const first = shape ? elements.findIndex((item) => item.type === 'SpreadElement') : -1;
+        const last = first < 0 ? -1 : elements.findLastIndex((item) => item.type === 'SpreadElement');
+        const minimum = first < 0 ? elements.length : elements.reduce((n, item) => n + (item.type === 'SpreadElement' ? 0 : 1), 0);
+        for (const [index, item] of elements.entries()) {
+          if (item.type === 'Elision' || item.type === 'SpreadElement') continue;
+          let target: TypeRecord | undefined;
+          if (context.Kind === 'array') target = context.Element;
+          else if (shape) {
+            // A spread leaves the prefix index and suffix distance intact.
+            // Between unknown spreads only a uniform domain gives a context.
+            if (first < 0) target = TupleStorageTypeAt(shape, index, elements.length);
+            else if (index < first) target = TupleConstructionTypeAt(shape, index, minimum);
+            else if (!shape.ScalarRuns) {
+              const possible = TupleReplacementTypes(shape, index > last ? index - elements.length : undefined);
+              if (possible.length && possible.every((type) => SameType(type, possible[0]!))) target = possible[0];
+            }
+          }
+          if (target) retainPossibleMemberContext(item, target);
+        }
+      } else if (value.type === 'DecoratedExpression') {
+        retainPossibleMemberContext(value.Expression, context);
+      }
+    }
+  };
+
   // Read every surviving descriptor in its contextual environment. An unknown
   // member or spread leaves the shape unknown instead of omitting that member.
   const objectLiteralShape = (node: ParseNode | null | undefined, facts?: LiteralContributions,
@@ -36135,7 +36182,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       };
       return collectWanted(wanted, new Set()).type;
     };
-    for (const { member, key, spread, exactSpread, prototypeSetter } of facts.entries) {
+    for (const { member, key, spread, exactSpread, spreadReadAnchors, prototypeSetter } of facts.entries) {
       if (prototypeSetter && member.type === 'PropertyDefinition') {
         // This expression runs but contributes no own key. The resulting
         // prototype can supply members missing from the own descriptor map.
@@ -36347,7 +36394,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const prior = Properties.findIndex((p) => p.key === property.key);
           if (prior !== -1) Properties.splice(prior, 1);
           Properties.push({ key: property.key, type: property.type, optional: false, readonly: false });
-          memberAnchors.set(property.key, { read: false });
+          memberAnchors.set(property.key, { read: spreadReadAnchors?.get(property.key) ?? false });
         }
         continue;
       }
@@ -36418,14 +36465,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         return null;
       })();
-      if (isFunctionLiteral(prop.AssignmentExpression)) {
-        if (armForMember) staticTypeIn(prop.AssignmentExpression, armForMember);
-        else if (!facts.active.has(member) && !facts.displaced.has(member)) {
-          const offered = wantedOf(key);
-          if (offered?.Kind === 'function' && offered.Signatures.length === 1) {
-            adoptContextualSignature(prop.AssignmentExpression, offered.Signatures[0]);
-          }
-        }
+      if (armForMember && isFunctionLiteral(prop.AssignmentExpression)) {
+        staticTypeIn(prop.AssignmentExpression, armForMember);
+      } else if (!prop.TypeAnnotation && !facts.active.has(member) && !facts.displaced.has(member)) {
+        const offered = wantedOf(key);
+        if (offered) retainPossibleMemberContext(prop.AssignmentExpression, offered);
       }
       const memberLiteral = (prop.AssignmentExpression as ParseNode | undefined)?.type;
       if (armForMember && prop.AssignmentExpression

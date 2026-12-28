@@ -1,3 +1,4 @@
+import { InterfaceTypeContextOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { RefinedBaseOf, SameType } from './relations.mts';
 import { EvaluatedRefinement, PublishedConstructContract } from './runtime.mts';
 import type { FunctionRecord, TypeRecord } from './records.mts';
@@ -71,6 +72,13 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
           }
           if (published?.Kind === 'nominal' && published.DeclarationIdentity) {
             copy.DeclarationIdentity = published.DeclarationIdentity;
+            // The inferred contract can still contain private checking keys.
+            // Close those in the interface's activation, preserving its checked
+            // member types and the already instantiated use-site arguments.
+            if (copy.Declaration.type === 'InterfaceDeclaration' && copy.Structure) {
+              const captured = InterfaceTypeContextOf(published);
+              if (captured) copy.Structure = walk(copy.Structure, captured.Environment);
+            }
           }
           break;
         }

@@ -62,6 +62,26 @@ test('Module re-exported key remains distinct from a same-description local key'
   expect(result.diagnostic).toBeUndefined();
 });
 
+test('an inferred interface uses the key captured by each factory call', async () => {
+  const main = 'function make(s:string){const k=Symbol("m");interface V{next?:V;[k]:string;}'
+    + 'const box:{child:V}={child:{[k]:s}};return ()=>{const x=box.child;return x[k];};}'
+    + 'const a=make("a");const b=make("b");if(a()+b()+a()!=="aba")throw new Error("wrong activation");';
+  expect(await observeModuleGraph({ main })).toMatchObject({ status: 'fulfilled', bodyEntries: ['main'] });
+});
+
+test('nested inferred interface keys retain the applied member type', async () => {
+  const main = 'const k=Symbol("m");interface N<T:type>{[k]:T;}interface V{p:N.<string>;}'
+    + 'const box:{child:V}={child:{p:{[k]:"ok"}}};const x=box.child;if(x.p[k]!=="ok")throw 0;';
+  expect(await observeModuleGraph({ main })).toMatchObject({ status: 'fulfilled', bodyEntries: ['main'] });
+});
+
+test('completing an inferred interface key adds no getter read to admission', async () => {
+  const main = 'const k=Symbol("m");interface V{readonly [k]:string;}let n=0;'
+    + 'const box:{child:V}={child:{get [k]():string{n++;return "ok";}}};'
+    + 'n=0;const x=box.child;if(n!==1||x[k]!=="ok"||n!==2)throw 0;';
+  expect(await observeModuleGraph({ main })).toMatchObject({ status: 'fulfilled', bodyEntries: ['main'] });
+});
+
 test('Module direct eval follows initialized imported key', async () => {
   const result = await observeModuleGraph({ dep: 'export const k=Symbol("p");',
     main: 'import {k} from "dep";eval("const h={[k]:uint8(1)};if(String(h[k])!==\\"1\\")throw new Error(\\"wrong key\\");");' });

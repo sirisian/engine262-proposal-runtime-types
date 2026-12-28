@@ -1931,6 +1931,90 @@
       },
       "script": true,
       "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_TYPE_EVALUATION"
+        }
+      }
+    },
+    {
+      "name": "boundary-0-last-writer-own-binder",
+      "modules": {
+        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:(value:string)=>string}|{fn:<U:type>(value:U)=>U}}={child:{fn<U:type>(value:U):U{return value;}},child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "boundary-0-last-writer-lexical",
+      "modules": {
+        "main": "type U=number;function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:(value:string)=>string}|{fn:<U:type>(value:U)=>U}}={child:{fn(value:U):U{return value;}},child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "boundary-0-last-writer-bad-body",
+      "modules": {
+        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:(value:string)=>string}|{fn:<U:type>(value:U)=>U}}={child:{fn(value:string):string{return 1;}},child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY"
+        }
+      }
+    },
+    {
+      "name": "boundary-0-last-writer-after-spread",
+      "modules": {
+        "main": "const r:any={};function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:(value:string)=>string}|{fn:<U:type>(value:U)=>U}}={child:{fn(value:U):U{return value;}},...r,child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_TYPE_EVALUATION"
+        }
+      }
+    },
+    {
+      "name": "boundary-0-last-writer-spread-absent",
+      "modules": {
+        "main": "const r:any={};function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:(value:string)=>string}|{fn:<U:type>(value:U)=>U}}={child:{fn(value:U):U{return value;}},...r};const f:any=box.child.fn;verify(f.<number>(7),7);verify(f.<string>(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "boundary-0-last-writer-spread-present",
+      "modules": {
+        "main": "const r:any={child:{fn:function<V:type>(value:V):V{return value;}}};function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:(value:string)=>string}|{fn:<U:type>(value:U)=>U}}={child:{fn(value:U):U{return value;}},...r};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
         "status": "fulfilled",
         "bodyEntries": [
           "main"
@@ -2019,6 +2103,90 @@
       "name": "boundary-1-last-writer",
       "modules": {
         "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:<U:type>(value:U)=>U}|{fn:(value:string)=>string}}={child:{fn(value:U):U{return value;}},child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_TYPE_EVALUATION"
+        }
+      }
+    },
+    {
+      "name": "boundary-1-last-writer-own-binder",
+      "modules": {
+        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:<U:type>(value:U)=>U}|{fn:(value:string)=>string}}={child:{fn<U:type>(value:U):U{return value;}},child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "boundary-1-last-writer-lexical",
+      "modules": {
+        "main": "type U=number;function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:<U:type>(value:U)=>U}|{fn:(value:string)=>string}}={child:{fn(value:U):U{return value;}},child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "boundary-1-last-writer-bad-body",
+      "modules": {
+        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:<U:type>(value:U)=>U}|{fn:(value:string)=>string}}={child:{fn(value:string):string{return 1;}},child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY"
+        }
+      }
+    },
+    {
+      "name": "boundary-1-last-writer-after-spread",
+      "modules": {
+        "main": "const r:any={};function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:<U:type>(value:U)=>U}|{fn:(value:string)=>string}}={child:{fn(value:U):U{return value;}},...r,child:{fn:function<V:type>(value:V):V{return value;}}};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_TYPE_EVALUATION"
+        }
+      }
+    },
+    {
+      "name": "boundary-1-last-writer-spread-absent",
+      "modules": {
+        "main": "const r:any={};function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:<U:type>(value:U)=>U}|{fn:(value:string)=>string}}={child:{fn(value:U):U{return value;}},...r};const f:any=box.child.fn;verify(f.<number>(7),7);verify(f.<string>(\"ok\"),\"ok\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "boundary-1-last-writer-spread-present",
+      "modules": {
+        "main": "const r:any={child:{fn:function<V:type>(value:V):V{return value;}}};function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const box:{child:{fn:<U:type>(value:U)=>U}|{fn:(value:string)=>string}}={child:{fn(value:U):U{return value;}},...r};const f:any=box.child.fn;verify(Reflect.getReflection(Reflect.typeOf(f)).signatures[0].typeParameters,undefined);verify(f(\"ok\"),\"ok\");"
       },
       "script": true,
       "expected": {

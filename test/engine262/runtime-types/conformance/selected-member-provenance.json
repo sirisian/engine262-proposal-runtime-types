@@ -229,6 +229,132 @@
       }
     },
     {
+      "name": "fresh-spread-shorthand",
+      "modules": {
+        "main": "function make(){const x:string=\"s\";return ({...{x}}).x;}const n:number=make();"
+      },
+      "script": true,
+      "requirement": "The selected value retains its own declaration evidence; unrelated members and the key do not annotate it.",
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "fresh-spread-nested",
+      "modules": {
+        "main": "function make(){const x:string=\"s\";return ({...{...{x}}}).x;}const n:number=make();"
+      },
+      "script": true,
+      "requirement": "The selected value retains its own declaration evidence; unrelated members and the key do not annotate it.",
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "fresh-spread-getter",
+      "modules": {
+        "main": "function make(){const x:string=\"s\";return ({...{get x():string{return \"s\";}}}).x;}const n:number=make();"
+      },
+      "script": true,
+      "requirement": "The selected value retains its own declaration evidence; unrelated members and the key do not annotate it.",
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "fresh-spread-setter-only",
+      "modules": {
+        "main": "function make(){const x:string=\"s\";return ({...{set x(v:string){}}}).x;}const n:number=make();"
+      },
+      "script": true,
+      "requirement": "The selected value retains its own declaration evidence; unrelated members and the key do not annotate it.",
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": "TypeError"
+      }
+    },
+    {
+      "name": "fresh-spread-unrelated",
+      "modules": {
+        "main": "function make(){const x:string=\"s\";return ({...{x:\"s\",y:x}}).x;}const n:number=make();"
+      },
+      "script": true,
+      "requirement": "The selected value retains its own declaration evidence; unrelated members and the key do not annotate it.",
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": "TypeError"
+      }
+    },
+    {
+      "name": "fresh-spread-later-data",
+      "modules": {
+        "main": "function make(){const x:string=\"s\";return ({...{x},x:\"s\"}).x;}const n:number=make();"
+      },
+      "script": true,
+      "requirement": "The selected value retains its own declaration evidence; unrelated members and the key do not annotate it.",
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": "TypeError"
+      }
+    },
+    {
+      "name": "fresh-spread-later-spread",
+      "modules": {
+        "main": "function make(){const x:string=\"s\";return ({...{x},...{x:\"s\"}}).x;}const n:number=make();"
+      },
+      "script": true,
+      "requirement": "The selected value retains its own declaration evidence; unrelated members and the key do not annotate it.",
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": "TypeError"
+      }
+    },
+    {
+      "name": "fresh-spread-string-replaces",
+      "modules": {
+        "main": "function make(){const x:string=\"s\";return ({...{0:x},...\"s\"})[0];}const n:number=make();"
+      },
+      "script": true,
+      "requirement": "The selected value retains its own declaration evidence; unrelated members and the key do not annotate it.",
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": "TypeError"
+      }
+    },
+    {
       "name": "declared-member",
       "modules": {
         "main": "function make(){return ({(x:string):\"s\"}).x;}const n:number=make();"
