@@ -4,12 +4,26 @@ on:
   push:
     branches:
     - main
+    - proposal-runtime-types
   pull_request:
     branches:
     - main
+    - proposal-runtime-types
+
+  workflow_dispatch:
+    inputs:
+      design:
+        description: Full ecmascript-types commit for the drift check
+        required: true
+        type: string
+      spec:
+        description: Full proposal-runtime-types commit for the drift check
+        required: true
+        type: string
 
 jobs:
   test:
+    if: github.event_name != 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.base_ref == 'main')
     runs-on: ubuntu-latest
     steps:
       # Set everything up
@@ -46,3 +60,96 @@ jobs:
         uses: coverallsapp/github-action@v2
         with:
           github-token: ${{github.token}}
+
+  reactive:
+    if: github.event_name != 'workflow_dispatch' && (github.ref == 'refs/heads/proposal-runtime-types' || github.base_ref == 'proposal-runtime-types')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: git submodule update --init --depth 1 test/test262/test262
+      - run: npm ci
+      - run: npm run build
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+      - name: Reactive and adjacent controls
+        run: |
+          rt=test/engine262/runtime-types
+          node node_modules/vitest/vitest.mjs run --maxWorkers=2 \
+            "$rt/reactivity" "$rt/coverage-table.test.mts" \
+            "$rt/arrays/insertion-arguments.test.mts" \
+            "$rt/references/reference-loop-liveness.test.mts" \
+            "$rt/decorators/application.test.mts" \
+            "$rt/modules/checked-code-modules.test.mts" \
+            "$rt/threading/active-cancellation.test.mts"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: runtime-types-build
+          path: lib/
+          if-no-files-found: error
+
+  runtime-types:
+    needs: reactive
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-types-build
+          path: lib/
+      - name: Complete extension suite
+        run: node node_modules/vitest/vitest.mjs run test/engine262/runtime-types --maxWorkers=2 --shard=${{ matrix.shard }}/8
+
+  reactive-drift:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Record and validate the revision set
+        env:
+          DESIGN: ${{ inputs.design }}
+          SPEC: ${{ inputs.spec }}
+        run: |
+          for sha in "$DESIGN" "$SPEC" "$GITHUB_SHA"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          done
+          printf 'Design %s\nSpec %s\nEngine %s\n' "$DESIGN" "$SPEC" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: engine
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: sirisian/ecmascript-types
+          ref: ${{ inputs.design }}
+          path: design
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: sirisian/proposal-runtime-types
+          ref: ${{ inputs.spec }}
+          path: spec
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node design/examples/reactivity/check.mjs engine
+      - run: node spec/scripts/reactive-model.mjs --check engine/test/engine262/runtime-types/conformance/reactivity.json

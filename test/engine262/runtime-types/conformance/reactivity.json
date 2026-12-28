@@ -1,0 +1,565 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "ordinary-bindings",
+      "clause": "sec-typed-bindings",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nlet left = 7, right = 7;\nlet useLeft = true;\nconst copied = left;\nfunction pull() { events.push(Number(useLeft ? left : right)); }\nfunction switchToRight() { useLeft = false; }\npull();\nswitchToRight(); pull();\nleft = 8; pull();\nright = 9; pull();\nright = 10; pull();\nJSON.stringify({events, state: [Number(copied), Number(left), Number(right)], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            7,
+            7,
+            7,
+            9,
+            10
+          ],
+          "state": [
+            7,
+            8,
+            10
+          ],
+          "site": null,
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "bindings",
+      "clause": "sec-typed-bindings",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nlet left: uint8 = 7, right: uint8 = 7;\nlet useLeft: boolean = true;\nconst copied = left;\nfunction pull() { events.push(Number(useLeft ? left : right)); }\nfunction switchToRight() { useLeft = false; }\npull();\nswitchToRight(); pull();\nleft = 8; pull();\nright = 9; pull();\nright = 10; pull();\nJSON.stringify({events, state: [Number(copied), Number(left), Number(right)], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            7,
+            7,
+            7,
+            9,
+            10
+          ],
+          "state": [
+            7,
+            8,
+            10
+          ],
+          "site": null,
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "alias-descriptor",
+      "clause": "sec-reactivity",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst row = { amount: 1 };\nconst alias = row;\nObject.defineProperty(row, \"locked\", { value: 4 });\nalias.amount = 2;\nevents.push(Object.keys(row).join(\",\"), Reflect.set(row, \"locked\", 5));\nevents.push(Object.getOwnPropertyDescriptor(alias, \"locked\").writable);\nJSON.stringify({events, state: [alias === row, row.amount, row.locked], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            "amount",
+            false,
+            false
+          ],
+          "state": [
+            true,
+            2,
+            4
+          ],
+          "site": null,
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "presence",
+      "clause": "sec-reactivity",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst row = {};\nconst list = [undefined, -0];\nfunction observe() {\n  events.push(Object.hasOwn(row, \"key\") ? {tag:typeof row.key} : {tag:\"absent\"});\n  events.push(0 in list ? {tag:typeof list[0]} : {tag:\"hole\"});\n}\nobserve();\nrow.key = undefined;\ndelete list[0];\nobserve();\ndelete row.key;\nobserve();\nJSON.stringify({events, state: [list.length, {tag:Object.is(list[1], -0) ? \"-0\" : \"+0\"}], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            {
+              "tag": "absent"
+            },
+            {
+              "tag": "undefined"
+            },
+            {
+              "tag": "undefined"
+            },
+            {
+              "tag": "hole"
+            },
+            {
+              "tag": "absent"
+            },
+            {
+              "tag": "hole"
+            }
+          ],
+          "state": [
+            2,
+            {
+              "tag": "-0"
+            }
+          ],
+          "site": null,
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "getter-reentry",
+      "clause": "sec-reactivity",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nlet saved = 0;\nconst row = {\n  get amount() { events.push(\"read\"); return saved; },\n  set amount(n) { events.push(\"write\"); saved = n; throw new RangeError(); }\n};\ntry { site = \"setter\"; row.amount = row.amount + 2; site = null; } catch (e) { error = e.name; }\nevents.push(row.amount);\nJSON.stringify({events, state: saved, site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            "read",
+            "write",
+            "read",
+            2
+          ],
+          "state": 2,
+          "site": "setter",
+          "error": "RangeError"
+        }
+      }
+    },
+    {
+      "id": "history-prefix",
+      "clause": "sec-reactivity",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst tags = [\"teal\"];\nconst original = tags;\nfor (const value of [\"gold\", \"teal\"]) {\n  const old = original.splice(0, 1, value);\n  events.push([old[0], tags[0]]);\n}\nJSON.stringify({events, state: tags, site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            [
+              "teal",
+              "gold"
+            ],
+            [
+              "gold",
+              "teal"
+            ]
+          ],
+          "state": [
+            "teal"
+          ],
+          "site": null,
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "equal-reinsert",
+      "clause": "sec-reactivity",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst shared = {};\nconst list = [shared, {}, shared];\nconst names = new Map();\nfunction id(node) {\n  if (!names.has(node)) names.set(node, names.size);\n  return names.get(node);\n}\nconst order = [0, 1, 2];\nfunction snapshot() {\n  return list.map((node, i) => ({ node:id(node), placement:order[i] }));\n}\nevents.push(snapshot());\nconst removed = list.splice(0, 1, shared);\norder[0] = 3;\nevents.push(removed[0] === list[2]);\nJSON.stringify({events, state: snapshot(), site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            [
+              {
+                "node": 0,
+                "placement": 0
+              },
+              {
+                "node": 1,
+                "placement": 1
+              },
+              {
+                "node": 0,
+                "placement": 2
+              }
+            ],
+            true
+          ],
+          "state": [
+            {
+              "node": 0,
+              "placement": 3
+            },
+            {
+              "node": 1,
+              "placement": 1
+            },
+            {
+              "node": 0,
+              "placement": 2
+            }
+          ],
+          "site": null,
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "wide-keys",
+      "clause": "sec-equality-and-comparison",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst first: uint64 = 9007199254740992;\nconst second: uint64 = 9007199254740993;\nevents.push(first === second);\nJSON.stringify({events, state: [{type:\"uint64\",digits:String(first)},{type:\"uint64\",digits:String(second)}], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            false
+          ],
+          "state": [
+            {
+              "type": "uint64",
+              "digits": "9007199254740992"
+            },
+            {
+              "type": "uint64",
+              "digits": "9007199254740993"
+            }
+          ],
+          "site": null,
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "splice-iterator",
+      "clause": "sec-prepare-array-insertion-arguments",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst bank: [].<uint8> = [12,28,40,32];\nbank.reserve(12);\nconst alias: any = bank;\nlet ref position = bank[1];\n\nObject.defineProperty(alias, \"constructor\", {value:{\n  get [Symbol.species]() { events.push(\"species\"); site = \"destination\"; return Array; }\n}});\nfunction* paste() {\n  events.push(\"start\");\n  yield 36;\n  alias[0] = 16;\n  events.push(\"write-0\");\n  yield \"bad\";\n  throw new SyntaxError();\n}\nconst input: any = paste();\ntry { site = \"iterator\"; alias.splice(1, 2, ...input); site = null; } catch (e) { error = e.name; }\nJSON.stringify({events, state: [bank.join(\",\"), Number(position), bank === alias, bank.capacity >= 12], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            "start",
+            "write-0"
+          ],
+          "state": [
+            "16,28,40,32",
+            28,
+            true,
+            true
+          ],
+          "site": "iterator",
+          "error": "SyntaxError"
+        }
+      }
+    },
+    {
+      "id": "splice-admission",
+      "clause": "sec-prepare-array-insertion-arguments",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst bank: [].<uint8> = [12,28,40,32];\nbank.reserve(12);\nconst alias: any = bank;\nlet ref position = bank[1];\n\nObject.defineProperty(alias, \"constructor\", {value:{\n  get [Symbol.species]() { events.push(\"species\"); site = \"destination\"; return Array; }\n}});\nfunction* paste() {\n  events.push(\"start\");\n  yield 36;\n  alias[0] = 16;\n  events.push(\"write-0\");\n  yield \"bad\";\n  events.push(\"end\"); site = \"admission\";\n}\nconst input: any = paste();\ntry { site = \"iterator\"; alias.splice(1, 2, ...input); site = null; } catch (e) { error = e.name; }\nJSON.stringify({events, state: [bank.join(\",\"), Number(position), bank === alias, bank.capacity >= 12], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            "start",
+            "write-0",
+            "end"
+          ],
+          "state": [
+            "16,28,40,32",
+            28,
+            true,
+            true
+          ],
+          "site": "admission",
+          "error": "TypeError"
+        }
+      }
+    },
+    {
+      "id": "splice-locked",
+      "clause": "sec-typed-store-continuations",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst bank: [].<uint8> = [12,28,40,32];\nbank.reserve(12);\nconst alias: any = bank;\nlet ref position = bank[1];\nObject.defineProperty(bank, \"2\", {writable:false});\nObject.defineProperty(alias, \"constructor\", {value:{\n  get [Symbol.species]() { events.push(\"species\"); site = \"destination\"; return Array; }\n}});\nfunction* paste() {\n  events.push(\"start\");\n  yield 36;\n  alias[0] = 16;\n  events.push(\"write-0\");\n  yield 44;\n  events.push(\"end\"); site = \"admission\";\n}\nconst input: any = paste();\ntry { site = \"iterator\"; alias.splice(1, 2, ...input); site = null; } catch (e) { error = e.name; }\nJSON.stringify({events, state: [bank.join(\",\"), Number(position), bank === alias, bank.capacity >= 12], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            "start",
+            "write-0",
+            "end",
+            "species"
+          ],
+          "state": [
+            "16,36,40,32",
+            36,
+            true,
+            true
+          ],
+          "site": "destination",
+          "error": "TypeError"
+        }
+      }
+    },
+    {
+      "id": "splice-success",
+      "clause": "sec-prepare-array-insertion-arguments",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst bank: [].<uint8> = [12,28,40,32];\nbank.reserve(12);\nconst alias: any = bank;\nlet ref position = bank[1];\n\nObject.defineProperty(alias, \"constructor\", {value:{\n  get [Symbol.species]() { events.push(\"species\"); site = \"destination\"; return Array; }\n}});\nfunction* paste() {\n  events.push(\"start\");\n  yield 36;\n  alias[0] = 16;\n  events.push(\"write-0\");\n  yield 44;\n  events.push(\"end\"); site = \"admission\";\n}\nconst input: any = paste();\ntry { site = \"iterator\"; alias.splice(1, 2, ...input); site = null; } catch (e) { error = e.name; }\nJSON.stringify({events, state: [bank.join(\",\"), Number(position), bank === alias, bank.capacity >= 12], site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            "start",
+            "write-0",
+            "end",
+            "species"
+          ],
+          "state": [
+            "16,36,44,32",
+            36,
+            true,
+            true
+          ],
+          "site": null,
+          "error": null
+        }
+      }
+    },
+    {
+      "id": "released-pin",
+      "clause": "sec-reference-iteration",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst bank: [].<uint8> = [16,36,40,32];\nbank.reserve(12);\nconst dynamic: any = 999;\nfunction* samples() { for (const ref n of bank) yield n; }\nconst cursor = samples();\nevents.push(Number(cursor.next().value));\ncursor.return();\ntry { site = \"push\"; bank.push(dynamic); site = null; } catch (e) { error = e.name; }\nbank[1] = 20;\nevents.push(Number(bank[1]));\n\nbank.push(48);\nJSON.stringify({events, state: bank.join(\",\"), site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            16,
+            20
+          ],
+          "state": "16,20,40,32,48",
+          "site": "push",
+          "error": "RangeError"
+        }
+      }
+    },
+    {
+      "id": "suspended-pin",
+      "clause": "sec-reference-iteration",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst bank: [].<uint8> = [16,36,40,32];\nbank.reserve(12);\nconst dynamic: any = 999;\nfunction* samples() { for (const ref n of bank) yield n; }\nconst cursor = samples();\nevents.push(Number(cursor.next().value));\n\ntry { site = \"push\"; bank.push(dynamic); site = null; } catch (e) { error = e.name; }\nbank[1] = 20;\nevents.push(Number(bank[1]));\ncursor.return();\nbank.push(48);\nJSON.stringify({events, state: bank.join(\",\"), site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            16,
+            20
+          ],
+          "state": "16,20,40,32,48",
+          "site": "push",
+          "error": "TypeError"
+        }
+      }
+    },
+    {
+      "id": "relocation",
+      "clause": "sec-reference-liveness",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "const events = []; let site = null, error = null;\nconst bank: [].<uint8> = [8,24];\nlet ref first = bank[0];\nconst pair = bank.window.<2>(0);\nfirst = 16;\nevents.push(Number(pair[0]));\nbank.reserve(bank.capacity + 1);\ntry { site = \"reference\"; events.push(Number(first)); site = null; } catch (e) { error = e.name; }\ntry { events.push(Number(pair[0])); } catch (e) { events.push(e.name); }\nJSON.stringify({events, state: Number(bank[0]), site, error});",
+      "expected": {
+        "completion": "normal",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": null,
+        "result": {
+          "events": [
+            16,
+            "TypeError"
+          ],
+          "state": 16,
+          "site": "reference",
+          "error": "TypeError"
+        }
+      }
+    },
+    {
+      "id": "duplicate-binding",
+      "clause": "sec-typed-bindings",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "let x; let x;",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": false,
+        "diagnostic": null,
+        "errorClass": "SyntaxError",
+        "result": null
+      }
+    },
+    {
+      "id": "uninitialized-binding",
+      "clause": "sec-typed-bindings",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "script",
+      "source": "read(); let x; function read(){ return x; }",
+      "expected": {
+        "completion": "throw",
+        "bodyEntered": true,
+        "diagnostic": null,
+        "errorClass": "ReferenceError",
+        "result": null
+      }
+    },
+    {
+      "id": "live-forwarding",
+      "clause": "sec-typed-bindings",
+      "modes": [
+        "disabled",
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { x, update } from \"owner\"; const copy = x; update(); if (copy !== 7 || x !== 9) throw new Error();",
+        "owner": "export let x = 7; export function update() { x = 9; }"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main",
+          "owner"
+        ],
+        "bodyEntries": [
+          "owner",
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "typed-forwarding",
+      "clause": "sec-typed-bindings",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { x, update } from \"owner\"; const copy = x; update(); if (copy !== 7 || x !== 9) throw new Error();",
+        "owner": "export let x: uint8 = 7; export function update() { x = 9; }"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main",
+          "owner"
+        ],
+        "bodyEntries": [
+          "owner",
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    }
+  ]
+}

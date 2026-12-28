@@ -77,3 +77,12 @@ test('higher-kinded parameters, the iteration types, SIMD lanes and return-type 
   expect(evaluated('const v = float32x4(1, 2, 3, 4); String(v.wzyx);')).toBe('(4, 3, 2, 1)');
   expect(evaluated('function f(): uint32 { return 1; } function f(): string { return "two"; } const a: string = f(); String(a);')).toBe('two');
 });
+
+test('reactivity.md baseline preserves the original alias and committed prefix without consumers', () => {
+  expect(evaluated(`const a: [].<uint8> = [12, 28, 40, 32];
+    const old = a;
+    Object.defineProperty(a, "2", { writable: false });
+    let failure = "";
+    try { old.splice(1, 2, 36, 44); } catch (e) { failure = e.name; }
+    String([old === a, failure, a]);`)).toBe('true,TypeError,12,36,40,32');
+});
