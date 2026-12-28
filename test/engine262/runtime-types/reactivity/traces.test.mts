@@ -36,11 +36,11 @@ test('open, switch equal edges, edit, close twice, pull a retained memo', () => 
 });
 
 test('nested cart preview, same receipt and net-zero reversal', () => {
-  trace('cart', 'host.showTotal = n => out.push(n); host.preview = n => host.last = n; host.last = "�";',
+  trace('cart', 'host.showTotal = n => out.push(n); host.preview = n => host.last = n; host.last = "—";',
     `globalThis.ui = {bundle, set: () => { unit = 500; },
        reverse: () => Changes.group(() => { unit = 900; host.preview(due); unit = 450; })};`,
     ['', 'ui.bundle(3, 400)', 'ui.bundle(4, 300)', 'ui.set()', 'ui.bundle(1, 450)', 'ui.reverse()'],
-    '[host.last, out.join(" ? ")]');
+    '[host.last, out.join(" → ")]');
 });
 
 test('cyclic components recover even with catches inside the graph', () => {

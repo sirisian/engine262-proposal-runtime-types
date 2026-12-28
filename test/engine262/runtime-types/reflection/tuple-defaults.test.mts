@@ -59,7 +59,7 @@ test('properties use the same presence rule and defensive copy as tuple position
   expectThrownKind('Reflect.makeType({kind: "object", properties: [{name: "x", type: uint8, optional: true, initial: 300}]});', 'RangeError');
 });
 
-test('a builder supplies an evaluated Number without the declaration’s source text', () => {
+test('a builder supplies an evaluated Number without the declarationâ€™s source text', () => {
   expect(evaluated(`
     type A = [uint64 = 9007199254740993];
     const r = Reflect.getReflection(A);

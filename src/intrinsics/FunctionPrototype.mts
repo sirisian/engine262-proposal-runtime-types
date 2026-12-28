@@ -169,7 +169,7 @@ export function* FunctionProto_call(inputs: Arguments, { thisValue }: FunctionCa
   if (!IsCallable(func)) {
     return Throw.TypeError("Expected 'this' value to be a function but got $1", func);
   }
-  // Steps 3–4 forward the argument occurrences following the receiver.
+  // Steps 3â€“4 forward the argument occurrences following the receiver.
   ForwardArgumentResults(inputs, argList, -1);
   // 5. Perform PrepareForTailCall().
   PrepareForTailCall();

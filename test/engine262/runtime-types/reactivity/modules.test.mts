@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { observeModuleGraph } from '../module-observer.mts';
 import { TestHost } from './driver.mts';
 
-test('live ref exports through named, namespace and default aliases preserve the exporter’s authority', () => {
+test('live ref exports through named, namespace and default aliases preserve the exporterâ€™s authority', () => {
   const h = new TestHost().load(`import { memo as lazy } from "bridge";
     import snap, { current, edit, redirect } from "state";
     import live, * as ns from "bridge";
@@ -37,7 +37,7 @@ test('the standard module is shared per realm and remains separate from std:type
   expect(h.evaluate('saved.memo').Value === other.evaluate('saved.memo').Value).toBe(false);
 });
 
-test('an import cannot rebind or assign the exporter’s location', async () => {
+test('an import cannot rebind or assign the exporterâ€™s location', async () => {
   for (const store of ['current = 2;', 'ref current = y;']) {
     const result = await observeModuleGraph({ main: 'import { current } from "s"; let y = 3;' + store,
       s: 'let x = 1; export let ref current = x;' });

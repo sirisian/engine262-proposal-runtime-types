@@ -81,7 +81,7 @@ test('an erased callee or discriminator can use an established key, without re-c
   expect(observeScript(group + `const k=${fresh};f(k,uint8(2));`)).toMatchObject(refused);
 });
 
-test('an erased call retains the winner’s declaration even inside an unrelated same-named activation', () => {
+test('an erased call retains the winnerâ€™s declaration even inside an unrelated same-named activation', () => {
   expect(evaluated(group + `function outer<T:type>(){const q:any=f;return q(${typed},uint8(2));}outer.<uint16>();`)).toBe(small);
   expect(evaluated(types + `function outer<T:type>(){${explicit}${other}
     const y=f.<uint8>;return y(${typed},"ok");}outer.<uint16>();`)).toBe(small);
@@ -345,7 +345,7 @@ test('the original group is available through an earlier copy and unavailable af
     .toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
 });
 
-test('a re-export keeps the producer’s result parameter and bound', async () => {
+test('a re-export keeps the producerâ€™s result parameter and bound', async () => {
   expect(await observeModuleGraph({
     api: boundedGroup + 'export {f};',
     bridge: 'export {f} from "api";',
