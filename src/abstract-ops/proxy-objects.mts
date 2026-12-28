@@ -1,3 +1,4 @@
+import { collecting, refused } from '../reactivity/collector.mts';
 import { ConstructViewOfResult, RetainReadConstructView } from '../type-system/result-dependencies.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import {
@@ -122,6 +123,7 @@ function requiredMemberOf(O: { RuntimeType?: TypeRecord }, P: Value): boolean {
 const InternalMethods = {
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-getprototypeof */
   * GetPrototypeOf() {
+    if (collecting()) return refused();
     const O = this;
 
     const handler = O.ProxyHandler;
@@ -150,6 +152,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-setprototypeof-v */
   * SetPrototypeOf(V) {
+    if (collecting()) return refused();
     const O = this;
 
     Assert(V instanceof ObjectValue || V instanceof NullValue);
@@ -179,6 +182,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-isextensible */
   * IsExtensible() {
+    if (collecting()) return refused();
     const O = this;
 
     const handler = O.ProxyHandler;
@@ -200,6 +204,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-preventextensions */
   * PreventExtensions() {
+    if (collecting()) return refused();
     const O = this;
 
     const handler = O.ProxyHandler;
@@ -223,6 +228,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-getownproperty-p */
   * GetOwnProperty(P) {
+    if (collecting()) return refused();
     const O = this;
 
     // 1. Assert: IsPropertyKey(P) is true.
@@ -313,6 +319,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-defineownproperty-p-desc */
   * DefineOwnProperty(P, Desc, choices) {
+    if (collecting()) return refused();
     const O = this;
 
     // 1. Assert: IsPropertyKey(P) is true.
@@ -398,6 +405,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-hasproperty-p */
   * HasProperty(P) {
+    if (collecting()) return refused();
     const O = this;
 
     Assert(IsPropertyKey(P));
@@ -439,6 +447,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-get-p-receiver */
   * Get(P, Receiver) {
+    if (collecting()) return refused();
     const O = this;
 
     Assert(IsPropertyKey(P));
@@ -485,6 +494,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-set-p-v-receiver */
   * Set(P, V, Receiver, choices) {
+    if (collecting()) return refused();
     const O = this;
 
     Assert(IsPropertyKey(P));
@@ -538,6 +548,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-delete-p */
   * Delete(P) {
+    if (collecting()) return refused();
     const O = this;
 
     // 1. Assert: IsPropertyKey(P) is true.
@@ -592,6 +603,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-ownpropertykeys */
   * OwnPropertyKeys() {
+    if (collecting()) return refused();
     const O = this;
 
     const handler = O.ProxyHandler;
@@ -668,6 +680,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-call-thisargument-argumentslist */
   * Call(thisArgument, argumentsList) {
+    if (collecting()) return refused();
     const O = this;
 
     const handler = O.ProxyHandler;
@@ -699,6 +712,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-construct-argumentslist-newtarget */
   * Construct(argumentsList, newTarget) {
+    if (collecting()) return refused();
     const O = this;
 
     const handler = O.ProxyHandler;

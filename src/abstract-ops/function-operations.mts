@@ -1,3 +1,4 @@
+import { collecting, forbiddenNative, refused, session } from '../reactivity/collector.mts';
 import { IsDefaultArraySpeciesFunction } from '../type-system/array-intrinsics.mts';
 import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, InTypeComputation, IsBudgetExhausted, CurrentTypeComputationSubject } from '../type-system/budget.mts';
@@ -628,6 +629,8 @@ export function* FunctionCallSlot(this: FunctionObject, thisArgument: Value, arg
 
   // 1. Assert: F is an ECMAScript function object.
   Assert(isECMAScriptFunctionObject(F));
+  if (collecting() && (F.Realm !== session().realm || F.ECMAScriptCode?.type.startsWith('Async')
+    || F.ECMAScriptCode?.parent?.type.startsWith('Async'))) return refused();
   // proposal-runtime-types #sec-contextual-types: the call's contextual type,
   // handed over by EvaluateCall, is taken at the callee's entry and carried to
   // its body, whose inference reads it before the arguments.
@@ -1112,6 +1115,7 @@ function BuiltinFunctionConstruct(this: BuiltinFunctionObject, argumentsList: Ar
 const { apply } = Reflect;
 /** https://tc39.es/ecma262/#sec-builtincallorconstruct */
 function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value | 'uninitialized', argumentsListInput: Arguments, newTarget: FunctionObject | UndefinedValue): ValueEvaluator {
+  if (forbiddenNative(F, thisArgument, argumentsListInput)) return refused();
   let argumentsList = argumentsListInput;
   // A context handed to a built-in is consumed and dropped, so a user function
   // the built-in calls in turn (`arr.map(f)`) does not read the position of

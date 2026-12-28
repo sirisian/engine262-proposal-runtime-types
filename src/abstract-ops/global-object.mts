@@ -1,3 +1,4 @@
+import { external, refused } from '../reactivity/collector.mts';
 import { ExecutionContext } from '../execution-context/ExecutionContext.mts';
 import { MarkInheritedChecked } from '../type-system/checked-code.mts';
 import { JSStringValue, Value } from '../value.mts';
@@ -255,6 +256,9 @@ export function* PerformEval(x: Value, strictCaller: boolean, direct: boolean, c
 export function* EvalDeclarationInstantiation(body: ParseNode.ScriptBody, varEnv: EnvironmentRecord, lexEnv: DeclarativeEnvironmentRecord, privateEnv: PrivateEnvironmentRecord | null, strict: boolean): PlainEvaluator {
   // 1. Let varNames be the VarDeclaredNames of body.
   const varNames = VarDeclaredNames(body);
+  // A read-only indirect eval may observe global bindings. Guard injection
+  // before creating any binding in an existing variable environment.
+  if (varNames.length && external(varEnv)) return refused();
   // 2. Let varDeclarations be the VarScopedDeclarations of body.
   const varDeclarations = VarScopedDeclarations(body);
   // 3. If strict is false, then

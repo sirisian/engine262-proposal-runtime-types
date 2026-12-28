@@ -1,3 +1,4 @@
+import { collecting, refused } from '../reactivity/collector.mts';
 import { AdmitGeneratorReturn, EnforceYieldType, EnforceDelegatedYield, IsAdmittedGeneratorReturn } from '../abstract-ops/runtime-types.mts';
 import { ObjectValue, Value } from '../value.mts';
 import {
@@ -34,6 +35,9 @@ import { surroundingAgent,
 //     `yield` AssignmentExpression
 //     `yield` `*` AssignmentExpression
 export function* Evaluate_YieldExpression({ hasStar, AssignmentExpression }: ParseNode.YieldExpression): YieldEvaluator {
+  // A fresh local generator may yield to its synchronous caller. Suspending
+  // the captured declaration itself would leave the reader stack installed.
+  if (collecting() && !surroundingAgent.runningExecutionContext.Generator) return refused();
   if (hasStar) {
     // 1. Let generatorKind be GetGeneratorKind().
     const generatorKind = GetGeneratorKind();

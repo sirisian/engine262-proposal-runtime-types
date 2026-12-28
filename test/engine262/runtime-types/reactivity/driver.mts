@@ -2,7 +2,7 @@ import { deepStrictEqual } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { observeScript } from '../harness.mts';
 import { observeModuleGraph } from '../module-observer.mts';
-import { Agent, EnsureCompletion, ManagedRealm, runJobOn, setSurroundingAgent } from '#self';
+import { Agent, EnsureCompletion, FinishLoadingImportedModule, ManagedRealm, runJobOn, setSurroundingAgent } from '#self';
 
 type Mode = 'disabled' | 'automatic';
 type Scenario = {
@@ -70,6 +70,58 @@ export class TestHost {
   evaluate(source: string) {
     setSurroundingAgent(this.agent);
     return EnsureCompletion(this.realm.evaluateScriptSkipDebugger(source));
+  }
+
+  /** Stop at module settlement, before dequeuing the first delivery. */
+  load(source: string, dependencies: Record<string, string> = {}, entry = 'main') {
+    setSurroundingAgent(this.agent);
+    const sources: Record<string, string> = { './reactivity.js': fixture('reactivity.js.txt'), ...dependencies, [entry]: source };
+    const modules = new Map<string, ReturnType<ManagedRealm['compileModule']>>();
+    const compile = (key: string) => {
+      const cached = modules.get(key);
+      if (cached) return cached;
+      if (!Object.hasOwn(sources, key)) throw new Error('Unexpected host request for ' + key);
+      const compiled = this.realm.compileModule(sources[key], { specifier: key });
+      modules.set(key, compiled);
+      return compiled;
+    };
+    this.agent.hostDefinedOptions.hostHooks ??= {};
+    this.agent.hostDefinedOptions.hostHooks.HostLoadImportedModule = (referrer, request, _options, payload) => {
+      FinishLoadingImportedModule(referrer, request, payload, compile(request.Specifier));
+    };
+    const main = compile(entry);
+    if (main.Type === 'throw') throw new Error(String(main.Value));
+    let complete = false;
+    let error;
+    // Keep the embedding context until evaluateModule returns. Its automatic
+    // runOnce then leaves bootstrap and application jobs for our manual loop.
+    const pop = this.realm.pushTopContext();
+    try {
+      this.realm.evaluateModule(main.Value, undefined, (outcome) => {
+        const c = EnsureCompletion(outcome);
+        complete = true;
+        if (c.Type === 'throw') error = c.Value;
+        else if (c.Value.PromiseState === 'rejected') error = c.Value.PromiseResult;
+        else if (c.Value.PromiseState !== 'fulfilled') throw new Error('Unsettled module');
+      });
+    } finally {
+      pop?.();
+    }
+    for (let i = 0; !complete && i < 1000 && this.step(); i += 1) { /* stop before delivery */ }
+    if (!complete) throw new Error('No module completion');
+    if (error) throw new Error((error as { HostDefinedMessageString?: string }).HostDefinedMessageString ?? String(error));
+    return this;
+  }
+
+  command(source: string) {
+    const c = this.evaluate(source);
+    if (c.Type === 'throw') throw new Error(String(c.Value) + ' in ' + source);
+  }
+
+  sample(expression = 'out'): unknown {
+    const c = this.evaluate('JSON.stringify(' + expression + ');');
+    if (c.Type === 'throw') throw new Error(String(c.Value) + ' in ' + expression);
+    return JSON.parse((c.Value as { stringValue(): string }).stringValue());
   }
 
   step(): boolean {
@@ -186,4 +238,10 @@ export class TestHost {
       return true;
     };
   }
+}
+
+export function mount(body: string, setup = '') {
+  const host = new TestHost();
+  host.command('globalThis.out = []; globalThis.host = {};' + setup);
+  return host.load('import { memo, effect, Changes, isCycle } from "std:reactivity";\n' + body);
 }

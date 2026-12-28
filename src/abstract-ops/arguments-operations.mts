@@ -1,3 +1,4 @@
+import { allowRead, read, external, refused } from '../reactivity/collector.mts';
 import {
   Q, X, BoundNames, surroundingAgent,
   JSStringSet, type Mutable, type ParseNode,
@@ -90,6 +91,7 @@ const ArgumentExoticObject = {
     return Value.true;
   },
   * Get(P, Receiver) {
+    read(this, P);
     const args = this;
     const map = args.ParameterMap;
     const isMapped = X(HasOwnProperty(map, P));
@@ -100,6 +102,7 @@ const ArgumentExoticObject = {
     }
   },
   * Set(P, V, Receiver) {
+    if (external(this)) return refused();
     const args = this;
     let isMapped;
     let map;
@@ -168,6 +171,7 @@ function MakeArgGetter(name: JSStringValue, env: EnvironmentRecord) {
   const getter = X(CreateBuiltinFunction(getterClosure, 0, Value(''), ['Name', 'Env']));
   // 3. NOTE: getter is never directly accessible to ECMAScript code.
   // 4. Return getter.
+  allowRead(getter);
   return getter;
 }
 

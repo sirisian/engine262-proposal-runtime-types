@@ -1,8 +1,14 @@
 import { callCallback } from '../utils/callback.mts';
 import {
-  AbruptCompletion, Assert, ClearKeptObjects, ExecutionContext, type GCMarker, type Job, type Markable, ThrowCompletion, Value, type ValueEvaluator, skipDebugger, surroundingAgent,
+  AbruptCompletion, Assert, ClearKeptObjects, ExecutionContext, type Agent, type GCMarker, type Job, type Markable, ThrowCompletion, Value, type ValueEvaluator, skipDebugger, surroundingAgent,
 } from '#self';
 
+
+// Manual and automatic jobs use the same embedding hook. A reactive batch
+// can report several independent failures after draining its callbacks.
+export function reportJobError(agent: Agent, error: Value) {
+  agent.hostDefinedOptions.uncaughtExceptionTrackers?.forEach((tracker) => tracker(error));
+}
 
 /** https://tc39.es/ecma262/#sec-jobs */
 export function runSingleJobInQueue(job: Job, onError: (error: Value) => void, finished: () => void) {

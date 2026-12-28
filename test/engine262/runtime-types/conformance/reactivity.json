@@ -560,6 +560,72 @@
         "errorClass": null,
         "diagnostic": null
       }
+    },
+    {
+      "id": "memo-demand",
+      "clause": "sec-initialize-memo",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle } from \"std:reactivity\";\nlet a = 7, b = 7, left = true;\n@memo const selected = left ? a : b;\nconst pulls = [selected]; left = false; pulls.push(selected);\na = 8; pulls.push(selected); b = 9; pulls.push(selected); b = 10; pulls.push(selected);\nif (JSON.stringify(pulls) !== '[7,7,7,9,10]') throw \"demand\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "cycle-repair",
+      "clause": "sec-reactive-collection",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle } from \"std:reactivity\";\nlet connected = true;\n@memo const a = connected ? b : 4;\n@memo const b = a + 1;\nlet failure;\ntry { a; } catch (e) { failure = e; }\nif (!isCycle(failure)) throw \"missing cycle\";\nconnected = false;\nif (b !== 5) throw \"missing repair\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "group-preview",
+      "clause": "sec-reactive-delivery",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle } from \"std:reactivity\";\nlet n = 1;\n@memo const twice = n * 2;\nconst stop = effect(() => twice, () => { throw \"inline delivery\"; });\nconst preview = Changes.group(() => { n = 4; const at = twice; n = 1; return at; });\nstop(); stop();\nif (preview !== 8 || twice !== 2) throw \"preview\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
     }
   ]
 }

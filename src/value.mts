@@ -1,3 +1,4 @@
+import { allocated, collecting, refused, external } from './reactivity/collector.mts';
 import type { NumericStoreInput, StoreAdmission } from './type-system/store-admission.mts';
 import type { ConstructionSelections } from './type-system/result-dependencies.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, type TupleStorageShape } from './type-system/tuple-storage.mts';
@@ -1039,6 +1040,13 @@ export interface ObjectInternalMethods<Self> {
 type ObjectSlotReturn = {
   [key in keyof ObjectInternalMethods<ObjectValue>]: ReturnType<NonNullable<ObjectInternalMethods<ObjectValue>[key]>>
 };
+// Buffer and layout views may have aliases with writers outside the ordinary
+// descriptor protocol. Check on internal reads as well as source-level Get.
+function uncoveredStorage(object: ObjectValue) {
+  return collecting() && (ArrayViewBackingOf(object) || ArraySpanBackingOf(object)
+    || SoAStorageOf(object) || SoAElementBackingOf(object) || PlacementBackingOf(object));
+}
+
 /** https://tc39.es/ecma262/#sec-object-type */
 export class ObjectValue extends Value implements ObjectInternalMethods<ObjectValue> {
   declare readonly type: 'Object'; // defined on prototype by static block
@@ -1059,6 +1067,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
     this.ConstructedBy = [];
     this.properties = new PropertyKeyMap();
     this.internalSlotsList = internalSlotsList;
+    allocated(this);
     surroundingAgent.debugger_markObjectCreated(this);
   }
 
@@ -1071,6 +1080,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
 
   // eslint-disable-next-line require-yield
   * SetPrototypeOf(V: ObjectValue | NullValue): ObjectSlotReturn['SetPrototypeOf'] {
+    if (external(this)) return refused();
     Q(surroundingAgent.debugger_tryTouchDuringPreview(this));
     return OrdinarySetPrototypeOf(this as unknown as OrdinaryObject, V);
   }
@@ -1082,12 +1092,14 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
 
   // eslint-disable-next-line require-yield
   * PreventExtensions(): ObjectSlotReturn['PreventExtensions'] {
+    if (external(this)) return refused();
     Q(surroundingAgent.debugger_tryTouchDuringPreview(this));
     return OrdinaryPreventExtensions(this as unknown as OrdinaryObject);
   }
 
   // eslint-disable-next-line require-yield
   * GetOwnProperty(P: PropertyKeyValue): ObjectSlotReturn['GetOwnProperty'] {
+    if (uncoveredStorage(this)) return refused();
     // #sec-readonly-span-type: a read-only handle onto an inline element has
     // the element's properties. A field that is itself stored inline is handed
     // out read-only in turn, so the rule holds at any depth of nesting.
@@ -1207,6 +1219,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
   }
 
   * HasProperty(P: PropertyKeyValue): ObjectSlotReturn['HasProperty'] {
+    if (uncoveredStorage(this)) return refused();
     // The presence of a synthetic window index follows from its bounds.
     // OrdinaryHasProperty would fetch its descriptor and run a borrowed
     // getter before the actual Get (including in filter, slice and concat).
@@ -1226,6 +1239,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
   }
 
   * Get(P: PropertyKeyValue, Receiver: Value): ObjectSlotReturn['Get'] {
+    if (uncoveredStorage(this)) return refused();
     // OrdinaryGet asks for a descriptor, which for an in-range window
     // already reads the backing. Read the synthetic index just once, even
     // when the underlying array acquired a getter since window creation.

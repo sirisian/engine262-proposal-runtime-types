@@ -1,4 +1,5 @@
 import { callCallback } from '../utils/callback.mts';
+import { reportJobError } from './job-queue.mts';
 import {
   Agent,
   type GCMarker, type Job, type Markable,
@@ -151,7 +152,7 @@ export abstract class AbstractEventLoop implements EventLoop {
 
       let currentJobSyncFinished = true;
       runSingleJobInQueue(job, (error) => {
-        this.surroundingAgent.hostDefinedOptions.uncaughtExceptionTrackers?.forEach((tracker) => tracker(error));
+        reportJobError(this.surroundingAgent, error);
       }, () => {
         if (currentJobSyncFinished) {
           previousJobSyncFinished = true;

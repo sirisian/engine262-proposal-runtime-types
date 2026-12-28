@@ -1,3 +1,4 @@
+import { relocated } from '../reactivity/collector.mts';
 import { CheckArrayLengthChange, isArrayExoticObject, SetArrayMove, BeginArrayInsertion, SetArrayInsertion, FinishArrayInsertion, BeginArrayRemoval, SetArrayRemoval, DeleteArrayRemoval, FinishArrayRemoval } from '../abstract-ops/array-objects.mts';
 import { TupleStorageTypeAt, TupleCopyPositions, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
@@ -469,6 +470,7 @@ function* ArrayProto_reserve([n = Value.undefined]: Arguments, { thisValue }: Fu
   }
   O.TypedCapacity = wanted;
   O.TypedGeneration = (O.TypedGeneration ?? 0) + 1;
+  relocated(O);
   return Value.undefined;
 }
 
@@ -505,6 +507,7 @@ function* ArrayProto_shrinkToFit(_args: Arguments, { thisValue }: FunctionCallCo
   }
   O.TypedCapacity = len;
   O.TypedGeneration = (O.TypedGeneration ?? 0) + 1;
+  relocated(O);
   return Value.undefined;
 }
 

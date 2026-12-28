@@ -1,3 +1,4 @@
+import { read, readKeys, keysChanged, changed, inherited, prototypeChanged, external, refused } from '../reactivity/collector.mts';
 import { HasIndexDomains, IndexDefinitionType } from '../type-system/indexed-storage.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
 import type { StoreAdmission } from '../type-system/store-admission.mts';
@@ -104,6 +105,7 @@ export function OrdinarySetPrototypeOf(O: OrdinaryObject, V: ObjectValue | NullV
   const inherited = PlanInheritedPrototypeChange(O, V);
   if (inherited === false) return Value.false;
   O.Prototype = V;
+  prototypeChanged(O);
   CommitNominalPrototypeChange(changes);
   CommitInheritedStorageChanges(inherited);
   return Value.true;
@@ -122,6 +124,7 @@ export function OrdinaryPreventExtensions(O: OrdinaryObject) {
 
 // 9.1.5.1 OrdinaryGetOwnProperty
 export function OrdinaryGetOwnProperty(O: ObjectValue, P: PropertyKeyValue) {
+  read(O, P);
   Assert(IsPropertyKey(P));
 
   if (!O.properties.has(P)) {
@@ -211,6 +214,7 @@ function* DefineIndexedProperty(object: OrdinaryObject, key: PropertyKeyValue, d
 
 // 9.1.6.1 OrdinaryDefineOwnProperty
 export function* OrdinaryDefineOwnProperty(O: ObjectValue, P: PropertyKeyValue, Desc: Descriptor, choices?: ConstructionSelections, admission?: StoreAdmission): ValueEvaluator<BooleanValue> {
+  if (external(O)) return refused();
   if (surroundingAgent.feature('runtime-types') && HasIndexDomains(O)) {
     const before = O.properties.get(P);
     if ((Desc.Enumerable ?? before?.Enumerable) === Value.true && before?.Enumerable !== Value.true) {
@@ -344,6 +348,14 @@ export function ValidateAndApplyPropertyDescriptor(O: ObjectValue | UndefinedVal
   // write or accessor replacement supplies no old evidence, even for SameValue.
   if (result === Value.true && O instanceof ObjectValue) {
     const committed = O.properties.get(P as PropertyKeyValue);
+    if (previous !== committed) {
+      if (previous && committed && previous.Writable === committed.Writable
+          && previous.Enumerable === committed.Enumerable && previous.Configurable === committed.Configurable
+          && previous.Getter === committed.Getter && previous.Setter === committed.Setter) {
+        changed(O, P, previous.Value, committed.Value);
+      } else changed(O, P);
+      if (!previous || !committed || previous.Enumerable !== committed.Enumerable) keysChanged(O);
+    }
     if (previous && committed && previous !== committed && Desc.Value === undefined
         && IsDataDescriptor(previous) && IsDataDescriptor(committed)) {
       TransferResultDependency(previous, committed);
@@ -481,12 +493,14 @@ function ValidateAndApplyPropertyDescriptorUnobserved(O: ObjectValue | Undefined
 
 // 9.1.7.1 OrdinaryHasProperty
 export function* OrdinaryHasProperty(O: ObjectValue, P: PropertyKeyValue): ValueEvaluator<BooleanValue> {
+  read(O, P);
   Assert(IsPropertyKey(P));
 
   const hasOwn = Q(yield* O.GetOwnProperty(P));
   if (!(hasOwn instanceof UndefinedValue)) {
     return Value.true;
   }
+  inherited(O);
   const parent = Q(yield* O.GetPrototypeOf());
   if (!(parent instanceof NullValue)) {
     return Q(yield* parent.HasProperty(P));
@@ -496,6 +510,7 @@ export function* OrdinaryHasProperty(O: ObjectValue, P: PropertyKeyValue): Value
 
 // 9.1.8.1
 export function* OrdinaryGet(O: ObjectValue, P: PropertyKeyValue, Receiver: Value): ValueEvaluator {
+  read(O, P);
   Assert(IsPropertyKey(P));
 
   // #sec-typed-classes: a field with no initializer whose type has no default is uninitialized
@@ -509,6 +524,7 @@ export function* OrdinaryGet(O: ObjectValue, P: PropertyKeyValue, Receiver: Valu
 
   const desc = Q(yield* O.GetOwnProperty(P));
   if (desc instanceof UndefinedValue) {
+    inherited(O);
     const parent = Q(yield* O.GetPrototypeOf());
     if (parent instanceof NullValue) {
       return Value.undefined;
@@ -537,6 +553,7 @@ export function* OrdinaryGet(O: ObjectValue, P: PropertyKeyValue, Receiver: Valu
 
 // 9.1.9.1 OrdinarySet
 export function* OrdinarySet(O: ObjectValue, P: PropertyKeyValue, V: Value, Receiver: Value, choices?: ConstructionSelections, admission?: StoreAdmission) {
+  if (Receiver instanceof ObjectValue && external(Receiver)) return refused();
   Assert(IsPropertyKey(P));
   if (!OrdinaryDataReadSupported(O)) admission = undefined;
   const ownDesc = Q(yield* O.GetOwnProperty(P));
@@ -549,6 +566,7 @@ export function* OrdinarySetWithOwnDescriptor(O: ObjectValue, P: PropertyKeyValu
 
   if (ownDesc instanceof UndefinedValue) {
     if (O.GetPrototypeOf !== ObjectValue.prototype.GetPrototypeOf) admission = undefined;
+    inherited(O);
     const parent = Q(yield* O.GetPrototypeOf());
     if (!(parent instanceof NullValue)) {
       // Only ordinary internal delegation carries successful admission. A Proxy
@@ -618,6 +636,7 @@ export function* OrdinarySetWithOwnDescriptor(O: ObjectValue, P: PropertyKeyValu
 
 // 9.1.10.1 OrdinaryDelete
 export function* OrdinaryDelete(O: ObjectValue, P: PropertyKeyValue): ValueEvaluator<BooleanValue> {
+  if (external(O)) return refused();
   Assert(IsPropertyKey(P));
   const desc = Q(yield* O.GetOwnProperty(P));
   if (desc instanceof UndefinedValue) {
@@ -631,6 +650,8 @@ export function* OrdinaryDelete(O: ObjectValue, P: PropertyKeyValue): ValueEvalu
       RemoveArrayElementIdentity(O, P.stringValue());
     }
     O.properties.delete(P);
+    keysChanged(O);
+    changed(O, P);
     CommitInheritedStorageChanges(inherited);
     RefreshNominalRestDependencies(O, P as PropertyKeyValue);
     return Value.true;
@@ -640,6 +661,7 @@ export function* OrdinaryDelete(O: ObjectValue, P: PropertyKeyValue): ValueEvalu
 
 // 9.1.11.1
 export function OrdinaryOwnPropertyKeys(O: ObjectValue) {
+  readKeys(O);
   const keys: PropertyKeyValue[] = [];
 
   // For each own property key P of O that is an array index, in ascending numeric index order, do

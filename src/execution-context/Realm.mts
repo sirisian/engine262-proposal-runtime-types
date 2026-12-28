@@ -1,3 +1,4 @@
+import { rememberOperations } from '../reactivity/collector.mts';
 import { bootstrapWhere } from '../intrinsics/Where.mts';
 import { RememberWhereLibrary } from '../type-system/where-predicates.mts';
 import { RememberFragmentBuiltIns } from '../type-system/fragment-library.mts';
@@ -343,6 +344,7 @@ export function CreateIntrinsics(realmRec: Realm) {
 
   AddRestrictedFunctionProperties(intrinsics['%Function.prototype%'], realmRec);
 
+  if (surroundingAgent.feature('runtime-types')) rememberOperations(realmRec);
   RememberLibraryOperations(realmRec);
   RememberWhereLibrary(realmRec);
   RememberFragmentBuiltIns(realmRec);

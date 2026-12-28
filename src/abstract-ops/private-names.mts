@@ -1,3 +1,4 @@
+import { external, refused, read, changed } from '../reactivity/collector.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { ObjectValue, PrivateName, Value } from '../value.mts';
 import { Q, X } from '../completion.mts';
@@ -52,6 +53,7 @@ export function* PrivateGet(O: ObjectValue, P: PrivateName) {
   }
   // 3. If entry.[[Kind]] is field or method, then
   if (entry.Kind === 'field' || entry.Kind === 'method') {
+    read(O, P);
     // a. Return entry.[[Value]].
     return entry.Value!;
   }
@@ -68,6 +70,7 @@ export function* PrivateGet(O: ObjectValue, P: PrivateName) {
 }
 
 export function* PrivateSet(O: ObjectValue, P: PrivateName, value: Value, choices?: ConstructionSelections) {
+  if (external(O)) return refused();
   // 1. Let entry be ! PrivateElementFind(P, O).
   const entry = X(PrivateElementFind(P, O));
   // 2. If entry is empty, throw a TypeError exception.
@@ -105,10 +108,12 @@ export function* PrivateSet(O: ObjectValue, P: PrivateName, value: Value, choice
     if (surroundingAgent.feature('runtime-types') && typeObject !== undefined) {
       // a. Set entry.[[Value]] to the value of the type to be used.
       entry.Value = Q(yield* RequireType(value, typeObject.TypeRecord as never, undefined, choices));
+      changed(O, P);
       return;
     }
     // a. Set entry.[[Value]] to value.
     entry.Value = value;
+    changed(O, P);
   } else if (entry.Kind === 'method') { // 4. Else if entry.[[Kind]] is method, then
     // a. Throw a TypeError exception.
     return Throw.TypeError('Private method $1 cannot be set', P);

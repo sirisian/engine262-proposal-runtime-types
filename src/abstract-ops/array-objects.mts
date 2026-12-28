@@ -1,3 +1,4 @@
+import { external, refused, relocated } from '../reactivity/collector.mts';
 import type { ArrayStoreInput, NumericStoreInput } from '../type-system/store-admission.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, TupleLengthRange, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { IsLengthPinned } from '../type-system/reference-loop.mts';
@@ -83,6 +84,7 @@ function CheckArrayIndexGrowth(owner: ObjectValue, key: PropertyKeyValue): Throw
 const InternalMethods = {
   /** https://tc39.es/ecma262/#sec-array-exotic-objects-defineownproperty-p-desc */
   * DefineOwnProperty(P, Desc, choices, admission): ValueEvaluator<BooleanValue> {
+    if (external(this)) return refused();
     const array = this;
 
     Assert(IsPropertyKey(P));
@@ -470,6 +472,7 @@ function* GrowInitializedArray(array: OrdinaryObject, oldLen: number, newLen: nu
   if (newLen > capacity) {
     backing.TypedCapacity = Math.max(newLen, capacity * 2, 4);
     backing.TypedGeneration = (backing.TypedGeneration ?? 0) + 1;
+    relocated(backing);
   }
   return Value.true;
 }

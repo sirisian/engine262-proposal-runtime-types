@@ -1,3 +1,4 @@
+import { allocated, changed, external, read, refused } from '../reactivity/collector.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { InvalidateParameterConstruction } from '../type-system/result-dependencies.mts';
 import { AbstractModuleRecord } from '../modules.mts';
@@ -57,6 +58,7 @@ export abstract class EnvironmentRecord {
   readonly OuterEnv: EnvironmentRecord | null;
 
   constructor(outerEnv: EnvironmentRecord | null) {
+    allocated(this);
     this.OuterEnv = outerEnv;
   }
 
@@ -87,6 +89,7 @@ export abstract class EnvironmentRecord {
 }
 
 interface DeclarativeEnvironmentBinding {
+  memo?: import('../reactivity/memo.mts').Memo;
   /**
    * proposal-runtime-types #sec-typed-bindings: a binding's annotation is
    * "checked against its initializer and against every later assignment", so
@@ -192,6 +195,7 @@ export function CreateRefBinding(envRec: DeclarativeEnvironmentRecord, N: JSStri
       this.refLocation?.mark(m);
     },
   });
+  changed(envRec, N);
 }
 
 /**
@@ -204,7 +208,9 @@ export function RebindRefBinding(envRec: DeclarativeEnvironmentRecord, N: JSStri
   if (binding === undefined || binding.refLocation === undefined || binding.refMutable !== true) {
     return false;
   }
+  if (external(envRec)) return false;
   binding.refLocation = location;
+  changed(envRec, N);
   return true;
 }
 
@@ -312,6 +318,7 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
 
   /** https://tc39.es/ecma262/#sec-declarative-environment-records-hasbinding-n */
   * HasBinding(N: JSStringValue) {
+    read(this, N);
     // 1. Let envRec be the declarative Environment Record for which the method was invoked.
     const envRec = this;
     // 2. If envRec has a binding for the name that is the value of N, return true.
@@ -341,8 +348,10 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
       mark(m: GCMarker) {
         m(this.value);
         m(this.declaredClass);
+        this.memo?.mark(m);
       },
     });
+    changed(this, N);
     //  4. Return NormalCompletion(empty).
     return NormalCompletion(undefined);
   }
@@ -365,8 +374,10 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
       mark(m) {
         m(this.value);
         m(this.declaredClass);
+        this.memo?.mark(m);
       },
     });
+    changed(this, N);
     // 4. Return NormalCompletion(empty).
     return NormalCompletion(undefined);
   }
@@ -382,6 +393,7 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
     binding.value = V;
     // 4. Record that the binding for N in envRec has been initialized.
     binding.initialized = true;
+    changed(this, N);
     // 5. Return NormalCompletion(empty).
     return NormalCompletion(undefined);
   }
@@ -392,6 +404,7 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
     // 1. Let envRec be the declarative Environment Record for which the method was invoked.
     const envRec = this;
     // 2. If envRec does not have a binding for N, then
+    if (external(envRec)) return refused();
     if (!envRec.bindings.has(N)) {
       // a. If S is true, throw a ReferenceError exception.
       if (S === Value.true) {
@@ -432,7 +445,9 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
     // 5. Else if the binding for N in envRec is a mutable binding, change its bound value to V.
     if (binding.mutable === true) {
       InvalidateParameterConstruction(binding);
+      const previous = binding.value;
       binding.value = V;
+      changed(this, N, previous, V);
     } else {
       // a. Assert: This is an attempt to change the value of an immutable binding.
       // b. If S is true, throw a TypeError exception.
@@ -454,6 +469,8 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
     // proposal-runtime-types (references extension): a read of a ref binding
     // dereferences to the storage location it aliases, so the referent's current
     // value is returned and the reference itself is never observable.
+    read(this, N);
+    if (binding.memo && binding.initialized) return yield* binding.memo.pull();
     if (binding.refLocation !== undefined) {
       return yield* ReadThroughRefLocation(binding.refLocation);
     }
@@ -477,7 +494,9 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
       return Value.false;
     }
     // 4. Remove the binding for N from envRec.
+    if (external(envRec)) return refused();
     envRec.bindings.delete(N);
+    changed(this, N);
     // 5. Return true.
     return Value.true;
   }
@@ -502,7 +521,7 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
 
   // NON-SPEC
   override mark(m: GCMarker) {
-    // TODO(ts): this function does not call super.mark(). is it a mistake?
+    super.mark(m);
     m(this.bindings);
   }
 }
@@ -664,6 +683,7 @@ export class ModuleEnvironmentRecord extends DeclarativeEnvironmentRecord {
     const binding = envRec.bindings.get(N);
     Assert(binding !== undefined);
     // 4. If the binding for N is an indirect binding, then
+    read(this, N);
     if (binding.indirect === true) {
       // a. Let M and N2 be the indirection values provided when this binding for N was created.
       const [M, N2] = binding.target;

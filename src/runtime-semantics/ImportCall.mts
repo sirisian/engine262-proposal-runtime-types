@@ -1,3 +1,4 @@
+import { collecting, refused } from '../reactivity/collector.mts';
 import { Evaluate, type ValueEvaluator } from '../evaluator.mts';
 import {
   Q, X, IfAbruptRejectPromise,
@@ -19,6 +20,7 @@ import {
 /** https://tc39.es/ecma262/#sec-import-calls */
 // ImportCall : `import` `(` AssignmentExpression `)`
 export function* Evaluate_ImportCall(ImportCall: ParseNode.ImportCall): ValueEvaluator<PromiseObject> {
+  if (collecting()) return refused();
   Q(surroundingAgent.debugger_cannotPreview);
   return yield* EvaluateImportCall(ImportCall.AssignmentExpression, ImportCall.Phase, ImportCall.OptionsExpression);
 }

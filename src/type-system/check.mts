@@ -1,3 +1,4 @@
+import { isReactivityModule } from '../reactivity/module.mts';
 import { CreateRationalValue, isRationalObject } from '../intrinsics/Rational.mts';
 import { ConversionSourceGraph, ConversionProvidersIn, InboundConversionDeclaration, ConversionSourceOf } from './class-conversion-evidence.mts';
 import { OrdinaryClassPrototype } from './nominal-prototype.mts';
@@ -41304,6 +41305,41 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     visit(predicate);
     return { places, objects: [...objects, ...tested], tested };
   };
+  // Only genuine imported identities provide static library evidence.
+  // Before linking, an imported decoration may lead through a re-export.
+  const standardExport = (expr: ParseNode | undefined, seen = new Set<ParseNode>()): string | undefined => {
+    if (!expr || seen.has(expr)) return undefined;
+    seen.add(expr);
+    if (expr.type === 'ParenthesizedExpression') return standardExport(expr.Expression, seen);
+    const binding = expr.type === 'IdentifierReference' ? ResolveBindingDeclaration(expr, expr.name) : undefined;
+    if (binding?.kind === 'const') return standardExport(binding.initializer ?? undefined, seen);
+    if (expr.type === 'MemberExpression') {
+      const base = standardExport(expr.MemberExpression, seen);
+      if (base === '*') return expr.IdentifierName?.name;
+      if (base === 'Changes' && expr.IdentifierName?.name === 'group') return 'Changes.group';
+      if (base === 'effect' && expr.IdentifierName?.name === 'scoped') return 'effect.scoped';
+      return base === '?' ? '?' : undefined;
+    }
+    if (expr.type !== 'IdentifierReference' || binding?.kind !== 'import' || binding.node.type !== 'ImportDeclaration') return undefined;
+    const entry = binding.node;
+    if (entry.FromClause?.value === 'std:reactivity') {
+      if (entry.ImportClause?.NameSpaceImport?.ImportedBinding.name === expr.name) return '*';
+      const item = entry.ImportClause?.NamedImports?.ImportsList.find((part) => part.ImportedBinding.name === expr.name);
+      const name = item?.ModuleExportName;
+      return name ? (name.type === 'StringLiteral' ? name.value : name.name) : item?.ImportedBinding.name;
+    }
+    const resolved = importedBinding(expr);
+    if (!resolved || resolved === 'ambiguous') return '?';
+    return isReactivityModule(resolved.Module) && resolved.BindingName instanceof JSStringValue
+      ? resolved.BindingName.stringValue() : undefined;
+  };
+  const delayedDeclaration = (decl: ParseNode.LexicalDeclaration) => decl.LetOrConst === 'const'
+    && decl.Decorators?.some((item) => {
+      const origin = standardExport(item.MemberExpression ?? item.ParenthesizedExpression ?? undefined);
+      return origin === 'memo' || origin === '?';
+    });
+  const delayedModule = root.type === 'Module' && root.ModuleBody?.ModuleItemList.some((item) =>
+    item.type === 'LexicalDeclaration' && delayedDeclaration(item));
   /**
    * #sec-narrowing-flow: a function's body runs after its entry clauses, so
    * what is known of a place the body may write, a member or a binding it
@@ -50900,6 +50936,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // Its declaration-time location is not an input to the function body, and
     // neither is what a test found of an object by then.
     referenceOrigins = new Map();
+    if (delayedModule && body) {
+      const site = (Array.isArray(body) ? body[0] : body) as ParseNode | undefined;
+      if (site) dropBodyWrites(site);
+    }
     dropFoundMembers();
     flowLive = true;
     flowExits = [];
@@ -51608,6 +51648,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   /** #sec-proved-library-operations: the same origin proof supplies inputs and results. */
   const staticLibraryResult = (call: ParseNode.CallExpression): Known => {
+    if (root.type === 'Module') {
+      const operation = standardExport(call.CallExpression);
+      if (operation === 'Changes.group' && call.Arguments.length === 1) {
+        const body = staticType(call.Arguments[0]);
+        const callback = body && callableForm(body);
+        if (callback?.Kind === 'function' && callback.Signatures.length === 1) {
+          const signature = callback.Signatures[0];
+          if (!signature.TypeParameters?.length) return signature.Return ?? signature.InferredReturn ?? null;
+        }
+      }
+      if (operation === 'isCycle') return makePrimitive('boolean');
+      if (operation === 'effect' || operation === 'effect.scoped') {
+        return { Kind: 'function', Signatures: [{ Parameters: [], Return: voidType }] };
+      }
+    }
     const operation = staticLibraryOperations().get(call);
     if (!operation?.positions || !((operation.owner === 'Array' && operation.name === 'from')
       || (['Map', 'Object'].includes(operation.owner) && operation.name === 'groupBy'))) return null;
@@ -56404,6 +56459,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // earlier declarations in the same list.
         const decl = n as ParseNode.LexicalDeclaration;
         recordBindingKinds(decl, decl.LetOrConst === 'let');
+        if (delayedDeclaration(decl)) dropBodyWrites(decl);
         if (decl.LetOrConst === 'using') {
           for (const binding of decl.BindingList) {
             const ann = (binding as { TypeAnnotation?: ParseNode.TypeAnnotation }).TypeAnnotation;
@@ -57584,12 +57640,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'VariableDeclaration': {
         const bindingFrame = n.type === 'VariableDeclaration' ? varFrames[varFrames.length - 1] : frames[frames.length - 1];
         const isConstDeclaration = n.type === 'LexicalBinding' && (n.parent as { LetOrConst?: string } | undefined)?.LetOrConst === 'const';
+        const delayed = n.parent?.type === 'LexicalDeclaration' && delayedDeclaration(n.parent);
         recordBindingKinds(n, !isConstDeclaration, bindingFrame, false, n.type === 'VariableDeclaration');
         if (n.BindingIdentifier) {
           const prepared = preparedBindings.get(bindingFrame)?.get(n.BindingIdentifier.name);
           if (prepared && !prepared.context) prepared.context = captureInitializerContext();
           const origin = n.Initializer ?? n.TypedInitializer?.AssignmentExpression;
-          if (origin && !(n as { Ref?: boolean }).Ref) recordInvocationOrigin(bindingFrame, n.BindingIdentifier.name,
+          if (!delayed && origin && !(n as { Ref?: boolean }).Ref) recordInvocationOrigin(bindingFrame, n.BindingIdentifier.name,
             origin, isConstDeclaration, !!n.TypeAnnotation || !!n.TypedInitializer);
           // proposal-runtime-types (spec sec-enums): track a binding that holds an
           // enumerator, from `let e = E.Member` or `let e: E`, so a switch over it
@@ -57627,14 +57684,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             declare(n.BindingIdentifier.name, storage, bindingFrame);
             if (isConstDeclaration && IsCallableStorage(storage)) bindingFrame.constCallables.set(n.BindingIdentifier.name, storage);
             completePreparedBinding(bindingFrame, n.BindingIdentifier.name, storage);
-            if (isConstDeclaration && booleanType(inferred)) {
+            if (!delayed && isConstDeclaration && booleanType(inferred)) {
               const result = walkTest(n.TypedInitializer.AssignmentExpression, false, false);
               resumeFlow(joinFlow([result.whenTrue, result.whenFalse]));
               rememberPredicate(bindingFrame, n.BindingIdentifier.name, n.TypedInitializer.AssignmentExpression, result);
             } else walk(n.TypedInitializer.AssignmentExpression);
             const domain = storedDomain(inferred, storage);
-            if (domain) declareNarrowed(n.BindingIdentifier.name, domain);
-            if (isConstDeclaration) rememberValueOrigin(bindingFrame, n.BindingIdentifier.name, n.TypedInitializer.AssignmentExpression, inferred);
+            if (!delayed && domain) declareNarrowed(n.BindingIdentifier.name, domain);
+            if (!delayed && isConstDeclaration) rememberValueOrigin(bindingFrame, n.BindingIdentifier.name, n.TypedInitializer.AssignmentExpression, inferred);
             return;
           }
           const counter = !n.TypeAnnotation && !isConstDeclaration ? counterTypeOf(n as ParseNode) : undefined;
@@ -57685,7 +57742,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               });
             }
           }
-          if (n.TypeAnnotation && declared && n.Initializer) {
+          if (n.TypeAnnotation && declared && n.Initializer && !delayed) {
             const src = staticType(n.Initializer);
             if (src && src.Kind !== 'any' && src.Kind !== 'literal'
                 && !conversionHasEffect(declared) && !checksClause(declared, 'a value that can change') && IsAssignable(src, declared)
@@ -57746,7 +57803,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           //
           // `let` is excluded: a mutable binding may be reassigned, so its type
           // must be fixed or the reassignment has nothing to check against.
-          if (isConstDeclaration && n.Initializer) {
+          if (!delayed && isConstDeclaration && n.Initializer) {
             if (!n.TypeAnnotation && !n.Ref) {
               if (moduleCheckInputs.get(root)?.namespaces?.size) {
                 const namespace = importedNamespace(n.Initializer);
@@ -57771,7 +57828,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               journalSet(literalConstantTypes, n, { type: stringValue, namesLiteral: !!literal });
             } else journalDelete(literalConstantTypes, n);
           }
-          if (!n.TypeAnnotation && !('Ref' in n && n.Ref) && !counterType && n.Initializer && isNumericConstantExpression(n.Initializer)) {
+          if (!delayed && !n.TypeAnnotation && !('Ref' in n && n.Ref) && !counterType && n.Initializer && isNumericConstantExpression(n.Initializer)) {
             const frame = frames[frames.length - 1];
             (isConstDeclaration ? frame.constLiterals : frame.letConstants)
               .add(n.BindingIdentifier.name);
@@ -57782,7 +57839,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // as one is the design's idiom for a typed constant. The binding is
           // not a literal - nothing propagates - so the value is recorded on
           // its own map.
-          if (isConstDeclaration && n.TypeAnnotation && n.Initializer && declared && isIntegerValueType(declared as TypeRecord)) {
+          if (!delayed && isConstDeclaration && n.TypeAnnotation && n.Initializer && declared && isIntegerValueType(declared as TypeRecord)) {
             const exact = exactIntegerOperand(n.Initializer);
             if (exact !== null) {
               frames[frames.length - 1].constTypedValues.set(n.BindingIdentifier.name, BigInt(wrapToType(exact, declared as TypeRecord)));
@@ -57790,7 +57847,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           // A `const` cannot be reassigned, so a call through it reaches the
           // function the checker read a signature from (#sec-check-elision).
-          if (isConstDeclaration) {
+          if (!delayed && isConstDeclaration) {
             frames[frames.length - 1].immutableNames.add(n.BindingIdentifier.name);
           }
           // A const preserves the information supplied by its typed initializer.
@@ -57804,8 +57861,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               journalSet(inferredConstTypes, n, inferred);
               declare(n.BindingIdentifier.name, inferred, bindingFrame);
               completePreparedBinding(bindingFrame, n.BindingIdentifier.name, inferred);
-              rememberValueOrigin(bindingFrame, n.BindingIdentifier.name, newInit, inferred);
-              if (predicate) rememberPredicate(bindingFrame, n.BindingIdentifier.name, newInit, predicate);
+              if (!delayed) rememberValueOrigin(bindingFrame, n.BindingIdentifier.name, newInit, inferred);
+              if (!delayed && predicate) rememberPredicate(bindingFrame, n.BindingIdentifier.name, newInit, predicate);
               return;
             }
           }
@@ -57862,13 +57919,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
             participation.set(n.BindingIdentifier.name, declared?.Kind !== 'any');
           }
-          if (!(n as { Ref?: boolean }).Ref) {
+          if (!delayed && !(n as { Ref?: boolean }).Ref) {
             const domain = storedDomain(initialized, declared);
             if (domain) declareNarrowed(n.BindingIdentifier.name, domain);
             if (isConstDeclaration && n.Initializer) rememberValueOrigin(bindingFrame, n.BindingIdentifier.name, n.Initializer, declared);
             if (predicate && n.Initializer) rememberPredicate(bindingFrame, n.BindingIdentifier.name, n.Initializer, predicate);
           }
-          const fact = metadataFact(n.Initializer);
+          const fact = delayed ? undefined : metadataFact(n.Initializer);
           setMetadataFact(bindingFrame, n.BindingIdentifier.name,
             fact && (!declared || declared.Kind === 'primitive') ? (fact.Kind === 'primitive' ? declared ?? fact : fact) : undefined,
             !isConstDeclaration);

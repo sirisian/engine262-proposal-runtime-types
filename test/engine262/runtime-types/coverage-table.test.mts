@@ -86,3 +86,22 @@ test('reactivity.md baseline preserves the original alias and committed prefix w
     try { old.splice(1, 2, 36, 44); } catch (e) { failure = e.name; }
     String([old === a, failure, a]);`)).toBe('true,TypeError,12,36,40,32');
 });
+
+test('reactivity.md lazy binding, group and scoped teardown (#sec-reactive-delivery)', async () => {
+  const { mount } = await import('./reactivity/driver.mts');
+  const h = mount(`let count = 1;
+    @memo const twice = count * 2;
+    const stop = effect.scoped(() => twice, (n, run) => {
+      out.push(n);
+      run.defer(() => out.push(run.closed));
+    });
+    globalThis.advance = () => Changes.group(() => { count++; count++; });
+    globalThis.close = stop;`);
+  expect(h.sample()).toEqual([]);
+  h.drain();
+  h.command('advance()');
+  h.drain();
+  h.command('close()');
+  expect(h.sample()).toEqual([2, true, 6, true]);
+  expect(h.errors).toEqual([]);
+});

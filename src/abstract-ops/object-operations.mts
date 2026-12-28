@@ -1,3 +1,4 @@
+import { collecting, refused, session } from '../reactivity/collector.mts';
 import type { ArrayStoreInput } from '../type-system/store-admission.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { BindCallArgumentItems } from '../runtime-semantics/ArgumentListEvaluation.mts';
@@ -233,6 +234,7 @@ export function* HasOwnProperty(O: ObjectValue, P: PropertyKeyValue): ValueEvalu
 export function* Call(F: Value, V: Value, argumentsList: Arguments = []): ValueEvaluator {
   Assert(argumentsList.every((a) => a instanceof Value));
 
+  if (collecting() && F instanceof ObjectValue && 'ProxyTarget' in F) return refused();
   if (!IsCallable(F)) {
     return Throw.TypeError('$1 is not a function', F);
   }
@@ -258,6 +260,7 @@ export function* Construct(F: FunctionObject, argumentsList: Arguments = [], new
   }
   Assert(IsConstructor(F));
   Assert(IsConstructor(newTarget));
+  if (collecting() && F.Realm !== session().realm) return refused();
   const items = NamedCallItemsOf(argumentsList);
   if (items && !IsDefaultDerivedConstructor(F) && !(F as { OverloadFunctions?: readonly Value[] }).OverloadFunctions?.length) {
     argumentsList = Q(yield* BindCallArgumentItems(items, F));

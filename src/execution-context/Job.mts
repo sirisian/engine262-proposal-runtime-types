@@ -55,6 +55,8 @@ export function HostEnqueuePromiseJob(job: () => PlainEvaluator, realm: Realm | 
   const target = agent ?? surroundingAgent;
   // A later settlement of a shared input cannot reopen an exited worker.
   if (target.threadClosed) return;
+  // Reactive delivery uses this queue too. The job receives its realm and
+  // script, never the caller's synchronous reader or captured activation.
   const callerRealm = realm || surroundingAgent.currentRealmRecord;
   const scriptOrModule = GetActiveScriptOrModule();
   // proposal-runtime-types #sec-threading-scheduling: "HostEnqueuePromiseJob

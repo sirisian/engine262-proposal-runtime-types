@@ -1,3 +1,4 @@
+import { collecting, refused } from '../reactivity/collector.mts';
 import {
   ObjectValue, Value, NumberValue,
   JSStringValue,
@@ -49,6 +50,7 @@ import {
 const InternalMethods = {
   /** https://tc39.es/ecma262/#sec-typedarray-preventextensions */
   * PreventExtensions() {
+    if (collecting()) return refused();
     const O = this;
     if (!IsTypedArrayFixedLength(O)) {
       return Value.false;
@@ -57,6 +59,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-typedarray-getownproperty */
   * GetOwnProperty(P) {
+    if (collecting()) return refused();
     const O = this;
     // 3. If Type(P) is String, then
     if (P instanceof JSStringValue) {
@@ -84,6 +87,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-typedarray-hasproperty */
   * HasProperty(P) {
+    if (collecting()) return refused();
     const O = this;
     // 3. If Type(P) is String, then
     if (P instanceof JSStringValue) {
@@ -99,6 +103,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-typedarray-defineownproperty */
   * DefineOwnProperty(P, Desc) {
+    if (collecting()) return refused();
     const O = this;
     // 3. If Type(P) is String, then
     if (P instanceof JSStringValue) {
@@ -139,6 +144,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-typedarray-get */
   *  Get(P, Receiver) {
+    if (collecting()) return refused();
     const O = this;
     // 2. If Type(P) is String, then
     if (P instanceof JSStringValue) {
@@ -155,6 +161,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-typedarray-set */
   * Set(P, V, Receiver) {
+    if (collecting()) return refused();
     const O = this;
     // 2. If Type(P) is String, then
     if (P instanceof JSStringValue) {
@@ -178,6 +185,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-typedarray-delete */
   * Delete(P) {
+    if (collecting()) return refused();
     const O = this;
     // 3. If Type(P) is String, then
     if (P instanceof JSStringValue) {
@@ -199,6 +207,7 @@ const InternalMethods = {
   },
   /** https://tc39.es/ecma262/#sec-typedarray-ownpropertykeys */
   * OwnPropertyKeys() {
+    if (collecting()) return refused();
     const O = this;
     const taRecord = MakeTypedArrayWithBufferWitnessRecord(O, 'seq-cst');
     // 1. Let keys be a new empty List.

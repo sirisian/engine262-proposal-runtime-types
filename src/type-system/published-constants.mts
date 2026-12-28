@@ -48,7 +48,7 @@ function evidence(environment: EnvironmentRecord, name: JSStringValue): Constant
   const seen = new Set<object>();
   while (at) {
     const binding: ReturnType<DeclarativeEnvironmentRecord['bindings']['get']> = RefBindingHolder(at, key)?.bindings.get(key);
-    if (!binding || binding.refLocation || seen.has(binding)) return {};
+    if (!binding || binding.memo || binding.refLocation || seen.has(binding)) return {};
     if (!binding.initialized) return { uninitialized: true };
     seen.add(binding);
     if (binding.indirect) {

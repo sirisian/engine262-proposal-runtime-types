@@ -1,3 +1,4 @@
+import { LoadReactivityModule } from '../reactivity/module.mts';
 import { Value } from '../value.mts';
 import {
   EnsureCompletion,
@@ -318,7 +319,7 @@ export function HostLoadImportedModule(referrer: CyclicModuleRecord | ScriptReco
   // that a standard module is not something an embedder can fail to configure.
   // The kit declines when `runtime-types` is off, so this is inert for every
   // other agent, and any other specifier falls through untouched.
-  if (LoadStandardKitModule(referrer, moduleRequest, payload)) {
+  if (LoadReactivityModule(referrer, moduleRequest, payload) || LoadStandardKitModule(referrer, moduleRequest, payload)) {
     return;
   }
   const HostHook = surroundingAgent.hostDefinedOptions.hostHooks?.HostLoadImportedModule;

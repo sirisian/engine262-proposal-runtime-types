@@ -1,3 +1,5 @@
+import { shareDomain } from '../reactivity/scheduler.mts';
+import { reportJobError } from './job-queue.mts';
 import {
   Agent,
   Assert,
@@ -84,6 +86,7 @@ export class ThreadCluster {
   }
 
   addThread(agent: Agent): void {
+    shareDomain(this.mainAgent, agent);
     agent.threadWaitWithdrawals = new Set();
     agent.threadUnusedGrants = new Map();
     this.#threads.push(agent);
@@ -212,7 +215,7 @@ export function runJobOn(agent: Agent, job: Job): void {
   setSurroundingAgent(agent);
   try {
     runSingleJobInQueue(job, (error: Value) => {
-      agent.hostDefinedOptions.uncaughtExceptionTrackers?.forEach((tracker) => tracker(error));
+      reportJobError(agent, error);
     }, () => {
       // A self-abort cannot tear down the job that is still registering its await.
       agent.threadCancellation?.checkpoint();

@@ -1,3 +1,5 @@
+import { memoDecorator } from '../reactivity/module.mts';
+import { Memo } from '../reactivity/memo.mts';
 import { EnforceAnnotation } from '../abstract-ops/all.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
 import { EnsureCompletion } from '../completion.mts';
@@ -61,6 +63,130 @@ export function* EvaluateTypedInitializer(node: ParseNode.LexicalBinding | Parse
   return NormalCompletion(undefined);
 }
 
+// Keep contextual evaluation and ordinary annotation/inference admission
+// identical at eager initialization and at every demand.
+function* evaluateInitialValue(node: ParseNode.LexicalBinding) {
+  const { BindingIdentifier, TypeAnnotation } = node;
+  const Initializer = node.Initializer!;
+  const bindingId = StringValue(BindingIdentifier!);
+  let value: Value;
+  let valueResult;
+  // 3. If IsAnonymousFunctionDefinition(Initializer) is true, then
+  if (IsAnonymousFunctionDefinition(Initializer)) {
+    // a. Let value be NamedEvaluation of Initializer with argument bindingId.
+    // Naming a literal does not remove its position's contextual signature.
+    // In particular, its created value must adopt the generic list before
+    // the binding boundary tests that signature.
+    let contextual: TypeRecord | null = null;
+    if (TypeAnnotation) {
+      contextual = Q(yield* TypeNodeToTypeRecord(TypeAnnotation.Type));
+    }
+    pushContextualType(contextual, Initializer);
+    try {
+      valueResult = EnsureCompletion(yield* NamedEvaluation(Initializer as FunctionDeclaration, bindingId));
+      if (valueResult.Type !== 'normal') return valueResult;
+      value = valueResult.Value;
+    } finally {
+      popContextualType();
+    }
+  } else { // 4. Else,
+    // proposal-runtime-types #sec-overloading-on-return-type: "the contextual
+    // type of a call is the type its position requires". An annotated binding
+    // is such a position, and the type has to be in scope WHILE the
+    // initializer runs - the conversion that follows sees only the result, by
+    // which point an overload has been chosen and possibly the wrong one has
+    // run. Popped in a finally, so an abrupt initializer does not leave the
+    // stack standing for the next evaluation.
+    let contextual: TypeRecord | null = null;
+    if (TypeAnnotation) {
+      // An annotation that does not resolve is reported HERE, with its own
+      // error.
+      //
+      // `TypeNodeToTypeRecord` returns a COMPLETION, and this took `.Value`
+      // from it unconditionally - which on a throw completion is the ERROR
+      // OBJECT. The comment that stood here said "a failure here simply leaves
+      // the call uncontextualized"; it did not. It pushed a `ReferenceError` as
+      // the contextual type, and `let a: `Nope` = new.()` then reported
+      // "undefined is not assignable to undefined", a message naming neither
+      // the annotation nor the construct.
+      //
+      // Propagating rather than nulling, because the annotation naming nothing
+      // is the error the programmer has to fix, and it is what every other
+      // spelling of this mistake already reports: `let a: `Nope` = 5` and
+      // `let a: `Nope` = float32x4(1, 2, 3, 4)` both say `"Nope" is not
+      // defined`. The binding boundary below would reach the same error a few
+      // steps later; reporting it here only means the readers of the
+      // contextual type are never handed a value that is not a type.
+      const resolvedContext = EnsureCompletion(yield* TypeNodeToTypeRecord(TypeAnnotation.Type));
+      if (resolvedContext.Type !== 'normal') {
+        return resolvedContext as never;
+      }
+      const resolved = (resolvedContext as { Value?: TypeRecord }).Value ?? null;
+      // Defence in depth: only a Type Record reaches the stack. A reader that
+      // merely CONSULTS the contextual type survives a wrong value by ignoring
+      // it, so the two readers that behave today do so by luck rather than by
+      // being defended.
+      contextual = (resolved && typeof resolved === 'object' && 'Kind' in resolved) ? resolved : null;
+    }
+    // #sec-static-type-of-an-expression: a literal-initialized counter whose
+    // type the checker inferred from its tests builds its literal at that
+    // type, as an annotation would, rather than converting a Number.
+    if (!TypeAnnotation && !contextual && surroundingAgent.feature('runtime-types')) {
+      const counter = InferredConstTypeOf(node);
+      let literal = Initializer as ParseNode | null;
+      while (literal?.type === 'ParenthesizedExpression') literal = (literal as unknown as { Expression: ParseNode }).Expression;
+      if (counter?.Kind === 'primitive' && (literal?.type === 'NumericLiteral' || literal?.type === 'UnaryExpression')) contextual = counter;
+    }
+    // Tagged with the initializer: the position is the initializer's, and
+    // nothing nested under it inherits it (contextualTypeFor).
+    pushContextualType(contextual, Initializer as object);
+    let rhs;
+    try {
+      // a. Let rhs be the result of evaluating Initializer.
+      rhs = EnsureCompletion(yield* Evaluate(Initializer));
+    } finally {
+      popContextualType();
+    }
+    if (rhs.Type !== 'normal') return rhs;
+    valueResult = EnsureCompletion(yield* GetResultValue(rhs));
+    if (valueResult.Type !== 'normal') return valueResult;
+    value = valueResult.Value;
+  }
+  // proposal-runtime-types: the annotation check at the binding boundary.
+  value = Q(yield* EnforceAnnotation(TypeAnnotation, value, valueResult));
+  let inferred = InferredConstTypeOf(node);
+  if (!TypeAnnotation && inferred) {
+    const checked = Q(yield* EnforceInferredBinding(node, value, Initializer, valueResult));
+    value = checked.value;
+    inferred = checked.type;
+  }
+  // #sec-value-type-copying: initializing a binding from a value of a value
+  // type class COPIES it - and CONSTRUCTION does not, the clause requiring
+  // elision for a newly constructed value rather than permitting it.
+  //
+  // Told apart by the INITIALIZER'S FORM, which is the only thing that
+  // distinguishes them here: this branch runs for both `const _a_ = new P()`
+  // and `const _b_ = _a_`. A NAME, a field read and an element read each
+  // denote an existing value; a `new`, a call and a literal each produce one.
+  // The clause names the reads: "a read of a field or an element into any of
+  // those positions is one of them".
+  if (copiesOnBinding(Initializer)) {
+    value = Q(yield* CopyValueClassInstance(value));
+  }
+  // 5. Return InitializeReferencedBinding(lhs, value).
+  return { value, inferred, valueResult };
+}
+
+function* demand(node: ParseNode.LexicalBinding): ValueEvaluator {
+  const expression = node.TypedInitializer?.AssignmentExpression;
+  if (expression) {
+    const rhs = EnsureCompletion(yield* EvaluateResultValue(expression));
+    if (rhs.Type !== 'normal') return rhs;
+    return Q(yield* EnforceInferredBinding(node, rhs.Value, expression, rhs)).value;
+  }
+  return Q(yield* evaluateInitialValue(node)).value;
+}
+
 /** https://tc39.es/ecma262/#sec-let-and-const-declarations-runtime-semantics-evaluation */
 //   LexicalBinding :
 //     BindingIdentifier
@@ -114,111 +240,7 @@ function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBindi
     const bindingId = StringValue(BindingIdentifier!);
     // 2. Let lhs be ResolveBinding(bindingId).
     const lhs = X(ResolveBinding(bindingId, undefined, strict));
-    let value: Value;
-    let valueResult;
-    // 3. If IsAnonymousFunctionDefinition(Initializer) is true, then
-    if (IsAnonymousFunctionDefinition(Initializer)) {
-      // a. Let value be NamedEvaluation of Initializer with argument bindingId.
-      // Naming a literal does not remove its position's contextual signature.
-      // In particular, its created value must adopt the generic list before
-      // the binding boundary tests that signature.
-      let contextual: TypeRecord | null = null;
-      if (TypeAnnotation) {
-        contextual = Q(yield* TypeNodeToTypeRecord(TypeAnnotation.Type));
-      }
-      pushContextualType(contextual, Initializer);
-      try {
-        valueResult = EnsureCompletion(yield* NamedEvaluation(Initializer as FunctionDeclaration, bindingId));
-        if (valueResult.Type !== 'normal') return valueResult;
-        value = valueResult.Value;
-      } finally {
-        popContextualType();
-      }
-    } else { // 4. Else,
-      // proposal-runtime-types #sec-overloading-on-return-type: "the contextual
-      // type of a call is the type its position requires". An annotated binding
-      // is such a position, and the type has to be in scope WHILE the
-      // initializer runs - the conversion that follows sees only the result, by
-      // which point an overload has been chosen and possibly the wrong one has
-      // run. Popped in a finally, so an abrupt initializer does not leave the
-      // stack standing for the next evaluation.
-      let contextual: TypeRecord | null = null;
-      if (TypeAnnotation) {
-        // An annotation that does not resolve is reported HERE, with its own
-        // error.
-        //
-        // `TypeNodeToTypeRecord` returns a COMPLETION, and this took `.Value`
-        // from it unconditionally - which on a throw completion is the ERROR
-        // OBJECT. The comment that stood here said "a failure here simply leaves
-        // the call uncontextualized"; it did not. It pushed a `ReferenceError` as
-        // the contextual type, and `let a: `Nope` = new.()` then reported
-        // "undefined is not assignable to undefined", a message naming neither
-        // the annotation nor the construct.
-        //
-        // Propagating rather than nulling, because the annotation naming nothing
-        // is the error the programmer has to fix, and it is what every other
-        // spelling of this mistake already reports: `let a: `Nope` = 5` and
-        // `let a: `Nope` = float32x4(1, 2, 3, 4)` both say `"Nope" is not
-        // defined`. The binding boundary below would reach the same error a few
-        // steps later; reporting it here only means the readers of the
-        // contextual type are never handed a value that is not a type.
-        const resolvedContext = EnsureCompletion(yield* TypeNodeToTypeRecord(TypeAnnotation.Type));
-        if (resolvedContext.Type !== 'normal') {
-          return resolvedContext as never;
-        }
-        const resolved = (resolvedContext as { Value?: TypeRecord }).Value ?? null;
-        // Defence in depth: only a Type Record reaches the stack. A reader that
-        // merely CONSULTS the contextual type survives a wrong value by ignoring
-        // it, so the two readers that behave today do so by luck rather than by
-        // being defended.
-        contextual = (resolved && typeof resolved === 'object' && 'Kind' in resolved) ? resolved : null;
-      }
-      // #sec-static-type-of-an-expression: a literal-initialized counter whose
-      // type the checker inferred from its tests builds its literal at that
-      // type, as an annotation would, rather than converting a Number.
-      if (!TypeAnnotation && !contextual && surroundingAgent.feature('runtime-types')) {
-        const counter = InferredConstTypeOf(node);
-        let literal = Initializer as ParseNode | null;
-        while (literal?.type === 'ParenthesizedExpression') literal = (literal as unknown as { Expression: ParseNode }).Expression;
-        if (counter?.Kind === 'primitive' && (literal?.type === 'NumericLiteral' || literal?.type === 'UnaryExpression')) contextual = counter;
-      }
-      // Tagged with the initializer: the position is the initializer's, and
-      // nothing nested under it inherits it (contextualTypeFor).
-      pushContextualType(contextual, Initializer as object);
-      let rhs;
-      try {
-        // a. Let rhs be the result of evaluating Initializer.
-        rhs = EnsureCompletion(yield* Evaluate(Initializer));
-      } finally {
-        popContextualType();
-      }
-      if (rhs.Type !== 'normal') return rhs;
-      valueResult = EnsureCompletion(yield* GetResultValue(rhs));
-      if (valueResult.Type !== 'normal') return valueResult;
-      value = valueResult.Value;
-    }
-    // proposal-runtime-types: the annotation check at the binding boundary.
-    value = Q(yield* EnforceAnnotation(TypeAnnotation, value, valueResult));
-    let inferred = InferredConstTypeOf(node);
-    if (!TypeAnnotation && inferred) {
-      const checked = Q(yield* EnforceInferredBinding(node, value, Initializer, valueResult));
-      value = checked.value;
-      inferred = checked.type;
-    }
-    // #sec-value-type-copying: initializing a binding from a value of a value
-    // type class COPIES it - and CONSTRUCTION does not, the clause requiring
-    // elision for a newly constructed value rather than permitting it.
-    //
-    // Told apart by the INITIALIZER'S FORM, which is the only thing that
-    // distinguishes them here: this branch runs for both `const _a_ = new P()`
-    // and `const _b_ = _a_`. A NAME, a field read and an element read each
-    // denote an existing value; a `new`, a call and a literal each produce one.
-    // The clause names the reads: "a read of a field or an element into any of
-    // those positions is one of them".
-    if (copiesOnBinding(Initializer)) {
-      value = Q(yield* CopyValueClassInstance(value));
-    }
-    // 5. Return InitializeReferencedBinding(lhs, value).
+    const { value, inferred, valueResult } = Q(yield* evaluateInitialValue(node));
     const initialized = Q(yield* InitializeReferencedBinding(lhs, value));
     RetainSymbolBinding(lhs, node, value);
     RetainClassExpressionBinding(lhs, Initializer);
@@ -419,6 +441,21 @@ export function* Evaluate_BindingList(BindingList: ParseNode.BindingList) {
 /** https://tc39.es/ecma262/#sec-let-and-const-declarations-runtime-semantics-evaluation */
 //   LexicalDeclaration : LetOrConst BindingList `;`
 export function* Evaluate_LexicalDeclaration({ BindingList, LetOrConst, Decorators }: ParseNode.LexicalDeclaration): PlainEvaluator {
+  if (Decorators?.some(memoDecorator)) {
+    const [node] = BindingList;
+    if (Decorators.length !== 1 || Decorators[0].CallExpression || LetOrConst !== 'const'
+        || BindingList.length !== 1 || !node.BindingIdentifier || node.Ref || !(node.Initializer || node.TypedInitializer)) {
+      return Throw.TypeError('$1', Value('Expected @memo const with one simple initializer'));
+    }
+    const name = StringValue(node.BindingIdentifier);
+    const ref = Q(yield* ResolveBinding(name, undefined, node.strict));
+    const holder = ref.Base instanceof EnvironmentRecord && RefBindingHolder(ref.Base, name);
+    if (!holder) return Throw.TypeError('$1', Value('Expected a lexical memo'));
+    const cell = holder.bindings.get(name)!;
+    cell.memo = new Memo(() => demand(node));
+    Q(yield* holder.InitializeBinding(name, Value.undefined));
+    return NormalCompletion(undefined);
+  }
   // proposal-runtime-types decorators.md: `Let` and `Const` are the first
   // decorators on a STATEMENT rather than a member, and they fire when the
   // statement executes - "a decorator runs when its declaration is evaluated".

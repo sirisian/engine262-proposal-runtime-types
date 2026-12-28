@@ -7,7 +7,7 @@ import {
   Value, ReferenceRecord, ReferenceValue, ObjectValue, PrivateName, JSStringValue,
 } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { RebindRefBinding, RefBindingHolder, EnvironmentRecord, TypeParameterEnvironmentRecord } from '../execution-context/Environment.mts';
+import { RebindRefBinding, ResolveInitializedBinding, RefBindingHolder, EnvironmentRecord, TypeParameterEnvironmentRecord } from '../execution-context/Environment.mts';
 import { SoAStorageOf, SoAElementReference } from '../intrinsics/SoA.mts';
 import { ReferenceArrayOwner } from '../abstract-ops/array-view.mts';
 import { ArrayElementIdentity } from '../type-system/array-borrow.mts';
@@ -51,6 +51,10 @@ export function* RequireBorrowableReference(expr: ParseNode.LeftHandSideExpressi
   }
   if (IsUnresolvableReference(ref) === Value.true) {
     return Throw.ReferenceError('$1 is not defined', ref.ReferencedName as Value);
+  }
+  if (ref.Base instanceof EnvironmentRecord && ref.ReferencedName instanceof JSStringValue
+      && ResolveInitializedBinding(ref.Base, ref.ReferencedName.stringValue())?.memo) {
+    return Throw.TypeError('$1', Value('A memo does not expose a storage location'));
   }
   if (ref.Base instanceof TypeParameterEnvironmentRecord) {
     return Throw.TypeError('cannot take a ref of a generic parameter; it has no storage location');

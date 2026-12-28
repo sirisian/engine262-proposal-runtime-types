@@ -1,0 +1,103 @@
+import { reportJobError } from '../host-defined/job-queue.mts';
+import { markShared } from './collector.mts';
+import { type Reader } from './graph.mts';
+import { type Agent, type GCMarker, HostEnqueuePromiseJob, type PlainEvaluator, type Realm, surroundingAgent, type Value } from '#self';
+
+export interface Subscription extends Reader {
+  realm: Realm;
+  active: boolean;
+  select(): PlainEvaluator;
+  deliver(): PlainEvaluator;
+  mark(m: GCMarker): void;
+}
+
+export class Scheduler {
+  readonly owners = new Set<Subscription>();
+  readonly pending = new Set<Subscription>();
+  private readonly errors: Value[] = [];
+  private depth = 0;
+  private scheduled = false;
+  private draining = false;
+
+  mark(m: GCMarker) {
+    this.owners.forEach((owner) => owner.mark(m));
+    this.errors.forEach(m);
+  }
+
+  enter() {
+    this.depth += 1;
+  }
+
+  leave() {
+    this.depth -= 1;
+    this.request();
+  }
+
+  enqueue(owner: Subscription) {
+    this.pending.add(owner);
+    this.request();
+  }
+
+  report(error: Value) {
+    this.errors.push(error);
+    this.request();
+  }
+
+  private request() {
+    if (this.depth || this.scheduled || this.draining || (!this.pending.size && !this.errors.length)) return;
+    if (surroundingAgent.debugger_isPreviewing || surroundingAgent.threadClosed) return;
+    this.scheduled = true;
+    const first = this.pending.values().next().value;
+    HostEnqueuePromiseJob(() => this.flush(), first?.realm ?? surroundingAgent.currentRealmRecord);
+  }
+
+  private * flush(): PlainEvaluator {
+    this.scheduled = false;
+    if (this.draining || this.depth) return;
+    this.draining = true;
+    try {
+      // A write by an earlier sink can invalidate any staged selection. Do
+      // another pass in a new job, never recursively during a user callback.
+      // Each job enters its own realm. A single agent may host many realms.
+      const batch = [...this.pending].filter((owner) => owner.realm === surroundingAgent.currentRealmRecord);
+      for (const owner of batch) this.pending.delete(owner);
+      for (const owner of batch) if (owner.active) yield* owner.select();
+      for (const owner of batch) if (owner.active && !owner.stale) yield* owner.deliver();
+      const errors = this.errors.splice(0);
+      for (const error of errors) {
+        reportJobError(surroundingAgent, error);
+      }
+    } finally {
+      this.draining = false;
+      this.request();
+    }
+  }
+}
+
+const queues = new WeakMap<Agent, Scheduler>();
+export function scheduler() {
+  let queue = queues.get(surroundingAgent);
+  if (!queue) {
+    queue = new Scheduler();
+    queues.set(surroundingAgent, queue);
+  }
+  return queue;
+}
+
+export function markScheduler(agent: Agent, m: GCMarker) {
+  queues.get(agent)?.mark(m);
+}
+
+// Retire active runs through normal delivery. Crossing the boundary cannot
+// revive a cached outcome, even if the worker has exited by the next pull.
+export function shareDomain(main: Agent, worker: Agent) {
+  markShared(main);
+  markShared(worker);
+  const queue = queues.get(main);
+  if (queue) {
+    for (const owner of queue.owners) {
+      owner.stale = true;
+      queue.enqueue(owner);
+    }
+  }
+}

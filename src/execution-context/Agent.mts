@@ -1,4 +1,5 @@
 import type { Protocol } from 'devtools-protocol';
+import { markScheduler } from '../reactivity/scheduler.mts';
 import type { ThreadCancellation } from '../host-defined/thread-cancellation.mts';
 import { ResumeEvaluator } from '../evaluator-trampoline.mts';
 import { shouldStepOnNode } from '../host-defined/debugger-util.mts';
@@ -151,6 +152,7 @@ export class Agent {
     this.executionContextStack.forEach(m);
     this.jobQueue.mark(m);
     this.eventLoop.mark(m);
+    markScheduler(this, m);
   }
 
   // NON-SPEC

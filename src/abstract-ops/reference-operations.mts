@@ -1,3 +1,4 @@
+import { borrowed, collecting, external, refused } from '../reactivity/collector.mts';
 import { CompletedBuilderOperand } from '../type-system/recursive-builders.mts';
 import { CheckWhereDependencies } from '../type-system/where-predicates.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
@@ -186,6 +187,7 @@ export function* GetValue(V: ReferenceRecord | Value): PlainEvaluator<Value> {
     }
     // a. Let baseObj be ? ToObject(V.[[Base]]).
     const baseObj = Q(ToObject(V.Base));
+    if (collecting() && ('ProxyTarget' in baseObj || 'ViewedArrayBuffer' in baseObj || 'ArrayBufferData' in baseObj)) return refused();
     // b. If IsPrivateReference(V) is true, then
     if (IsPrivateReference(V)) {
       // i. Return ? PrivateGet(baseObj, V.[[ReferencedName]]).
@@ -243,6 +245,7 @@ export function LocationOfAssignmentTarget(node: ParseNode, target: ReferenceRec
 
 /** https://tc39.es/ecma262/#sec-putvalue */
 export function* PutValue(V: ReferenceRecord | Value, W: Value, choices?: ConstructionSelections): PlainEvaluator {
+  if (V instanceof ReferenceRecord && V.Base instanceof ObjectValue && external(V.Base)) return refused();
   // A write through `refs[k]` reaches the k-th location; the run itself
   // is never stored (the escape error a single ref parameter has).
   if (W instanceof ReferenceRunValue) {
@@ -456,6 +459,8 @@ export function MakePrivateReference(baseValue: Value, privateIdentifier: JSStri
  * sees exactly the event that invalidates.
  */
 export function RequireArrayBorrowLive(V: ReferenceRecord) {
+  if (V.ArrayBorrow) borrowed(V.ArrayBorrow.Source);
+  if (V.SoAElement && collecting()) return refused();
   // SoA element locations carry a view rather than an ArrayBorrow record.
   // Check before exposing that view, gathering it, or scattering through it.
   if (V.SoAElement !== undefined) {
