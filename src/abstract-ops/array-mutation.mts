@@ -2,12 +2,13 @@ import { TupleBackingLength, TupleStorageTypeAt, TupleStorageRun, TupleResizePre
 import { type ThrowCompletion } from '../completion.mts';
 import { SameType } from '../type-system/relations.mts';
 import { type ObjectValue } from '../value.mts';
-import { Throw, surroundingAgent, ScalarRestLengthAllowed } from '#self';
+import { Throw, surroundingAgent, CheckArrayLengthChange, ScalarRestLengthAllowed } from '#self';
 
 /** An intrinsic's destination geometry, after its ordinary argument processing.
  * No element reads, conversions, callbacks or writes belong in this plan. */
 export type ArrayMutationPlan = {
   length: number,
+  writesLength?: boolean,
   moves?: readonly { from: number, to: number, count: number, reverse?: boolean }[],
   uniform?: readonly { start: number, count: number }[],
 };
@@ -17,6 +18,10 @@ export type ArrayMutationPlan = {
  * Work is bounded by declared positions, not the size of a homogeneous tail. */
 export function ValidateArrayMutation(object: ObjectValue, plan: ArrayMutationPlan): ThrowCompletion | undefined {
   if (!surroundingAgent.feature('runtime-types')) return undefined;
+  if (plan.writesLength) {
+    const pinned = CheckArrayLengthChange(object, plan.length);
+    if (pinned) return pinned;
+  }
   const typed = object as { TypedTuple?: TupleStorageShape, TypedExtent?: number };
   if (typed.TypedExtent !== undefined && plan.length !== typed.TypedExtent) {
     return Throw.TypeError('a fixed-extent array cannot change length');

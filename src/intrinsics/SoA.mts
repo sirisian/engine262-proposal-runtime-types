@@ -9,6 +9,7 @@ import type { TypeRecord } from '../type-system/records.mts';
 import { LayoutOf, SoAColumnsOf, SoAColumnsRefusalOf, type SoAColumn } from '../type-system/layout.mts';
 import { BufferElementType, SetPlacementBacking, WritePlacedField } from '../abstract-ops/placement.mts';
 import { RecordClassConstructors, SealTypedInstance } from '../abstract-ops/function-operations.mts';
+import { IsLengthPinned } from '../type-system/reference-loop.mts';
 import { SubclassAddsStorageOver } from '../type-system/layout.mts';
 import { RuntimeTypeOf } from '../type-system/runtime.mts';
 import { displayType } from '../type-system/records.mts';
@@ -561,6 +562,9 @@ function* SoAProto_push([value = Value.undefined]: Arguments, { thisValue }: Fun
   if (storage.Extent !== 0) {
     return Throw.TypeError('a fixed-extent SoA cannot be grown');
   }
+  if (IsLengthPinned(storage)) {
+    return Throw.TypeError('an SoA may not be resized during reference iteration');
+  }
   if (storage.Length === storage.Capacity) {
     // Growth doubles, so a run of pushes does not recopy every column each time.
     Q(yield* growTo(storage, storage.Capacity === 0 ? 4 : storage.Capacity * 2));
@@ -590,7 +594,13 @@ function* SoAProto_pop(_args: Arguments, { thisValue }: FunctionCallContext): Va
   if (storage.Length === 0) {
     return Value.undefined;
   }
+  if (IsLengthPinned(storage)) {
+    return Throw.TypeError('an SoA may not be resized during reference iteration');
+  }
   const last = Q(yield* SoAGather(storage, storage.Length - 1));
+  if (IsLengthPinned(storage)) {
+    return Throw.TypeError('an SoA may not be resized during reference iteration');
+  }
   // Removal ends this element's identity even if a later push reuses its index.
   elementIdentities.get(storage)?.delete(storage.Length - 1);
   storage.Length -= 1;

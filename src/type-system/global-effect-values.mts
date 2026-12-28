@@ -162,7 +162,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
   const expressions = new Map<ParseNode, Flow>();
   const bindings = new Map<object, Flow>();
   const functions = new Map<ParseNode, Callable>();
-  const native = new Map<ObjectValue, Aggregate>();
+  const native = new WeakMap<ObjectValue, Aggregate>();
   const opaqueEffects = new Set<ParseNode>();
   // Subset of opaque operations with a route into external source. Never
   // invoke an accessor or unwrap a proxy to discover what it will do.
@@ -275,6 +275,24 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     slot(object, 'name').knownPrimitive = true;
     return object;
   };
+  // A checker can outlive its Script through a retained type resolver. Its
+  // identity table and flows must not keep a discarded generator (and its
+  // suspended reference loops) alive. The synchronous analysis runs in the
+  // job which creates or dereferences the weak link.
+  const nativeAggregate = (value: ObjectValue): Aggregate => {
+    let object = native.get(value);
+    if (!object) {
+      const target = new WeakRef(value);
+      object = {
+        ...aggregate(),
+        get native() {
+          return target.deref();
+        },
+      };
+      native.set(value, object);
+    }
+    return object;
+  };
   const globalObject = aggregate();
   const nativeValue = (value: Value | undefined, to: Flow): void => {
     if (!value) return;
@@ -298,12 +316,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
     // without a global object argument. This inspects engine-owned callability,
     // not its body. Recognized intrinsic summaries were handled above.
     if ('Call' in value && !kinds.length) add(to, 'opaque-callable');
-    let object = native.get(value);
-    if (!object) {
-      object = { ...aggregate(), native: value };
-      native.set(value, object);
-    }
-    add(to, object);
+    add(to, nativeAggregate(value));
   };
   const slot = (object: Aggregate, key: string | undefined): Flow => {
     let found = object.slots.get(key);
@@ -940,11 +953,7 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
             opaque(result, site);
             return;
           }
-          let prototype = native.get(object);
-          if (!prototype) {
-            prototype = { ...aggregate(), native: object };
-            native.set(object, prototype);
-          }
+          const prototype = nativeAggregate(object);
           accessHooks(prototype, key, receiver, site, (_key, flow) => edge(flow, result));
           observeSlots(prototype, (name, flow) => {
             if (matchingKey(name, key)) edge(flow, result);

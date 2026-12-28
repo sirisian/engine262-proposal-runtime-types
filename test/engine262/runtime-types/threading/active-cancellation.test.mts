@@ -565,3 +565,47 @@ test('a cycle of suspended functions unwinds once rather than recursing or waiti
   expect(events[3]).toBe('out');
   expect(events.slice(4).sort()).toEqual(['aborted', 'next repaired']);
 });
+
+test('a reference loop stays pinned across await and async cancellation cleanup', () => {
+  const h = startOwner(`
+    try {
+      for (let ref p of rows) {
+        try { await gate; }
+        finally {
+          try { rows.pop(); } catch (e) { log.push(e.name); }
+          await cleanup;
+          p = 9;
+        }
+      }
+    } finally { log.push(rows.push(3)); }
+  `, `
+    const rows:[].<uint8> = [1, 2];
+    globalThis.cleanup = new Promise(r => { globalThis.finish = r; });
+  `);
+  const resize = 'let result = ""; try { rows.shift(); } catch(e) { result = e.name; } String([result,rows]);';
+  expect(h.evaluate(`{ ${resize} }`)).toBe('TypeError,1,2');
+  h.evaluate('next(); c.abort(reason);');
+  h.cluster.runUntilIdle();
+  expect(h.log()).toBe('in | TypeError');
+  expect(h.evaluate(`{ ${resize} }`)).toBe('TypeError,1,2');
+  h.evaluate('finish();');
+  checkReleased(h, 'in | TypeError | 3 | out');
+  expect(h.evaluate('String([rows.pop(), rows]);')).toBe('3,9,2');
+});
+
+test('worker exit releases abandoned awaits but preserves an exported generator loop', () => {
+  const h = makeCluster(`
+    const a = [1], b = [2];
+    async function pending(){for(const ref x of a) await new Promise(() => {});}
+    function* walk(){for(const ref y of b) yield y;}
+    function worker(){pending(); globalThis.it = walk(); it.next();}
+    worker.callThread();
+  `);
+  h.cluster.runUntilIdle();
+  expect(h.cluster.agents).toHaveLength(1);
+  expect(h.evaluate(`
+    a.push(3); let result = "";
+    try { b.push(4); } catch(e) { result=e.name; }
+    it.return(); b.push(5); String([result,a,b]);
+  `)).toBe('TypeError,1,3,2,5');
+});

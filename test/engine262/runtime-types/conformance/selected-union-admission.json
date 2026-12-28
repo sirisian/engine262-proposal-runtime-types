@@ -2070,7 +2070,20 @@
     {
       "name": "boundary-0-live-borrow",
       "modules": {
-        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const values:[].<number>=[1];let reads=0;let after=0;function resize(x:any){x.length=0;}let caught=false;try{for(const ref element of values){const a:{readonly x:number,fn:(value:string)=>string}|{readonly x:number,fn:<U:type>(value:U)=>U}={get x():number{reads++;resize(values);return 1;},fn(value:U):U{return value;}};const stale:any=element;after++;}}catch(error){if(!(error instanceof TypeError))throw error;caught=true;}verify(caught,true);verify(reads,1);verify(after,0);verify(String(values.length),\"0\");values.push(2);verify(String(values.length),\"1\");"
+        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const values:[].<number>=[1];let reads=0;let after=0;function resize(x:any){x.length=0;after++;}let caught=false;try{for(const ref element of values){const a:{readonly x:number,fn:(value:string)=>string}|{readonly x:number,fn:<U:type>(value:U)=>U}={get x():number{reads++;resize(values);return 1;},fn(value:U):U{return value;}};after++;}}catch(error){if(!(error instanceof TypeError))throw error;caught=true;}verify(caught,true);verify(reads,1);verify(after,0);verify(String(values.length),\"1\");verify(values[0],1);values.push(2);verify(String(values.length),\"2\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "boundary-0-live-borrow-relocation",
+      "modules": {
+        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const values:[].<number>=[1];let reads=0;let after=0;function resize(x:any){x.reserve(32);}let caught=false;try{for(const ref element of values){const a:{readonly x:number,fn:(value:string)=>string}|{readonly x:number,fn:<U:type>(value:U)=>U}={get x():number{reads++;resize(values);return 1;},fn(value:U):U{return value;}};after++;const stale:any=element;after++;}}catch(error){if(!(error instanceof TypeError))throw error;caught=true;}verify(caught,true);verify(reads,1);verify(after,1);verify(String(values.length),\"1\");verify(values[0],1);values.push(2);verify(String(values.length),\"2\");"
       },
       "script": true,
       "expected": {
@@ -2083,7 +2096,20 @@
     {
       "name": "boundary-1-live-borrow",
       "modules": {
-        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const values:[].<number>=[1];let reads=0;let after=0;function resize(x:any){x.length=0;}let caught=false;try{for(const ref element of values){const a:{readonly x:number,fn:<U:type>(value:U)=>U}|{readonly x:number,fn:(value:string)=>string}={get x():number{reads++;resize(values);return 1;},fn(value:U):U{return value;}};const stale:any=element;after++;}}catch(error){if(!(error instanceof TypeError))throw error;caught=true;}verify(caught,true);verify(reads,1);verify(after,0);verify(String(values.length),\"0\");values.push(2);verify(String(values.length),\"1\");"
+        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const values:[].<number>=[1];let reads=0;let after=0;function resize(x:any){x.length=0;after++;}let caught=false;try{for(const ref element of values){const a:{readonly x:number,fn:<U:type>(value:U)=>U}|{readonly x:number,fn:(value:string)=>string}={get x():number{reads++;resize(values);return 1;},fn(value:U):U{return value;}};after++;}}catch(error){if(!(error instanceof TypeError))throw error;caught=true;}verify(caught,true);verify(reads,1);verify(after,0);verify(String(values.length),\"1\");verify(values[0],1);values.push(2);verify(String(values.length),\"2\");"
+      },
+      "script": true,
+      "expected": {
+        "status": "fulfilled",
+        "bodyEntries": [
+          "main"
+        ]
+      }
+    },
+    {
+      "name": "boundary-1-live-borrow-relocation",
+      "modules": {
+        "main": "function verify(a:any,b:any){if(a!==b)throw new Error(\"values\");}const values:[].<number>=[1];let reads=0;let after=0;function resize(x:any){x.reserve(32);}let caught=false;try{for(const ref element of values){const a:{readonly x:number,fn:<U:type>(value:U)=>U}|{readonly x:number,fn:(value:string)=>string}={get x():number{reads++;resize(values);return 1;},fn(value:U):U{return value;}};after++;const stale:any=element;after++;}}catch(error){if(!(error instanceof TypeError))throw error;caught=true;}verify(caught,true);verify(reads,1);verify(after,1);verify(String(values.length),\"1\");verify(values[0],1);values.push(2);verify(String(values.length),\"2\");"
       },
       "script": true,
       "expected": {

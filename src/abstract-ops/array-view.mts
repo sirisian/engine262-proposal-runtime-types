@@ -20,7 +20,7 @@ import { MakeTypedArrayWithBufferWitnessRecord, IsTypedArrayOutOfBounds } from '
 import type { FunctionObject } from '#self';
 import {
   GetValueFromBuffer, SetValueInBuffer, IsDetachedBuffer, OrdinaryObjectCreate, R, RequireType,
-  ToLength, AllocateArrayBuffer, ArrayCreate,
+  ToLength, AllocateArrayBuffer, ArrayCreate, ScalarRestOwner,
   Throw, ToIndex, surroundingAgent, Get, Set as SetValueOnObject,
 } from '#self';
 
@@ -717,6 +717,13 @@ export function ReadonlyReasonOf(instance: object): ReadonlyReason | undefined {
 /** The inline element a read-only handle is onto, or ~undefined~ for any other object. */
 export function ReadonlyElementTargetOf(instance: object): ObjectValue | undefined {
   return readonlyElementTargets.get(instance);
+}
+
+/** #sec-reference-iteration. Follow internal storage aliases without invoking
+ * a trap. Reads and stores still go through the original receiver. */
+export function ReferenceArrayOwner(receiver: ObjectValue): ObjectValue {
+  const target = ScalarRestOwner(receiver);
+  return ReadonlyElementTargetOf(target) ?? target;
 }
 
 function readonlyElementHandle(element: ObjectValue, reason: ReadonlyReason = 'window'): ObjectValue {

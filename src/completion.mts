@@ -1,6 +1,7 @@
 import {
   JSStringValue, Value, type Arguments,
 } from './value.mts';
+import { RegisterAwaitedLoops } from './type-system/reference-loop.mts';
 import { kAsyncContext } from './utils/internal.mts';
 import { callable, OutOfRange } from './utils/language.mts';
 import type { Evaluator } from './evaluator.mts';
@@ -481,5 +482,10 @@ export function* Await(arg: Value): ValueEvaluator {
   onRejected[kAsyncContext] = asyncContext;
   PerformPromiseThen(promise, onFulfilled, onRejected);
   suspension?.attach(onFulfilled, onRejected);
-  return yield* RunCallerContext({ suspend: 'await' });
+  const unregister = RegisterAwaitedLoops(asyncContext, agent);
+  try {
+    return yield* RunCallerContext({ suspend: 'await' });
+  } finally {
+    unregister?.();
+  }
 }

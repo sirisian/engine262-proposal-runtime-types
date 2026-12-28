@@ -1,7 +1,6 @@
 import { HasIndexDomains, IndexDefinitionType } from '../type-system/indexed-storage.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
 import type { StoreAdmission } from '../type-system/store-admission.mts';
-import { DeclaredPropertyLocationType } from './argument-distribution.mts';
 import { RetainReadConstructView, PreserveLiteralPropertySource, ForgetLiteralPropertySource, type ConstructionSelections } from '../type-system/result-dependencies.mts';
 import {
   Descriptor,
@@ -22,6 +21,7 @@ import { DefaultValueOf, OrdinaryDataReadSupported } from '../type-system/runtim
 import { IsSubtype, SameType, SameTypeStructural } from '../type-system/relations.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { RemoveArrayElementIdentity } from '../type-system/array-borrow.mts';
+import { DeclaredPropertyLocationType } from './argument-distribution.mts';
 import {
   Assert,
   Call,
@@ -200,6 +200,7 @@ function* DefineIndexedProperty(object: OrdinaryObject, key: PropertyKeyValue, d
   const applied = desc.Value === undefined && !declared && before?.Value === checked.value
     ? desc : Descriptor({ ...desc, Value: checked.value });
   if (!ScalarRestDefinitionAllowed(object, key, applied)) return Throw.TypeError('a property definition violates an ordered scalar rest guard');
+  Q(CheckArrayDefinition(object, key));
   const success = Q(ValidateAndApplyPropertyDescriptor(object, key, object.Extensible, applied, current, type));
   if (success === Value.true && !previous) {
     const backing = declared ? desc.Type as unknown as { TypeRecord: TypeRecord } : { TypeRecord: type };

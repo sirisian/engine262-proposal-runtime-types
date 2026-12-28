@@ -1,8 +1,10 @@
 import type { ArrayStoreInput, NumericStoreInput } from '../type-system/store-admission.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, TupleLengthRange, type TupleStorageShape } from '../type-system/tuple-storage.mts';
+import { IsLengthPinned } from '../type-system/reference-loop.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import type { ThrowCompletion } from '../completion.mts';
 import { CaptureArrayIteratorValue } from '../type-system/iteration-construction.mts';
+import { ReferenceArrayOwner } from './array-view.mts';
 import { AdmitStoreValue } from '#self';
 import { CheckInheritedDefinitions } from '#self';
 import { EnsureCompletion, RetainPropertyResult } from '#self';
@@ -60,6 +62,24 @@ import {
 import {
   ScalarRestOwner, ScalarRestLengthAllowed, ScalarRestGuardsAccept, ScalarRestValues, PrepareScalarRestValues, isTypedArrayObject, RequireType, INDEX_TYPE } from '#self';
 
+/** A pin guards physical length. Check even ordinary Arrays and aliases
+ * without another observable Get of length or a Proxy trap. */
+export function CheckArrayLengthChange(receiver: ObjectValue, length: number): ThrowCompletion | undefined {
+  const owner = ReferenceArrayOwner(receiver);
+  if (IsLengthPinned(owner) && length !== TupleBackingLength(owner)) {
+    return Throw.TypeError('an array may not be resized during reference iteration');
+  }
+  return undefined;
+}
+
+function CheckArrayIndexGrowth(owner: ObjectValue, key: PropertyKeyValue): ThrowCompletion | undefined {
+  if (IsLengthPinned(owner) && isArrayIndex(key)
+      && Number((key as JSStringValue).stringValue()) >= TupleBackingLength(owner)) {
+    return Throw.TypeError('an array may not be resized during reference iteration');
+  }
+  return undefined;
+}
+
 const InternalMethods = {
   /** https://tc39.es/ecma262/#sec-array-exotic-objects-defineownproperty-p-desc */
   * DefineOwnProperty(P, Desc, choices, admission): ValueEvaluator<BooleanValue> {
@@ -93,6 +113,7 @@ const InternalMethods = {
     // carries what it returned - a plain 7 redefining a `uint8` element becomes
     // that element's uint8, exactly as the store makes it.
     if (surroundingAgent.feature('runtime-types') && isArrayIndex(P)) {
+      Q(CheckArrayIndexGrowth(array, P));
       type PositionType = Parameters<typeof RequireType>[1];
       const typed = array as unknown as {
         TypedTuple?: TupleStorageShape,
@@ -139,6 +160,7 @@ const InternalMethods = {
       const length = lengthDesc.Value;
       Assert(length instanceof NumberValue && isNonNegativeInteger(R(length)));
       const index = X(ToUint32(P));
+      if (R(index) >= R(length)) Q(CheckArrayIndexGrowth(array, P));
       if (R(index) >= R(length) && lengthDesc.Writable === Value.false) {
         return Value.false;
       }
@@ -289,6 +311,7 @@ export function* ArraySetLength(array: OrdinaryObject, Desc: Descriptor): ValueE
     const numberLen = R(Q(yield* ToNumber(Desc.Value)));
     if (newLen !== numberLen) return Throw.RangeError('Array length must be uint32.');
   }
+  Q(CheckArrayLengthChange(array, newLen));
   // proposal-runtime-types #sec-array-and-tuple-types: the length of a
   // FIXED-extent array is its type's extent, so assigning another is refused.
   // The store check above bounds the elements; this bounds the length itself,
@@ -413,6 +436,7 @@ function* GrowInitializedArray(array: OrdinaryObject, oldLen: number, newLen: nu
       : { ...suppliedDescriptor, Value: value }));
     // Defaults can call metadata code. A plan is not permission to overwrite
     // an independent resize or newly acquired backing contract.
+    Q(CheckArrayLengthChange(array, newLen));
     if (TupleBackingLength(array) !== oldLen || backing.TypedElement !== element
         || backing.TypedTuple !== tuple || backing.TypedExtent !== extent) {
       return Throw.TypeError('array backing changed during length initialization');
@@ -433,6 +457,7 @@ function* GrowInitializedArray(array: OrdinaryObject, oldLen: number, newLen: nu
     ...values.map((entry, offset) => ({ key: Value(String(oldLen + offset)), desc: entry })),
     { key: lengthKey, desc },
   ]));
+  Q(CheckArrayLengthChange(array, newLen));
   // No user code runs between this revalidation and publication. Define own
   // data slots directly, without inherited setters or a second conversion.
   for (let offset = 0; offset < values.length; offset += 1) {
@@ -515,6 +540,8 @@ export function BeginArrayInsertion(object: ObjectValue, length: number): ArrayI
 
 function CheckArrayInsertion(plan: ArrayInsertionPlan): ThrowCompletion | undefined {
   const { object } = plan;
+  const pinned = CheckArrayLengthChange(object, plan.length);
+  if (pinned) return pinned;
   if (TupleBackingLength(object) !== plan.oldLength || object.TypedElement !== plan.element
       || object.TypedTuple !== plan.tuple || object.TypedExtent !== plan.extent) {
     return Throw.TypeError('array backing changed during insertion');
@@ -548,7 +575,10 @@ export function* SetArrayInsertion(object: ObjectValue, key: JSStringValue, valu
 
 export function* FinishArrayInsertion(object: ObjectValue, length: number,
   plan: ArrayInsertionPlan | undefined): ValueEvaluator<BooleanValue> {
-  if (!plan) return yield* Set(object, Value('length'), F(length), Value.true);
+  if (!plan) {
+    Q(CheckArrayLengthChange(object, length));
+    return yield* Set(object, Value('length'), F(length), Value.true);
+  }
   Q(CheckArrayInsertion(plan));
   if (length > 2 ** 32 - 1) return Throw.RangeError('Array length too big.');
   const succeeded = Q(yield* GrowInitializedArray(plan.object, plan.oldLength, length,
@@ -575,6 +605,8 @@ export function BeginArrayRemoval(object: ObjectValue, length: number): ArrayRem
 
 function CheckArrayRemoval(plan: ArrayRemovalPlan): ThrowCompletion | undefined {
   const { object } = plan;
+  const pinned = CheckArrayLengthChange(object, plan.length);
+  if (pinned) return pinned;
   if (TupleBackingLength(object) !== plan.oldLength || object.TypedElement !== plan.element
       || object.TypedTuple !== plan.tuple || object.TypedExtent !== plan.extent) {
     return Throw.TypeError('array backing changed during removal');
@@ -626,6 +658,7 @@ export function* DeleteArrayRemoval(object: ObjectValue, key: JSStringValue,
 export function* FinishArrayRemoval(object: ObjectValue, length: number,
   plan: ArrayRemovalPlan | undefined): ValueEvaluator<BooleanValue> {
   if (plan) Q(CheckArrayRemoval(plan));
+  else Q(CheckArrayLengthChange(object, length));
   return yield* Set(object, Value('length'), F(length), Value.true);
 }
 
@@ -657,6 +690,8 @@ export function* WithArrayDefinitionCheck(object: ObjectValue, key: JSStringValu
 
 /** Recheck after independent property conversion, immediately before publication. */
 export function CheckArrayDefinition(object: ObjectValue, key: PropertyKeyValue): ThrowCompletion | undefined {
+  const pinned = CheckArrayIndexGrowth(object, key);
+  if (pinned) return pinned;
   const scope = admissionWrites.get(object);
   if (scope && scope.key === key && scope.context === surroundingAgent.executionContextStack.at(-1)) return scope.check();
   return undefined;

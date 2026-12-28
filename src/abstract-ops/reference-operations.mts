@@ -40,7 +40,7 @@ import {
   getActiveScriptId,
 } from './all.mts';
 import {
-  EnsureCompletion, ReadPropertyResult, WithArrayDefinitionCheck, ScalarRestOwner,
+  EnsureCompletion, ReadPropertyResult, WithArrayDefinitionCheck,
   DynamicParsedCodeRecord, surroundingAgent, EnvironmentRecord, GetGlobalObject, Throw, Call,
 } from '#self';
 
@@ -349,7 +349,7 @@ export function* PutValue(V: ReferenceRecord | Value, W: Value, choices?: Constr
     }
     // c. Let succeeded be ? baseObj.[[Set]](V.[[ReferencedName]], W, GetThisValue(V)).
     let succeeded;
-    if (V.ArrayBorrow && ScalarRestOwner(V.ArrayBorrow.Source).ScalarRestGuards?.length && V.ReferencedName instanceof JSStringValue) {
+    if (V.ArrayBorrow && V.ReferencedName instanceof JSStringValue) {
       succeeded = Q(yield* WithArrayDefinitionCheck(V.ArrayBorrow.Source, V.ReferencedName,
         () => RequireArrayBorrowLive(V), () => baseObj.Set(V.ReferencedName as PropertyKeyValue, W, GetThisValue(V), choices)));
       Q(RequireArrayBorrowLive(V));

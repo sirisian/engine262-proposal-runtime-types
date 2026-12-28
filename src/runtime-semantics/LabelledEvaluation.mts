@@ -33,7 +33,10 @@ import { TypeNodeToTypeRecord } from '../type-system/runtime.mts';
 import { RequireType } from '../abstract-ops/runtime-types.mts';
 import { EnforceInferredBinding } from '../type-system/inferred-binding.mts';
 import { InferredLoopBindingType } from '../type-system/check.mts';
-import { SoAStorageOf, SoAElementReference } from '../intrinsics/SoA.mts';
+import { SoAStorageOf } from '../intrinsics/SoA.mts';
+import { ReferenceArrayOwner } from '../abstract-ops/array-view.mts';
+import { PinReferenceLoop } from '../type-system/reference-loop.mts';
+import { SoAElementLocationFor } from './RefExpression.mts';
 import { recordDeclaredType } from './LexicalDeclaration.mts';
 import {
   Evaluate_SwitchStatement,
@@ -42,7 +45,7 @@ import {
   DestructuringAssignmentEvaluation,
   refineLeftHandSideExpression,
 } from './all.mts';
-import { surroundingAgent, DeclarativeEnvironmentRecord, EnvironmentRecord } from '#self';
+import { surroundingAgent, DeclarativeEnvironmentRecord } from '#self';
 import {
   Assert,
   GetIterator,
@@ -740,123 +743,57 @@ function* ForInOfBodyEvaluation(lhs: ParseNode, stmt: ParseNode.Statement, itera
 }
 
 /**
- * proposal-runtime-types (references extension): the index-based evaluation of a
- * `for (LetOrConst ref p of a)` loop. Each iteration binds _p_ as a reference to
- * the array element at the current index, so a write through _p_ writes into the
- * array. The loop reads the length once and pins it: any resize of the array
- * while an element reference is live is a TypeError, which a ref loop makes easy
- * to hit since it holds a reference across the whole iteration. A `let ref` may
- * be written through and rebound; a `const ref` may not. The loop does not go
- * through Symbol.iterator and allocates no result object.
+ * The loop pins its storage's length for the duration of reference iteration.
+ * A standalone borrow checks its own location on use. Capacity can change
+ * under either form. Each iteration uses a fresh binding and bypasses
+ * Symbol.iterator.
  */
 function* RefForOfEvaluation(ForDeclaration: ParseNode.ForDeclaration, expr: ParseNode.AssignmentExpressionOrHigher, stmt: ParseNode.Statement, labelSet: JSStringSet): StatementEvaluator {
   const { LetOrConst, ForBinding } = ForDeclaration;
   const oldEnv = surroundingAgent.runningExecutionContext.LexicalEnvironment;
   const exprRef = Q(yield* Evaluate(expr));
   const value = Q(yield* GetValue(exprRef));
-  // The referent of a ref loop is an array; a ref denotes an array slot. Other
-  // iterables have no index-addressable storage a borrow could alias.
-  // proposal-runtime-types soa.md: "for (const ref p of particles) { ... }" -
-  // "Reference iteration, as on any typed array". An SoA's elements are index
-  // addressable exactly as an array's are; what differs is that the borrow is a
-  // column set and an index rather than an array slot, so the loop takes its
-  // own path rather than making a ReferenceRecord that would gather a copy.
-  if (value instanceof ObjectValue && SoAStorageOf(value as unknown as object) !== undefined) {
-    return yield* SoARefForOfEvaluation(value, LetOrConst, ForBinding, stmt, labelSet, oldEnv);
-  }
-  if (!(value instanceof ObjectValue) || X(IsArray(value)) !== Value.true) {
+  if (!(value instanceof ObjectValue)) {
     return Throw.TypeError('a ref for-of loop requires an array or an SoA whose elements can be referenced');
   }
-  const array = value;
-  // Pin the length once; a change to it while a reference is live is a TypeError.
-  const pinned = Q(yield* LengthOfArrayLike(array));
+  const storage = SoAStorageOf(value);
+  if (!storage && Q(IsArray(value)) !== Value.true) {
+    return Throw.TypeError('a ref for-of loop requires an array or an SoA whose elements can be referenced');
+  }
+  // Capture the backing before a Proxy's length Get can revoke it. Keep the
+  // original receiver for the borrow and read the iteration bound only once.
+  const owner = storage ?? ReferenceArrayOwner(value);
+  const length = storage ? storage.Length : Q(yield* LengthOfArrayLike(value));
   const [name] = BoundNames(ForBinding);
   const mutable = !IsConstantDeclaration(LetOrConst);
   let iterationResult: Value = Value.undefined;
-  for (let i = 0; i < pinned; i += 1) {
-    // Liveness: the array must not have been resized while a prior iteration's
-    // element reference was live.
-    const current = Q(yield* LengthOfArrayLike(array));
-    if (current !== pinned) {
+  const release = PinReferenceLoop(owner, surroundingAgent.runningExecutionContext);
+  try {
+    for (let i = 0; i < length; i += 1) {
+      // Use the same generation, element identity and SoA column view as
+      // `let ref p = value[i]`. Relocation can invalidate this iteration.
+      const location = Q(yield* SoAElementLocationFor(new ReferenceRecord({
+        Base: value,
+        ReferencedName: Value(`${i}`),
+        Strict: Value.true,
+        ThisValue: undefined,
+      })));
+      const iterationEnv = new DeclarativeEnvironmentRecord(oldEnv);
+      CreateRefBinding(iterationEnv, Value(name.stringValue()), location, mutable);
+      surroundingAgent.runningExecutionContext.LexicalEnvironment = iterationEnv;
+      const result = EnsureCompletion(yield* Evaluate(stmt));
       surroundingAgent.runningExecutionContext.LexicalEnvironment = oldEnv;
-      return Throw.TypeError('an array may not be resized while a reference into it is live');
+      if (LoopContinues(result, labelSet) === Value.false) {
+        return UpdateEmpty(result, iterationResult);
+      }
+      if (result.Value !== undefined) {
+        iterationResult = result.Value;
+      }
     }
-    const iterationEnv = new DeclarativeEnvironmentRecord(oldEnv);
-    const location = new ReferenceRecord({
-      Base: array,
-      ReferencedName: Value(`${i}`),
-      Strict: Value.true,
-      ThisValue: undefined,
-    });
-    CreateRefBinding(iterationEnv, Value(name.stringValue()), location, mutable);
-    surroundingAgent.runningExecutionContext.LexicalEnvironment = iterationEnv;
-    const result = EnsureCompletion(yield* Evaluate(stmt));
-    surroundingAgent.runningExecutionContext.LexicalEnvironment = oldEnv;
-    // A resize during this iteration's body, while the element reference was
-    // live, is equally a TypeError.
-    const after = Q(yield* LengthOfArrayLike(array));
-    if (after !== pinned) {
-      return Throw.TypeError('an array may not be resized while a reference into it is live');
-    }
-    if (LoopContinues(result, labelSet) === Value.false) {
-      return UpdateEmpty(result, iterationResult);
-    }
-    if (result.Value !== undefined) {
-      iterationResult = result.Value;
-    }
+    return NormalCompletion(iterationResult);
+  } finally {
+    release();
   }
-  return NormalCompletion(iterationResult);
-}
-
-
-/**
- * proposal-runtime-types soa.md: reference iteration over an SoA.
- *
- * Each iteration binds the element VIEW - the column set and the index - rather
- * than a location, because a location over an SoA index would gather a copy and
- * every write through the binding would be lost. That is the same distinction
- * the `ref` binding form draws, and the same reason it exists.
- *
- * The length is pinned as it is for an array, and for a sharper reason: growth
- * reallocates every column, so a reference taken in an earlier iteration is
- * invalidated by a `push` in a later one.
- */
-function* SoARefForOfEvaluation(soa: ObjectValue, LetOrConst: ParseNode.LetOrConst, ForBinding: ParseNode.ForBinding, stmt: ParseNode.Statement, labelSet: JSStringSet, oldEnv: EnvironmentRecord): StatementEvaluator {
-  const storage = SoAStorageOf(soa as unknown as object)!;
-  const pinned = storage.Length;
-  const [name] = BoundNames(ForBinding);
-  const mutable = !IsConstantDeclaration(LetOrConst);
-  let iterationResult: Value = Value.undefined;
-  for (let i = 0; i < pinned; i += 1) {
-    if (storage.Length !== pinned) {
-      surroundingAgent.runningExecutionContext.LexicalEnvironment = oldEnv;
-      return Throw.TypeError('an SoA may not be resized while a reference into it is live');
-    }
-    const view = Q(yield* SoAElementReference(storage, i));
-    const iterationEnv = new DeclarativeEnvironmentRecord(oldEnv);
-    // A `let ref` may be rebound and a `const ref` may not; either way the view
-    // it holds writes through, since the write goes to the columns rather than
-    // to the binding.
-    if (mutable) {
-      X(iterationEnv.CreateMutableBinding(Value(name.stringValue()), Value.false));
-    } else {
-      X(iterationEnv.CreateImmutableBinding(Value(name.stringValue()), Value.false));
-    }
-    X(iterationEnv.InitializeBinding(Value(name.stringValue()), view));
-    surroundingAgent.runningExecutionContext.LexicalEnvironment = iterationEnv;
-    const result = EnsureCompletion(yield* Evaluate(stmt));
-    surroundingAgent.runningExecutionContext.LexicalEnvironment = oldEnv;
-    if (storage.Length !== pinned) {
-      return Throw.TypeError('an SoA may not be resized while a reference into it is live');
-    }
-    if (LoopContinues(result, labelSet) === Value.false) {
-      return UpdateEmpty(result, iterationResult);
-    }
-    if (result.Value !== undefined) {
-      iterationResult = result.Value;
-    }
-  }
-  return NormalCompletion(iterationResult);
 }
 
 /** https://tc39.es/ecma262/#sec-runtime-semantics-bindinginstantiation */

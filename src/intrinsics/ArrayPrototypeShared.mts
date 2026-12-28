@@ -1,7 +1,7 @@
 import { ArraySpanBackingOf, ArrayViewBackingOf } from '../abstract-ops/array-view.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleSearchTypes, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { IndependentScalarRestInputs, ScalarRestOwner } from '../type-system/scalar-rests.mts';
-import { isArrayExoticObject, HasTypedArrayBacking, type ArrayBacking } from '../abstract-ops/array-objects.mts';
+import { CheckArrayLengthChange, isArrayExoticObject, HasTypedArrayBacking, type ArrayBacking } from '../abstract-ops/array-objects.mts';
 import { ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
 import {
   NormalCompletion,
@@ -144,6 +144,7 @@ export function* PrepareArrayInsertionArguments(object: ObjectValue, args: Argum
     if (!type) return Throw.TypeError('a tuple store cannot change a surviving position contract');
     const choices = ConstructionSelectionsOf(ArgumentResultOf(args, i));
     const value = Q(yield* ArrayElementArgument(args, i, type, choices));
+    Q(CheckArrayLengthChange(object, finalLength));
     if (TupleBackingLength(object) !== length || backing.TypedElement !== element || backing.TypedTuple !== tuple
         || backing.TypedExtent !== extent || ScalarRestOwner(object).ScalarRestGuards !== guards) {
       return Throw.TypeError('array backing changed during insertion');

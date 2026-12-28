@@ -42,9 +42,8 @@ import {
   Throw,
   type FunctionObject,
   TransferResultDependency,
+  surroundingAgent as agentForTypeNames,
 } from '#self';
-import {
-  ScalarRestOwner, surroundingAgent as agentForTypeNames } from '#self';
 
 /** https://tc39.es/ecma262/#sec-environment-records */
 export abstract class EnvironmentRecord {
@@ -152,7 +151,7 @@ function* WriteThroughRefLocation(location: ReferenceRecord, V: Value, choices?:
   if (staleWrite !== undefined) {
     return staleWrite;
   }
-  if (location.ArrayBorrow && ScalarRestOwner(location.ArrayBorrow.Source).ScalarRestGuards?.length) {
+  if (location.ArrayBorrow) {
     return yield* PutValue(location, V, choices);
   }
   // A whole-element store through the borrow writes every column at the index.

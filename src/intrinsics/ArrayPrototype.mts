@@ -1,4 +1,4 @@
-import { isArrayExoticObject, SetArrayMove, BeginArrayInsertion, SetArrayInsertion, FinishArrayInsertion, BeginArrayRemoval, SetArrayRemoval, DeleteArrayRemoval, FinishArrayRemoval } from '../abstract-ops/array-objects.mts';
+import { CheckArrayLengthChange, isArrayExoticObject, SetArrayMove, BeginArrayInsertion, SetArrayInsertion, FinishArrayInsertion, BeginArrayRemoval, SetArrayRemoval, DeleteArrayRemoval, FinishArrayRemoval } from '../abstract-ops/array-objects.mts';
 import { TupleStorageTypeAt, TupleCopyPositions, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
 import {
@@ -380,7 +380,7 @@ function* ArrayProto_map([callbackfn = Value.undefined, thisArg = Value.undefine
 function* ArrayProto_pop(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
-  Q(ValidateArrayMutation(O, { length: Math.max(0, len - 1) }));
+  Q(ValidateArrayMutation(O, { writesLength: true, length: Math.max(0, len - 1) }));
   if (len === 0) {
     Q(yield* Set(O, Value('length'), F(+0), Value.true));
     return Value.undefined;
@@ -389,6 +389,7 @@ function* ArrayProto_pop(_args: Arguments, { thisValue }: FunctionCallContext): 
     const index = Q(yield* ToString(F(newLen)));
     const removal = BeginArrayRemoval(O, newLen);
     const element = Q(yield* Get(O, index));
+    Q(CheckArrayLengthChange(O, newLen));
     Q(yield* DeleteArrayRemoval(O, index, removal));
     Q(yield* FinishArrayRemoval(O, newLen, removal));
     return element;
@@ -683,13 +684,16 @@ function* ArrayProto_push(items: Arguments, { thisValue }: FunctionCallContext):
     return Throw.TypeError('Cannot make length of array-like object surpass the bounds of an integer index');
   }
   const finalLength = len + argCount;
-  Q(ValidateArrayMutation(O, { length: finalLength }));
+  Q(ValidateArrayMutation(O, { writesLength: true, length: finalLength }));
   const prepared = Q(yield* PrepareArrayInsertionArguments(O, items, 0, len, finalLength));
   for (let i = 0; i < argCount; i += 1) {
     const item = prepared?.[i];
+    Q(CheckArrayLengthChange(O, finalLength));
     Q(yield* Set(O, X(ToString(F(len))), item?.value ?? items[i]!, Value.true, undefined, item ?? ArrayStoreArgument(items, i)));
     len += 1;
   }
+  // A setter can start another loop without forwarding the element store.
+  Q(CheckArrayLengthChange(O, finalLength));
   Q(yield* Set(O, Value('length'), F(len), Value.true));
   return F(len);
 }
@@ -698,7 +702,7 @@ function* ArrayProto_push(items: Arguments, { thisValue }: FunctionCallContext):
 function* ArrayProto_shift(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
-  Q(ValidateArrayMutation(O, { length: Math.max(0, len - 1),
+  Q(ValidateArrayMutation(O, { writesLength: true, length: Math.max(0, len - 1),
     moves: [{ from: 1, to: 0, count: Math.max(0, len - 1) }] }));
   if (len === 0) {
     Q(yield* Set(O, Value('length'), F(+0), Value.true));
@@ -713,12 +717,15 @@ function* ArrayProto_shift(_args: Arguments, { thisValue }: FunctionCallContext)
     const fromPresent = Q(yield* HasProperty(O, from));
     if (fromPresent === Value.true) {
       const fromVal = Q(yield* Get(O, from));
+      Q(CheckArrayLengthChange(O, len - 1));
       Q(yield* SetArrayRemoval(O, to, fromVal, removal, true));
     } else {
+      Q(CheckArrayLengthChange(O, len - 1));
       Q(yield* DeletePropertyOrThrow(O, to));
     }
     k += 1;
   }
+  Q(CheckArrayLengthChange(O, len - 1));
   Q(yield* DeleteArrayRemoval(O, X(ToString(F(len - 1))), removal));
   Q(yield* FinishArrayRemoval(O, len - 1, removal));
   return first;
@@ -873,23 +880,28 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
   if (finalLength > (2 ** 53) - 1) {
     return Throw.TypeError('Cannot make length of array-like object surpass the bounds of an integer index');
   }
-  Q(ValidateArrayMutation(O, { length: finalLength,
+  Q(ValidateArrayMutation(O, { writesLength: true, length: finalLength,
     moves: insertCount === actualDeleteCount ? [] : [{ from: actualStart + actualDeleteCount,
       to: actualStart + insertCount, count: len - actualStart - actualDeleteCount }] }));
   const prepared = Q(yield* PrepareArrayInsertionArguments(O, args, 2, actualStart, finalLength));
   const insertion = BeginArrayInsertion(O, finalLength);
   const removal = BeginArrayRemoval(O, finalLength);
+  Q(CheckArrayLengthChange(O, finalLength));
   const A = Q(yield* ArraySpeciesCreate(O, actualDeleteCount));
+  // The result can itself be an alias or run user code on definition.
+  Q(CheckArrayLengthChange(O, finalLength));
   let k = 0;
   while (k < actualDeleteCount) {
     const from = X(ToString(F(actualStart + k)));
     const fromPresent = Q(yield* HasProperty(O, from));
     if (fromPresent === Value.true) {
       const fromValue = Q(yield* Get(O, from));
+      Q(CheckArrayLengthChange(O, finalLength));
       Q(yield* CreateDataPropertyOrThrow(A, X(ToString(F(k))), fromValue));
     }
     k += 1;
   }
+  Q(CheckArrayLengthChange(O, finalLength));
   Q(yield* Set(A, Value('length'), F(actualDeleteCount), Value.true));
   if (insertCount < actualDeleteCount) {
     k = actualStart;
@@ -899,14 +911,17 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
       const fromPresent = Q(yield* HasProperty(O, from));
       if (fromPresent === Value.true) {
         const fromValue = Q(yield* Get(O, from));
+        Q(CheckArrayLengthChange(O, finalLength));
         Q(yield* SetArrayRemoval(O, to, fromValue, removal, true));
       } else {
+        Q(CheckArrayLengthChange(O, finalLength));
         Q(yield* DeletePropertyOrThrow(O, to));
       }
       k += 1;
     }
     k = len;
     while (k > len - actualDeleteCount + insertCount) {
+      Q(CheckArrayLengthChange(O, finalLength));
       Q(yield* DeleteArrayRemoval(O, X(ToString(F(k - 1))), removal));
       k -= 1;
     }
@@ -918,8 +933,10 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
       const fromPresent = Q(yield* HasProperty(O, from));
       if (fromPresent === Value.true) {
         const fromValue = Q(yield* Get(O, from));
+        Q(CheckArrayLengthChange(O, finalLength));
         Q(yield* SetArrayInsertion(O, to, fromValue, insertion, true));
       } else {
+        Q(CheckArrayLengthChange(O, finalLength));
         Q(yield* DeletePropertyOrThrow(O, to));
       }
       k -= 1;
@@ -931,6 +948,7 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
     const input = item ?? ArrayStoreArgument(args, i + 2);
     const value = item?.value ?? args[i + 2]!;
     const key = X(ToString(F(k)));
+    Q(CheckArrayLengthChange(O, finalLength));
     if (removal) Q(yield* SetArrayRemoval(O, key, value, removal, false, input));
     else Q(yield* SetArrayInsertion(O, key, value, insertion, false, input));
     k += 1;
@@ -1070,8 +1088,9 @@ function* ArrayProto_unshift(args: Arguments, { thisValue }: FunctionCallContext
     if (len + argCount > (2 ** 53) - 1) {
       return Throw.TypeError('Cannot make length of array-like object surpass the bounds of an integer index');
     }
-    Q(ValidateArrayMutation(O, { length: len + argCount, moves: [{ from: 0, to: argCount, count: len }] }));
+    Q(ValidateArrayMutation(O, { writesLength: true, length: len + argCount, moves: [{ from: 0, to: argCount, count: len }] }));
     const prepared = Q(yield* PrepareArrayInsertionArguments(O, args, 0, 0, len + argCount));
+    Q(CheckArrayLengthChange(O, len + argCount));
     insertion = BeginArrayInsertion(O, len + argCount);
     let k = len;
     while (k > 0) {
@@ -1080,8 +1099,10 @@ function* ArrayProto_unshift(args: Arguments, { thisValue }: FunctionCallContext
       const fromPresent = Q(yield* HasProperty(O, from));
       if (fromPresent === Value.true) {
         const fromValue = Q(yield* Get(O, from));
+        Q(CheckArrayLengthChange(O, len + argCount));
         Q(yield* SetArrayInsertion(O, to, fromValue, insertion, true));
       } else {
+        Q(CheckArrayLengthChange(O, len + argCount));
         Q(yield* DeletePropertyOrThrow(O, to));
       }
       k -= 1;
@@ -1090,6 +1111,7 @@ function* ArrayProto_unshift(args: Arguments, { thisValue }: FunctionCallContext
     while (j < argCount) {
       const jStr = X(ToString(F(j)));
       const item = prepared?.[j];
+      Q(CheckArrayLengthChange(O, len + argCount));
       Q(yield* SetArrayInsertion(O, jStr, item?.value ?? args[j]!, insertion, false, item ?? ArrayStoreArgument(args, j)));
       j += 1;
     }

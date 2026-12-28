@@ -9,12 +9,12 @@ import {
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { RebindRefBinding, RefBindingHolder, EnvironmentRecord, TypeParameterEnvironmentRecord } from '../execution-context/Environment.mts';
 import { SoAStorageOf, SoAElementReference } from '../intrinsics/SoA.mts';
+import { ReferenceArrayOwner } from '../abstract-ops/array-view.mts';
 import { ArrayElementIdentity } from '../type-system/array-borrow.mts';
 import { LayoutOf } from '../type-system/layout.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { Get, surroundingAgent } from '#self';
 import {
-  ScalarRestOwner,
   IsPropertyKey,
   IsPropertyReference,
   IsSuperReference,
@@ -135,8 +135,7 @@ export function* SoAElementLocationFor(location: ReferenceRecord): PlainEvaluato
     // proposal-runtime-types #sec-reference-liveness: a borrow of an element of
     // a growable `[].<T>` records the generation of its backing allocation, so
     // that a growth which relocates the allocation invalidates it.
-    const owner = ScalarRestOwner(location.Base);
-    const source = owner.ScalarRestGuards?.length ? owner : location.Base;
+    const source = ReferenceArrayOwner(location.Base);
     const typed = source as unknown as { TypedElement?: unknown, TypedGeneration?: number,
       TypedTuple?: TupleStorageShape };
     // Tuple positions also have removal identity. Shrinking a trailing rest

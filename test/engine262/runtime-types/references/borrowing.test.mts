@@ -13,8 +13,8 @@ import {
  * and the like see the referent, and a reference value decays to the referent at any boundary that consumes a
  * value. The borrowing forms are the call-site `ref` argument and `ref` return, the `ref` parameter, the
  * `let ref` / `const ref` lexical binding and its rebinding, and the index-based `for (const ref p of a)` loop.
- * A `let ref` may be written through and rebound; a `const ref` may not. Two liveness rules hold: a reference
- * may not be taken of a non-location, and an array may not be resized while a reference into it is live.
+ * A `let ref` may be written through and rebound. A `const ref` may not. Each reference requires a
+ * location that remains live when used. Only a reference loop pins the length of its storage.
  *
  * A location-consuming return such as `first(a)++` is covered here (#sec-location-consuming-contexts),
  * destructuring `ref` members in typed-destructuring.test.mts, and the SoA substrate (a reference denotes a
@@ -295,7 +295,8 @@ test('a built-in function boundary decays, which covers the reflective calls', (
 const soa = 'value class P { a: uint8; b: float32; } const s = new SoA.<P>(); s.push({ a: 1, b: 1.5 }); ';
 
 test('the loop rule refuses a length change at the operation', () => {
-  // every container a ref loop can iterate, refused where it happens
+  // These check the uncaught exception. reference-loop-liveness.test.mts
+  // also checks the catch site, preserved locations and surviving contents.
   expectThrownKind('let a = [1, 2]; for (let ref p of a) { a.push(9); }', 'TypeError');
   expectThrownKind('let a = [1, 2]; for (let ref p of a) { a.shift(); }', 'TypeError');
   expectThrownKind('let a = [1, 2]; for (let ref p of a) { a.length = 1; }', 'TypeError');
