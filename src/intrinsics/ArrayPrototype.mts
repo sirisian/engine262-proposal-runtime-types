@@ -25,7 +25,7 @@ import { __ts_cast__ } from '../utils/language.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
 import { IsOfType } from '../type-system/runtime.mts';
 import { assignProps } from './bootstrap.mts';
-import { ArrayElementArgument, ArrayStoreArgument, bootstrapArrayPrototypeShared, SortIndexedProperties } from './ArrayPrototypeShared.mts';
+import { ArrayElementArgument, ArrayStoreArgument, PrepareArrayInsertionArguments, bootstrapArrayPrototypeShared, SortIndexedProperties } from './ArrayPrototypeShared.mts';
 import { RequireType, surroundingAgent, ToIndexType } from '#self';
 import {
   ArrayCreate,
@@ -684,8 +684,10 @@ function* ArrayProto_push(items: Arguments, { thisValue }: FunctionCallContext):
   }
   const finalLength = len + argCount;
   Q(ValidateArrayMutation(O, { length: finalLength }));
+  const prepared = Q(yield* PrepareArrayInsertionArguments(O, items, 0, len, finalLength));
   for (let i = 0; i < argCount; i += 1) {
-    Q(yield* Set(O, X(ToString(F(len))), items[i]!, Value.true, undefined, ArrayStoreArgument(items, i)));
+    const item = prepared?.[i];
+    Q(yield* Set(O, X(ToString(F(len))), item?.value ?? items[i]!, Value.true, undefined, item ?? ArrayStoreArgument(items, i)));
     len += 1;
   }
   Q(yield* Set(O, Value('length'), F(len), Value.true));
@@ -867,14 +869,16 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
     const dc = Q(yield* ToIntegerOrInfinity(deleteCount));
     actualDeleteCount = Math.min(Math.max(dc, 0), len - actualStart);
   }
-  if (len + insertCount - actualDeleteCount > (2 ** 53) - 1) {
+  const finalLength = len + insertCount - actualDeleteCount;
+  if (finalLength > (2 ** 53) - 1) {
     return Throw.TypeError('Cannot make length of array-like object surpass the bounds of an integer index');
   }
-  Q(ValidateArrayMutation(O, { length: len + insertCount - actualDeleteCount,
+  Q(ValidateArrayMutation(O, { length: finalLength,
     moves: insertCount === actualDeleteCount ? [] : [{ from: actualStart + actualDeleteCount,
       to: actualStart + insertCount, count: len - actualStart - actualDeleteCount }] }));
-  const insertion = BeginArrayInsertion(O, len + insertCount - actualDeleteCount);
-  const removal = BeginArrayRemoval(O, len + insertCount - actualDeleteCount);
+  const prepared = Q(yield* PrepareArrayInsertionArguments(O, args, 2, actualStart, finalLength));
+  const insertion = BeginArrayInsertion(O, finalLength);
+  const removal = BeginArrayRemoval(O, finalLength);
   const A = Q(yield* ArraySpeciesCreate(O, actualDeleteCount));
   let k = 0;
   while (k < actualDeleteCount) {
@@ -923,14 +927,16 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
   }
   k = actualStart;
   for (let i = 0; i < insertCount; i += 1) {
-    const input = ArrayStoreArgument(args, i + 2);
+    const item = prepared?.[i];
+    const input = item ?? ArrayStoreArgument(args, i + 2);
+    const value = item?.value ?? args[i + 2]!;
     const key = X(ToString(F(k)));
-    if (removal) Q(yield* SetArrayRemoval(O, key, args[i + 2]!, removal, false, input));
-    else Q(yield* SetArrayInsertion(O, key, args[i + 2]!, insertion, false, input));
+    if (removal) Q(yield* SetArrayRemoval(O, key, value, removal, false, input));
+    else Q(yield* SetArrayInsertion(O, key, value, insertion, false, input));
     k += 1;
   }
-  if (removal) Q(yield* FinishArrayRemoval(O, len - actualDeleteCount + insertCount, removal));
-  else Q(yield* FinishArrayInsertion(O, len - actualDeleteCount + insertCount, insertion));
+  if (removal) Q(yield* FinishArrayRemoval(O, finalLength, removal));
+  else Q(yield* FinishArrayInsertion(O, finalLength, insertion));
   return A;
 }
 
@@ -1059,12 +1065,14 @@ function* ArrayProto_unshift(args: Arguments, { thisValue }: FunctionCallContext
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
   const argCount = args.length;
-  const insertion = BeginArrayInsertion(O, len + argCount);
+  let insertion;
   if (argCount > 0) {
     if (len + argCount > (2 ** 53) - 1) {
       return Throw.TypeError('Cannot make length of array-like object surpass the bounds of an integer index');
     }
     Q(ValidateArrayMutation(O, { length: len + argCount, moves: [{ from: 0, to: argCount, count: len }] }));
+    const prepared = Q(yield* PrepareArrayInsertionArguments(O, args, 0, 0, len + argCount));
+    insertion = BeginArrayInsertion(O, len + argCount);
     let k = len;
     while (k > 0) {
       const from = X(ToString(F(k - 1)));
@@ -1081,7 +1089,8 @@ function* ArrayProto_unshift(args: Arguments, { thisValue }: FunctionCallContext
     let j = 0;
     while (j < argCount) {
       const jStr = X(ToString(F(j)));
-      Q(yield* SetArrayInsertion(O, jStr, args[j]!, insertion, false, ArrayStoreArgument(args, j)));
+      const item = prepared?.[j];
+      Q(yield* SetArrayInsertion(O, jStr, item?.value ?? args[j]!, insertion, false, item ?? ArrayStoreArgument(args, j)));
       j += 1;
     }
   }

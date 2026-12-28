@@ -58,6 +58,10 @@ export class ExecutionContext {
   TypeParameterFrame?: Map<string, TypeRecord>;
   PatternEnvironments?: Map<ParseNode.IsExpression, DeclarativeEnvironmentRecord>;
 
+  // Only a caller retaining checks across potentially effectful calls opts in.
+  // No argument, receiver or admission is stored on the execution context.
+  nestedCalls?: number;
+
   ScriptOrModule: AbstractModuleRecord | ScriptRecord | NullValue = Value.null;
 
   Realm!: Realm;

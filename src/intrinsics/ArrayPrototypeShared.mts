@@ -1,6 +1,7 @@
 import { ArraySpanBackingOf, ArrayViewBackingOf } from '../abstract-ops/array-view.mts';
-import { TupleSearchTypes, type TupleStorageShape } from '../type-system/tuple-storage.mts';
-import { isArrayExoticObject } from '../abstract-ops/array-objects.mts';
+import { TupleBackingLength, TupleStorageTypeAt, TupleSearchTypes, type TupleStorageShape } from '../type-system/tuple-storage.mts';
+import { IndependentScalarRestInputs, ScalarRestOwner } from '../type-system/scalar-rests.mts';
+import { isArrayExoticObject, HasTypedArrayBacking, type ArrayBacking } from '../abstract-ops/array-objects.mts';
 import { ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
 import {
   NormalCompletion,
@@ -13,8 +14,8 @@ import {
 } from '../value.mts';
 import { sort } from '../host-defined/sort.mts';
 import { CanonicalizeType } from '../type-system/intern.mts';
-import type { NumericStoreInput } from '../type-system/store-admission.mts';
-import { ArrayInputOf, EvaluateResultValue } from '../type-system/result-dependencies.mts';
+import type { NumericStoreInput, StoreAdmission } from '../type-system/store-admission.mts';
+import { ArgumentResultOf, ConstructionSelectionsOf, ArrayInputOf, EvaluateResultValue, type ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { LiteralOperandText } from '../type-system/arithmetic.mts';
 import { ArrayStoreTargets, ArrayStoreConstant } from '../type-system/check.mts';
 import { LiteralTextValueAt } from '../static-semantics/NumericValue.mts';
@@ -112,14 +113,51 @@ export function ArrayStoreArgument(args: Arguments, index: number): NumericStore
   };
 }
 
-// Copies and searches take the argument once their receiving type is known.
+// Copies, searches and independent insertions take an item at its receiving type.
 // Use the evaluated argument list, including actual spread placement.
-export function* ArrayElementArgument(args: Arguments, index: number, target: TypeRecord | undefined): ValueEvaluator {
+export function* ArrayElementArgument(args: Arguments, index: number, target: TypeRecord | undefined,
+  choices?: ConstructionSelections): ValueEvaluator {
   let value = args[index] ?? Value.undefined;
   if (target === undefined) return value;
   const input = ArrayStoreArgument(args, index);
   if (input) value = Q(yield* input(target));
-  return yield* RequireType(value, target);
+  return yield* RequireType(value, target, undefined, choices);
+}
+
+// #sec-prepare-array-insertion-arguments. Planning has succeeded, but no
+// species lookup, element movement or publication by this call has begun.
+// A dependent scalar pattern must see the original occurrences as a group.
+export function* PrepareArrayInsertionArguments(object: ObjectValue, args: Arguments, first: number,
+  start: number, finalLength: number): PlainEvaluator<StoreAdmission[] | undefined> {
+  if (first >= args.length || !surroundingAgent.feature('runtime-types')
+      || !isArrayExoticObject(object) || !HasTypedArrayBacking(object)) return undefined;
+  const backing = object as ArrayBacking;
+  const { TypedElement: element, TypedTuple: tuple, TypedExtent: extent } = backing;
+  const guards = ScalarRestOwner(object).ScalarRestGuards;
+  if (!IndependentScalarRestInputs(guards, element, tuple !== undefined)) return undefined;
+  const length = TupleBackingLength(object);
+  const context = surroundingAgent.runningExecutionContext;
+  const prepared: StoreAdmission[] = [];
+  for (let i = first; i < args.length; i += 1) {
+    const index = start + (i - first);
+    const type = tuple ? TupleStorageTypeAt(tuple, index, finalLength) : element;
+    if (!type) return Throw.TypeError('a tuple store cannot change a surviving position contract');
+    const choices = ConstructionSelectionsOf(ArgumentResultOf(args, i));
+    const value = Q(yield* ArrayElementArgument(args, i, type, choices));
+    if (TupleBackingLength(object) !== length || backing.TypedElement !== element || backing.TypedTuple !== tuple
+        || backing.TypedExtent !== extent || ScalarRestOwner(object).ScalarRestGuards !== guards) {
+      return Throw.TypeError('array backing changed during insertion');
+    }
+    // An intervening callback can invalidate an object's membership. Pure
+    // arguments and default species creation leave the check usable once.
+    let preparedAt;
+    if (value instanceof ObjectValue) {
+      context.nestedCalls ??= 0;
+      preparedAt = context.nestedCalls;
+    }
+    prepared.push({ receiver: object, key: Value(String(index)), value, type, preparedAt });
+  }
+  return prepared;
 }
 
 export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValue, kind: 'Array' | 'TypedArray') {

@@ -314,8 +314,9 @@ test('a tuple carries its type even when it needed no conversion', () => {
     + ' let m = ""; try { u[0] = "bad"; } catch (e) { m = "refused"; } m;')).toBe('refused');
   // The ARITY was missing with it, which is what made this hard to see: a
   // converted tuple refused a `push` and an already-conforming one did not.
-  expect(evaluated('const x = (1 := uint8); let a: [uint8, uint8] = [x, x];'
-    + ' let m = ""; try { a.push(3); } catch (e) { m = "refused"; } m;')).toBe('refused');
+  const tuple = 'const x = (1 := uint8); let a: [uint8, uint8] = [x, x];';
+  expectStaticTypeError(tuple + 'a.push(3);');
+  expect(evaluated(tuple + 'const u:any=a;let m="";try{u.push(3);}catch(e){m="refused";}m;')).toBe('refused');
   // And the legitimate store still works, so the stamp is not simply refusing.
   expect(evaluated('const x = (1 := uint8); let a: [uint8, uint8] = [x, x];'
     + ' a[0] = (9 := uint8); String(a[0]);')).toBe('9');

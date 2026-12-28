@@ -2,7 +2,7 @@ import { SameValue } from '../abstract-ops/testing-comparison.mts';
 import { ObjectValue, TypedNumberValue, NumberValue, BooleanValue, BigIntValue, SymbolValue, Value, JSStringValue, type Descriptor } from '../value.mts';
 import { scalarDomain } from './literal-fit.mts';
 import type { TypeRecord } from './records.mts';
-import { SameType } from './relations.mts';
+import { SameType, SameTypeStructural } from './relations.mts';
 import { TupleBackingLength } from './tuple-storage.mts';
 import { CanonicalizeType } from './intern.mts';
 import { OrdinaryNominalPrototype, OrdinaryNominalPath, IsValueTypeClass } from '#self';
@@ -11,6 +11,17 @@ export type ScalarRestType = TypeRecord & { Kind: 'primitive' | 'nominal' | 'lit
 export type ScalarRestRunRecord = { Type: ScalarRestType, Min: number, Max: number };
 export type ScalarRestPattern = readonly ScalarRestRunRecord[];
 export type ScalarRestStorage = ObjectValue & { ScalarRestGuards?: readonly ScalarRestPattern[] };
+
+// Every accepted run here is a concrete primitive (see OrdinaryRestsOf).
+// All may be skipped and a single exact run can take the entire backing.
+// No alternative representation could pass the backing's own store check.
+export function IndependentScalarRestInputs(guards: readonly ScalarRestPattern[] | undefined,
+  element: TypeRecord | undefined, tuple: boolean): boolean {
+  if (!guards?.length) return true;
+  return !tuple && element?.Kind === 'primitive' && guards.every((pattern) =>
+    pattern.every((run) => run.Min === 0 && run.Type.Kind === 'primitive')
+    && pattern.some((run) => run.Max === Infinity && SameTypeStructural(run.Type, element)));
+}
 
 export function ScalarRestProjection(pattern: ScalarRestPattern): TypeRecord {
   return CanonicalizeType({ Kind: 'union', Members: pattern.filter((run) => run.Max > 0).map((run) => run.Type) });

@@ -187,8 +187,8 @@ test('unsupported names do not acquire positional rights', () => {
   expectThrownKind(empty + 'a.push(value:x);', 'TypeError');
 });
 
-test('argument effects finish before conversion and earlier successful pushes survive', () => {
-  expect(evaluated('const a:[].<uint8>=[];let log="";try{a.push(1,1e-900,(log+="b",2));}catch(e){log+=e.name;}log+"/"+a.join("/");')).toBe('bRangeError/1');
+test('argument effects finish before insertion checks and a failed item prevents all appends', () => {
+  expect(evaluated('const a:[].<uint8>=[];let log="";try{a.push(1,1e-900,(log+="b",2));}catch(e){log+=e.name;}log+"/"+a.join("/");')).toBe('bRangeError/');
 });
 
 test('ordinary reads, reference decay and growth retain their checks', () => {
@@ -276,12 +276,12 @@ test('a failed integral scalar rest candidate still permits a later string candi
 });
 
 for (const call of ['a.unshift(x,1e-900);', 'a.splice(0,0,x,1e-900);']) {
-  test(`${call} retains earlier writes on a later range failure`, () => {
-    expect(evaluated(single + `let error="";try{${call}}catch(e){error=e.name;}error+"/"+a.join("/");`)).toBe(`RangeError/${exact}`);
+  test(`${call} makes no writes on a later item range failure`, () => {
+    expect(evaluated(single + `let error="";try{${call}}catch(e){error=e.name;}error+"/"+a.join("/");`)).toBe('RangeError/0');
   });
 }
 
-test('a frozen destination rejects writes before dynamic numeric conversion', () => {
+test('fill on a frozen destination rejects writes before dynamic numeric conversion', () => {
   expectThrownKind(single + 'Object.freeze(a);const b:any=a;b.fill(1e-900);', 'TypeError');
 });
 
@@ -306,7 +306,7 @@ for (const call of [
   'a.splice({valueOf(){attach();return 0;}},0,x);',
   'a.push(uint64(0));a.fill(x,{valueOf(){attach();return 0;}});',
 ]) {
-  test(`a contract acquired after lookup applies at the reached write of ${call}`, () => {
+  test(`a contract acquired after lookup applies when ${call} takes its value`, () => {
     expect(evaluated(late + call + 'String(a[0])+"/"+String(Reflect.typeOf(a[0]));')).toBe(`${exact}/uint.<64>`);
   });
 }

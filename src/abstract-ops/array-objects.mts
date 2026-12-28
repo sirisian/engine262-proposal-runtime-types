@@ -1,4 +1,4 @@
-import type { NumericStoreInput } from '../type-system/store-admission.mts';
+import type { ArrayStoreInput, NumericStoreInput } from '../type-system/store-admission.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, TupleLengthRange, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import type { ThrowCompletion } from '../completion.mts';
@@ -449,7 +449,7 @@ function* GrowInitializedArray(array: OrdinaryObject, oldLen: number, newLen: nu
   return Value.true;
 }
 
-type ArrayBacking = OrdinaryObject & {
+export type ArrayBacking = OrdinaryObject & {
   TypedElement?: Parameters<typeof DefaultValueOf>[0], TypedTuple?: TupleStorageShape, TypedExtent?: number,
 };
 
@@ -526,7 +526,7 @@ function CheckArrayInsertion(plan: ArrayInsertionPlan): ThrowCompletion | undefi
  * in this execution context, can stage its eventual own data definition. A
  * callback's independent writes run in their own context and publish normally. */
 export function* SetArrayInsertion(object: ObjectValue, key: JSStringValue, value: Value,
-  plan: ArrayInsertionPlan | undefined, moving = false, input?: NumericStoreInput): ValueEvaluator<BooleanValue> {
+  plan: ArrayInsertionPlan | undefined, moving = false, input?: ArrayStoreInput): ValueEvaluator<BooleanValue> {
   if (!plan) {
     if (moving) return yield* SetArrayMove(object, key, value);
     return yield* Set(object, key, value, Value.true, undefined, input);
@@ -583,7 +583,7 @@ function CheckArrayRemoval(plan: ArrayRemovalPlan): ThrowCompletion | undefined 
 }
 
 export function* SetArrayRemoval(object: ObjectValue, key: JSStringValue, value: Value,
-  plan: ArrayRemovalPlan | undefined, moving = false, input?: NumericStoreInput): ValueEvaluator<BooleanValue> {
+  plan: ArrayRemovalPlan | undefined, moving = false, input?: ArrayStoreInput): ValueEvaluator<BooleanValue> {
   if (!plan) {
     if (moving) return yield* SetArrayMove(object, key, value);
     return yield* Set(object, key, value, Value.true, undefined, input);

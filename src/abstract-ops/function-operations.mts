@@ -1,3 +1,4 @@
+import { IsDefaultArraySpeciesFunction } from '../type-system/array-intrinsics.mts';
 import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, InTypeComputation, IsBudgetExhausted, CurrentTypeComputationSubject } from '../type-system/budget.mts';
 import { FragmentExclusionError, InFragmentEvaluation, IsExcludedFromFragment } from '../type-system/fragment-library.mts';
@@ -172,7 +173,8 @@ export function PrepareForOrdinaryCall(F: ECMAScriptFunctionObject, newTarget: O
   // 1. Assert: Type(newTarget) is Undefined or Object.
   Assert(newTarget instanceof UndefinedValue || newTarget instanceof ObjectValue);
   // 2. Let callerContext be the running execution context.
-  // const callerContext = surroundingAgent.runningExecutionContext;
+  const callerContext = surroundingAgent.runningExecutionContext;
+  if (callerContext?.nestedCalls !== undefined) callerContext.nestedCalls += 1;
   // 3. Let calleeContext be a new ECMAScript code execution context.
   const calleeContext = new ExecutionContext();
   // 4. Set the Function of calleeContext to F.
@@ -1117,6 +1119,8 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
   // a class's default constructor (ClassDefinitionEvaluation's closure), whose
   // construction of a generic class takes it; that keeps it.
   if (surroundingAgent.feature('runtime-types')) {
+    const caller = surroundingAgent.runningExecutionContext;
+    if (caller?.nestedCalls !== undefined && !IsDefaultArraySpeciesFunction(F.Realm, F)) caller.nestedCalls += 1;
     const handed = TakePendingCalleeContext();
     if (thisArgument === 'uninitialized' && (F as { IsClassConstructor?: unknown }).IsClassConstructor === Value.true) {
       SetPendingCalleeContext(handed);

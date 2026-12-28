@@ -1,4 +1,4 @@
-import type { NumericStoreInput } from '../type-system/store-admission.mts';
+import type { ArrayStoreInput } from '../type-system/store-admission.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { BindCallArgumentItems } from '../runtime-semantics/ArgumentListEvaluation.mts';
 import {
@@ -114,11 +114,12 @@ export function* GetV(V: Value, P: PropertyKeyValue): ValueEvaluator {
 }
 
 /** https://tc39.es/ecma262/#sec-set-o-p-v-throw */
-export function* Set(O: ObjectValue, P: PropertyKeyValue, V: Value, throws: BooleanValue, choices?: ConstructionSelections, input?: NumericStoreInput) {
+export function* Set(O: ObjectValue, P: PropertyKeyValue, V: Value, throws: BooleanValue, choices?: ConstructionSelections, input?: ArrayStoreInput) {
   Assert(O instanceof ObjectValue);
   Assert(IsPropertyKey(P));
   Assert(throws instanceof BooleanValue);
-  const success = Q(yield* O.Set(P, V, O, choices, undefined, input));
+  const success = Q(yield* O.Set(P, V, O, choices,
+    typeof input === 'function' ? undefined : input, typeof input === 'function' ? input : undefined));
   if (success === Value.false && throws === Value.true) {
     return Throw.TypeError('Cannot set property $1 on $2', P, O);
   }

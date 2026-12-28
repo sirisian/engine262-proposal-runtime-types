@@ -19,6 +19,12 @@ export function IsArrayInputIntrinsic(func: Value): boolean {
 const originals = new WeakMap<Realm, Map<string, Value>>();
 const species = new WeakMap<Realm, Descriptor>();
 
+/** Neither the original species getter nor the default Array allocation
+ * can call user code when creating the removed segment of a splice. */
+export function IsDefaultArraySpeciesFunction(realm: Realm, fn: Value): boolean {
+  return fn === realm.Intrinsics['%Array%'] || fn === species.get(realm)?.Getter;
+}
+
 /** Record identities before user code can replace any Array method. */
 export function RememberArrayIntrinsics(realm: Realm, prototype: ObjectValue): void {
   const original = new Map([...methods].map((name) => [name, intrinsicData(prototype, Value(name))!]));

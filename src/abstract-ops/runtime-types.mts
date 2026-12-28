@@ -701,6 +701,18 @@ function* CompleteStructuralAdmission(retained: readonly StructuralStorageAdmiss
   }
 }
 
+/** User code intervened between argument preparation and this store. Check
+ * membership and acquire any newly reached storage without retrying the
+ * original conversion, constructing a second copy or selecting new defaults. */
+export function* RecheckPreparedValue(value: Value, type: TypeRecord): PlainEvaluator<void> {
+  const storage: StructuralStorageAdmission[] = [];
+  const observations: StructuralValueObservations = new Map();
+  if (!Q(yield* IsOfType(value, type, storage, undefined, undefined, undefined, observations))) {
+    return Throw.TypeError('$1 is not assignable to $2', value, Value(displayType(type)));
+  }
+  Q(yield* CompleteStructuralAdmission(storage, observations));
+}
+
 /** Elision can retain its no-evaluation behavior when storage already carries
  * every required contract. This inspects internal descriptors, never getters. */
 export function StructuralStorageEstablished(value: Value, type: TypeRecord): boolean {

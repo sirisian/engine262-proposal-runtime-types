@@ -477,7 +477,7 @@
       ]
     },
     {
-      "name": "tail descriptor refusal precedes replacement conversion",
+      "name": "replacement range error precedes tail descriptor refusal",
       "steps": [
         {
           "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}const a:[].<uint8>=[1,2,3];const raw:any=a;Object.defineProperty(raw,\"2\",{configurable:false});attempt(()=>{raw.splice(0,2,999);})+\"/\"+raw.join(\",\");",
@@ -485,13 +485,13 @@
             "completion": "normal",
             "bodyEntered": true,
             "scriptBodies": 1,
-            "value": "TypeError/1,3,3"
+            "value": "RangeError/1,2,3"
           }
         }
       ]
     },
     {
-      "name": "replacement conversion failure retains tail and prior writes",
+      "name": "a bad replacement leaves the suffix and the live tail unchanged",
       "steps": [
         {
           "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}const a:[].<uint8>=[1,2,3,4];let ref tail=a[3];const raw:any=a;attempt(()=>{raw.splice(0,3,999);})+\"/\"+raw.join(\",\")+\"/\"+tail;",
@@ -499,7 +499,7 @@
             "completion": "normal",
             "bodyEntered": true,
             "scriptBodies": 1,
-            "value": "RangeError/1,4,3,4/4"
+            "value": "RangeError/1,2,3,4/4"
           }
         }
       ]
