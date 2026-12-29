@@ -1,4 +1,5 @@
-import { allocated, collecting, refused, external } from './reactivity/collector.mts';
+import { collectArrayBounds } from './abstract-ops/array-objects.mts';
+import { allocated, collecting, refused, external, type Access, read } from './reactivity/collector.mts';
 import type { NumericStoreInput, StoreAdmission } from './type-system/store-admission.mts';
 import type { ConstructionSelections } from './type-system/result-dependencies.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, type TupleStorageShape } from './type-system/tuple-storage.mts';
@@ -1026,7 +1027,7 @@ export interface ObjectInternalMethods<Self> {
   SetPrototypeOf(this: Self, V: ObjectValue | NullValue): ValueEvaluator<BooleanValue>;
   IsExtensible(this: Self): ValueEvaluator<BooleanValue>;
   PreventExtensions(this: Self): ValueEvaluator<BooleanValue>;
-  GetOwnProperty(this: Self, P: PropertyKeyValue): PlainEvaluator<Descriptor | UndefinedValue>;
+  GetOwnProperty(this: Self, P: PropertyKeyValue, access?: Access): PlainEvaluator<Descriptor | UndefinedValue>;
   DefineOwnProperty(this: Self, P: PropertyKeyValue, Desc: Descriptor, choices?: ConstructionSelections, admission?: StoreAdmission): ValueEvaluator<BooleanValue>;
   HasProperty(this: Self, P: PropertyKeyValue): ValueEvaluator<BooleanValue>;
   Get(this: Self, P: PropertyKeyValue, Receiver: Value): ValueEvaluator;
@@ -1043,7 +1044,7 @@ type ObjectSlotReturn = {
 // Buffer and layout views may have aliases with writers outside the ordinary
 // descriptor protocol. Check on internal reads as well as source-level Get.
 function uncoveredStorage(object: ObjectValue) {
-  return collecting() && (ArrayViewBackingOf(object) || ArraySpanBackingOf(object)
+  return collecting() && (ArrayViewBackingOf(object)
     || SoAStorageOf(object) || SoAElementBackingOf(object) || PlacementBackingOf(object));
 }
 
@@ -1098,14 +1099,14 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
   }
 
   // eslint-disable-next-line require-yield
-  * GetOwnProperty(P: PropertyKeyValue): ObjectSlotReturn['GetOwnProperty'] {
+  * GetOwnProperty(P: PropertyKeyValue, access: Access = 'descriptor'): ObjectSlotReturn['GetOwnProperty'] {
     if (uncoveredStorage(this)) return refused();
     // #sec-readonly-span-type: a read-only handle onto an inline element has
     // the element's properties. A field that is itself stored inline is handed
     // out read-only in turn, so the rule holds at any depth of nesting.
     const readonlyTarget = ReadonlyElementTargetOf(this as unknown as object);
     if (readonlyTarget !== undefined) {
-      const own = Q(yield* readonlyTarget.GetOwnProperty(P));
+      const own = Q(yield* readonlyTarget.GetOwnProperty(P, access));
       if (own instanceof UndefinedValue || own.Value === undefined) {
         return own;
       }
@@ -1121,7 +1122,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
     if (readonlyFields !== undefined && readonlyFields.size > 0 && surroundingAgent.feature('runtime-types')) {
       const declaring = readonlyFields.get(P instanceof JSStringValue ? P.stringValue() : P);
       if (declaring !== undefined && surroundingAgent.executionContextStack.at(-1)?.Function !== declaring) {
-        const own = OrdinaryGetOwnProperty(this as unknown as OrdinaryObject, P);
+        const own = OrdinaryGetOwnProperty(this as unknown as OrdinaryObject, P, access);
         if (own instanceof UndefinedValue || own.Value === undefined) {
           return own;
         }
@@ -1135,7 +1136,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
     // hands out a field. `Object.freeze(xs); xs[0].a = 4` stored to a frozen
     // value, which then no longer equalled a copy taken before the store.
     if ((this as { FrozenTypedSequence?: boolean }).FrozenTypedSequence === true && isArrayIndex(P)) {
-      const own = OrdinaryGetOwnProperty(this as unknown as OrdinaryObject, P);
+      const own = OrdinaryGetOwnProperty(this as unknown as OrdinaryObject, P, access);
       if (own instanceof UndefinedValue || own.Value === undefined) {
         return own;
       }
@@ -1176,7 +1177,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
         });
       }
     }
-    return OrdinaryGetOwnProperty(this as unknown as OrdinaryObject, P);
+    return OrdinaryGetOwnProperty(this as unknown as OrdinaryObject, P, access);
   }
 
   * DefineOwnProperty(P: PropertyKeyValue, Desc: Descriptor, choices?: ConstructionSelections, admission?: StoreAdmission): ObjectSlotReturn['DefineOwnProperty'] {
@@ -1313,11 +1314,19 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
         const text = P.stringValue();
         const index = Number(text);
         if (String(index) === text && Number.isInteger(index)) {
-          const lengthValue = Q(yield* OrdinaryGet(this, Value('length'), this));
+          // An Array's own length is a data property. A scalar load observes
+          // its bounds test, not every change in the number of other slots.
+          const direct = collectArrayBounds(this);
+          const lengthValue = direct
+            ? this.properties.get(Value('length'))!.Value!
+            : Q(yield* OrdinaryGet(this, Value('length'), this));
           const len = lengthValue instanceof NumberValue
             ? R(lengthValue)
             : (isTypedNumber(lengthValue) ? Number(lengthValue.numberValue()) : undefined); // eslint-disable-line @engine262/mathematical-value -- R asserts instanceof NumberValue, which a typed number is not
           if (typeof len === 'number' && (index < 0 || index >= len)) {
+            // A caught RangeError can recover on growth. In-range dense
+            // elements are already covered by the position's removal.
+            if (direct && index >= 0) read(this, index, 'bounds');
             return Throw.RangeError('$1 is out of range for $2', P, Value('the array'));
           }
         }
@@ -1593,6 +1602,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
 
   // eslint-disable-next-line require-yield
   * OwnPropertyKeys(): ObjectSlotReturn['OwnPropertyKeys'] {
+    if (uncoveredStorage(this)) return refused();
     const readonlyTarget = ReadonlyElementTargetOf(this as unknown as object);
     if (readonlyTarget !== undefined) {
       return yield* readonlyTarget.OwnPropertyKeys();

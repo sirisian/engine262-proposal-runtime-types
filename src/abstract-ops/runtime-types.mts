@@ -1,3 +1,4 @@
+import { storageChanged } from '../reactivity/collector.mts';
 import { AcquireIndexDomains } from '../type-system/indexed-storage.mts';
 import { keyAdmittedBy, propertyContract } from '../type-system/literal-fit.mts';
 import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
@@ -685,7 +686,10 @@ function* CompleteStructuralAdmission(retained: readonly StructuralStorageAdmiss
     // Publish this admission's combined obligations together. A setter may
     // instead have established independent backing since planning; retain it.
     if (sequence.acquire && target.TypedElement === undefined && target.TypedTuple === undefined) {
-      if (sequence.shape) target.TypedTuple = sequence.shape;
+      if (sequence.shape) {
+        target.TypedTuple = sequence.shape;
+        storageChanged(target);
+      }
       if (sequence.type) StampTypedArray(target, sequence.type);
       if (sequence.extent !== undefined) target.TypedExtent = sequence.extent;
     }
@@ -3047,6 +3051,7 @@ function* CheckedConvertValueUnbacked(value: Value, t: TypeRecord, sequenceObser
         && (value as { TypedElement?: unknown }).TypedElement === undefined
         && (value as { TypedTuple?: unknown }).TypedTuple === undefined && Q(IsArray(value)) === Value.true) {
       const rest = t.Elements.find((e) => e.Rest);
+      storageChanged(value);
       (value as { TypedTuple?: TupleStorageShape }).TypedTuple = {
         Positions: t.Elements.filter((e) => !e.Rest).map((e) => e.Type),
         Rest: rest !== undefined ? restElementType(rest.Type) : undefined,

@@ -626,6 +626,94 @@
         "errorClass": null,
         "diagnostic": null
       }
+    },
+    {
+      "id": "array-committed-prefix",
+      "clause": "sec-reactive-array-publication",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle } from \"std:reactivity\";\nconst bank:[].<uint8>=[8,24,40,32];\nbank.reserve(12);\nObject.defineProperty(bank,\"2\",{writable:false});\nconst old=bank;let ref head=old[0];const pair=old.window.<2>(0);\n@memo const pull=[pair[0],bank[1],bank.length];\nconst events=[pull];\nhead=12;pair[1]=28;events.push(pull);\nfunction* input(){yield 20;old[0]=16;yield \"bad\";}\nconst dynamic:any=input();\ntry {old.splice(1,1,...dynamic);throw \"admission\";}\ncatch(e){if(!(e instanceof TypeError))throw e;events.push(pull);}\ntry {Changes.group(()=>bank.splice(1,2,36,44));throw \"locked\";}\ncatch(e){if(!(e instanceof TypeError))throw e;events.push(pull);}\nconst saved=pull;old.splice(1,1,36);\nif (saved!==pull || JSON.stringify(events)!=='[[8,24,4],[12,28,4],[16,28,4],[16,36,4]]'\n  || bank.join()!=='16,36,40,32') throw \"wrong prefix\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "array-position-and-borrow",
+      "clause": "sec-reactive-array-publication",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle } from \"std:reactivity\";\nconst a:[].<uint8>=[1,2,3];\na.reserve(9);let ref head=a[0];let ref tail=a[2];const window=a.subarray(0,2);\n@memo const logical={v:a[0]}; @memo const last=tail;\n@memo const first=head; @memo const narrow=window[1];\nif(last!==3||first!==1||narrow!==2)throw \"initial\";\na.shift();a.push(3);\nif(first!==2||narrow!==3)throw \"survivor\";\ntry{last;throw \"revived\";}catch(e){if(!(e instanceof TypeError))throw e;}\nconst saved=logical;a.reserve(32);\nfor(const f of [()=>first,()=>narrow]){\n  try{f();throw \"stale\";}catch(e){if(!(e instanceof TypeError))throw e;}\n}\nif(logical!==saved||logical.v!==2)throw \"logical\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "array-lookup-and-termination",
+      "clause": "sec-reactive-array-publication",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle } from \"std:reactivity\";\nconst a=[1,,3];\n@memo const keys=Object.keys(a);\n@memo const found={v:a.some(n=>n===1)};\n@memo const seen={v:1 in a};\n@memo const end=a.at(-1);\nconst before=found;\nif(seen.v||keys.join()!==\"0,2\"||end!==3)throw \"hole\";\na[1]=undefined;\nif(!seen.v||keys.join()!==\"0,1,2\")throw \"present\";\nconst own=seen;a[1]=8;a.push(9);\nif(found!==before||seen!==own||end!==9)throw \"suffix\";\na[0]=0;if(found.v)throw \"prefix\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "array-partial-shrink",
+      "clause": "sec-reactive-array-publication",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle } from \"std:reactivity\";\nconst a:[].<uint8>=[1,2,3,4];\na.reserve(10);Object.defineProperty(a,1,{configurable:false});\n@memo const n={v:a.length};@memo const capacity={v:a.capacity};@memo const state=[...a];\nconst room=capacity;\nif(n.v!==4||state.length!==4)throw \"initial\";\nif(Reflect.defineProperty(a,\"length\",{value:0}))throw \"locked\";\nif(n.v!==2||state.join()!==\"1,2\"||capacity!==room)throw \"survivors\";\nconst size=n;Reflect.defineProperty(a,\"length\",{value:0});\nif(n!==size)throw \"provisional\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
     }
   ]
 }

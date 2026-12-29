@@ -1,4 +1,4 @@
-import { borrowed, collecting, external, refused } from '../reactivity/collector.mts';
+import { borrowed, read, lifetime, collecting, external, refused } from '../reactivity/collector.mts';
 import { CompletedBuilderOperand } from '../type-system/recursive-builders.mts';
 import { CheckWhereDependencies } from '../type-system/where-predicates.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
@@ -353,7 +353,10 @@ export function* PutValue(V: ReferenceRecord | Value, W: Value, choices?: Constr
     // c. Let succeeded be ? baseObj.[[Set]](V.[[ReferencedName]], W, GetThisValue(V)).
     let succeeded;
     if (V.ArrayBorrow && V.ReferencedName instanceof JSStringValue) {
-      succeeded = Q(yield* WithArrayDefinitionCheck(V.ArrayBorrow.Source, V.ReferencedName,
+      // Preserve the actual property key object for direct definitions. A
+      // window forwards through a second scope at the owner's absolute key.
+      const key = V.ReferencedName.stringValue() === V.ArrayBorrow.Key ? V.ReferencedName : Value(V.ArrayBorrow.Key);
+      succeeded = Q(yield* WithArrayDefinitionCheck(V.ArrayBorrow.Source, key,
         () => RequireArrayBorrowLive(V), () => baseObj.Set(V.ReferencedName as PropertyKeyValue, W, GetThisValue(V), choices)));
       Q(RequireArrayBorrowLive(V));
     } else {
@@ -459,7 +462,6 @@ export function MakePrivateReference(baseValue: Value, privateIdentifier: JSStri
  * sees exactly the event that invalidates.
  */
 export function RequireArrayBorrowLive(V: ReferenceRecord) {
-  if (V.ArrayBorrow) borrowed(V.ArrayBorrow.Source);
   if (V.SoAElement && collecting()) return refused();
   // SoA element locations carry a view rather than an ArrayBorrow record.
   // Check before exposing that view, gathering it, or scattering through it.
@@ -474,6 +476,8 @@ export function RequireArrayBorrowLive(V: ReferenceRecord) {
   if (current !== borrow.TakenAt) {
     return Throw.TypeError('this reference is into an array that has since grown');
   }
+  borrowed(borrow.Source);
+  read(borrow.ElementIdentity, lifetime);
   if (!ArrayElementIsLive(borrow.Source, borrow.Key, borrow.ElementIdentity)) {
     return Throw.TypeError('this reference names an array element that has been removed');
   }

@@ -9,7 +9,7 @@ import {
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { RebindRefBinding, ResolveInitializedBinding, RefBindingHolder, EnvironmentRecord, TypeParameterEnvironmentRecord } from '../execution-context/Environment.mts';
 import { SoAStorageOf, SoAElementReference } from '../intrinsics/SoA.mts';
-import { ReferenceArrayOwner } from '../abstract-ops/array-view.mts';
+import { ReferenceArrayOwner, ArraySpanBackingOf } from '../abstract-ops/array-view.mts';
 import { ArrayElementIdentity } from '../type-system/array-borrow.mts';
 import { LayoutOf } from '../type-system/layout.mts';
 import type { TypeRecord } from '../type-system/records.mts';
@@ -139,7 +139,9 @@ export function* SoAElementLocationFor(location: ReferenceRecord): PlainEvaluato
     // proposal-runtime-types #sec-reference-liveness: a borrow of an element of
     // a growable `[].<T>` records the generation of its backing allocation, so
     // that a growth which relocates the allocation invalidates it.
-    const source = ReferenceArrayOwner(location.Base);
+    const owner = ReferenceArrayOwner(location.Base);
+    const span = ArraySpanBackingOf(owner);
+    const source = span?.Source ?? owner;
     const typed = source as unknown as { TypedElement?: unknown, TypedGeneration?: number,
       TypedTuple?: TupleStorageShape };
     // Tuple positions also have removal identity. Shrinking a trailing rest
@@ -148,7 +150,9 @@ export function* SoAElementLocationFor(location: ReferenceRecord): PlainEvaluato
       const index = Number(location.ReferencedName.stringValue());
       if (String(index) === location.ReferencedName.stringValue()
           && Number.isInteger(index) && index >= 0 && index < 0xFFFFFFFF
+          && (!span || index < span.Length)
           && (typed.TypedElement !== undefined || index < TupleLengthRange(typed.TypedTuple!).max)) {
+        const key = String(index + (span?.Offset ?? 0));
         return new ReferenceRecord({
           Base: location.Base,
           ReferencedName: location.ReferencedName,
@@ -158,9 +162,9 @@ export function* SoAElementLocationFor(location: ReferenceRecord): PlainEvaluato
           IndexSetOperator: undefined,
           SoAElement: undefined,
           ArrayBorrow: {
-            Source: source, TakenAt: typed.TypedGeneration ?? 0,
-            Key: location.ReferencedName.stringValue(),
-            ElementIdentity: ArrayElementIdentity(source, location.ReferencedName.stringValue()),
+            Source: source, TakenAt: span?.TakenAtGeneration ?? typed.TypedGeneration ?? 0,
+            Key: key,
+            ElementIdentity: ArrayElementIdentity(source, key),
           },
         });
       }

@@ -105,3 +105,15 @@ test('reactivity.md lazy binding, group and scoped teardown (#sec-reactive-deliv
   expect(h.sample()).toEqual([2, true, 6, true]);
   expect(h.errors).toEqual([]);
 });
+
+test('reactivity.md distinguishes the position and borrowed allocation (#sec-reactive-array-publication)', async () => {
+  const { mount } = await import('./reactivity/driver.mts');
+  const h = mount(`const bank:[].<uint8>=[8,24]; bank.reserve(12);
+    const old=bank.window.<2>(0);let ref first=bank[0];
+    @memo const logical=bank[0];@memo const borrowed=old[0];
+    out.push(logical,borrowed);first=16;out.push(logical,borrowed);
+    bank.reserve(32);
+    try{out.push(borrowed);}catch(e){out.push(e.name);}
+    out.push(logical);`);
+  expect(h.sample()).toEqual([8, 8, 16, 16, 'TypeError', 16]);
+});

@@ -223,7 +223,7 @@ export function* HasProperty(O: ObjectValue, P: PropertyKeyValue): ValueEvaluato
 export function* HasOwnProperty(O: ObjectValue, P: PropertyKeyValue): ValueEvaluator<BooleanValue> {
   Assert(O instanceof ObjectValue);
   Assert(IsPropertyKey(P));
-  const desc = Q(yield* O.GetOwnProperty(P));
+  const desc = Q(yield* O.GetOwnProperty(P, 'presence'));
   if (desc === Value.undefined) {
     return Value.false;
   }
@@ -508,7 +508,7 @@ export function* EnumerableOwnProperties(O: ObjectValue, kind: 'key' | 'value' |
   const results = [];
   for (const key of ownKeys) {
     if (key instanceof JSStringValue) {
-      const desc = Q(yield* O.GetOwnProperty(key));
+      const desc = Q(yield* O.GetOwnProperty(key, 'enumerable'));
       if (!(desc instanceof UndefinedValue) && desc.Enumerable === Value.true) {
         if (kind === 'key') {
           results.push(key);

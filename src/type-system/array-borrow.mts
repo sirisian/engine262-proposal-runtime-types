@@ -1,3 +1,4 @@
+import { changed, lifetime } from '../reactivity/collector.mts';
 import type { ObjectValue } from '../value.mts';
 
 // Storage identity, not a collection of references. A replacement value keeps
@@ -24,5 +25,10 @@ export function ArrayElementIsLive(source: ObjectValue, key: string, identity: o
 }
 
 export function RemoveArrayElementIdentity(source: ObjectValue, key: string): void {
-  elementIdentities.get(source)?.delete(key);
+  const elements = elementIdentities.get(source);
+  const removed = elements?.get(key);
+  if (removed) {
+    elements!.delete(key);
+    changed(removed, lifetime);
+  }
 }

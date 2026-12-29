@@ -1,7 +1,8 @@
-import { relocated } from '../reactivity/collector.mts';
-import { CheckArrayLengthChange, isArrayExoticObject, SetArrayMove, BeginArrayInsertion, SetArrayInsertion, FinishArrayInsertion, BeginArrayRemoval, SetArrayRemoval, DeleteArrayRemoval, FinishArrayRemoval } from '../abstract-ops/array-objects.mts';
-import { TupleStorageTypeAt, TupleCopyPositions, type TupleStorageShape } from '../type-system/tuple-storage.mts';
-import { ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
+import { read, capacity } from '../reactivity/collector.mts';
+import { relocated } from '../reactivity/publication.mts';
+import { CheckArrayLengthChange, collectArrayBounds, isArrayExoticObject, SetArrayMove, BeginArrayInsertion, SetArrayInsertion, FinishArrayInsertion, BeginArrayRemoval, SetArrayRemoval, DeleteArrayRemoval, FinishArrayRemoval } from '../abstract-ops/array-objects.mts';
+import { TupleBackingLength, TupleStorageTypeAt, TupleCopyPositions, type TupleStorageShape } from '../type-system/tuple-storage.mts';
+import { beginMutation, ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
 import {
   BooleanValue,
   Descriptor,
@@ -187,6 +188,7 @@ function* ArrayProto_copyWithin([target = Value.undefined, start = Value.undefin
   }
   let count = Math.min(final - from, len - to);
   Q(ValidateArrayMutation(O, { length: len, moves: [{ from, to, count }] }));
+  beginMutation(O, 'copyWithin', to, Math.max(0, count), Math.max(0, count));
   let direction;
   if (from < to && to < from + count) {
     direction = -1;
@@ -243,6 +245,7 @@ function* ArrayProto_fill(args: Arguments, { thisValue }: FunctionCallContext): 
     final = Math.min(relativeEnd, len);
   }
   Q(ValidateArrayMutation(O, { length: len, uniform: [{ start: k, count: Math.max(0, final - k) }] }));
+  beginMutation(O, 'fill', k, Math.max(0, final - k), Math.max(0, final - k));
   const input = ArrayStoreArgument(args, 0);
   while (k < final) {
     const Pk: JSStringValue = X(ToString(F(k)));
@@ -382,6 +385,7 @@ function* ArrayProto_pop(_args: Arguments, { thisValue }: FunctionCallContext): 
   const O = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(O));
   Q(ValidateArrayMutation(O, { writesLength: true, length: Math.max(0, len - 1) }));
+  beginMutation(O, 'pop', Math.max(0, len - 1), Math.min(1, len), 0);
   if (len === 0) {
     Q(yield* Set(O, Value('length'), F(+0), Value.true));
     return Value.undefined;
@@ -600,6 +604,7 @@ function* ArrayProto_set(args: Arguments, { thisValue }: FunctionCallContext): V
   if (offset + srcLen > ownLen) {
     return Throw.RangeError('$1 is out of range', Value(String(offset + srcLen)));
   }
+  beginMutation(O, 'set', offset, srcLen, srcLen);
   for (let i = 0; i < srcLen; i += 1) {
     const element = Q(yield* Get(src, Value(String(i))));
     Q(yield* Set(O, Value(String(offset + i)), element, Value.true));
@@ -673,8 +678,14 @@ function* ArrayProto_capacity(_args: Arguments, { thisValue }: FunctionCallConte
   if (O.TypedExtent !== undefined) {
     return new TypedNumberValue(O.TypedExtent, INDEX_TYPE);
   }
-  const lenValue = Q(yield* Get(O, Value('length')));
-  const len = R(Q(yield* ToLength(lenValue)));
+  let len;
+  if (collectArrayBounds(O)) {
+    len = TupleBackingLength(O);
+  } else {
+    const length = Q(yield* Get(O, Value('length')));
+    len = R(Q(yield* ToLength(length)));
+  }
+  read(O, capacity);
   return new TypedNumberValue(Math.max(O.TypedCapacity ?? 0, len), INDEX_TYPE);
 }
 
@@ -688,6 +699,7 @@ function* ArrayProto_push(items: Arguments, { thisValue }: FunctionCallContext):
   }
   const finalLength = len + argCount;
   Q(ValidateArrayMutation(O, { writesLength: true, length: finalLength }));
+  beginMutation(O, 'push', len, 0, argCount);
   const prepared = Q(yield* PrepareArrayInsertionArguments(O, items, 0, len, finalLength));
   for (let i = 0; i < argCount; i += 1) {
     const item = prepared?.[i];
@@ -707,6 +719,7 @@ function* ArrayProto_shift(_args: Arguments, { thisValue }: FunctionCallContext)
   const len = Q(yield* LengthOfArrayLike(O));
   Q(ValidateArrayMutation(O, { writesLength: true, length: Math.max(0, len - 1),
     moves: [{ from: 1, to: 0, count: Math.max(0, len - 1) }] }));
+  beginMutation(O, 'shift', 0, Math.min(1, len), 0);
   if (len === 0) {
     Q(yield* Set(O, Value('length'), F(+0), Value.true));
     return Value.undefined;
@@ -800,6 +813,7 @@ function* ArrayProto_sort([comparator = Value.undefined]: Arguments, { thisValue
   const obj = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(obj));
   Q(ValidateArrayMutation(obj, { length: len, uniform: [{ start: 0, count: len }] }));
+  beginMutation(obj, 'sort', 0, len, len);
 
   const SortCompare = function* SortCompare(x: Value, y: Value) {
     return yield* CompareArrayElements(x, y, comparator);
@@ -886,6 +900,7 @@ function* ArrayProto_splice(args: Arguments, { thisValue }: FunctionCallContext)
   Q(ValidateArrayMutation(O, { writesLength: true, length: finalLength,
     moves: insertCount === actualDeleteCount ? [] : [{ from: actualStart + actualDeleteCount,
       to: actualStart + insertCount, count: len - actualStart - actualDeleteCount }] }));
+  beginMutation(O, 'splice', actualStart, actualDeleteCount, insertCount);
   const prepared = Q(yield* PrepareArrayInsertionArguments(O, args, 2, actualStart, finalLength));
   const insertion = BeginArrayInsertion(O, finalLength);
   const removal = BeginArrayRemoval(O, finalLength);
@@ -1092,6 +1107,7 @@ function* ArrayProto_unshift(args: Arguments, { thisValue }: FunctionCallContext
       return Throw.TypeError('Cannot make length of array-like object surpass the bounds of an integer index');
     }
     Q(ValidateArrayMutation(O, { writesLength: true, length: len + argCount, moves: [{ from: 0, to: argCount, count: len }] }));
+    beginMutation(O, 'unshift', 0, 0, argCount);
     const prepared = Q(yield* PrepareArrayInsertionArguments(O, args, 0, 0, len + argCount));
     Q(CheckArrayLengthChange(O, len + argCount));
     insertion = BeginArrayInsertion(O, len + argCount);
@@ -1134,11 +1150,16 @@ function* ArrayProto_at([index = Value.undefined]: Arguments, { thisValue }: Fun
   // 1. Let O be ? ToObject(this value).
   const O = Q(ToObject(thisValue));
   // 2. Let len be ? LengthOfArrayLike(O).
-  const len = Q(yield* LengthOfArrayLike(O));
+  const direct = collectArrayBounds(O);
+  const len = direct ? TupleBackingLength(O) : Q(yield* LengthOfArrayLike(O));
   // 3. Let relativeIndex be ? ToIntegerOrInfinity(index).
   const relativeIndex = Q(yield* ToIntegerOrInfinity(index));
   let k;
   // 4. If relativeIndex ≥ 0, then
+  if (direct && Number.isFinite(relativeIndex)) {
+    if (relativeIndex >= 0) read(O, relativeIndex, 'bounds');
+    else read(O, 'length');
+  }
   if (relativeIndex >= 0) {
     // a. Let k be relativeIndex.
     k = relativeIndex;

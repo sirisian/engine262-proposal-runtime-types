@@ -7,7 +7,7 @@ export interface Session {
   graph: Graph;
   owner?: object;
   realm?: Realm;
-  facts: WeakMap<object, Map<unknown, Fact>>;
+  facts: WeakMap<object, Inputs>;
   created: WeakMap<object, object>;
 }
 const sessions = new WeakMap<Agent, Session>();
@@ -62,6 +62,11 @@ export function refused() {
   return Throw.TypeError('$1', Value('Reactive evaluation requires a covered synchronous read or a private write'));
 }
 
+// A predicate on a property need not subscribe to its value. Allocate the
+// secondary maps only on demand, independently of the number of elements.
+export type Access = 'value' | 'presence' | 'enumerable' | 'descriptor' | 'bounds';
+type Inputs = Partial<Record<Access, Map<unknown, Fact>>>;
+
 const prototype = Symbol('lookup');
 const keys = Symbol('own keys');
 export function readKeys(object: object) {
@@ -70,31 +75,58 @@ export function readKeys(object: object) {
 export function keysChanged(object: object) {
   changed(object, keys);
 }
-const generation = Symbol('borrow');
+export const generation = Symbol('borrow');
 function keyOf(key: unknown) {
   return key instanceof JSStringValue ? key.stringValue() : key;
 }
 
-export function read(object: object, key: unknown) {
+export function read(object: object, key: unknown, access: Access = 'value') {
   const s = sessions.get(surroundingAgent);
   if (!s?.owner || s.created.get(object) === s.owner) return;
-  let facts = s.facts.get(object);
-  if (!facts) {
-    facts = new Map();
-    s.facts.set(object, facts);
+  let inputs = s.facts.get(object);
+  if (!inputs) {
+    inputs = {};
+    s.facts.set(object, inputs);
   }
+  const facts = inputs[access] ??= new Map();
   const k = keyOf(key);
   let fact = facts.get(k);
   if (!fact) {
-    fact = new Fact();
+    // Retain only the table and the observed key, never the storage owner.
+    fact = new Fact(() => facts.delete(k));
     facts.set(k, fact);
   }
   s.graph.read(fact);
 }
 
+export function inputsOf(object: object) {
+  return sessions.get(surroundingAgent)?.facts.get(object);
+}
+
+// Changing storage protocols invalidates even a cached miss. A subsequent
+// pull takes the new path and must decline coverage if aliases can bypass it.
+export function storageChanged(object: object) {
+  const inputs = inputsOf(object);
+  if (inputs) {
+    for (const facts of Object.values(inputs)) {
+      for (const fact of facts.values()) publish(fact);
+    }
+  }
+}
+
+export const capacity = Symbol('capacity');
+export const lifetime = Symbol('element lifetime');
+
+// A field-equal value-class copy can have a different writable backing.
+// Descendants must follow it on the next demand. Keep scalar comparison
+// separate from effect delivery, which still compares the selected results.
+export function different(before: Value | undefined, after: Value | undefined) {
+  return before !== after && (before === undefined || after === undefined
+    || before instanceof ObjectValue || after instanceof ObjectValue || !SameValue(before, after));
+}
 export function changed(object: object, key: unknown, before?: Value, after?: Value) {
-  const fact = sessions.get(surroundingAgent)?.facts.get(object)?.get(keyOf(key));
-  if (fact && (before === undefined || after === undefined || !SameValue(before, after))) publish(fact);
+  const fact = inputsOf(object)?.value?.get(keyOf(key));
+  if (fact && (before === undefined || different(before, after))) publish(fact);
 }
 export function inherited(object: object) {
   read(object, prototype);
@@ -104,9 +136,6 @@ export function prototypeChanged(object: object) {
 }
 export function borrowed(object: object) {
   read(object, generation);
-}
-export function relocated(object: object) {
-  changed(object, generation);
 }
 
 // Record actual intrinsics once, before user code can replace properties.
@@ -142,14 +171,19 @@ export function rememberOperations(realm: Realm) {
     methods(group, 'private');
   }
   methods('Function.prototype', 'read', ['call', 'apply', 'bind']);
-  methods('Object', 'read', ['is', 'create', 'hasOwn']);
-  methods('Reflect', 'read', ['get', 'has', 'apply', 'construct']);
+  methods('Object', 'read', ['is', 'create', 'hasOwn', 'keys', 'values', 'entries', 'getOwnPropertyNames',
+    'getOwnPropertySymbols', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors']);
+  methods('Reflect', 'read', ['get', 'has', 'apply', 'construct', 'ownKeys', 'getOwnPropertyDescriptor']);
   methods('Object', 'target', ['defineProperty', 'assign']);
   methods('Reflect', 'target', ['set', 'defineProperty', 'deleteProperty']);
   methods('Object.prototype', 'read', ['hasOwnProperty', 'toString', 'valueOf']);
   methods('Array', 'read', ['isArray', 'from', 'of', '']);
   methods('Array.prototype', 'read', ['map', 'filter', 'some', 'every', 'reduce', 'forEach', 'at', 'join', 'includes',
-    'slice', 'find', 'indexOf', 'values', 'entries', 'keys', 'toString', '']);
+    'slice', 'find', 'findIndex', 'findLast', 'findLastIndex', 'indexOf', 'lastIndexOf', 'values', 'entries', 'keys',
+    'toString', 'toSpliced', 'toSorted', 'toReversed', 'with', 'reduceRight', 'flatMap', 'flat', 'concat', '']);
+  for (const group of ['TypedArrayLike.prototype', 'Span.prototype', 'ReadonlySpan.prototype']) {
+    methods(group, 'read', ['capacity', 'window', 'subarray']);
+  }
   methods('Array.prototype', 'private', ['push', 'pop', 'splice', 'fill', 'shift', 'unshift', 'reverse', 'sort', 'copyWithin']);
   for (const group of ['Set.prototype', 'Map.prototype']) methods(group, 'private');
   methods('GeneratorPrototype', 'private', ['next']);

@@ -18,7 +18,7 @@ test('isolated fixture inventory and observation requirements', () => {
   expect(manifest.version).toBe(1);
   expect(corpus.version).toBe(1);
   expect(new Set(corpus.cases.map((c) => c.id)).size).toBe(corpus.cases.length);
-  expect(corpus.cases).toHaveLength(22);
+  expect(corpus.cases).toHaveLength(26);
   for (const c of corpus.cases) {
     expect(c.clause).toMatch(/^sec-/u);
     expect(c.modes).toContain('automatic');
@@ -48,7 +48,7 @@ test('isolated fixture inventory and observation requirements', () => {
   expect(branches.sort()).toEqual(['bindings', 'playlist']);
   expect(counts).toEqual({ smoke: 18, pattern: 87, application: 40 });
   expect(fixture('reactivity.js.txt')).toBe('export { memo, effect, Changes, isCycle } from "std:reactivity";\n');
-  expect(readdirSync(new URL('./fixtures/', import.meta.url)).sort()).toEqual(['cases.json', 'reactivity.js.txt', ...files.keys()].sort());
+  expect(readdirSync(new URL('./fixtures/', import.meta.url)).sort()).toEqual(['cases.json', 'reactivity.js.txt', 'sampler-core.rt.js.txt', ...files.keys()].sort());
   for (const [file, hash] of files) {
     expect(createHash('sha256').update(fixture(file)).digest('hex'), file).toBe(hash);
   }

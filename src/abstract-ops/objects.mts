@@ -1,4 +1,5 @@
-import { read, readKeys, keysChanged, changed, inherited, prototypeChanged, external, refused } from '../reactivity/collector.mts';
+import { publishDefinition } from '../reactivity/publication.mts';
+import { read, readKeys, type Access, inherited, prototypeChanged, external, refused } from '../reactivity/collector.mts';
 import { HasIndexDomains, IndexDefinitionType } from '../type-system/indexed-storage.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
 import type { StoreAdmission } from '../type-system/store-admission.mts';
@@ -123,8 +124,8 @@ export function OrdinaryPreventExtensions(O: OrdinaryObject) {
 }
 
 // 9.1.5.1 OrdinaryGetOwnProperty
-export function OrdinaryGetOwnProperty(O: ObjectValue, P: PropertyKeyValue) {
-  read(O, P);
+export function OrdinaryGetOwnProperty(O: ObjectValue, P: PropertyKeyValue, access: Access = 'descriptor') {
+  read(O, P, access);
   Assert(IsPropertyKey(P));
 
   if (!O.properties.has(P)) {
@@ -348,14 +349,7 @@ export function ValidateAndApplyPropertyDescriptor(O: ObjectValue | UndefinedVal
   // write or accessor replacement supplies no old evidence, even for SameValue.
   if (result === Value.true && O instanceof ObjectValue) {
     const committed = O.properties.get(P as PropertyKeyValue);
-    if (previous !== committed) {
-      if (previous && committed && previous.Writable === committed.Writable
-          && previous.Enumerable === committed.Enumerable && previous.Configurable === committed.Configurable
-          && previous.Getter === committed.Getter && previous.Setter === committed.Setter) {
-        changed(O, P, previous.Value, committed.Value);
-      } else changed(O, P);
-      if (!previous || !committed || previous.Enumerable !== committed.Enumerable) keysChanged(O);
-    }
+    publishDefinition(O, P as PropertyKeyValue, previous, committed, Desc.Value !== undefined);
     if (previous && committed && previous !== committed && Desc.Value === undefined
         && IsDataDescriptor(previous) && IsDataDescriptor(committed)) {
       TransferResultDependency(previous, committed);
@@ -493,10 +487,9 @@ function ValidateAndApplyPropertyDescriptorUnobserved(O: ObjectValue | Undefined
 
 // 9.1.7.1 OrdinaryHasProperty
 export function* OrdinaryHasProperty(O: ObjectValue, P: PropertyKeyValue): ValueEvaluator<BooleanValue> {
-  read(O, P);
   Assert(IsPropertyKey(P));
 
-  const hasOwn = Q(yield* O.GetOwnProperty(P));
+  const hasOwn = Q(yield* O.GetOwnProperty(P, 'presence'));
   if (!(hasOwn instanceof UndefinedValue)) {
     return Value.true;
   }
@@ -510,6 +503,7 @@ export function* OrdinaryHasProperty(O: ObjectValue, P: PropertyKeyValue): Value
 
 // 9.1.8.1
 export function* OrdinaryGet(O: ObjectValue, P: PropertyKeyValue, Receiver: Value): ValueEvaluator {
+  // Keep the lookup edge even for exotics with their own descriptor implementation.
   read(O, P);
   Assert(IsPropertyKey(P));
 
@@ -522,7 +516,7 @@ export function* OrdinaryGet(O: ObjectValue, P: PropertyKeyValue, Receiver: Valu
     return Throw.TypeError('$1 is read before its constructor has assigned it, and its type has no default', P);
   }
 
-  const desc = Q(yield* O.GetOwnProperty(P));
+  const desc = Q(yield* O.GetOwnProperty(P, 'value'));
   if (desc instanceof UndefinedValue) {
     inherited(O);
     const parent = Q(yield* O.GetPrototypeOf());
@@ -650,8 +644,7 @@ export function* OrdinaryDelete(O: ObjectValue, P: PropertyKeyValue): ValueEvalu
       RemoveArrayElementIdentity(O, P.stringValue());
     }
     O.properties.delete(P);
-    keysChanged(O);
-    changed(O, P);
+    publishDefinition(O, P, desc, undefined);
     CommitInheritedStorageChanges(inherited);
     RefreshNominalRestDependencies(O, P as PropertyKeyValue);
     return Value.true;

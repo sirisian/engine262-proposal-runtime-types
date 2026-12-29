@@ -1,11 +1,12 @@
-import { external, refused, relocated } from '../reactivity/collector.mts';
+import { beginShrink, endShrink, relocated } from '../reactivity/publication.mts';
+import { external, refused, collecting, read } from '../reactivity/collector.mts';
 import type { ArrayStoreInput, NumericStoreInput } from '../type-system/store-admission.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, TupleLengthRange, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { IsLengthPinned } from '../type-system/reference-loop.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import type { ThrowCompletion } from '../completion.mts';
 import { CaptureArrayIteratorValue } from '../type-system/iteration-construction.mts';
-import { ReferenceArrayOwner } from './array-view.mts';
+import { ArrayViewBackingOf, ReferenceArrayOwner } from './array-view.mts';
 import { AdmitStoreValue } from '#self';
 import { CheckInheritedDefinitions } from '#self';
 import { EnsureCompletion, RetainPropertyResult } from '#self';
@@ -232,6 +233,13 @@ export function isArrayExoticObject(O: Value) {
   return O instanceof ObjectValue && O.DefineOwnProperty === InternalMethods.DefineOwnProperty;
 }
 
+// Compare a real Array's data length without subscribing to the entire count.
+// Generic receivers and unsupported backings must take the ordinary Get path.
+export function collectArrayBounds(object: ObjectValue) {
+  return collecting() && isArrayExoticObject(object) && object.Get === ObjectValue.prototype.Get
+    && !ArrayViewBackingOf(object);
+}
+
 /** https://tc39.es/ecma262/#sec-arraycreate */
 export function ArrayCreate(length: number, proto?: ObjectValue): ValueCompletion<OrdinaryObject> {
   Assert(isNonNegativeInteger(length));
@@ -371,35 +379,46 @@ export function* ArraySetLength(array: OrdinaryObject, Desc: Descriptor): ValueE
     newWritable = false;
     newLenDesc = Descriptor({ ...newLenDesc, Writable: Value.true });
   }
-  const succeeded = X(OrdinaryDefineOwnProperty(array, Value('length'), newLenDesc));
-  if (succeeded === Value.false) {
-    return Value.false;
-  }
-  const keys: JSStringValue[] = [];
-  array.properties.forEach((_value, key) => {
-    if (isArrayIndex(key) && Number((key as JSStringValue).stringValue()) >= newLen) {
-      keys.push(key as JSStringValue);
+  const prior = array.properties.get(Value('length'))!;
+  beginShrink(array);
+  try {
+    const succeeded = X(OrdinaryDefineOwnProperty(array, Value('length'), newLenDesc));
+    if (succeeded === Value.false) {
+      return Value.false;
     }
-  });
-  keys.sort((a, b) => Number(b.stringValue()) - Number(a.stringValue()));
-  for (const P of keys) {
-    // These positions leave the published extent. Bypass only the Array's
-    // direct-delete refusal; retain ordinary descriptor and identity handling.
-    const deleteSucceeded = yield* ObjectValue.prototype.Delete.call(array, P);
-    if (deleteSucceeded === Value.false || deleteSucceeded instanceof AbruptCompletion) {
-      newLenDesc = Descriptor({ ...newLenDesc, Value: F(R(X(ToUint32(P))) + 1) });
-      if (newWritable === false) {
-        newLenDesc = Descriptor({ ...newLenDesc, Writable: Value.false });
+    const keys: JSStringValue[] = [];
+    array.properties.forEach((_value, key) => {
+      if (isArrayIndex(key) && Number((key as JSStringValue).stringValue()) >= newLen) {
+        keys.push(key as JSStringValue);
       }
-      X(OrdinaryDefineOwnProperty(array, Value('length'), newLenDesc));
-      return deleteSucceeded;
+    });
+    keys.sort((a, b) => Number(b.stringValue()) - Number(a.stringValue()));
+    for (const P of keys) {
+      // These positions leave the published extent. Bypass only the Array's
+      // direct-delete refusal; retain ordinary descriptor and identity handling.
+      const deleteSucceeded = yield* ObjectValue.prototype.Delete.call(array, P);
+      if (deleteSucceeded === Value.false || deleteSucceeded instanceof AbruptCompletion) {
+        newLenDesc = Descriptor({ ...newLenDesc, Value: F(R(X(ToUint32(P))) + 1) });
+        if (newWritable === false) {
+          newLenDesc = Descriptor({ ...newLenDesc, Writable: Value.false });
+        }
+        X(OrdinaryDefineOwnProperty(array, Value('length'), newLenDesc));
+        return deleteSucceeded;
+      }
     }
+    if (newWritable === false) {
+      const s = yield* OrdinaryDefineOwnProperty(array, Value('length'), Descriptor({ Writable: Value.false }));
+      Assert(s === Value.true);
+    }
+    return Value.true;
+  } finally {
+    const backing = array as ArrayBacking & { TypedCapacity?: number };
+    if (backing.TypedElement !== undefined && (backing.TypedCapacity ?? 0) < oldLen) {
+      // Releasing positions retains even an initially implicit allocation.
+      backing.TypedCapacity = oldLen;
+    }
+    endShrink(array, prior);
   }
-  if (newWritable === false) {
-    const s = yield* OrdinaryDefineOwnProperty(array, Value('length'), Descriptor({ Writable: Value.false }));
-    Assert(s === Value.true);
-  }
-  return Value.true;
 }
 
 /** Prepare defaults before publishing an explicit typed length increase. */
@@ -682,7 +701,12 @@ export function* WithArrayDefinitionCheck(object: ObjectValue, key: JSStringValu
   check: () => ThrowCompletion | undefined, write: () => ValueEvaluator<BooleanValue>): ValueEvaluator<BooleanValue> {
   Q(check());
   const previous = admissionWrites.get(object);
-  admissionWrites.set(object, { key, check, context: surroundingAgent.executionContextStack.at(-1) });
+  const context = surroundingAgent.executionContextStack.at(-1);
+  // A ref through a span must preserve both the reference lifetime and
+  // the window check. A reentrant writer has a separate execution context.
+  const guard = previous && previous.context === context && previous.key.stringValue() === key.stringValue()
+    ? () => previous.check() ?? check() : check;
+  admissionWrites.set(object, { key, check: guard, context });
   try {
     return yield* write();
   } finally {
@@ -924,6 +948,9 @@ export function CreateArrayIterator(array: ObjectValue, kind: 'key+value' | 'key
         }
         // 2. Let len be array.[[ArrayLength]].
         len = TypedArrayLength(taRecord);
+      } else if (collectArrayBounds(array)) {
+        read(array, index, 'bounds');
+        len = TupleBackingLength(array);
       } else { // ii. Else,
         // 1. Let len be ? LengthOfArrayLike(array).
         len = Q(yield* LengthOfArrayLike(array));

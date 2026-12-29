@@ -39908,6 +39908,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
   const invalidateCapturedAliases = (): void => {
+    invalidateMemoReads();
     invalidateAggregateValues();
     invalidateCapturedReferenceOrigins();
     for (const [owner, entries] of captureFlow()) {
@@ -41338,6 +41339,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const origin = standardExport(item.MemberExpression ?? item.ParenthesizedExpression ?? undefined);
       return origin === 'memo' || origin === '?';
     });
+  // #sec-reactive-array-publication. A const memo cell cannot be
+  // reassigned, but a store through any alias can change the next demand.
+  // Only end refinements of those cells, preserving ordinary local copies
+  // and shadowing bindings. No dependency graph is required at check time.
+  const memoCells = new WeakMap<Frame, Set<string>>();
+  let hasMemoCells = false;
+  const invalidateMemoReads = () => {
+    if (!hasMemoCells) return;
+    for (const frame of frames) {
+      for (const key of frame.narrowed ?? []) {
+        const name = key.split('.')[0];
+        const owner = flowOwner(name);
+        if (memoCells.get(owner)?.has(name)) invalidateNarrowing(name, false, owner);
+      }
+    }
+  };
   const delayedModule = root.type === 'Module' && root.ModuleBody?.ModuleItemList.some((item) =>
     item.type === 'LexicalDeclaration' && delayedDeclaration(item));
   /**
@@ -44343,6 +44360,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (domain) declareNarrowed(name, domain);
   };
   const assignmentStoreEffects = (target: ParseNode): void => {
+    invalidateMemoReads();
     invalidatePlace(target);
     const kind = target.type === 'IdentifierReference' ? bindingKindOf(target.name) : undefined;
     if (target.type === 'IdentifierReference') invalidateReferenceWrite(flowOwner(target.name), target.name);
@@ -56459,7 +56477,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // earlier declarations in the same list.
         const decl = n as ParseNode.LexicalDeclaration;
         recordBindingKinds(decl, decl.LetOrConst === 'let');
-        if (delayedDeclaration(decl)) dropBodyWrites(decl);
+        if (delayedDeclaration(decl)) {
+          const frame = frames[frames.length - 1];
+          if (!memoCells.has(frame)) memoCells.set(frame, new Set());
+          for (const part of decl.BindingList) {
+            if (part.BindingIdentifier) memoCells.get(frame)!.add(part.BindingIdentifier.name);
+          }
+          hasMemoCells = true;
+          dropBodyWrites(decl);
+        }
         if (decl.LetOrConst === 'using') {
           for (const binding of decl.BindingList) {
             const ann = (binding as { TypeAnnotation?: ParseNode.TypeAnnotation }).TypeAnnotation;
@@ -58007,6 +58033,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           errors.push(completion.Value as ObjectValue);
         }
         walk(rb.Expression);
+        invalidateMemoReads();
         if (name && rb.Expression) {
           const owner = flowOwner(name);
           invalidateReferenceRebinding(owner, name);
@@ -58035,6 +58062,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
         }
         if (u.operator === 'delete' && target?.type === 'MemberExpression') {
+          invalidateMemoReads();
           const keys = memberKeys(target);
           const enumeration = keys?.length ? establishedEnum(target.MemberExpression) : null;
           if (enumeration && keys!.every((key) => enumDeclares(enumeration, key))) {

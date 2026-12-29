@@ -1,7 +1,9 @@
+import { trackMutation, hasPublicationInterest, type Method } from '../reactivity/publication.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleStorageRun, TupleResizePreserves, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { type ThrowCompletion } from '../completion.mts';
 import { SameType } from '../type-system/relations.mts';
 import { type ObjectValue } from '../value.mts';
+import { ArraySpanBackingOf } from './array-view.mts';
 import { Throw, surroundingAgent, CheckArrayLengthChange, ScalarRestLengthAllowed } from '#self';
 
 /** An intrinsic's destination geometry, after its ordinary argument processing.
@@ -59,4 +61,11 @@ export function ValidateArrayMutation(object: ObjectValue, plan: ArrayMutationPl
     }
   }
   return undefined;
+}
+
+/** Geometry uses the owner's coordinates, even for a method borrowed by a span. */
+export function beginMutation(receiver: ObjectValue, method: Method, start: number, removed: number, inserted: number) {
+  if (!hasPublicationInterest()) return;
+  const window = ArraySpanBackingOf(receiver);
+  trackMutation(window?.Source ?? receiver, method, start + (window?.Offset ?? 0), removed, inserted);
 }

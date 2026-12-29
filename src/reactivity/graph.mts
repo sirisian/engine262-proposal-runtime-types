@@ -2,6 +2,13 @@
 // formula or its closed-over environment alive. The owner holds its inputs.
 export class Fact {
   readonly readers = new Set<WeakRef<Reader>>();
+
+  constructor(private readonly idle?: () => void) {}
+
+  release(edge: WeakRef<Reader>) {
+    this.readers.delete(edge);
+    if (!this.readers.size) this.idle?.();
+  }
 }
 
 export class Reader extends Fact {
@@ -12,7 +19,7 @@ export class Reader extends Fact {
   self = false;
 
   detach() {
-    for (const [fact, edge] of this.inputs) fact.readers.delete(edge);
+    for (const [fact, edge] of this.inputs) fact.release(edge);
     this.inputs.clear();
   }
 
@@ -27,7 +34,7 @@ export function publish(fact: Fact) {
     const current = work.pop()!;
     for (const edge of current.readers) {
       const reader = edge.deref();
-      if (!reader) current.readers.delete(edge);
+      if (!reader) current.release(edge);
       else if (!reader.stale) {
         reader.invalidate();
         work.push(reader);

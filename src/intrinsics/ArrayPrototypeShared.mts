@@ -1,8 +1,9 @@
+import { read } from '../reactivity/collector.mts';
 import { ArraySpanBackingOf, ArrayViewBackingOf } from '../abstract-ops/array-view.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleSearchTypes, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { IndependentScalarRestInputs, ScalarRestOwner } from '../type-system/scalar-rests.mts';
-import { CheckArrayLengthChange, isArrayExoticObject, HasTypedArrayBacking, type ArrayBacking } from '../abstract-ops/array-objects.mts';
-import { ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
+import { CheckArrayLengthChange, collectArrayBounds, isArrayExoticObject, HasTypedArrayBacking, type ArrayBacking } from '../abstract-ops/array-objects.mts';
+import { beginMutation, ValidateArrayMutation } from '../abstract-ops/array-mutation.mts';
 import {
   NormalCompletion,
   Q, ThrowCompletion, X, type ValueEvaluator,
@@ -176,12 +177,14 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
   function* ArrayProto_every([callbackFn = Value.undefined, thisArg = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
     Q(Validate?.(thisValue));
     const O = Q(ToObject(thisValue));
-    const len = Q(yield* ToLength(O));
+    const direct = kind === 'Array' && collectArrayBounds(O);
+    const len = direct ? TupleBackingLength(O) : Q(yield* ToLength(O));
     if (!IsCallable(callbackFn)) {
       return Throw.TypeError('$1 is not a function', callbackFn);
     }
     let k = 0;
     while (k < len) {
+      if (direct) read(O, k, 'bounds');
       const Pk = X(ToString(F(k)));
       let kPresent;
       if (kind === 'Array') {
@@ -198,6 +201,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
       k += 1;
     }
+    if (direct) read(O, len, 'bounds');
     return Value.true;
   }
 
@@ -206,12 +210,14 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
   function* ArrayProto_find([predicate = Value.undefined, thisArg = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
     Q(Validate?.(thisValue));
     const O = Q(ToObject(thisValue));
-    const len = Q(yield* ToLength(O));
+    const direct = kind === 'Array' && collectArrayBounds(O);
+    const len = direct ? TupleBackingLength(O) : Q(yield* ToLength(O));
     if (!IsCallable(predicate)) {
       return Throw.TypeError('$1 is not a function', predicate);
     }
     let k = 0;
     while (k < len) {
+      if (direct) read(O, k, 'bounds');
       const Pk = X(ToString(F(k)));
       const kValue = Q(yield* Get(O, Pk));
       const testResult = ToBoolean(Q(yield* Call(predicate, thisArg, [kValue, F(k), O])));
@@ -221,6 +227,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
       k += 1;
     }
+    if (direct) read(O, k, 'bounds');
     return Value.undefined;
   }
 
@@ -229,12 +236,14 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
   function* ArrayProto_findIndex([predicate = Value.undefined, thisArg = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
     Q(Validate?.(thisValue));
     const O = Q(ToObject(thisValue));
-    const len = Q(yield* ToLength(O));
+    const direct = kind === 'Array' && collectArrayBounds(O);
+    const len = direct ? TupleBackingLength(O) : Q(yield* ToLength(O));
     if (!IsCallable(predicate)) {
       return Throw.TypeError('$1 is not a function', predicate);
     }
     let k = 0;
     while (k < len) {
+      if (direct) read(O, k, 'bounds');
       const Pk = X(ToString(F(k)));
       const kValue = Q(yield* Get(O, Pk));
       const testResult = ToBoolean(Q(yield* Call(predicate, thisArg, [kValue, F(k), O])));
@@ -243,6 +252,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
       k += 1;
     }
+    if (direct) read(O, k, 'bounds');
     return F(-1);
   }
 
@@ -376,11 +386,14 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
     const O = Q(ToObject(thisValue));
     const searchElement = Q(yield* searchNeedleAtElementType(O, args));
     const [, fromIndex = Value.undefined] = args;
-    const len = Q(yield* ToLength(O));
+    const direct = kind === 'Array' && collectArrayBounds(O);
+    const len = direct ? TupleBackingLength(O) : Q(yield* ToLength(O));
+    if (direct) read(O, 0, 'bounds');
     if (len === 0) {
       return Value.false;
     }
     const n = Q(yield* ToIntegerOrInfinity(fromIndex));
+    if (direct && n < 0 && Number.isFinite(n)) read(O, 'length');
     if (fromIndex === Value.undefined) {
       Assert(n === 0);
     }
@@ -394,6 +407,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
     }
     while (k < len) {
+      if (direct) read(O, k, 'bounds');
       const kStr = X(ToString(F(k)));
       const elementK = Q(yield* Get(O, kStr));
       if (SameValueZero(searchElement, elementK)) {
@@ -401,6 +415,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
       k += 1;
     }
+    if (direct) read(O, k, 'bounds');
     return Value.false;
   }
 
@@ -411,15 +426,19 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
     const O = Q(ToObject(thisValue));
     const searchElement = Q(yield* searchNeedleAtElementType(O, args));
     const [, fromIndex = Value.undefined] = args;
-    const len = Q(yield* ToLength(O));
+    const direct = kind === 'Array' && collectArrayBounds(O);
+    const len = direct ? TupleBackingLength(O) : Q(yield* ToLength(O));
+    if (direct) read(O, 0, 'bounds');
     if (len === 0) {
       return F(-1);
     }
     const n = Q(yield* ToIntegerOrInfinity(fromIndex));
+    if (direct && n < 0 && Number.isFinite(n)) read(O, 'length');
     if (fromIndex === Value.undefined) {
       Assert(n === 0);
     }
     if (n >= len) {
+      if (direct) read(O, n, 'bounds');
       return F(-1);
     }
     let k;
@@ -432,6 +451,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
     }
     while (k < len) {
+      if (direct) read(O, k, 'bounds');
       const kStr = X(ToString(F(k)));
       const kPresent = Q(yield* HasProperty(O, kStr));
       if (kPresent === Value.true) {
@@ -443,6 +463,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
       k += 1;
     }
+    if (direct) read(O, k, 'bounds');
     return F(-1);
   }
 
@@ -626,6 +647,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
     const len = Q(yield* ToLength(O));
     if (kind === 'Array') Q(ValidateArrayMutation(O, { length: len,
       moves: [{ from: 0, to: len - 1, count: Math.floor(len / 2), reverse: true }] }));
+    if (kind === 'Array') beginMutation(O, 'reverse', 0, len, len);
     const middle = Math.floor(len / 2);
     let lower = 0;
     while (lower !== middle) {
@@ -664,12 +686,14 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
   function* ArrayProto_some([callbackfn = Value.undefined, thisArg = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
     Q(Validate?.(thisValue));
     const O = Q(ToObject(thisValue));
-    const len = Q(yield* ToLength(O));
+    const direct = kind === 'Array' && collectArrayBounds(O);
+    const len = direct ? TupleBackingLength(O) : Q(yield* ToLength(O));
     if (!IsCallable(callbackfn)) {
       return Throw.TypeError('$1 is not a function', callbackfn);
     }
     let k = 0;
     while (k < len) {
+      if (direct) read(O, k, 'bounds');
       const Pk = X(ToString(F(k)));
       let kPresent;
       if (kind === 'Array') {
@@ -686,6 +710,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
       k += 1;
     }
+    if (direct) read(O, len, 'bounds');
     return Value.false;
   }
 

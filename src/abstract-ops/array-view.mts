@@ -1,3 +1,4 @@
+import { borrowed, storageChanged, external, refused } from '../reactivity/collector.mts';
 import type { NumericStoreInput } from '../type-system/store-admission.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { Q, X, type ThrowCompletion } from '../completion.mts';
@@ -21,7 +22,7 @@ import type { FunctionObject } from '#self';
 import {
   GetValueFromBuffer, SetValueInBuffer, IsDetachedBuffer, OrdinaryObjectCreate, R, RequireType,
   ToLength, AllocateArrayBuffer, ArrayCreate, ScalarRestOwner,
-  Throw, ToIndex, surroundingAgent, Get, Set as SetValueOnObject,
+  Throw, ToIndex, surroundingAgent, Get, WithArrayDefinitionCheck, Set as SetValueOnObject,
 } from '#self';
 
 /**
@@ -654,14 +655,16 @@ function generationOf(source: ObjectValue): number {
  * from the array coerced, and two coercions of one array need not be the same
  * value — which is why this constructs rather than tagging the array.
  */
-export function MakeArraySpan(element: TypeRecord, source: ObjectValue, length: number, offset = 0, takenAtGeneration = generationOf(source), readOnly = false): ObjectValue {
+export function MakeArraySpan(element: TypeRecord, source: ObjectValue, length: number, offset = 0, takenAtGeneration?: number, readOnly = false): ObjectValue {
+  // Constructing a fresh window captures a generation even before its first load.
+  if (takenAtGeneration === undefined) borrowed(source);
   const span = OrdinaryObjectCreate(surroundingAgent.currentRealmRecord.Intrinsics[readOnly ? '%ReadonlySpan.prototype%' : '%Span.prototype%']);
   arraySpans.set(span as unknown as object, {
     Element: element,
     Source: source,
     Offset: offset,
     Length: length,
-    TakenAtGeneration: takenAtGeneration,
+    TakenAtGeneration: takenAtGeneration ?? generationOf(source),
     ...(readOnly ? { ReadOnly: true } : {}),
   });
   X(span.PreventExtensions());
@@ -679,6 +682,7 @@ export function RequireArraySpanLive(backing: ArraySpanBacking) {
   if (generationOf(backing.Source) !== backing.TakenAtGeneration) {
     return Throw.TypeError('this window is into an array that has since grown');
   }
+  borrowed(backing.Source);
   return undefined;
 }
 
@@ -834,7 +838,11 @@ export function* WriteArraySpanElement(backing: ArraySpanBacking, index: number,
   if (!Number.isInteger(index) || index < 0 || index >= backing.Length) {
     return Throw.RangeError('$1 is out of range', Value(String(index)));
   }
-  Q(yield* SetValueOnObject(backing.Source, Value(String(backing.Offset + index)), value, Value.true, choices, input));
+  if (external(backing.Source)) return refused();
+  const key = Value(String(backing.Offset + index));
+  Q(yield* WithArrayDefinitionCheck(backing.Source, key, () => RequireArraySpanLive(backing),
+    () => SetValueOnObject(backing.Source, key, value, Value.true, choices, input)));
+  Q(RequireArraySpanLive(backing));
   return true;
 }
 
@@ -941,6 +949,7 @@ export function* MaterializeArrayBytes(array: ObjectValue): PlainEvaluator<Array
     ByteExtent: length * stride,
   };
   views.set(array as unknown as object, backing);
+  storageChanged(array);
   for (let i = 0; i < length; i += 1) {
     Q(yield* WriteArrayViewElement(backing, i, held[i]!));
   }
@@ -948,6 +957,7 @@ export function* MaterializeArrayBytes(array: ObjectValue): PlainEvaluator<Array
 }
 
 export function StampTypedArray(array: ObjectValue, element: TypeRecord): void {
+  if ((array as { TypedElement?: TypeRecord }).TypedElement === undefined) storageChanged(array);
   (array as unknown as { TypedElement?: TypeRecord }).TypedElement = element;
   const intrinsics = surroundingAgent.currentRealmRecord.Intrinsics;
   const proto = intrinsics['%TypedArrayLike.prototype%'];

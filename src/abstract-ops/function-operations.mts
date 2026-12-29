@@ -1,3 +1,4 @@
+import { endMutation } from '../reactivity/publication.mts';
 import { collecting, forbiddenNative, refused, session } from '../reactivity/collector.mts';
 import { IsDefaultArraySpeciesFunction } from '../type-system/array-intrinsics.mts';
 import { CallEvaluator } from '../evaluator-trampoline.mts';
@@ -1226,6 +1227,7 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
 
     surroundingAgent.executionContextStack.pop(calleeContext);
     const completion = EnsureCompletion(result || Value.undefined);
+    endMutation(calleeContext, completion.Type === 'normal');
     if (completion.Type !== 'normal') return completion;
     if (isNew) Assert(completion.Value instanceof ObjectValue);
     const returned = NormalCompletion(completion.Value || Value.undefined);
