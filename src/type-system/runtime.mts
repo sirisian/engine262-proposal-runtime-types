@@ -3187,6 +3187,22 @@ export function SpecializedFunctionSignatureOf(value: Value): SignatureRecord | 
 }
 
 export function RuntimeTypeOf(value: Value): TypeRecord {
+  const direct = directTypeOf(value);
+  if (direct) return direct;
+  Assert(value instanceof ObjectValue);
+  return structuralTypeOf(value, new Set());
+}
+
+// Copy and equality need the same nominal answer as RuntimeTypeOf, including
+// carried types and classes over arrays. Inferring element unions or record
+// shapes cannot produce a nominal type. It can, however, visit an entire
+// shared graph just to pass its root to an ordinary function.
+export function RuntimeNominalTypeOf(value: ObjectValue) {
+  const direct = directTypeOf(value);
+  return direct?.Kind === 'nominal' ? direct : undefined;
+}
+
+function directTypeOf(value: Value): TypeRecord | undefined {
   const genericMap = GenericMapTypeOf(value);
   if (genericMap) return genericMap;
   if (value instanceof ObjectValue) {
@@ -3447,7 +3463,7 @@ export function RuntimeTypeOf(value: Value): TypeRecord {
     return makePrimitive('symbol');
   }
   if (value instanceof ObjectValue) {
-    return runtimeObjectType(value, new Set());
+    return directObjectType(value);
   }
   // proposal-runtime-types #sec-null-and-undefined-types: "These are the types
   // RuntimeTypeOf reports for *null* and *undefined*" - the `undefined` type,
@@ -3506,7 +3522,7 @@ function runtimeArrayType(value: ObjectValue, seen: Set<ObjectValue>): TypeRecor
   // surrounding call dies with it - which #sec-evaluation-budget rules out:
   // exhaustion "is not an abrupt completion the evaluated code can observe".
   //
-  // `runtimeObjectType` adds itself for exactly this reason, which is why an
+  // `structuralTypeOf` adds itself for exactly this reason, which is why an
   // object holding itself has always been fine and an array holding itself was
   // not. The two walks share the set; only one was filling it.
   seen.add(value);
@@ -3532,7 +3548,7 @@ function runtimeArrayType(value: ObjectValue, seen: Set<ObjectValue>): TypeRecor
   return { Kind: 'array', Element, Extent: 'dynamic' } as TypeRecord;
 }
 
-function runtimeObjectType(value: ObjectValue, seen: Set<ObjectValue>): TypeRecord {
+function directObjectType(value: ObjectValue): TypeRecord | undefined {
   // A Proxy (or any Object) carrying an explicit runtime type reports it.
   const carried = (value as { RuntimeType?: TypeRecord }).RuntimeType;
   if (carried) {
@@ -3577,10 +3593,7 @@ function runtimeObjectType(value: ObjectValue, seen: Set<ObjectValue>): TypeReco
     if (ofClass && (declared === 'ClassDeclaration' || declared === 'ClassExpression')) {
       return ofClass;
     }
-  }
-  const arrayType = runtimeArrayType(value, seen);
-  if (arrayType) {
-    return arrayType;
+    return undefined;
   }
   // A Proxy WITHOUT one is `any`, read AFTER the callable step above. #sec-reflection-and-declared-types: "A Proxy
   // constructed without one has no such slot and is of the `any` type." It fell
@@ -3600,10 +3613,12 @@ function runtimeObjectType(value: ObjectValue, seen: Set<ObjectValue>): TypeReco
   }
   // A class instance reports its class's nominal type, found by walking the
   // prototype chain to a constructor with an associated class Type Object.
-  const nominal = classInstanceType(value);
-  if (nominal) {
-    return nominal;
-  }
+  return classInstanceType(value) ?? undefined;
+}
+
+function structuralTypeOf(value: ObjectValue, seen: Set<ObjectValue>): TypeRecord {
+  const arrayType = runtimeArrayType(value, seen);
+  if (arrayType) return arrayType;
   // The empty object type (`object`) if there are no own properties to describe.
   const properties: { key: string | SymbolValue, type: TypeRecord, optional: boolean, readonly: boolean }[] = [];
   seen.add(value);
@@ -3831,7 +3846,7 @@ function deriveSignatureType(value: ObjectValue, application?: Map<string, TypeR
  */
 function RuntimeTypeOf2(value: Value, seen: Set<ObjectValue>): TypeRecord {
   if (value instanceof ObjectValue) {
-    return runtimeObjectType(value, seen);
+    return directObjectType(value) ?? structuralTypeOf(value, seen);
   }
   return RuntimeTypeOf(value);
 }

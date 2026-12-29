@@ -17,7 +17,7 @@ import { Q, X, type ValueEvaluator } from '../completion.mts';
 import { SameType as SameTypeRecord } from '../type-system/relations.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { IsValueType, IsValueTypeClass, ValueFieldsOf } from '../type-system/layout.mts';
-import { RuntimeTypeOf } from '../type-system/runtime.mts';
+import { RuntimeNominalTypeOf } from '../type-system/runtime.mts';
 import { RequireSoAReferenceLive } from '../intrinsics/SoA.mts';
 import { isRationalObject, rationalEquals, rationalSameWidth, rationalCompare } from '../intrinsics/Rational.mts';
 import { isRangeObject } from '../intrinsics/Range.mts';
@@ -479,8 +479,8 @@ export function* CopyValueClassInstance(v: Value): ValueEvaluator {
   if (aggregate !== undefined) {
     return aggregate;
   }
-  const t = RuntimeTypeOf(v);
-  if (t.Kind !== 'nominal' || t.EnumMembers !== undefined || !IsValueTypeClass(t)) {
+  const t = RuntimeNominalTypeOf(v);
+  if (!t || t.EnumMembers !== undefined || !IsValueTypeClass(t)) {
     return v;
   }
   // Its fields, by the layout where it has one and as declared where it has none
@@ -712,9 +712,9 @@ function valueClassEquals(x: Value, y: Value, zero: boolean): boolean | undefine
   if (IsCallable(x) || IsCallable(y)) {
     return undefined;
   }
-  const xt = RuntimeTypeOf(x);
-  const yt = RuntimeTypeOf(y);
-  if (xt.Kind !== 'nominal' || yt.Kind !== 'nominal' || xt.EnumMembers !== undefined) {
+  const xt = RuntimeNominalTypeOf(x);
+  const yt = RuntimeNominalTypeOf(y);
+  if (!xt || !yt || xt.EnumMembers !== undefined) {
     return undefined;
   }
   // Value-ness is asked of IsValueTypeClass, not inferred from having a layout.

@@ -148,3 +148,21 @@ test('reactivity.md preserves a committed range and ends history before byte acc
     out.push(k.next().kind,k.next().kind,b[0]);j.close();`);
   expect(h.sample()).toEqual([1, ['SpliceOperation', 'SetOperation'], 2, 'gap', 'closed', 7]);
 });
+
+test('reactivity.md pinned and repeated results share one versioned row (#sec-reactive-history-publication)', async () => {
+  const { mount } = await import('./reactivity/driver.mts');
+  const h = mount(`const row = { title: "Draft" };
+    const model = { pinned: [row], results: [row, row] };
+    const log = Changes.open(model, { paths: true });
+    Changes.group(() => {
+      row.title = "Ready";
+      model.results.shift();
+      row.title = "Sent";
+    });
+    const [first, removal, last] = log.next().edits;
+    log.close();
+    out.push(first.paths, removal.paths, last.paths, first.owner === last.owner,
+      first.owner === removal.removed[0].ref, first.version, removal.removed[0].version, last.nextVersion);`);
+  expect(h.sample()).toEqual([[['pinned', '0'], ['results', '0'], ['results', '1']],
+    [['results']], [['pinned', '0'], ['results', '0']], true, true, 0, 1, 2]);
+});

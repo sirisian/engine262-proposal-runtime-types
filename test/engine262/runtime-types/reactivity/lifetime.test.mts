@@ -93,3 +93,18 @@ test('point writes preserve the baseline and earlier edits without rescanning a 
   h.command('j.close()');
   expect(historyStats(j)).toMatchObject({ groups: 0, bytes: 0, active: false });
 });
+
+test.each([16, 256, 1024])('forty scalar edits in %i rows need only the admission scan', (size) => {
+  const h = mount(`const rows=Array.from({length:${size}},(_,v)=>({v}));
+    globalThis.j=Changes.open(rows);
+    for(let i=1;i<=40;i++)rows[0].v=i;
+    globalThis.remove=()=>rows.shift();`);
+  const j = h.evaluate('j').Value as ObjectValue;
+  expect(historyStats(j)).toMatchObject({ groups: 40, revision: 40, nodes: size + 1, scans: 1 });
+  h.command('remove()');
+  expect(historyStats(j)).toMatchObject({ groups: 41, nodes: size, scans: 2 });
+  h.command('for(let i=1;i<=40;i++){const e=j.next().edits[0];if(e.before.value!==i-1||e.after.value!==i)throw i}');
+  expect(h.sample('j.next().edits[0].removed[0].version')).toBe(40);
+  h.command('j.close()');
+  expect(historyStats(j)).toMatchObject({ active: false, groups: 0, bytes: 0, nodes: 0 });
+});

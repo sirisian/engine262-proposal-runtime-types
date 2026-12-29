@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 import { panel, steps } from './panels.mts';
 import { mount } from './driver.mts';
+import { CreateDataPropertyOrThrow, OrdinaryObjectCreate, Value, X, type ObjectValue } from '#self';
 
 type Slot = { key: string, present: boolean, ref?: number, version?: number, value?: string };
 type Image = { id: number, version: number, fields: Slot[] };
@@ -111,4 +112,95 @@ test('a child attached and removed during one group has an immutable introductio
     out.push(e.map(x=>x.kind),e[0].definitions[0].fields[0].value,e[1].before.value,e[1].after.value,
       e[2].before.version,j.next()===undefined);`);
   expect(h.sample()).toEqual([['SetOperation', 'SetOperation', 'UnsetOperation'], 'Plum', 'Plum', 'Gold', 1, true]);
+});
+
+test('the path index agrees with simple traversal for each owner before and after a graph change', () => {
+  // A tiny exhaustive oracle. Visit long paths before later, shorter ones,
+  // and enter a shared node again after returning from the first branch.
+  const links = [[1, 2, 4, 1], [2, 3], [3, 1, 0], [4, 5, 1], [2, 5], [4, 0, 5]];
+  const h = mount(`const links=${JSON.stringify(links)},nodes=links.map(()=>({v:0}));
+    links.forEach((list,i)=>list.forEach((id,k)=>nodes[i]["field"+k]=nodes[id]));
+    const j=Changes.open(nodes[0],{paths:true});
+    globalThis.walk=()=>{
+      for(const n of nodes){n.v++;out.push(j.next().edits[0].paths)}
+    };
+    globalThis.replace=()=>{nodes[1].field0=nodes[5];out.push(j.next().edits[0].paths)};
+    globalThis.done=()=>j.close();`);
+  function paths(to: number) {
+    const expected: string[][] = [];
+    function visit(at: number, seen: number[], path: string[]) {
+      if (at === to) expected.push(path);
+      else if (!seen.includes(at)) {
+        links[at]!.forEach((id, index) => visit(id, [...seen, at], [...path, 'field' + index]));
+      }
+    }
+    visit(0, [], []);
+    return expected;
+  }
+  const before = links.map((_, i) => paths(i));
+  h.command('walk();replace();walk();done()');
+  links[1]![0] = 5;
+  expect(h.sample()).toEqual([...before, before[1], ...links.map((_, i) => paths(i))]);
+});
+
+test('a nested edited array resolves the old and new cuts of self edges and reintroduced children', () => {
+  const h = mount(`const row={v:1},a=[0,row];a.push(a);const root={a};
+    const j=Changes.open(root,{paths:true});
+    Changes.group(()=>{
+      row.v=2;a[0]=3;a.reverse();a.splice(1,1);row.v=4;a.push(row);row.v=5;
+    });
+    const e=j.next().edits,b=j.baseline.definitions;
+    out.push(b[1].fields.map(s=>[s.value,s.version]),b[2].fields[0].value);
+    out.push(e.map(x=>[x.owner,x.version,x.nextVersion,x.paths]));
+    const rev=e[2],drop=e[3],add=e[4],def=add.definitions[0];
+    out.push(rev.removed.map(x=>x.version),rev.inserted.map(x=>x.version),drop.removed[0].version,
+      def.id,def.version,def.fields[0].value,add.inserted[0].version,e[5].after.value,j.next()===undefined);
+    j.close();`);
+  expect(h.sample()).toEqual([
+    [[0, null], [null, 0], [null, 0]], 1,
+    [[3, 0, 1, [['a', '1']]], [2, 0, 1, [['a']]], [2, 1, 2, [['a']]], [2, 2, 3, [['a']]],
+      [2, 3, 4, [['a']]], [3, 2, 3, [['a', '2']]]],
+    [null, 1, 1], [2, 1, null], 1, 3, 2, 4, 2, 5, true,
+  ]);
+});
+
+test('copyWithin switches between scalar destinations and reference edges at each committed prefix', () => {
+  const h = mount(`const item={x:1},rows=[1,2,item,3,4],root={rows};
+    const j=Changes.open(root,{paths:true});item.x=2;
+    rows.copyWithin(1,0,4);item.x=3;
+    const first=j.next().edits[0],copy=j.next().edits,last=j.next().edits[0];
+    out.push(first.paths,copy.map(e=>[e.key,e.before.value,e.before.version,e.after.value,e.after.version,
+      e.before.placement!==e.after.placement,e.definitions.length]),last.paths,last.version);
+    rows[3]=6;item.x=8;
+    out.push(j.next().edits[0].before.version,j.next()===undefined);j.close();`);
+  expect(h.sample()).toEqual([[['rows', '2']], [
+    ['4', 4, null, 3, null, true, 0], ['3', 3, null, null, 1, true, 0],
+    ['2', null, 1, 2, null, true, 0], ['1', 2, null, 1, null, true, 0],
+  ], [['rows', '3']], 1, 2, true]);
+});
+
+test('a long single path fits its encoded budget regardless of the host call stack', () => {
+  const depth = 12_000;
+  const h = mount(`globalThis.leaf={v:0};
+    globalThis.edit=root=>{
+      const j=Changes.open(root,{paths:true,maxBytes:16*1024*1024});
+      leaf.v=1;
+      const g=j.next();
+      out.push(g.kind,g.edits?.[0].paths[0].length,leaf.v);
+      j.close();
+    };`);
+  let root = h.evaluate('leaf').Value as ObjectValue;
+  const pop = h.realm.pushTopContext();
+  try {
+    for (let n = 0; n < depth; n += 1) {
+      const next = OrdinaryObjectCreate(Value.null);
+      X(CreateDataPropertyOrThrow(next, Value('child'), root));
+      root = next;
+    }
+    X(CreateDataPropertyOrThrow(h.realm.GlobalObject, Value('chain'), root));
+  } finally {
+    pop?.();
+  }
+  h.command('edit(chain)');
+  expect(h.sample()).toEqual(['group', depth, 1]);
 });

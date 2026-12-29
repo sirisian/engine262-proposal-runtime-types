@@ -41,3 +41,18 @@ test('nothing else changes', () => {
   expect(evaluated('String(Object.is(0, -0));')).toBe('false');
   expect(evaluated('String(Object.is("a", "a")) + String(Object.is(1, 1));')).toBe('truetrue');
 });
+
+test('binding and comparing shared reference graphs preserves identity without changing later type reflection', () => {
+  expect(evaluated(`
+    function echo(x) { return x; }
+    const leaf={n:1};
+    let shared:any=leaf;
+    for(let i=0;i<28;i++)shared=[shared,shared];
+    const root={a:shared,b:shared};
+    const copy=echo(root),other={a:shared,b:shared};
+    String(copy===root && Object.is(copy,root) && !Object.is(other,copy)
+      && copy.a===shared && new Set([copy,other,root]).size===2);`)).toBe('true');
+  expect(evaluated(`
+    const a={rows:[{n:1}]},b={rows:[{n:2}]},c={rows:[{n:"2"}]};
+    String(a!==b && Reflect.typeOf(a)===Reflect.typeOf(b) && Reflect.typeOf(a)!==Reflect.typeOf(c));`)).toBe('true');
+});

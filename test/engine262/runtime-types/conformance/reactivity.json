@@ -1156,6 +1156,94 @@
       }
     },
     {
+      "id": "history-path-siblings",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst parent:any={},leaf={n:0};\nlet shared:any=parent;\nfor(let i=0;i<18;i++)shared={a:shared,b:shared};\nparent.back=shared;parent.first=leaf;parent.second=leaf;\nconst j=Changes.open({parent},{paths:true,maxBytes:65536});\nleaf.n=1;const g=j.next();\nif(g.kind!==\"group\"||JSON.stringify(g.edits[0].paths)!=='[[\"parent\",\"first\"],[\"parent\",\"second\"]]')throw \"paths\";\nj.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-path-overflow",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst leaf={n:0};let root:any=leaf;\nfor(let i=0;i<18;i++)root={a:root,b:root};\nconst j=Changes.open(root,{paths:true,maxBytes:65536}),other=Changes.open(root,{maxBytes:65536});\nleaf.n=1;const g=j.next();\nif(g.kind!==\"gap\"||g.reason!==\"overflow\"||j.next().kind!==\"closed\"||\n   other.next().edits[0].after.value!==1||leaf.n!==1)throw \"budget\";\nother.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-version-cuts",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst item={v:0},rows=[item,item];\nconst j=Changes.open(rows);\nChanges.group(()=>{item.v=1;rows.reverse();item.v=2;rows.pop()});\nconst b=j.baseline.definitions,e=j.next().edits;\nif(b[0].fields[0].version!==0||b[1].version!==0||b[1].fields[0].value!==0||\n   e.length!==4||e[1].removed[0].version!==1||e[1].inserted[1].version!==1||\n   e[3].removed[0].version!==2||e[0].after.value!==1)throw \"version\";\nj.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-ref-retirement",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst bank:[].<uint8>=[1,2];let ref live=bank[0];\nconst j=Changes.open({bank},{paths:true});live=3;bank.reserve(bank.capacity+1);\nlet failed=false;try{live=4}catch(e){failed=e instanceof TypeError}\nbank[0]=5;const a=j.next().edits[0],b=j.next().edits[0];\nif(!failed||a.paths[0][0]!==\"bank\"||a.after.value!==3||b.before.value!==3||\n   b.after.value!==5||b.owner!==a.owner||j.next()!==undefined)throw \"lifetime\";\nj.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
       "id": "coverage-inline",
       "clause": "sec-reactive-coverage",
       "modes": [

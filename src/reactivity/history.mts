@@ -20,10 +20,23 @@ type NodeImage = RecordData & { id: number, version: number, array: boolean, fie
 type Location = { owner: ObjectValue, key: string };
 interface Frame {
   nodes: Map<ObjectValue, NodeImage>;
+  byId: Map<number, NodeImage>;
+  positions: Map<number, Map<string, number>>;
+  parents: Map<number, { id: number, index: number }[]>;
   inline: Map<ObjectValue, Location>;
   // Only live frames may hold descriptors. Images can outlive detachment.
   stored: Map<ObjectValue, Map<string, Descriptor>>;
 }
+function emptyFrame(): Frame {
+  return { nodes: new Map(), byId: new Map(), positions: new Map(), parents: new Map(), inline: new Map(), stored: new Map() };
+}
+
+// Only the live frame replaces fields and advances versions. Individual
+// slots and inline images are immutable after publication.
+function snapshot(node: NodeImage): NodeImage {
+  return { ...node, fields: node.fields.slice() };
+}
+
 interface Options {
   simple: boolean;
   paths: boolean;
@@ -41,6 +54,9 @@ function identity() {
 
 // Account the encoded record, including names, variable width payloads and
 // repeated entries. This is a portable budget, not an estimate of VM RSS.
+function entryCost(name: string) {
+  return 8 + name.length * 2;
+}
 function charge(item: Data): number {
   if (item instanceof JSStringValue) return 8 + item.stringValue().length * 2;
   if (item instanceof BigIntValue) return 8 + item.value.toString().length;
@@ -51,7 +67,7 @@ function charge(item: Data): number {
   if (typeof item === 'string') return 8 + item.length * 2;
   if (typeof item !== 'object') return 8;
   let total = 16;
-  for (const [key, v] of Object.entries(item)) total += 8 + key.length * 2 + charge(v);
+  for (const [key, v] of Object.entries(item)) total += entryCost(key) + charge(v);
   return total;
 }
 
@@ -95,31 +111,83 @@ function options(value: Value | undefined): Options {
   return result;
 }
 
+const overflow = Symbol('history payload too large');
+
+// Walk backwards from the owner, never through a node on the current
+// prefix. Even a shared subgraph leading back to an ancestor can otherwise
+// generate exponentially many dead walks before the first real path.
 function paths(frame: Frame, target: number, limit: number) {
-  const nodes = new Map([...frame.nodes.values()].map((node) => [node.id, node]));
-  const result: string[][] = [];
-  const seen = new Set<number>();
-  const path: string[] = [];
-  let work = 0;
-  function visit(id: number) {
-    if (seen.has(id)) return;
-    if (++work > limit) throw unsupported;
-    if (id === target) {
-      result.push(path.slice());
-      work += path.length;
-      return;
-    }
-    seen.add(id);
-    for (const slot of nodes.get(id)!.fields) {
-      if (slot.ref === undefined) continue;
-      path.push(slot.key);
-      visit(slot.ref);
-      path.pop();
-    }
-    seen.delete(id);
+  if (target === 1) {
+    const result = [[]];
+    return { result, bytes: charge(result) };
   }
-  visit(1);
-  return result;
+  const prefix = new Set<number>();
+  const path: string[] = [];
+  const result: string[][] = [];
+  const reachable = (visit?: (id: number, index: number) => void) => {
+    const found = new Set([target]);
+    for (const id of found) {
+      for (const edge of frame.parents.get(id) ?? []) {
+        if (edge.id === target) continue;
+        visit?.(edge.id, edge.index);
+        if (edge.id !== 1 && !prefix.has(edge.id)) found.add(edge.id);
+      }
+    }
+    return found;
+  };
+
+  // Index only the incoming cone. Preserve field order even when the
+  // reverse search found a shorter path after a longer one.
+  const routes = new Map<number, number[]>();
+  let mayCycle = false;
+  reachable((id, index) => {
+    // Strictly increasing discovery IDs prove there is no cycle.
+    if (id >= frame.byId.get(id)!.fields[index]!.ref!) mayCycle = true;
+    let indices = routes.get(id);
+    if (!indices) {
+      indices = [];
+      routes.set(id, indices);
+    }
+    indices.push(index);
+  });
+  for (const indices of routes.values()) indices.sort((a, b) => a - b);
+
+  function enter(id: number, bytes: number) {
+    prefix.add(id);
+    const fields = frame.byId.get(id)!.fields;
+    const indices = routes.get(id) ?? [];
+    // A single continuation either reaches the target, stops, or forks.
+    // At a fork prune every branch blocked by the current prefix first.
+    const allowed = mayCycle && indices.length > 1 && id !== 1 ? reachable() : undefined;
+    const choices = allowed ? indices.filter((i) => allowed.has(fields[i]!.ref!)) : indices;
+    return { id, fields, choices, next: 0, bytes };
+  }
+
+  let remaining = limit - 16;
+  const stack = [enter(1, 16)];
+  while (stack.length) {
+    const top = stack[stack.length - 1]!;
+    if (top.next === top.choices.length) {
+      prefix.delete(top.id);
+      stack.pop();
+      path.pop();
+      continue;
+    }
+    const slot = top.fields[top.choices[top.next]!]!;
+    top.next += 1;
+    if (prefix.has(slot.ref!)) continue;
+    const bytes = top.bytes + entryCost(String(path.length)) + charge(slot.key);
+    path.push(slot.key);
+    if (slot.ref !== target) {
+      stack.push(enter(slot.ref!, bytes));
+      continue;
+    }
+    remaining -= entryCost(String(result.length)) + bytes;
+    if (remaining < 0) throw overflow;
+    result.push(path.slice());
+    path.pop();
+  }
+  return { result, bytes: limit - remaining };
 }
 
 function scalar(slot: Slot, value: Value) {
@@ -168,10 +236,9 @@ class Journal {
   private readonly ids = new WeakMap<ObjectValue, { id: number, version: number }>();
   private nextId = 0;
   private scans = 0;
-  private hasSelfEdge = false;
   private placement = 0;
   private revision = 0;
-  private frame: Frame = { nodes: new Map(), inline: new Map(), stored: new Map() };
+  private frame = emptyFrame();
   private root?: ObjectValue;
   private readonly queue: Entry[] = [];
   private edits: RecordData[] = [];
@@ -187,12 +254,8 @@ class Journal {
     this.root = root;
     this.sink = sink;
     const frame = this.capture();
-    this.baseline = { root: 1, epoch: this.epoch, revision: 0, definitions: [...frame.nodes.values()] };
+    this.baseline = { root: 1, epoch: this.epoch, revision: 0, definitions: Array.from(frame.nodes.values(), snapshot) };
     if (charge(this.baseline) > settings.maxBytes) throw unsupported;
-    const first = frame.nodes.get(root)!;
-    // Keep a private, mutable index of *immutable* field images for flat
-    // arrays. Point writes replace entries, never mutate a saved image.
-    if (first.array) frame.nodes.set(root, { ...first, fields: first.fields.slice() });
     this.install(frame);
     let set = agents.get(this.agent);
     if (!set) {
@@ -208,8 +271,6 @@ class Journal {
     for (const map of [old.nodes, old.inline]) for (const obj of map.keys()) if (!contains(next, obj)) unwatch(obj, this);
     for (const map of [next.nodes, next.inline]) for (const obj of map.keys()) if (!contains(old, obj)) watch(obj, this);
     this.frame = next;
-    const root = this.root && next.nodes.get(this.root);
-    this.hasSelfEdge = !!root?.array && next.nodes.size === 1 && root.fields.some((slot) => slot.ref === 1);
   }
 
   // A private rebuild of reachable edges also collects disconnected cycles.
@@ -217,9 +278,8 @@ class Journal {
   // Reachable references stay distinct from embedded value copies.
   private capture(changed?: ObjectValue, prefix?: Write): Frame {
     this.scans += 1;
-    const nodes = new Map<ObjectValue, NodeImage>();
-    const inline = new Map<ObjectValue, Location>();
-    const stored = new Map<ObjectValue, Map<string, Descriptor>>();
+    const frame = emptyFrame();
+    const { nodes, byId, parents, positions, inline, stored } = frame;
     const pending: ObjectValue[] = [];
     const add = (object: ObjectValue) => {
       const known = nodes.get(object);
@@ -232,6 +292,7 @@ class Journal {
       const profile = publicStore(object);
       const node: NodeImage = { id, version, ...profile, fields: [] };
       nodes.set(object, node);
+      byId.set(id, node);
       pending.push(object);
       return node;
     };
@@ -249,6 +310,8 @@ class Journal {
         }
       }
       if (node.array && !at) stored.set(object, raw);
+      const keys = !node.array && !at ? new Map<string, number>() : undefined;
+      if (keys) positions.set(node.id, keys);
       const n = node.array ? (overlay ? previous.fields.length : TupleBackingLength(object)) : 0;
       if (node.array && raw.size !== n + 1) throw unsupported;
       for (const [key, desc] of raw) {
@@ -263,7 +326,10 @@ class Journal {
           if (!Number.isInteger(i) || i < 0 || i >= n || String(i) !== key) throw unsupported;
           if (!at) slot.placement = previous?.fields[i]?.placement ?? ++this.placement;
           node.fields[i] = slot;
-        } else node.fields.push(slot);
+        } else {
+          keys?.set(key, node.fields.length);
+          node.fields.push(slot);
+        }
         const value = desc.Value!;
         if (value instanceof ObjectValue) {
           const profile = publicStore(value);
@@ -279,33 +345,44 @@ class Journal {
             const child = add(value);
             slot.ref = child.id;
             slot.version = child.version;
+            if (this.settings.paths && child.id !== 1) {
+              let edges = parents.get(child.id);
+              if (!edges) {
+                edges = [];
+                parents.set(child.id, edges);
+              }
+              edges.push({ id: node.id, index: node.array ? Number(key) : node.fields.length - 1 });
+            }
           }
         } else scalar(slot, value);
       }
     };
     add(this.root!);
     for (const object of pending) fill(object, nodes.get(object)!);
-    return { nodes, inline, stored };
+    return frame;
   }
 
-  // With no outgoing edges an existing scalar replacement cannot change
-  // reachability. Use the committed descriptor even in a prefix overlay.
-  private point(node: NodeImage, key: string, physical: Identity, group: Identity, copied: boolean, prefix?: Write) {
-    const index = Number(key);
+  // Replacing an existing scalar by another scalar changes no edge. Use
+  // the committed descriptor even when later prefix writes are visible.
+  private point(owner: ObjectValue, node: NodeImage, key: string, physical: Identity, group: Identity, copied: boolean, prefix?: Write) {
+    const index = node.array ? Number(key) : this.frame.positions.get(node.id)!.get(key);
+    if (index === undefined) return false;
     const before = node.fields[index];
-    if (!before || before.key !== key) return false;
-    const desc = prefix ? prefix.after : this.root!.properties.get(Value(key));
+    if (!before || before.key !== key || before.value === undefined) return false;
+    const desc = prefix ? prefix.after : owner.properties.get(Value(key));
     if (!desc?.Value || desc.Value instanceof ObjectValue) return false;
-    const after = scalar({ key, present: true, placement: before.placement, ...attributes(desc, this.settings.simple) }, desc.Value);
+    const field: Slot = { key, present: true, ...attributes(desc, this.settings.simple) };
+    if (node.array) field.placement = before.placement;
+    const after = scalar(field, desc.Value);
     if (same(before, after)) return true;
-    if (copied) after.placement = ++this.placement;
+    if (copied && node.array) after.placement = ++this.placement;
     const version = node.version;
     node.version += 1;
     node.fields[index] = after;
-    this.ids.set(this.root!, { id: 1, version: node.version });
-    this.frame.stored.get(this.root!)!.set(key, desc);
+    this.ids.set(owner, { id: node.id, version: node.version });
+    this.frame.stored.get(owner)?.set(key, desc);
     this.append(group, { kind: 'SetOperation', key, before, after, position: index, isNew: false,
-      owner: node.id, version, nextVersion: node.version, physical, definitions: [], paths: this.settings.paths ? [[]] : undefined });
+      owner: node.id, version, nextVersion: node.version, physical, definitions: [] }, this.frame);
     return true;
   }
 
@@ -317,25 +394,29 @@ class Journal {
       const owner = location?.owner ?? object;
       const name = location?.key ?? key;
       const old = this.frame.nodes.get(owner)!;
-      if (!range && owner === this.root && old.array && !this.frame.inline.size && this.frame.nodes.size === 1
-        && !this.hasSelfEdge && this.point(old, name, physical, group, copied, prefix)) return;
+      if (!range && !location && this.point(owner, old, name, physical, group, copied, prefix)) return;
       const next = this.capture(owner, location ? undefined : prefix);
       const current = next.nodes.get(owner)!;
       const unchanged = () => {
         // Equal inline copies can have a different backing. Keep the current
         // aliases but never advance the version of an unedited node.
         this.ids.set(owner, { id: old.id, version: old.version });
-        this.install({ ...next, nodes: this.frame.nodes });
+        this.install({ ...this.frame, inline: next.inline, stored: next.stored });
       };
-      const before = old.fields;
+      // Scalar stores do not rewrite every incoming edge. Resolve the
+      // version at this cut without changing any retained field image.
+      const before = old.fields.map((slot) => {
+        if (slot.ref === undefined) return slot;
+        const version = this.frame.byId.get(slot.ref)!.version;
+        return version === slot.version ? slot : { ...slot, version };
+      });
       const after = current.fields;
       const definitions: NodeImage[] = [];
-      for (const [obj, image] of next.nodes) if (!this.frame.nodes.has(obj)) definitions.push(image);
+      for (const [obj, image] of next.nodes) if (!this.frame.nodes.has(obj)) definitions.push(snapshot(image));
       const common = {
         owner: old.id, version: old.version, nextVersion: current.version, physical, definitions,
-        paths: this.settings.paths ? paths(this.frame, old.id, this.settings.maxBytes) : undefined,
       };
-      let change: RecordData;
+      let change: RecordData & { owner: number };
       if (!location && current.array && (range || name === 'length')) {
         if (old.lengthWritable !== current.lengthWritable) throw unsupported;
         const start = range?.origin.start ?? Math.min(before.length, after.length);
@@ -377,28 +458,41 @@ class Journal {
         change = { kind: value ? 'SetOperation' : 'UnsetOperation', ...common, key: name, isNew: !prior,
           position: value ? index(after) : index(before), before: prior ?? { present: false }, after: value ?? { present: false } };
       }
+      const prior = this.frame;
       this.install(next);
-      this.append(group, change);
+      this.append(group, change, prior);
     } catch (error) {
+      if (error === overflow) return this.gap('overflow');
       if (error !== unsupported && !(error instanceof RangeError)) throw error;
       this.gap('coverage');
     }
   }
 
-  private append(group: Identity, change: RecordData) {
-    const edit = { ...change, ordinal: this.edits.length };
-    this.pending += charge(edit);
+  private groupRecord(group: Identity) {
+    return { kind: 'group', root: 1, epoch: this.epoch, base: this.revision,
+      revision: this.revision + 1, group, edits: this.edits };
+  }
+
+  private append(group: Identity, change: RecordData & { owner: number }, prior: Frame) {
+    // Include the envelope and each decimal index as soon as the suffix
+    // exists. An observer can check its baseline before the group exits.
+    const ordinal = this.edits.length;
+    if (!ordinal) this.pending = charge(this.groupRecord(group));
+    this.pending += entryCost(String(ordinal)) + charge({ ...change, ordinal }) + entryCost('paths');
+    const remaining = this.settings.maxBytes - this.bytes - this.pending;
+    if (remaining < 0) return this.gap('overflow');
+    const found = this.settings.paths ? paths(prior, change.owner, remaining) : undefined;
+    this.pending += found?.bytes ?? charge(undefined);
     if (this.bytes + this.pending > this.settings.maxBytes) return this.gap('overflow');
-    this.edits.push(edit);
+    this.edits.push({ ...change, paths: found?.result, ordinal });
     if (!groups.has(this.agent)) this.seal(group);
   }
 
   seal(group: Identity) {
     if (!this.edits.length) return;
-    const payload = { kind: 'group', root: 1, epoch: this.epoch, base: this.revision,
-      revision: this.revision + 1, group, edits: this.edits };
-    const bytes = charge(payload);
-    if (this.queue.length >= this.settings.maxGroups || this.bytes + bytes > this.settings.maxBytes) return this.gap('overflow');
+    if (this.queue.length >= this.settings.maxGroups) return this.gap('overflow');
+    const payload = this.groupRecord(group);
+    const bytes = this.pending;
     this.revision += 1;
     this.queue.push({ payload, bytes });
     this.bytes += bytes;
@@ -441,7 +535,7 @@ class Journal {
   private release() {
     if (this.root) {
       active -= 1;
-      this.install({ nodes: new Map(), inline: new Map(), stored: new Map() });
+      this.install(emptyFrame());
       this.root = undefined;
     }
     this.baseline = undefined;

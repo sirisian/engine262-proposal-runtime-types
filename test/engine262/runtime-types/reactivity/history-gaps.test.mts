@@ -59,3 +59,29 @@ test('a slow pull stream loses no UI subscription and a failing sink leaves its 
   expect(h.sample('out.filter(x=>typeof x==="string")')).toEqual(['g1', 'g2']);
   expect(h.errors).toHaveLength(2);
 });
+
+test('the unfinished group costs exactly its sealed size, including the envelope and each requested path', () => {
+  const h = mount(`const row={v:0},root={first:row,second:row};
+    globalThis.reference=Changes.open(root,{paths:true});
+    Changes.group(()=>{for(let i=1;i<=12;i++)row.v=i});
+    globalThis.repeat=limit=>{
+      row.v=0;
+      const exact=Changes.open(root,{paths:true,maxBytes:limit});
+      const small=Changes.open(root,{paths:true,maxBytes:limit-1});
+      Changes.group(()=>{
+        for(let i=1;i<=11;i++)row.v=i;
+        out.push(small.baseline!==undefined);
+        row.v=12;
+        out.push(small.baseline===undefined,small.next()?.reason,exact.next()===undefined);
+      });
+      out.push(small.next().kind,exact.next().edits.length,row.v);
+      exact.close();
+    };`);
+  const log = h.evaluate('reference').Value as ObjectValue;
+  const bytes = historyStats(log)!.bytes;
+  // The encoded envelope costs 232 bytes, each edit 1098 bytes and
+  // the 12 decimal indices 124 bytes in total. Include absent metadata.
+  expect(bytes).toBe(13_532);
+  h.command('reference.close();repeat(' + bytes + ')');
+  expect(h.sample()).toEqual([true, true, 'overflow', true, 'closed', 12, 12]);
+});
