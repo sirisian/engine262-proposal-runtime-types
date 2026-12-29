@@ -37,7 +37,7 @@ test('tag editor preserves the reversed preview and keeps recording after stop',
     globalThis.actions=[()=>{},()=>replaceFirst("teal"),()=>previewAndRevert("gold"),
       ()=>{stop();replaceFirst("mint")},()=>{history();replaceFirst("ivy")},()=>replaceFirst("tan")];
     globalThis.status=()=>[tags[0],out.at(-1),out.length,tagsLog.length,
-      tagsLog.flatMap(g=>g.edits.map(e=>e.removed[0].value+"?"+e.inserted[0].value)).join(" · ")];`);
+      tagsLog.flatMap(g=>g.edits.map(e=>e.removed[0].value+"\u2192"+e.inserted[0].value)).join(" \u00b7 ")];`);
   const trace = JSON.parse(fixture('cases.json')).cases.find((c: { id: string }) => c.id === 'history');
   for (const [i, step] of trace.steps.entries()) {
     h.command('actions[' + i + ']()');
