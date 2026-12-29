@@ -42,3 +42,19 @@ test('real slots retain the admitted scalar, width, own undefined and signed zer
       x.isNew,x.before.present,x.after.present,Object.hasOwn(x.after,"value"),x.after.value===undefined);`);
   expect(h.sample()).toEqual(['9007199254740992', '9007199254740993', true, true, true, false, true, true, true]);
 });
+
+test('inline array moves rebind the destination and detached copies lose their path', () => {
+  const h = mount(`value class Swatch { v:uint8=1 }
+    const a:[].<Swatch>=[new Swatch(),new Swatch()];a.reserve(6);a[1].v=2;
+    const j=Changes.open(a,{paths:true}),old=a[0];
+    a.reverse();const e=j.next().edits[0];
+    old.v=9;a[0].v=3;const x=j.next().edits[0];
+    const retired=a.shift();retired.v=7;a[0].v=4;
+    const drop=j.next().edits[0],last=j.next().edits[0];
+    out.push(e.inserted.map(v=>v.inline.fields[0].value),x.key,x.before.inline.fields[0].value,
+      x.after.inline.fields[0].value,x.before.placement===e.inserted[0].placement,
+      drop.removed[0].inline.fields[0].value,last.key,last.before.inline.fields[0].value,
+      last.before.placement===e.inserted[1].placement,last.after.inline.fields[0].value,j.next()===undefined);
+    j.close();`);
+  expect(h.sample()).toEqual([[2, 1], '0', 2, 3, true, 3, '0', 1, true, 4, true]);
+});

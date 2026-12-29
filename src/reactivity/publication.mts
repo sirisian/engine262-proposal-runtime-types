@@ -113,7 +113,7 @@ export function endMutation(context: object, normal: boolean) {
   } else if (method === 'reverse') {
     source.commit({ kind: 'reverse', at, count: removed });
   } else if (method === 'sort') {
-    if (order && !at && order.length === size) source.commit({ kind: 'order', order });
+    if (order && order.length === removed) source.commit({ kind: 'order', at, order });
     else gap(owner);
   } else {
     source.commit({ kind: 'splice', at, removed, inserted });

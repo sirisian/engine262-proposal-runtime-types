@@ -251,3 +251,32 @@ test('a structural cursor grants no pin or revival to a reference or derived win
     cursor.close();
   }
 });
+
+test.each([false, true])('a stable sort inside an offset window permutes only that range, history %s', (record) => {
+  const h = mount(`const a:[].<uint8>=[9,3,1,1,2,8];a.reserve(10);
+    globalThis.bank=a;const w=a.window.<4>(1);
+    const j=${record ? 'Changes.open(a)' : 'undefined'};
+    globalThis.sortWindow=()=>w.sort((x,y)=>Number(x)-Number(y));
+    globalThis.check=()=>{
+      if(!j)return;
+      const b=j.baseline.definitions[0].fields;
+      const e=j.next().edits[0];
+      out.push(e.kind,e.start,e.inserted.map(s=>b.findIndex(x=>x.placement===s.placement)),
+        e.inserted.map(s=>s.key),j.next()===undefined);j.close();
+    };`);
+  const a = h.evaluate('bank').Value as ObjectValue;
+  const cursor = openArrayCursor(a);
+  const base = cursor.read(0, 6);
+  h.command('sortWindow();sortWindow();check()');
+  expect(h.sample('bank')).toEqual([9, 1, 1, 2, 3, 8]);
+  expect(h.sample()).toEqual(record ? ['SpliceOperation', 1, [2, 3, 4, 1], ['1', '2', '3', '4'], true] : []);
+  expect(cursor.advance()).toEqual([
+    { kind: 'order', at: 1, order: [1, 2, 3, 0] },
+    { kind: 'order', at: 1, order: [0, 1, 2, 3] },
+  ]);
+  const page = cursor.read(0, 6);
+  expect(page.epoch).toBe(base.epoch);
+  expect(page.placements).toEqual([0, 2, 3, 4, 1, 5].map((i) => base.placements[i]));
+  cursor.close();
+  expect(cursorStats(a)).toMatchObject({ edges: 0, runs: 0, bytes: 0 });
+});

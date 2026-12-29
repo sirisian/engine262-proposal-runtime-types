@@ -88,7 +88,7 @@ test('point writes preserve the baseline and earlier edits without rescanning a 
   expect(h.sample()).toEqual([1, 2, [[]], 0, 0, 1]);
   expect(historyStats(j)).toMatchObject({ groups: 39, revision: 40, scans: 1 });
   h.command('extend()');
-  expect(historyStats(j)).toMatchObject({ groups: 41, revision: 42, scans: 2 });
+  expect(historyStats(j)).toMatchObject({ groups: 41, revision: 42, scans: 1 });
   expect(h.sample('j.next().edits[0].before.value')).toBe(2);
   h.command('j.close()');
   expect(historyStats(j)).toMatchObject({ groups: 0, bytes: 0, active: false });
@@ -102,9 +102,51 @@ test.each([16, 256, 1024])('forty scalar edits in %i rows need only the admissio
   const j = h.evaluate('j').Value as ObjectValue;
   expect(historyStats(j)).toMatchObject({ groups: 40, revision: 40, nodes: size + 1, scans: 1 });
   h.command('remove()');
-  expect(historyStats(j)).toMatchObject({ groups: 41, nodes: size, scans: 2 });
+  expect(historyStats(j)).toMatchObject({ groups: 41, nodes: size, scans: 1 });
   h.command('for(let i=1;i<=40;i++){const e=j.next().edits[0];if(e.before.value!==i-1||e.after.value!==i)throw i}');
   expect(h.sample('j.next().edits[0].removed[0].version')).toBe(40);
   h.command('j.close()');
   expect(historyStats(j)).toMatchObject({ active: false, groups: 0, bytes: 0, nodes: 0 });
+});
+
+test.each([16, 256, 1024])('clean array edits and a pin beside %i descendants bound the work to the affected rows', (size) => {
+  const h = mount(`const tree=Array.from({length:${size}},(_,v)=>({v}));
+    const shared={tree},rows=tree.slice(),root={pins:[shared],rows};
+    globalThis.j=Changes.open(root,{paths:true,maxBytes:32*1024*1024});
+    for(let i=0;i<8;i++){rows.push(shared);rows.pop();rows.splice(1,1,{v:i})}
+    globalThis.reorder=()=>{rows.reverse();rows.sort((a,b)=>a.v-b.v)};
+    globalThis.edit=()=>{tree[0].v++;for(let i=0;i<26;i++)j.next();out.push(j.next().edits[0].paths)};`);
+  const j = h.evaluate('j').Value as ObjectValue;
+  // Each push and pop touches one slot, each replacement two. Discovery
+  // stops at the pin. The original second row remains shared via tree.
+  expect(historyStats(j)).toMatchObject({ scans: 1, rangeSlots: 32, discovered: size + 13, nodes: size + 6,
+    groups: 24, reachabilityChecks: 8 * 2 + 4 + 7 });
+  h.command('reorder()');
+  expect(historyStats(j)).toMatchObject({ scans: 1, rangeSlots: 32 + 4 * size, discovered: size + 13,
+    groups: 26, reachabilityChecks: 8 * 2 + 4 + 7 });
+  h.command('edit()');
+  expect(h.sample()).toEqual([[['pins', '0', 'tree', '0'], ['rows', '0']]]);
+  h.command('j.close()');
+  expect(historyStats(j)).toMatchObject({ nodes: 0, inline: 0, bytes: 0 });
+});
+
+test('removing a cycle releases its inline backings while a kept sibling survives through a different parent', () => {
+  const h = mount(`value class Tag { v:uint8=1 }
+    class Row { tag:Tag=new Tag() }
+    globalThis.rows=[];globalThis.sibling={v:0};
+    globalThis.j=Changes.open({rows,pins:[sibling]},{paths:true});
+    (function(){
+      const row=new Row(),a={row},b={a,sibling};a.b=b;
+      globalThis.first=new WeakRef(a);globalThis.last=new WeakRef(b);
+      rows.push(a,b);rows.pop();row.tag.v=2;sibling.v=1;rows.pop();row.tag.v=3;sibling.v=2;
+    })();`);
+  const j = h.evaluate('j').Value as ObjectValue;
+  expect(historyStats(j)).toMatchObject({ scans: 1, groups: 6, nodes: 4, inline: 0 });
+  collect(h);
+  expect(h.sample('[first.deref()===undefined,last.deref()===undefined]')).toEqual([true, true]);
+  h.command(`const push=j.next().edits[0];j.next();
+    const tag=j.next().edits[0],both=j.next().edits[0];j.next();
+    const kept=j.next().edits[0];
+    out.push(push.definitions.length,tag.after.inline.fields[0].value,both.paths,kept.paths,j.next()===undefined);j.close()`);
+  expect(h.sample()).toEqual([3, 2, [['rows', '0', 'b', 'sibling'], ['pins', '0']], [['pins', '0']], true]);
 });

@@ -18,7 +18,7 @@ test('isolated fixture inventory and observation requirements', () => {
   expect(manifest.version).toBe(1);
   expect(corpus.version).toBe(1);
   expect(new Set(corpus.cases.map((c) => c.id)).size).toBe(corpus.cases.length);
-  expect(corpus.cases).toHaveLength(52);
+  expect(corpus.cases).toHaveLength(57);
   for (const c of corpus.cases) {
     expect(c.clause).toMatch(/^sec-/u);
     expect(c.modes).toContain('automatic');

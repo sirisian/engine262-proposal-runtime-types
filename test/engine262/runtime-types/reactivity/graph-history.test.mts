@@ -204,3 +204,71 @@ test('a long single path fits its encoded budget regardless of the host call sta
   h.command('edit(chain)');
   expect(h.sample()).toEqual(['group', depth, 1]);
 });
+
+test('a seeded independent walk agrees with both readers across changing roots, shared cycles and duplicate keys', () => {
+  const links = [[1, 2], [0], [3], [2], [1, 4], [4, 0]];
+  const rows = [0, 3, 0];
+  const h = mount(`const links=${JSON.stringify(links)},nodes=links.map((_,v)=>({v}));
+    links.forEach((list,i)=>list.forEach((id,k)=>nodes[i]["f"+k]=nodes[id]));
+    const rows=${JSON.stringify(rows)}.map(i=>nodes[i]),model={rows};
+    const j=Changes.open(model,{paths:true}),k=Changes.open(model);
+    function take(){
+      const a=j.next(),b=k.next();
+      if(a?.kind!==b?.kind)throw "different intervals";
+      if(!a)return null;
+      if(a.kind!=="group")throw "unexpected gap";
+      const x=a.edits[0],y=b.edits[0];
+      if(a.edits.length!==b.edits.length||x.physical!==y.physical||Object.hasOwn(y,"paths")||
+        x.owner!==y.owner||x.version!==y.version||x.definitions.length!==y.definitions.length)throw "readers";
+      return x.paths;
+    }
+    globalThis.edit=fn=>{
+      fn(rows,nodes);take();out.length=0;
+      for(const n of nodes){n.v++;out.push(take())}
+    };
+    globalThis.done=()=>{j.close();k.close()};`);
+  const oracle = () => {
+    const paths = links.map(() => [] as string[][]);
+    function visit(node: number, path: string[], seen: number[]) {
+      if (seen.includes(node)) return;
+      paths[node].push(path);
+      links[node].forEach((child, i) => visit(child, [...path, 'f' + i], [...seen, node]));
+    }
+    rows.forEach((row, i) => visit(row, ['rows', String(i)], []));
+    return paths.map((p) => p.length ? p : null);
+  };
+  let seed = 971;
+  const draw = (n: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return (seed >>> 12) % n;
+  };
+  for (let step = 0; step < 36; step += 1) {
+    const i = draw(links.length);
+    const row = draw(rows.length || 1);
+    const choice = draw(6);
+    let command;
+    if (step % 9 === 0) {
+      rows.length = 0;
+      command = 'a.length=0';
+    } else if (choice === 0 || !rows.length) {
+      rows.push(i, i);
+      command = 'a.push(n[' + i + '],n[' + i + '])';
+    } else if (choice === 1) {
+      rows.reverse();
+      command = 'a.reverse()';
+    } else if (choice === 2) {
+      rows.copyWithin(1, 0);
+      command = 'a.copyWithin(1,0)';
+    } else if (choice === 3) {
+      const target = draw(links.length);
+      links[i][0] = target;
+      command = 'n[' + i + '].f0=n[' + target + ']';
+    } else {
+      rows.splice(row, choice === 4 ? 2 : 1, i);
+      command = 'a.splice(' + row + ',' + (choice === 4 ? 2 : 1) + ',n[' + i + '])';
+    }
+    h.command('edit((a,n)=>{' + command + '})');
+    expect(h.sample(), 'seed 971 step ' + step + ' ' + command).toEqual(oracle());
+  }
+  h.command('done()');
+});

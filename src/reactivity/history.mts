@@ -18,17 +18,23 @@ type RecordData = { [k: string]: Data };
 type Slot = RecordData & { key: string, ref?: number, version?: number, placement?: number, value?: Value };
 type NodeImage = RecordData & { id: number, version: number, array: boolean, fields: Slot[] };
 type Location = { owner: ObjectValue, key: string };
+interface Incoming {
+  count: number;
+  indices?: Set<number>;
+}
 interface Frame {
   nodes: Map<ObjectValue, NodeImage>;
   byId: Map<number, NodeImage>;
   positions: Map<number, Map<string, number>>;
-  parents: Map<number, { id: number, index: number }[]>;
+  // Counts include duplicate aliases. Only path readers also need the indices.
+  parents: Map<number, Map<number, Incoming>>;
+  sources: Map<number, ObjectValue>;
   inline: Map<ObjectValue, Location>;
-  // Only live frames may hold descriptors. Images can outlive detachment.
-  stored: Map<ObjectValue, Map<string, Descriptor>>;
+  embedded: Map<ObjectValue, Map<string, ObjectValue[]>>;
 }
 function emptyFrame(): Frame {
-  return { nodes: new Map(), byId: new Map(), positions: new Map(), parents: new Map(), inline: new Map(), stored: new Map() };
+  return { nodes: new Map(), byId: new Map(), positions: new Map(), parents: new Map(),
+    sources: new Map(), inline: new Map(), embedded: new Map() };
 }
 
 // Only the live frame replaces fields and advances versions. Individual
@@ -127,10 +133,10 @@ function paths(frame: Frame, target: number, limit: number) {
   const reachable = (visit?: (id: number, index: number) => void) => {
     const found = new Set([target]);
     for (const id of found) {
-      for (const edge of frame.parents.get(id) ?? []) {
-        if (edge.id === target) continue;
-        visit?.(edge.id, edge.index);
-        if (edge.id !== 1 && !prefix.has(edge.id)) found.add(edge.id);
+      for (const [parent, edges] of frame.parents.get(id) ?? []) {
+        if (parent === target) continue;
+        if (visit) for (const index of edges.indices!) visit(parent, index);
+        if (parent !== 1 && !prefix.has(parent)) found.add(parent);
       }
     }
     return found;
@@ -205,6 +211,17 @@ function same(a: Data, b: Data): boolean {
   return Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([key, v]) => same(v, other[key]));
 }
 
+// Only the owner's own version can differ in a no-op assignment.
+function sameField(before: Slot | undefined, after: Slot | undefined, owner: number) {
+  return same(before, after) || (before?.ref === owner && after?.ref === owner
+    && same({ ...before, version: after.version }, after));
+}
+
+function sameAttributes(a: Slot, b: Slot) {
+  return a.writable === b.writable && a.configurable === b.configurable
+    && a.enumerable === b.enumerable && a.declared === b.declared;
+}
+
 const byOwner = new WeakMap<ObjectValue, Set<Journal>>();
 const handles = new WeakMap<ObjectValue, Journal>();
 const agents = new WeakMap<Agent, Set<Journal>>();
@@ -225,9 +242,6 @@ function unwatch(object: ObjectValue, journal: Journal) {
   if (!set?.size) byOwner.delete(object);
   uncover(object, journal);
 }
-function contains(frame: Frame, object: ObjectValue) {
-  return frame.nodes.has(object) || frame.inline.has(object);
-}
 
 class Journal {
   readonly agent = surroundingAgent;
@@ -236,6 +250,9 @@ class Journal {
   private readonly ids = new WeakMap<ObjectValue, { id: number, version: number }>();
   private nextId = 0;
   private scans = 0;
+  private rangeSlots = 0;
+  private discovered = 0;
+  private reachabilityChecks = 0;
   private placement = 0;
   private revision = 0;
   private frame = emptyFrame();
@@ -267,123 +284,351 @@ class Journal {
   }
 
   private install(next: Frame) {
-    const old = this.frame;
-    for (const map of [old.nodes, old.inline]) for (const obj of map.keys()) if (!contains(next, obj)) unwatch(obj, this);
-    for (const map of [next.nodes, next.inline]) for (const obj of map.keys()) if (!contains(old, obj)) watch(obj, this);
+    for (const map of [this.frame.nodes, this.frame.inline]) for (const obj of map.keys()) unwatch(obj, this);
+    for (const map of [next.nodes, next.inline]) for (const obj of map.keys()) watch(obj, this);
     this.frame = next;
   }
 
-  // A private rebuild of reachable edges also collects disconnected cycles.
-  // Versions advance on a node write and on re-entry after disconnection.
-  // Reachable references stay distinct from embedded value copies.
-  private capture(changed?: ObjectValue, prefix?: Write): Frame {
-    this.scans += 1;
-    const frame = emptyFrame();
-    const { nodes, byId, parents, positions, inline, stored } = frame;
+  private link(frame: Frame, owner: number, index: number, slot: Slot) {
+    if (slot.ref === undefined || slot.ref === 1) return;
+    let parents = frame.parents.get(slot.ref);
+    if (!parents) {
+      parents = new Map();
+      frame.parents.set(slot.ref, parents);
+    }
+    let edge = parents.get(owner);
+    if (!edge) {
+      edge = { count: 0, indices: this.settings.paths ? new Set() : undefined };
+      parents.set(owner, edge);
+    }
+    edge.count += 1;
+    edge.indices?.add(index);
+  }
+
+  private unlink(owner: number, index: number, slot: Slot) {
+    if (slot.ref === undefined || slot.ref === 1) return;
+    const parents = this.frame.parents.get(slot.ref)!;
+    const edge = parents.get(owner)!;
+    edge.indices?.delete(index);
+    edge.count -= 1;
+    if (!edge.count) parents.delete(owner);
+    if (!parents.size) this.frame.parents.delete(slot.ref);
+  }
+
+  private forgetInline(owner: ObjectValue, key?: string) {
+    const fields = this.frame.embedded.get(owner);
+    if (!fields) return;
+    const release = (object: ObjectValue) => {
+      this.frame.inline.delete(object);
+      unwatch(object, this);
+    };
+    if (key === undefined) {
+      for (const values of fields.values()) values.forEach(release);
+      this.frame.embedded.delete(owner);
+    } else {
+      fields.get(key)?.forEach(release);
+      fields.delete(key);
+      if (!fields.size) this.frame.embedded.delete(owner);
+    }
+  }
+
+  // Search incoming edges first. A retained pin can prove an entire
+  // subtree live without inspecting any of its children. The owner is
+  // still reachable because only its outgoing edges changed.
+  private retire(owner: number, removed: Slot[]) {
+    const { parents, byId, nodes, positions, sources } = this.frame;
+    const live = new Set([1, owner]);
+    const dead = new Set<number>();
+    const pending = new Set<number>();
+    const consider = ({ ref }: Slot) => {
+      if (ref !== undefined && !live.has(ref)) pending.add(ref);
+    };
+    removed.forEach(consider);
+    for (const target of pending) {
+      if (live.has(target) || dead.has(target)) continue;
+      // A successful search proves only the chain to the target. Other
+      // incoming branches may belong to a disconnected cycle.
+      const chain = new Map<number, number | undefined>([[target, undefined]]);
+      let anchor: number | undefined;
+      for (const id of chain.keys()) {
+        this.reachabilityChecks += 1;
+        const incoming = parents.get(id);
+        if (!incoming) continue;
+        if (incoming.has(owner) || incoming.has(1)) {
+          anchor = id;
+          break;
+        }
+        for (const from of incoming.keys()) {
+          if (live.has(from)) {
+            anchor = id;
+            break;
+          }
+          if (!dead.has(from) && !chain.has(from)) chain.set(from, id);
+        }
+        if (anchor !== undefined) break;
+      }
+      if (anchor !== undefined) {
+        while (anchor !== undefined) {
+          live.add(anchor);
+          anchor = chain.get(anchor);
+        }
+        continue;
+      }
+      // No entry from outside the search. Retire the whole component
+      // and check its outgoing edges for further losses.
+      for (const id of chain.keys()) {
+        dead.add(id);
+        byId.get(id)!.fields.forEach(consider);
+      }
+    }
+    for (const id of dead) {
+      const object = sources.get(id)!;
+      byId.get(id)!.fields.forEach((slot, i) => this.unlink(id, i, slot));
+      this.forgetInline(object);
+      unwatch(object, this);
+      nodes.delete(object);
+      positions.delete(id);
+      sources.delete(id);
+      byId.delete(id);
+    }
+  }
+
+  // Baselines and newly attached subgraphs share validation,
+  // identity assignment and breadth-first discovery. With the live frame,
+  // stop at every already-covered edge. No application code can run here.
+  private writer(frame: Frame) {
+    const { nodes, byId, sources, positions, inline, embedded } = frame;
     const pending: ObjectValue[] = [];
     const add = (object: ObjectValue) => {
       const known = nodes.get(object);
       if (known) return known;
-      const old = this.frame.nodes.get(object);
+      if (inline.has(object)) throw unsupported;
       const prior = this.ids.get(object);
       const id = prior?.id ?? ++this.nextId;
-      const version = old && changed !== object ? old.version : (prior?.version ?? -1) + 1;
+      const version = (prior?.version ?? -1) + 1;
       this.ids.set(object, { id, version });
-      const profile = publicStore(object);
-      const node: NodeImage = { id, version, ...profile, fields: [] };
+      const node: NodeImage = { id, version, ...publicStore(object), fields: [] };
       nodes.set(object, node);
       byId.set(id, node);
+      sources.set(id, object);
+      if (frame === this.frame) watch(object, this);
       pending.push(object);
       return node;
     };
-    const fill = (object: ObjectValue, node: NodeImage, at?: Location) => {
-      const previous = this.frame.nodes.get(object);
-      const raw = new Map<string, Descriptor>();
-      const overlay = changed === object && prefix && previous;
-      if (overlay) {
-        for (const [k, d] of this.frame.stored.get(object)!) raw.set(k, d);
-        raw.set(prefix.key, prefix.after!);
+    const field = (object: ObjectValue, key: string, desc: Descriptor, at?: Location): Slot => {
+      const slot: Slot = { key, present: true, ...attributes(desc, this.settings.simple) };
+      const value = desc.Value!;
+      if (!(value instanceof ObjectValue)) return scalar(slot, value);
+      const known = nodes.get(value);
+      const profile = known ?? publicStore(value);
+      if (profile.inline) {
+        if (inline.has(value) || known) throw unsupported;
+        const origin = at ?? { owner: object, key };
+        inline.set(value, origin);
+        if (frame === this.frame) watch(value, this);
+        let fields = embedded.get(origin.owner);
+        if (!fields) {
+          fields = new Map();
+          embedded.set(origin.owner, fields);
+        }
+        const values = fields.get(origin.key) ?? [];
+        values.push(value);
+        fields.set(origin.key, values);
+        const image: NodeImage = { ...profile, id: 0, version: 0, fields: [] };
+        fill(value, image, origin);
+        slot.inline = image;
       } else {
-        for (const [property, desc] of object.properties) {
-          if (!(property instanceof JSStringValue) || !desc.Value) throw unsupported;
-          raw.set(property.stringValue(), desc);
-        }
+        if (at) throw unsupported;
+        const child = known ?? add(value);
+        slot.ref = child.id;
+        slot.version = child.version;
       }
-      if (node.array && !at) stored.set(object, raw);
-      const keys = !node.array && !at ? new Map<string, number>() : undefined;
-      if (keys) positions.set(node.id, keys);
-      const n = node.array ? (overlay ? previous.fields.length : TupleBackingLength(object)) : 0;
-      if (node.array && raw.size !== n + 1) throw unsupported;
-      for (const [key, desc] of raw) {
-        if (node.array && key === 'length') {
-          if (this.settings.simple && desc.Writable !== Value.true) throw unsupported;
-          node.lengthWritable = desc.Writable === Value.true;
-          continue;
-        }
-        const slot: Slot = { key, present: true, ...attributes(desc, this.settings.simple) };
-        if (node.array) {
-          const i = Number(key);
-          if (!Number.isInteger(i) || i < 0 || i >= n || String(i) !== key) throw unsupported;
-          if (!at) slot.placement = previous?.fields[i]?.placement ?? ++this.placement;
-          node.fields[i] = slot;
-        } else {
-          keys?.set(key, node.fields.length);
+      return slot;
+    };
+    const fill = (object: ObjectValue, node: NodeImage, at?: Location) => {
+      this.discovered += 1;
+      if (node.array) {
+        const length = object.properties.get('length');
+        const n = TupleBackingLength(object);
+        if (!length?.Value || object.properties.size !== n + 1) throw unsupported;
+        node.lengthWritable = length.Writable === Value.true;
+        if (this.settings.simple && !node.lengthWritable) throw unsupported;
+        for (let i = 0; i < n; i += 1) {
+          const key = String(i);
+          const desc = object.properties.get(key);
+          if (!desc) throw unsupported;
+          const slot = field(object, key, desc, at);
+          if (!at) slot.placement = ++this.placement;
           node.fields.push(slot);
+          this.link(frame, node.id, i, slot);
         }
-        const value = desc.Value!;
-        if (value instanceof ObjectValue) {
-          const profile = publicStore(value);
-          if (profile.inline) {
-            if (inline.has(value) || nodes.has(value)) throw unsupported;
-            const origin = at ?? { owner: object, key };
-            inline.set(value, origin);
-            const image: NodeImage = { id: 0, version: 0, ...profile, fields: [] };
-            fill(value, image, origin);
-            slot.inline = image;
-          } else {
-            if (at) throw unsupported;
-            const child = add(value);
-            slot.ref = child.id;
-            slot.version = child.version;
-            if (this.settings.paths && child.id !== 1) {
-              let edges = parents.get(child.id);
-              if (!edges) {
-                edges = [];
-                parents.set(child.id, edges);
-              }
-              edges.push({ id: node.id, index: node.array ? Number(key) : node.fields.length - 1 });
-            }
-          }
-        } else scalar(slot, value);
+      } else {
+        const keys = new Map<string, number>();
+        if (!at) positions.set(node.id, keys);
+        for (const [property, desc] of object.properties) {
+          if (!(property instanceof JSStringValue)) throw unsupported;
+          const key = property.stringValue();
+          const slot = field(object, key, desc, at);
+          const index = node.fields.length;
+          if (!at) keys.set(key, index);
+          node.fields.push(slot);
+          this.link(frame, node.id, index, slot);
+        }
       }
     };
-    add(this.root!);
-    for (const object of pending) fill(object, nodes.get(object)!);
+    const finish = () => {
+      for (const object of pending) fill(object, nodes.get(object)!);
+      return pending;
+    };
+    return { add, field, finish };
+  }
+
+  private capture() {
+    this.scans += 1;
+    const frame = emptyFrame();
+    const writer = this.writer(frame);
+    writer.add(this.root!);
+    writer.finish();
     return frame;
   }
 
-  // Replacing an existing scalar by another scalar changes no edge. Use
-  // the committed descriptor even when later prefix writes are visible.
-  private point(owner: ObjectValue, node: NodeImage, key: string, physical: Identity, group: Identity, copied: boolean, prefix?: Write) {
-    const index = node.array ? Number(key) : this.frame.positions.get(node.id)!.get(key);
-    if (index === undefined) return false;
-    const before = node.fields[index];
-    if (!before || before.key !== key || before.value === undefined) return false;
-    const desc = prefix ? prefix.after : owner.properties.get(Value(key));
-    if (!desc?.Value || desc.Value instanceof ObjectValue) return false;
-    const field: Slot = { key, present: true, ...attributes(desc, this.settings.simple) };
-    if (node.array) field.placement = before.placement;
-    const after = scalar(field, desc.Value);
-    if (same(before, after)) return true;
-    if (copied && node.array) after.placement = ++this.placement;
-    const version = node.version;
+  private atCut(slot: Slot): Slot {
+    if (slot.ref === undefined) return slot;
+    const version = this.frame.byId.get(slot.ref)!.version;
+    return version === slot.version ? slot : { ...slot, version };
+  }
+
+  // Read only the committed interval. A change in width also moves the
+  // suffix. Equal-width replacements and span reversals leave it untouched.
+  private splice(owner: ObjectValue, node: NodeImage, physical: Identity, group: Identity, range?: Scope) {
+    const { fields, id, version } = node;
+    const n = fields.length;
+    const size = TupleBackingLength(owner);
+    const start = range?.origin.start ?? Math.min(n, size);
+    const removed = range?.origin.removed ?? n - start;
+    const inserted = range?.origin.inserted ?? size - start;
+    if (!Number.isInteger(start) || start < 0 || start + removed > n || n + inserted - removed !== size) throw unsupported;
+    const length = owner.properties.get('length');
+    if (!length?.Value || (length.Writable === Value.true) !== node.lengthWritable || owner.properties.size !== size + 1) throw unsupported;
+    if (!removed && !inserted) return;
+
+    const method = range?.origin.method;
+    const permutation = method === 'reverse' || method === 'sort';
+    const suffix = inserted === removed ? 0 : n - start - removed;
+    const before = fields.slice(start, start + removed + suffix).map((slot) => this.atCut(slot));
+    this.rangeSlots += before.length;
+    // Private frame changes are invisible until publication completes.
+    // On validation failure the entire registration is released.
+    for (const slot of before) if (slot.inline) this.forgetInline(owner, slot.key);
     node.version += 1;
-    node.fields[index] = after;
-    this.ids.set(owner, { id: node.id, version: node.version });
-    this.frame.stored.get(owner)?.set(key, desc);
-    this.append(group, { kind: 'SetOperation', key, before, after, position: index, isNew: false,
-      owner: node.id, version, nextVersion: node.version, physical, definitions: [] }, this.frame);
-    return true;
+    const writer = this.writer(this.frame);
+    const after: Slot[] = [];
+    let carry = 0;
+    let moved = false;
+    for (let offset = 0; offset < inserted + suffix; offset += 1) {
+      const index = start + offset;
+      const key = String(index);
+      const desc = owner.properties.get(key);
+      if (!desc) throw unsupported;
+      const slot = writer.field(owner, key, desc);
+      this.rangeSlots += 1;
+      let from;
+      if (offset >= inserted) from = offset - inserted + removed;
+      else if (method === 'reverse') from = removed - 1 - offset;
+      else if (method === 'sort') from = range!.order?.[offset];
+      if (permutation && from === undefined) throw unsupported;
+      if (from !== undefined) {
+        const prior = before[from];
+        if (!prior) throw unsupported;
+        // Movement preserves occurrence and stored contents. Attributes
+        // belong to the destination. Include a surviving suffix through
+        // the last changed descriptor so replay and inverse both work.
+        const expected = { ...prior, key, writable: slot.writable, configurable: slot.configurable,
+          enumerable: slot.enumerable, declared: slot.declared };
+        if (prior.ref === id) expected.version = node.version;
+        slot.placement = prior.placement;
+        if (!same(expected, slot)) throw unsupported;
+        if (offset >= inserted && !sameAttributes(prior, slot)) carry = offset - inserted + 1;
+        if (from !== offset) moved = true;
+      } else {
+        slot.placement = ++this.placement;
+      }
+      after.push(slot);
+    }
+
+    if (permutation && !moved) {
+      node.version = version;
+      return;
+    }
+    this.ids.set(owner, { id, version: node.version });
+    const definitions = writer.finish().map((object) => snapshot(this.frame.nodes.get(object)!));
+    before.forEach((slot, i) => this.unlink(id, start + i, slot));
+    fields.length = size;
+    after.forEach((slot, i) => {
+      fields[start + i] = slot;
+      this.link(this.frame, id, start + i, slot);
+    });
+    before.length = removed + carry;
+    after.length = inserted + carry;
+    if (!permutation && removed) this.retire(id, before);
+    this.append(group, { kind: 'SpliceOperation', owner: id, version, nextVersion: node.version,
+      physical, definitions, start, removed: before, inserted: after });
+  }
+
+  // Use the committed descriptor, including for the earlier writes of
+  // an expanded prefix. A nested inline edit replaces its containing slot.
+  private point(owner: ObjectValue, node: NodeImage, key: string, physical: Identity, group: Identity, copied: boolean, prefix?: Write) {
+    const { fields, id, version } = node;
+    const keys = this.frame.positions.get(id);
+    const position = node.array ? Number(key) : keys!.get(key) ?? fields.length;
+    const previous = fields[position];
+    const desc = prefix ? prefix.after : owner.properties.get(key);
+    if (node.array && (!previous || previous.key !== key || !desc)) throw unsupported;
+    const before = previous && this.atCut(previous);
+    if (before?.inline) this.forgetInline(owner, key);
+    let after: Slot | undefined;
+    let writer;
+    node.version += 1;
+    if (desc) {
+      if (desc.Value instanceof ObjectValue) {
+        writer = this.writer(this.frame);
+        after = writer.field(owner, key, desc);
+      } else {
+        // Scalar stores need neither graph discovery nor incoming updates.
+        after = scalar({ key, present: true, ...attributes(desc, this.settings.simple) }, desc.Value!);
+      }
+      if (node.array) after.placement = before!.placement;
+    }
+    if (sameField(before, after, id)) {
+      // An equal inline copy can have a different live backing.
+      node.version = version;
+      return;
+    }
+    this.ids.set(owner, { id, version: node.version });
+    const definitions = writer?.finish().map((object) => snapshot(this.frame.nodes.get(object)!)) ?? [];
+    if (before?.ref !== undefined) this.unlink(id, position, before);
+    if (after) {
+      if (copied && node.array) after.placement = ++this.placement;
+      fields[position] = after;
+      if (!before) keys!.set(key, position);
+      this.link(this.frame, id, position, after);
+    } else {
+      keys!.delete(key);
+      fields.splice(position, 1);
+      for (let i = position; i < fields.length; i += 1) {
+        const slot = fields[i];
+        keys!.set(slot.key, i);
+        if (this.settings.paths && slot.ref !== undefined && slot.ref !== 1) {
+          const indices = this.frame.parents.get(slot.ref)!.get(id)!.indices!;
+          indices.delete(i + 1);
+          indices.add(i);
+        }
+      }
+    }
+    if (before?.ref !== undefined && before.ref !== after?.ref) this.retire(id, [before]);
+    this.append(group, { kind: after ? 'SetOperation' : 'UnsetOperation', key, isNew: !before, position,
+      owner: id, version, nextVersion: node.version, physical, definitions,
+      before: before ?? { present: false }, after: after ?? { present: false } });
   }
 
   publish(object: ObjectValue, key: string, physical: Identity, group: Identity, range?: Scope, copied = false, prefix?: Write) {
@@ -392,75 +637,10 @@ class Journal {
     try {
       const location = this.frame.inline.get(object);
       const owner = location?.owner ?? object;
-      const name = location?.key ?? key;
-      const old = this.frame.nodes.get(owner)!;
-      if (!range && !location && this.point(owner, old, name, physical, group, copied, prefix)) return;
-      const next = this.capture(owner, location ? undefined : prefix);
-      const current = next.nodes.get(owner)!;
-      const unchanged = () => {
-        // Equal inline copies can have a different backing. Keep the current
-        // aliases but never advance the version of an unedited node.
-        this.ids.set(owner, { id: old.id, version: old.version });
-        this.install({ ...this.frame, inline: next.inline, stored: next.stored });
-      };
-      // Scalar stores do not rewrite every incoming edge. Resolve the
-      // version at this cut without changing any retained field image.
-      const before = old.fields.map((slot) => {
-        if (slot.ref === undefined) return slot;
-        const version = this.frame.byId.get(slot.ref)!.version;
-        return version === slot.version ? slot : { ...slot, version };
-      });
-      const after = current.fields;
-      const definitions: NodeImage[] = [];
-      for (const [obj, image] of next.nodes) if (!this.frame.nodes.has(obj)) definitions.push(snapshot(image));
-      const common = {
-        owner: old.id, version: old.version, nextVersion: current.version, physical, definitions,
-      };
-      let change: RecordData & { owner: number };
-      if (!location && current.array && (range || name === 'length')) {
-        if (old.lengthWritable !== current.lengthWritable) throw unsupported;
-        const start = range?.origin.start ?? Math.min(before.length, after.length);
-        const removed = range?.origin.removed ?? before.length - start;
-        const inserted = range?.origin.inserted ?? after.length - start;
-        if (start < 0 || start + removed > before.length || after.length !== before.length + inserted - removed) throw unsupported;
-        const method = range?.origin.method;
-        const permutation = method === 'reverse' || method === 'sort';
-        for (let i = start; i < after.length; i += 1) {
-          let from;
-          if (i >= start + inserted) from = i - inserted + removed;
-          else if (method === 'reverse') from = start + removed - 1 - (i - start);
-          else if (method === 'sort') from = range!.order?.[i - start];
-          const prior = from === undefined ? undefined : before[from];
-          if (permutation && !prior) throw unsupported;
-          if (prior) {
-            const expected = { ...prior, key: after[i].key, placement: after[i].placement };
-            if (prior.ref === old.id) expected.version = current.version;
-            if (!same(expected, after[i])) throw unsupported;
-          }
-          after[i].placement = prior?.placement ?? ++this.placement;
-        }
-        if (permutation && before.every((v, i) => after[i].placement === v.placement)) return unchanged();
-        if (!removed && !inserted) return unchanged();
-        change = { kind: 'SpliceOperation', ...common, start,
-          removed: before.slice(start, start + removed), inserted: after.slice(start, start + inserted) };
-      } else {
-        const index = (fields: Slot[]) => current.array ? Number(name) : fields.findIndex((s) => s.key === name);
-        const prior = before[index(before)];
-        const value = after[index(after)];
-        if (current.array && (!prior || !value || before.length !== after.length)) throw unsupported;
-        // A self edge carries the changed owner's next version. Reassigning
-        // the same edge alone never counts as a publication.
-        if (same(prior, value) || (prior?.ref === old.id && value?.ref === old.id
-          && same({ ...prior, version: value.version }, value))) {
-          return unchanged();
-        }
-        if (copied && !location && current.array && value) value.placement = ++this.placement;
-        change = { kind: value ? 'SetOperation' : 'UnsetOperation', ...common, key: name, isNew: !prior,
-          position: value ? index(after) : index(before), before: prior ?? { present: false }, after: value ?? { present: false } };
-      }
-      const prior = this.frame;
-      this.install(next);
-      this.append(group, change, prior);
+      const node = this.frame.nodes.get(owner)!;
+      if (location) this.point(owner, node, location.key, physical, group, false);
+      else if (node.array && (range || key === 'length')) this.splice(owner, node, physical, group, range);
+      else this.point(owner, node, key, physical, group, copied, prefix);
     } catch (error) {
       if (error === overflow) return this.gap('overflow');
       if (error !== unsupported && !(error instanceof RangeError)) throw error;
@@ -473,7 +653,7 @@ class Journal {
       revision: this.revision + 1, group, edits: this.edits };
   }
 
-  private append(group: Identity, change: RecordData & { owner: number }, prior: Frame) {
+  private append(group: Identity, change: RecordData & { owner: number }) {
     // Include the envelope and each decimal index as soon as the suffix
     // exists. An observer can check its baseline before the group exits.
     const ordinal = this.edits.length;
@@ -481,7 +661,9 @@ class Journal {
     this.pending += entryCost(String(ordinal)) + charge({ ...change, ordinal }) + entryCost('paths');
     const remaining = this.settings.maxBytes - this.bytes - this.pending;
     if (remaining < 0) return this.gap('overflow');
-    const found = this.settings.paths ? paths(prior, change.owner, remaining) : undefined;
+    // Changing outgoing edges cannot change any simple path to the
+    // owner. A path through a new or retired child would repeat it.
+    const found = this.settings.paths ? paths(this.frame, change.owner, remaining) : undefined;
     this.pending += found?.bytes ?? charge(undefined);
     if (this.bytes + this.pending > this.settings.maxBytes) return this.gap('overflow');
     this.edits.push({ ...change, paths: found?.result, ordinal });
@@ -569,7 +751,8 @@ class Journal {
 
   stats() {
     return { groups: this.queue.length, bytes: this.bytes + this.pending, nodes: this.frame.nodes.size,
-      inline: this.frame.inline.size, scans: this.scans, active: !!this.root, revision: this.revision };
+      inline: this.frame.inline.size, scans: this.scans, rangeSlots: this.rangeSlots, discovered: this.discovered,
+      reachabilityChecks: this.reachabilityChecks, active: !!this.root, revision: this.revision };
   }
 }
 
@@ -708,7 +891,7 @@ export function finishHistory(scope: Scope, normal: boolean) {
   const { method, start, removed, inserted } = origin;
   if (normal && scope.historyVersion === historyVersion(owner) && !interrupted.has(scope) && method !== 'copyWithin' && method !== 'fill' && method !== 'set'
     && length + inserted - removed === TupleBackingLength(owner) && start + removed <= length
-    && (method !== 'sort' || (order?.length === removed && start === 0))) {
+    && (method !== 'sort' || order?.length === removed)) {
     send(owner, 'length', scope);
   } else expand(scope, writes);
 }

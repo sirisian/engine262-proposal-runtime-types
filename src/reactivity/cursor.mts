@@ -9,7 +9,7 @@ import { supportsOrderedRead, TupleBackingLength, Call, EnsureCompletion, skipDe
 export type Delta =
   | { kind: 'splice', at: number, removed: number, inserted: number }
   | { kind: 'replace' | 'reverse', at: number, count: number }
-  | { kind: 'order', order: readonly number[] };
+  | { kind: 'order', at?: number, order: readonly number[] };
 export interface Version {
   source: object;
   epoch: object;
@@ -112,9 +112,13 @@ export class OrderedSource<T> {
           || extent(delta.inserted) !== this.size() - p.size + delta.removed) return this.gap();
       p.splice(delta.at, delta.removed, delta.inserted);
     } else if (delta.kind === 'order') {
-      if (delta.order.length !== p.size || new Set(delta.order).size !== p.size
-          || delta.order.some((k) => extent(k) >= p.size)) return this.gap();
-      p.reorder(delta.order);
+      // Origins are relative to the sorted window. An adapter that
+      // supplies no offset still promises a whole-source permutation.
+      const at = extent(delta.at ?? 0);
+      const count = delta.order.length;
+      if (at > p.size || count > p.size - at || (delta.at === undefined && count !== p.size)
+          || new Set(delta.order).size !== count || delta.order.some((k) => extent(k) >= count)) return this.gap();
+      p.reorder(at, delta.order);
     } else {
       if (extent(delta.at) > p.size || extent(delta.count) > p.size - delta.at) return this.gap();
       if (delta.kind === 'reverse') p.reverse(delta.at, delta.count);

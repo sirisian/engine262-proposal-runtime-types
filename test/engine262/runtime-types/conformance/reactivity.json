@@ -1222,6 +1222,116 @@
       }
     },
     {
+      "id": "history-discovery-order",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:any=[];\na[1]={n:1};a[0]={n:0};\nconst j=Changes.open(a),d=j.baseline.definitions;\nif(d[0].fields[0].ref!==2||d[1].fields[0].value!==0||d[2].fields[0].value!==1)throw \"order\";\nconst b:any=[];b[1]=a[0];b[0]={n:2};a.push(b);\nconst e=j.next().edits[0],f=e.definitions;\nif(f.length!==2||f[0].id!==4||f[0].fields[0].ref!==5||f[0].fields[1].ref!==2||\n   f[1].fields[0].value!==2)throw \"new array\";\nj.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-shift-attributes",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a=[10,20,30,40,50];\nObject.defineProperty(a,\"1\",{enumerable:false});\nconst j=Changes.open(a),base=j.baseline.definitions[0].fields;\na.shift();const g=j.next(),e=g.edits[0];\nif(g.kind!==\"group\"||e.start!==0||e.removed.length!==3||e.inserted.length!==2||\n   e.inserted[0].placement!==base[1].placement||!e.inserted[0].enumerable||\n   e.inserted[1].placement!==base[2].placement||e.inserted[1].enumerable)throw \"suffix\";\na.reverse();const p=j.next().edits[0].inserted;\nif(p[1].placement!==base[3].placement||p[1].enumerable||p[1].value!==40||\n   !p[2].enumerable||base[1].enumerable)throw \"destination\";\nj.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-last-route",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:any={v:0},b:any={a};a.b=b;\nconst rows=[a,b],pins=[b],j=Changes.open({rows,pins},{paths:true}),k=Changes.open(rows);\nChanges.group(()=>{rows.splice(0,2);a.v=1;pins.pop();a.v=2;rows.push(b);a.v=3});\nconst e=j.next().edits,r=k.next().edits;\nif(e.length!==5||r.length!==3||e[0].physical!==r[0].physical||e[4].physical!==r[2].physical||\n   JSON.stringify(e[1].paths)!=='[[\"pins\",\"0\",\"a\"]]'||e[3].definitions.length!==2||\n   e[3].definitions[1].fields[0].value!==2||e[4].before.value!==2||\n   e[4].version!==2||r[2].version!==1)throw \"cycle\";\nj.close();k.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-reroute",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst leaf={v:0},array=[{leaf}];\nconst j=Changes.open(array,{paths:true});\nleaf.v=1;array.splice(0,1,{other:leaf});leaf.v=2;\nconst first=j.next().edits[0],move=j.next().edits[0],last=j.next().edits[0];\nif(first.owner!==last.owner||last.version!==first.nextVersion||move.definitions.length!==1||\n   move.definitions[0].fields[0].ref!==first.owner||move.definitions[0].fields[0].version!==1||\n   JSON.stringify(last.paths)!=='[[\"0\",\"other\"]]')throw \"continuous\";\nj.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-window-sort",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:[].<uint8>=[9,3,1,1,2,8];\nconst w=a.window.<4>(1),j=Changes.open(a),b=j.baseline.definitions[0].fields;\nw.sort((x,y)=>Number(x)-Number(y));\nconst e=j.next().edits[0];\nif(e.kind!==\"SpliceOperation\"||e.start!==1||e.removed.length!==4||e.inserted.length!==4||\n   !e.inserted.every((s,i)=>s.key===String(i+1)&&s.placement===b[[2,3,4,1][i]].placement)||\n   Number(a[0])!==9||Number(a[5])!==8)throw \"offset\";\nw.sort((x,y)=>Number(x)-Number(y));\nif(j.next()!==undefined)throw \"identity\";\nj.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
       "id": "history-ref-retirement",
       "clause": "sec-reactive-history",
       "modes": [

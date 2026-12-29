@@ -79,10 +79,12 @@ export class Placements {
     this.runs = compact(this.range(0, at).concat(middle, this.range(at + count, this.size - at - count)));
   }
 
-  // Only a global reorder needs a permutation. Use the positions that
-  // actually participated in the sort, never a value-to-index lookup.
-  reorder(order: readonly number[]) {
-    const ids = this.extract(0, this.size);
-    this.runs = compact(order.map((i) => ({ first: ids[i], size: 1, step: 1n })));
+  // Only materialize the positions that participated in this sort.
+  // Origin indices are relative to the window, including for duplicates.
+  reorder(at: number, order: readonly number[]) {
+    const ids = this.extract(at, order.length);
+    const middle = order.map((i) => ({ first: ids[i], size: 1, step: 1n }));
+    const end = at + order.length;
+    this.runs = compact(this.range(0, at).concat(middle, this.range(end, this.size - end)));
   }
 }

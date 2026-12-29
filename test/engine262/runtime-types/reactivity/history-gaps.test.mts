@@ -85,3 +85,33 @@ test('the unfinished group costs exactly its sealed size, including the envelope
   h.command('reference.close();repeat(' + bytes + ')');
   expect(h.sample()).toEqual([true, true, 'overflow', true, 'closed', 12, 12]);
 });
+
+test('a failed attachment releases provisional cycles and ends only readers that traverse them', () => {
+  const h = mount(`const rows=[],stable={n:0},child={stable},other={child};
+    child.other=other;let reads=0;
+    const bad={get v(){reads++;return 9}};
+    const j=Changes.open({rows,stable}),peer=Changes.open(stable);
+    globalThis.log=j;
+    Changes.group(()=>{stable.n=1;rows.push(child,bad);stable.n=2});
+    const gap=j.next();
+    out.push(gap.kind,gap.reason,j.next().kind,j.baseline===undefined,rows[0]===child,reads,
+      peer.next().edits.map(x=>x.after.value));peer.close();
+    rows.pop();const k=Changes.open(rows);stable.n=3;out.push(k.next().edits[0].version);k.close();`);
+  const j = h.evaluate('log').Value as ObjectValue;
+  expect(h.sample()).toEqual(['gap', 'coverage', 'closed', true, true, 0, [1, 2], 0]);
+  expect(historyStats(j)).toMatchObject({ active: false, groups: 0, bytes: 0, nodes: 0, inline: 0 });
+});
+
+test('expanding a descriptor boundary counts the retained suffix against the byte limit', () => {
+  const h = mount(`globalThis.run=limit=>{
+    const a=[1,2,3,4];Object.defineProperty(a,"2",{enumerable:false});
+    globalThis.log=Changes.open(a,{maxBytes:limit});
+    a.shift();out.push(a);
+    }`);
+  h.command('run(100000)');
+  const bytes = historyStats(h.evaluate('log').Value as ObjectValue)!.bytes;
+  h.command(`log.close();run(${bytes});const e=log.next().edits[0];
+    out.push(e.removed.length,e.inserted.length);log.close();
+    run(${bytes - 1});out.push(log.next().reason,log.next().kind)`);
+  expect(h.sample()).toEqual([[2, 3, 4], [2, 3, 4], 4, 3, [2, 3, 4], 'overflow', 'closed']);
+});

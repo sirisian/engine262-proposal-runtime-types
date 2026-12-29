@@ -129,3 +129,25 @@ test('seeded placement replay follows duplicates, split/rejoin, replacement, mov
   }
   cursor.close();
 });
+
+test('a tiny ordered interval in a large source keeps adjacent occurrences and rejects incomplete origin proofs', () => {
+  const n = 10_000_000;
+  const at = 4_999_998;
+  const source = new OrderedSource(() => n, (i) => i);
+  const cursor = source.open();
+  const before = cursor.read(at - 1, 6);
+  source.commit({ kind: 'order', at, order: [1, 2, 3, 0] });
+  expect(cursor.advance()).toEqual([{ kind: 'order', at, order: [1, 2, 3, 0] }]);
+  const after = cursor.read(at - 1, 6);
+  expect(after.epoch).toBe(before.epoch);
+  expect(after.placements).toEqual([0, 2, 3, 4, 1, 5].map((i) => before.placements[i]));
+  expect(source.stats()).toMatchObject({ reads: 12, tokens: 12, runs: 4, retained: 1 });
+  cursor.close();
+  for (const delta of [{ at, order: [0, 0] }, { at, order: [1, 2] }, { at: n - 1, order: [1, 0] }, { order: [1, 0] }]) {
+    const invalid = source.open();
+    source.commit({ kind: 'order', ...delta });
+    expect(invalid.advance()).toBe('gap');
+    invalid.close();
+    expect(source.stats()).toMatchObject({ edges: 0, runs: 0, bytes: 0 });
+  }
+});

@@ -115,3 +115,52 @@ test('seeded edits replay with placement and before-image checks, then invert to
   expect(pairs(state)).toEqual(pairs(base));
   h.command('reader.close()');
 });
+
+test('index order determines discovery and placements even after out-of-order definitions', () => {
+  const h = mount(`const a=[];a[1]={v:1};a[0]={v:0};
+    const j=Changes.open(a,{paths:true});
+    function fields(d){return d.fields.map(s=>[s.key,s.ref,s.placement])}
+    out.push(fields(j.baseline.definitions[0]));
+    const b=[];b[1]={v:3};b[0]={v:2};a.push(b);
+    const e=j.next().edits[0];
+    out.push(e.definitions.map(d=>d.id),fields(e.definitions[0]).map(s=>s.slice(0,2)));
+    b[1].v=4;out.push(j.next().edits[0].paths);j.close();`);
+  expect(h.sample()).toEqual([[['0', 2, 1], ['1', 3, 2]], [4, 5, 6], [['0', 5], ['1', 6]], [['2', '1']]]);
+});
+
+test('descriptor boundaries extend a splice just far enough for forward and inverse replay', () => {
+  const h = mount(`const a=[10,20,30,40,50];
+    Object.defineProperty(a,"1",{enumerable:false});
+    const j=Changes.open(a);
+    function take(){
+      const e=j.next().edits[0];
+      function project(s){return [s.key,s.value,s.placement,s.enumerable]}
+      out.push([e.start,e.removed.map(project),e.inserted.map(project)]);
+    }
+    a.shift();take();a.unshift(60);take();a.reverse();take();
+    globalThis.reader=j;`);
+  type Item = [string, number, number, boolean];
+  type Splice = [number, Item[], Item[]];
+  const rows = h.sample() as Splice[];
+  const base = [10, 20, 30, 40, 50].map<Item>((v, i) => [String(i), v, i + 1, i !== 1]);
+  const copy = structuredClone(base);
+  const apply = ([index, from, to]: Splice) => {
+    expect(copy.splice(index, from.length, ...to)).toEqual(from);
+    copy.forEach((item, i) => {
+      item[0] = String(i);
+    });
+  };
+  const [shift, unshift, reverse] = rows;
+  expect(rows).toHaveLength(3);
+  expect(h.sample('[reader.next()===undefined,reader.baseline.definitions[0].fields[1].value]')).toEqual([true, 20]);
+  h.command('reader.close()');
+  expect([shift[1].length, shift[2].length, unshift[1].length, unshift[2].length]).toEqual([3, 2, 2, 3]);
+  for (const edit of [shift, unshift, reverse]) {
+    apply(edit);
+    expect(copy.map((s) => s[3])).toEqual(copy.map((_, i) => i !== 1));
+  }
+  expect(copy.map((s) => s[1])).toEqual([50, 40, 30, 20, 60]);
+  expect(copy.map((s) => s[2])).toEqual([5, 4, 3, 2, 6]);
+  for (const [start, removed, inserted] of [reverse, unshift, shift]) apply([start, inserted, removed]);
+  expect(copy).toEqual(base);
+});

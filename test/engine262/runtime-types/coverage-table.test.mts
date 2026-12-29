@@ -166,3 +166,18 @@ test('reactivity.md pinned and repeated results share one versioned row (#sec-re
   expect(h.sample()).toEqual([[['pinned', '0'], ['results', '0'], ['results', '1']],
     [['results']], [['pinned', '0'], ['results', '0']], true, true, 0, 1, 2]);
 });
+
+test('reactivity.md keeps property attributes at the shifted destination (#sec-reactive-history-publication)', async () => {
+  const { mount } = await import('./reactivity/driver.mts');
+  const h = mount(`const rows = [10, 20, 30, 40, 50];
+    Object.defineProperty(rows, "1", { enumerable: false });
+    const log = Changes.open(rows);
+    rows.shift();
+    const change = log.next().edits[0];
+    log.close();
+    function image(s){return [s.key,s.value,s.enumerable]}
+    out.push(rows,change.start,change.removed.map(image),change.inserted.map(image),
+      change.inserted.every((s,i)=>s.placement===change.removed[i+1].placement));`);
+  expect(h.sample()).toEqual([[20, 30, 40, 50], 0, [['0', 10, true], ['1', 20, false], ['2', 30, true]],
+    [['0', 20, true], ['1', 30, false]], true]);
+});
