@@ -138,3 +138,13 @@ test('reactivity.md and examples/jsx.md preserve current row and lazy handler (#
     out.push(control.text,calls,saved(),calls);`);
   expect(h.sample()).toEqual(['a', 'b', 0, 'x', 1]);
 });
+
+test('reactivity.md preserves a committed range and ends history before byte access (#sec-reactive-history, #sec-reactive-coverage)', async () => {
+  const { mount } = await import('./reactivity/driver.mts');
+  const h = mount(`const a:[].<uint8>=[1,2];const prior=a;const j=Changes.open(a);
+    Changes.group(()=>{prior.splice(1,1,3);prior[0]=5});
+    const g=j.next();out.push(g.revision,g.edits.map(e=>e.kind),g.edits[0].removed[0].value);
+    const b:[2].<uint8>=[3,4];const k=Changes.open(b);const v=new Uint8Array(b.buffer);v[0]=7;
+    out.push(k.next().kind,k.next().kind,b[0]);j.close();`);
+  expect(h.sample()).toEqual([1, ['SpliceOperation', 'SetOperation'], 2, 'gap', 'closed', 7]);
+});

@@ -1,9 +1,10 @@
 import { expect, test } from 'vitest';
 import { panel, steps } from './panels.mts';
 
-test('promotion and repeated sections, shared validation, current placement authority and hidden selection', () => {
+test.each([false, true])('promotion and repeated sections, shared validation, current placement authority and hidden selection, recording %s', (recording) => {
   const trace = steps('picker');
   const h = panel('picker', `
+    globalThis.log=${recording ? 'renderChanges.open({catalog,history,pins})' : 'null'};
     let saved;
     const code = {opener:'O',reviewer:'R',editor:'E',owner:'W',author:'A',auditor:'Au',manager:'M'};
     const codes = rows => rows.map(id=>code[id]).join(" ");
@@ -68,4 +69,9 @@ test('promotion and repeated sections, shared validation, current placement auth
   }
   expect(h.sample('chooseNow("catalog/manager")')).toBe(false);
   expect(h.errors).toEqual([]);
-});
+  if (recording) {
+    h.command('globalThis.edits=[];for(let g;(g=log.next())!==undefined;){if(g.kind!=="group")throw g.kind;edits.push(...g.edits)}log.close()');
+    expect(h.sample('edits.some(e=>e.kind==="SpliceOperation")')).toBe(true);
+    expect(h.sample('log.next().kind')).toBe('closed');
+  }
+}, 120000);

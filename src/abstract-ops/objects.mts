@@ -1,3 +1,4 @@
+import { loseCoverage } from '../reactivity/coverage.mts';
 import { publishDefinition } from '../reactivity/publication.mts';
 import { read, readKeys, type KeyFilter, type Access, prototypeChanged, external, refused } from '../reactivity/collector.mts';
 import { HasIndexDomains, IndexDefinitionType } from '../type-system/indexed-storage.mts';
@@ -119,6 +120,7 @@ export function OrdinaryIsExtensible(O: OrdinaryObject) {
 
 // 9.1.4.1 OrdinaryPreventExtensions
 export function OrdinaryPreventExtensions(O: OrdinaryObject) {
+  if (O.Extensible === Value.true) loseCoverage(O);
   O.Extensible = Value.false;
   return Value.true;
 }

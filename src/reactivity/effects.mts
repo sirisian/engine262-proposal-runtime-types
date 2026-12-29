@@ -1,3 +1,4 @@
+import { historyMethod } from './history.mts';
 import { Reader, type Fact } from './graph.mts';
 import { Query, sameRow, type Rows } from './queries.mts';
 import { begin, collecting, end, refused, sharedDomain } from './collector.mts';
@@ -225,6 +226,8 @@ export function createEffects() {
   const effect = CreateBuiltinFunction(register(false), 2, 'effect', []);
   method(effect, 'scoped', 2, register(true));
   const changes = OrdinaryObjectCreate(surroundingAgent.intrinsic('%Object.prototype%'));
+  method(changes, 'open', 1, historyMethod(false));
+  method(changes, 'observe', 2, historyMethod(true));
   method(changes, 'group', 1, function* group(args): ValueEvaluator {
     if (collecting()) return refused();
     if (args.length !== 1 || !IsCallable(args[0]!)) return invalid();

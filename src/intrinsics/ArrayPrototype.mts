@@ -805,6 +805,13 @@ function* ArrayProto_slice([start = Value.undefined, end = Value.undefined]: Arg
   return A;
 }
 
+// #sec-ordered-element-types. Select a comparison domain once per call.
+// A generic receiver (including a platform TypedArray borrowing this
+// method) has no proposal element contract. BigInts alone prove nothing.
+function useElementOrder(element: TypeRecord | undefined) {
+  return element !== undefined && element.Kind !== 'any' && element.Kind !== 'union';
+}
+
 /** https://tc39.es/ecma262/#sec-array.prototype.sort */
 function* ArrayProto_sort([comparator = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   if (comparator !== Value.undefined && !IsCallable(comparator)) {
@@ -814,9 +821,10 @@ function* ArrayProto_sort([comparator = Value.undefined]: Arguments, { thisValue
   const len = Q(yield* LengthOfArrayLike(obj));
   Q(ValidateArrayMutation(obj, { length: len, uniform: [{ start: 0, count: len }] }));
   const order = beginMutation(obj, 'sort', 0, len, len);
+  const ordered = useElementOrder(copyElementType(obj));
 
   const SortCompare = function* SortCompare(x: Value, y: Value) {
-    return yield* CompareArrayElements(x, y, comparator);
+    return yield* CompareArrayElements(x, y, comparator, ordered);
   };
   const sortedList = Q(yield* SortIndexedProperties(obj, len, SortCompare, 'skip-holes', order));
   const itemCount = sortedList.length;
@@ -843,8 +851,9 @@ function* ArrayProto_toSorted([comparator = Value.undefined]: Arguments, { thisV
   const element = copyElementType(O);
   const sortedShape = tupleShapeOf(O);
   const A = Q(ArrayCreate(len));
+  const ordered = useElementOrder(element);
   const SortCompare = function* SortCompare(x: Value, y: Value) {
-    return yield* CompareArrayElements(x, y, comparator);
+    return yield* CompareArrayElements(x, y, comparator, ordered);
   };
   const sortedList = Q(yield* SortIndexedProperties(O, len, SortCompare, 'read-through-holes'));
   let j = 0;

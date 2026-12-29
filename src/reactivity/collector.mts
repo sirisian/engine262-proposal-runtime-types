@@ -1,3 +1,4 @@
+import { loseCoverage } from './coverage.mts';
 import { Fact, Graph, publish, type Reader } from './graph.mts';
 import { surroundingAgent, SameStoredInput, JSStringValue, ObjectValue, Throw, Value, type Agent, type Realm, type BuiltinFunctionObject } from '#self';
 
@@ -111,6 +112,7 @@ export function inputsOf(object: object) {
 // Changing storage protocols invalidates even a cached miss. A subsequent
 // pull takes the new path and must decline coverage if aliases can bypass it.
 export function storageChanged(object: object) {
+  loseCoverage(object);
   const inputs = inputsOf(object);
   if (inputs) {
     for (const facts of Object.values(inputs)) {
@@ -141,6 +143,7 @@ export function inherited(object: object) {
   read(object, prototype);
 }
 export function prototypeChanged(object: object) {
+  loseCoverage(object);
   changed(object, prototype);
 }
 export function borrowed(object: object) {

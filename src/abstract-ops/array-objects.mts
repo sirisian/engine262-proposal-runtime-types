@@ -874,7 +874,7 @@ export function* OrderedComparison(x: Value, y: Value): PlainEvaluator<number | 
   return undefined;
 }
 
-export function* CompareArrayElements(x: Value, y: Value, comparefn: FunctionObject | UndefinedValue): ValueEvaluator<NumberValue> {
+export function* CompareArrayElements(x: Value, y: Value, comparefn: FunctionObject | UndefinedValue, ordered = false): ValueEvaluator<NumberValue> {
   // 1. If x and y are both undefined, return +0𝔽.
   if (x === Value.undefined && y === Value.undefined) {
     return F(+0);
@@ -898,21 +898,9 @@ export function* CompareArrayElements(x: Value, y: Value, comparefn: FunctionObj
     // c. Return v.
     return v;
   }
-  // proposal-runtime-types sec-ordered-element-types: where the elements carry a
-  // type that has an order of its own, that order is used rather than the String
-  // comparison below - so `[].<uint8>` sorts as `Uint8Array` does instead of as
-  // text, where `[10, 9, 1]` gave `1,10,9`.
-  //
-  // Sited HERE rather than in `sort` because `sort` and `toSorted` both route
-  // through this operation, so one change covers both and a third entry point
-  // would inherit it.
-  //
-  // The values are inspected rather than the array's element type: a comparison
-  // receives two elements and nothing else, and a typed element carries its type
-  // with it. That also means a mixed or untyped array falls through untouched.
-  const ordered = Q(yield* OrderedComparison(x, y));
-  if (ordered !== undefined) {
-    return F(ordered);
+  if (ordered) {
+    const result = Q(yield* OrderedComparison(x, y));
+    if (result !== undefined) return F(result);
   }
   // 5. Let xString be ? ToString(x).
   const xString = Q(yield* ToString(x));

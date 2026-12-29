@@ -1022,6 +1022,182 @@
         "errorClass": null,
         "diagnostic": null
       }
+    },
+    {
+      "id": "history-presence",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst o:any={};const j=Changes.open(o);\no.v=undefined;delete o.v;delete o.v;\nconst a=j.next().edits[0],b=j.next().edits[0];\nif(!a.isNew||a.before.present||!Object.hasOwn(a.after,\"value\")||a.after.value!==undefined||\n   !b.before.present||b.after.present||b.kind!==\"UnsetOperation\"||j.next()!==undefined)throw \"presence\";\nj.close();j.close();if(j.next().kind!==\"closed\")throw \"close\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-cut",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst o={n:0};let j:any;\ntry{Changes.group(()=>{o.n=1;j=Changes.open(o);o.n=2;o.n=3;throw 4})}catch(e){if(e!==4)throw e}\nconst g=j.next();\nif(j.baseline.definitions[0].fields[0].value!==1||g.base!==0||g.revision!==1||\n   g.edits.length!==2||g.edits[0].before.value!==1||g.edits[1].after.value!==3)throw \"cut\";j.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-detach",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst child={n:1};const root:any={a:child,b:child};\nconst j=Changes.open(root,{paths:true});child.n=2;delete root.a;delete root.b;child.n=3;\nconst e=j.next().edits[0];j.next();const last=j.next().edits[0];\nif(e.paths.length!==2||e.before.value!==1||e.after.value!==2||e.owner!==last.before.ref||\n   e.nextVersion!==last.before.version||j.next()!==undefined)throw \"alias\";j.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-placement",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:[].<uint8>=[2,2];const j=Changes.open(a);\na.splice(0,1,2);const e=j.next().edits[0];\nif(e.kind!==\"SpliceOperation\"||e.start!==0||e.removed[0].placement===e.inserted[0].placement)throw \"identity\";\na.length=4;const g=j.next().edits[0];if(g.inserted.length!==2||g.inserted[1].value!==0)throw \"growth\";j.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-shrink",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a=[1,2,3];Object.defineProperty(a,\"1\",{configurable:false});\nconst j=Changes.open(a);if(Reflect.defineProperty(a,\"length\",{value:0}))throw \"locked\";\nconst e=j.next().edits[0];if(e.start!==2||e.removed[0].value!==3||a.length!==2)throw \"tail\";j.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "history-overflow",
+      "clause": "sec-reactive-history",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst o={x:1};const j=Changes.open(o,{maxGroups:1});const k=Changes.open(o);\no.x=2;o.x=3;if(j.next().reason!==\"overflow\"||j.next().kind!==\"closed\"||k.next().revision!==1||\n   k.next().revision!==2)throw \"overrun\";k.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "coverage-inline",
+      "clause": "sec-reactive-coverage",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nvalue class Pixel {tone:uint8=3}\nconst a:[].<Pixel>=[new Pixel()];let ref live=a[0];const copy=a[0];const j=Changes.open(a);\nlive.tone=5;copy.tone=6;const e=j.next().edits[0];\nif(e.key!==\"0\"||e.before.inline.fields[0].value!==3||e.after.inline.fields[0].value!==5||\n   j.next()!==undefined)throw \"owner\";j.close();"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "coverage-backing",
+      "clause": "sec-reactive-coverage",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:[2].<uint8>=[1,2];const j=Changes.open(a);\nconst v=new Uint8Array(a.buffer);v[0]=7;\nif(j.next().kind!==\"gap\"||a[0]!==7)throw \"storage\";\nlet rejected=0;try{Changes.open(a)}catch(e){if(e instanceof TypeError)rejected++}\nif(rejected!==1)throw \"admission\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
     }
   ]
 }

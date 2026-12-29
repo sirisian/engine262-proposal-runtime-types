@@ -146,3 +146,12 @@ test('nothing else changes', () => {
   // A fixed-length array sorts in place.
   expect(evaluated('let a: [3].<uint8> = [2, 10, 1]; a.sort(); a.join(",");')).toBe('1,2,10');
 });
+
+test('a pair of BigInts does not give a generic receiver an ordered element type', () => {
+  for (const init of ['const a=[10n,4n,8n,6n]', 'const a=new BigInt64Array([10n,4n,8n,6n])',
+    'const a:[].<any>=[10n,4n,8n,6n]', 'const a:[].<bigint|string>=[10n,4n,8n,6n]']) {
+    const input = init + ';const b=Array.prototype.toSorted.call(a);Array.prototype.sort.call(a);';
+    expect(evaluated(input + 'b.join(",")+"|"+a.join(",");'), init).toBe('10,4,6,8|10,4,6,8');
+  }
+  expect(evaluated('const a:[].<bigint>=[10n,4n,8n,6n];a.toSorted().join(",");')).toBe('4,6,8,10');
+});

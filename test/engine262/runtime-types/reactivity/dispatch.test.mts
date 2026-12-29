@@ -1,9 +1,10 @@
 import { expect, test } from 'vitest';
 import { panel, steps } from './panels.mts';
 
-test('dispatch retains focus, refreshes inputs and permissions and releases just the selected owner', () => {
+test.each([false, true])('dispatch retains focus, refreshes inputs and permissions and releases just the selected owner, recording %s', (recording) => {
   const trace = steps('dispatch');
   const h = panel('dispatch', `
+    globalThis.log=${recording ? 'renderChanges.open({jobs,watches})' : 'null'};
     const show = () => { globalThis.ui=mountUI(Dispatch) };
     globalThis.show = show; show();
     globalThis.status = ()=>[queue.snapshot().map(j=>j.id).join(" "),jobs[0].done,jobs[1].done,retired.done];
@@ -42,4 +43,9 @@ test('dispatch retains focus, refreshes inputs and permissions and releases just
   }
   h.command('retireTitle();ui.close()');
   expect(h.errors).toEqual([]);
-});
+  if (recording) {
+    h.command('globalThis.edits=[];for(let g;(g=log.next())!==undefined;){if(g.kind!=="group")throw g.kind;edits.push(...g.edits)}log.close()');
+    expect(h.sample('edits.some(e=>e.kind==="SpliceOperation")')).toBe(true);
+    expect(h.sample('log.next().kind')).toBe('closed');
+  }
+}, 120000);

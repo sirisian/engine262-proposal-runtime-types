@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { fixture, TestHost } from './driver.mts';
 import { observeArrayPublications, type ObjectValue } from '#self';
 
-test('the sample editor agrees with all nine bank and edit checkpoints', () => {
+test.each([false, true])('the sample editor agrees with all nine checkpoints with recording %s', (recording) => {
   const steps = (JSON.parse(fixture('cases.json')).cases as Array<{
     id: string, steps: Array<{ expected: [number[], number, string] }>,
   }>).find((c) => c.id === 'sampler')!.steps;
@@ -10,6 +10,7 @@ test('the sample editor agrees with all nine bank and edit checkpoints', () => {
   h.command('globalThis.out=[];');
   h.load(fixture('sampler-core.rt.js.txt') + `
     globalThis.app=editor;
+    globalThis.log=${recording ? 'Changes.open(editor.bank)' : 'null'};globalThis.count=0;
     globalThis.stop=editor.meter(n=>out.push(n));
     globalThis.attempt=fn=>{try{fn();return "miss";}catch(e){return [e.name,...editor.read()];}};`);
   const stream = observeArrayPublications(h.evaluate('app.bank').Value as ObjectValue);
@@ -21,6 +22,10 @@ test('the sample editor agrees with all nine bank and edit checkpoints', () => {
     edits += entries.filter((e) => e.kind !== 'length' && e.kind !== 'relocate').length;
     expect(h.sample('app.bank'), detail).toEqual(bank);
     expect(edits, detail).toBe(total);
+    if (recording) {
+      h.command('for(let g;(g=log.next())!==undefined;){if(g.kind!=="group")throw g.kind;count+=g.edits.length}');
+      expect(h.sample('count'), detail).toBe(total);
+    }
     expect(h.sample('app.read()')).toEqual(pair);
     if (index < 8) expect(h.sample('[app.readFirst(),app.readPair()]')).toEqual([pair[0], pair[0]]);
     h.drain();
@@ -55,6 +60,6 @@ test('the sample editor agrees with all nine bank and edit checkpoints', () => {
     expect(h.errors).toEqual([]);
   } finally {
     stream.close();
-    h.command('stop()');
+    h.command('stop();if(log)log.close()');
   }
 });

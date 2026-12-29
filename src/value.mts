@@ -1043,9 +1043,15 @@ type ObjectSlotReturn = {
 };
 // Buffer and layout views may have aliases with writers outside the ordinary
 // descriptor protocol. Check on internal reads as well as source-level Get.
+function uncoveredBacking(object: ObjectValue) {
+  return ArrayViewBackingOf(object) || SoAStorageOf(object) || SoAElementBackingOf(object) || PlacementBackingOf(object);
+}
+export function unsupportedHistoryBacking(object: ObjectValue) {
+  return !!(uncoveredBacking(object) || ArraySpanBackingOf(object) || ReadonlyElementTargetOf(object));
+}
+
 function uncoveredStorage(object: ObjectValue) {
-  return collecting() && (ArrayViewBackingOf(object)
-    || SoAStorageOf(object) || SoAElementBackingOf(object) || PlacementBackingOf(object));
+  return collecting() && uncoveredBacking(object);
 }
 
 /** https://tc39.es/ecma262/#sec-object-type */

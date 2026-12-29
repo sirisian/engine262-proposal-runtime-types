@@ -1,4 +1,4 @@
-import { endMutation } from '../reactivity/publication.mts';
+import { endMutation, mutationBarrier } from '../reactivity/publication.mts';
 import { collecting, forbiddenNative, refused, session } from '../reactivity/collector.mts';
 import { IsDefaultArraySpeciesFunction } from '../type-system/array-intrinsics.mts';
 import { CallEvaluator } from '../evaluator-trampoline.mts';
@@ -176,6 +176,7 @@ export function PrepareForOrdinaryCall(F: ECMAScriptFunctionObject, newTarget: O
   Assert(newTarget instanceof UndefinedValue || newTarget instanceof ObjectValue);
   // 2. Let callerContext be the running execution context.
   const callerContext = surroundingAgent.runningExecutionContext;
+  mutationBarrier(callerContext);
   if (callerContext?.nestedCalls !== undefined) callerContext.nestedCalls += 1;
   // 3. Let calleeContext be a new ECMAScript code execution context.
   const calleeContext = new ExecutionContext();
@@ -1125,6 +1126,7 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
   // construction of a generic class takes it; that keeps it.
   if (surroundingAgent.feature('runtime-types')) {
     const caller = surroundingAgent.runningExecutionContext;
+    mutationBarrier(caller);
     if (caller?.nestedCalls !== undefined && !IsDefaultArraySpeciesFunction(F.Realm, F)) caller.nestedCalls += 1;
     const handed = TakePendingCalleeContext();
     if (thisArgument === 'uninitialized' && (F as { IsClassConstructor?: unknown }).IsClassConstructor === Value.true) {

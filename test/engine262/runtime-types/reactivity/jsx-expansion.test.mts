@@ -7,9 +7,11 @@ test('the generic library contracts are actual type declarations', () => {
   h.load(fixture('view-types.rt.js.txt'));
 });
 
-test('todo loop follows task fields and switches source arrays', () => {
+test.each([false, true])('todo loop follows task fields and switches source arrays, recording %s', (recording) => {
   const trace = steps('todo');
-  const h = panel('todo', `globalThis.ui=mountUI(Todos);
+  const h = panel('todo', `
+    globalThis.log=${recording ? 'renderChanges.open(tasks)' : 'null'};
+    globalThis.ui=mountUI(Todos);
     let old;
     globalThis.commands=[
       ()=>{},()=>{tasks[0].title="Review"},()=>{tasks[0].done=true},
@@ -22,6 +24,11 @@ test('todo loop follows task fields and switches source arrays', () => {
     expect(h.sample('[ui.nodes("label").slice(1).map(n=>n.props.text),Number(ui.nodes("label")[0].props.text)]')).toEqual(expected);
   }
   expect(h.errors).toEqual([]);
+  if (recording) {
+    h.command('for(let g;(g=log.next())!==undefined;)if(g.kind!=="group")throw g.kind;log.close()');
+    expect(h.sample('log.next().kind')).toBe('closed');
+  }
+  h.command('ui.close()');
 });
 
 for (const [name, component, callback, read, actions] of [
@@ -46,8 +53,9 @@ for (const [name, component, callback, read, actions] of [
   });
 }
 
-test('the ledger consumes a bounded page with adjacent wide identifiers', () => {
+test.each([false, true])('the ledger consumes a bounded page with adjacent wide identifiers, recording %s', (recording) => {
   const h = panel('ledger', `
+    globalThis.log=${recording ? 'renderChanges.open(entries)' : 'null'};
     globalThis.ui=mountUI(Statement);
     globalThis.edit=()=>{importer[1]=new Entry(uint64(9007199254740993),91)};
     globalThis.prepend=()=>importer.unshift(new Entry(uint64(9007199254740991),7));`,
@@ -61,21 +69,33 @@ test('the ledger consumes a bounded page with adjacent wide identifiers', () => 
   h.command('ui.nodes("pager")[0].events.change(2)');
   h.drain();
   expect(h.sample('[line===ui.nodes("line")[0],line.props.code]')).toEqual([true, '9007199254740993']);
+  if (recording) {
+    h.command('for(let g;(g=log.next())!==undefined;)if(g.kind!=="group")throw g.kind;log.close()');
+    expect(h.sample('log.next().kind')).toBe('closed');
+  }
+  h.command('ui.close()');
 });
 
-test('sampler uses time-slot keys and takes no reference-loop pin', () => {
-  const h = panel('sampler', `globalThis.ui=mountUI(Sampler);
+test.each([false, true])('sampler uses time-slot keys and takes no reference-loop pin, recording %s', (recording) => {
+  const h = panel('sampler', `
+    globalThis.log=${recording ? 'renderChanges.open(bank)' : 'null'};
+    globalThis.ui=mountUI(Sampler);
     globalThis.edit=()=>{legacy[1]=13;legacy.push(7)};`);
   expect(h.sample('String(ui.error)')).toBe('undefined');
   h.command('globalThis.pad=ui.nodes("bar")[1];ui.select(pad,0,1);edit()');
   h.drain();
   expect(h.sample('[ui.focus.node===ui.nodes("bar")[1],pad.props.value,ui.nodes("bar").length]')).toEqual([true, 13, 5]);
+  if (recording) {
+    h.command('for(let g;(g=log.next())!==undefined;)if(g.kind!=="group")throw g.kind;log.close()');
+    expect(h.sample('log.next().kind')).toBe('closed');
+  }
+  h.command('ui.close()');
 });
 
 test('two independently keyed playlist sections share one edited source', () => {
   const h = panel('playlist', `globalThis.ui=mountUI(Show);
     globalThis.edit=()=>track.unshift(new Clip("f","Opening"));globalThis.count=()=>total;`,
-  'host.focusClip=id=>out.push(id);');
+  fixture('playlist-adapter.js.txt') + '\nhost.authorized=()=>true;host.focusClip=id=>out.push(id);');
   expect(h.sample('String(ui.error)')).toBe('undefined');
   h.command('globalThis.song=ui.nodes("song")[5];edit()');
   h.drain();

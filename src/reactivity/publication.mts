@@ -1,3 +1,4 @@
+import { recording, recordDefinition, finishHistory, historyBarrier, historyVersion } from './history.mts';
 import { activeSource, pendingEdit, finishEdit, gap, dataSlot, coverageLength } from './cursor.mts';
 import { capacity, changed, different, generation, inputsOf, keysChanged } from './collector.mts';
 import { publish } from './graph.mts';
@@ -20,7 +21,9 @@ interface Entry {
   origin?: Origin;
 }
 const interests = new WeakMap<ObjectValue, Set<Entry[]>>();
-interface Scope {
+export interface Scope {
+  historyVersion?: number;
+  historyLength?: number;
   owner: ObjectValue;
   origin: Origin;
   length: number;
@@ -61,17 +64,24 @@ export function observeArrayPublications(owner: ObjectValue) {
 // conversion, comparator or nested method cannot impersonate its caller.
 export function trackMutation(owner: ObjectValue, method: Method, start: number, removed: number, inserted: number) {
   const source = activeSource(owner);
-  if (!interests.has(owner) && !source) return;
+  // Keep the geometry through argument preparation. A callback can
+  // establish the first journal even when there are no structural readers.
+  if (!interests.has(owner) && !source && !surroundingAgent.feature('runtime-types')) return;
   const origin: Origin = { method, start, removed, inserted, outcome: 'active' };
   const scope: Scope = { owner, origin, length: TupleBackingLength(owner),
-    epoch: source?.epoch, revision: source?.revision,
+    epoch: source?.epoch, revision: source?.revision, historyVersion: historyVersion(owner),
     low: Infinity, high: -1, prefix: 0, writes: 0 };
   scopes.set(surroundingAgent.runningExecutionContext, scope);
-  if (method === 'sort' && source) {
+  if (method === 'sort' && (source || recording(owner))) {
     scope.order = [];
     return scope.order;
   }
   return undefined;
+}
+
+export function mutationBarrier(context: object | undefined) {
+  const scope = context && scopes.get(context);
+  if (scope) historyBarrier(scope);
 }
 
 export function endMutation(context: object, normal: boolean) {
@@ -79,6 +89,7 @@ export function endMutation(context: object, normal: boolean) {
   if (!scope) return;
   scope.origin.outcome = normal ? 'normal' : 'abrupt';
   scopes.delete(context);
+  finishHistory(scope, normal);
   const { owner, length, low, high, origin, prefix, writes, order } = scope;
   if (!writes || !finishEdit(owner, scope)) return;
   // An ordinary pop/shift can delete a tail before a read-only length
@@ -198,13 +209,16 @@ export function publishDefinition(owner: ObjectValue, property: PropertyKeyValue
       && index >= scope.length - scope.origin.removed + scope.origin.inserted;
     dataSlot(owner, index, before, after, retiring);
   }
-  if (!inputs && !activeSource(owner) && (!count || !interests.has(owner))) return;
+  if (!inputs && !recording(owner) && !activeSource(owner) && (!count || !interests.has(owner))) return;
   if (key === 'length' && shrinking.has(owner)) return;
   const presence = !before || !after;
   const enumerable = before?.Enumerable !== after?.Enumerable;
   const value = presence || before.Getter !== after.Getter || different(before.Value, after.Value);
   const descriptor = value || enumerable || before?.Writable !== after?.Writable
     || before?.Configurable !== after?.Configurable || before?.Setter !== after?.Setter || before?.Type !== after?.Type;
+  if ((descriptor || explicit) && recording(owner)) {
+    recordDefinition(owner, property, before, after, scopes.get(surroundingAgent.runningExecutionContext), shrinking.has(owner), indexed);
+  }
   if (indexed) position(owner, index, value, explicit);
   if (key === 'length' && value && before?.Value instanceof NumberValue && after?.Value instanceof NumberValue) {
     resize(owner, R(before.Value), R(after.Value));

@@ -1,4 +1,5 @@
 import { reportJobError } from '../host-defined/job-queue.mts';
+import { beginHistoryGroup, endHistoryGroup, markHistory, shareHistory } from './history.mts';
 import { markShared } from './collector.mts';
 import { type Reader } from './graph.mts';
 import { type Agent, type GCMarker, HostEnqueuePromiseJob, type PlainEvaluator, type Realm, surroundingAgent, type Value } from '#self';
@@ -25,11 +26,13 @@ export class Scheduler {
   }
 
   enter() {
+    if (!this.depth) beginHistoryGroup();
     this.depth += 1;
   }
 
   leave() {
     this.depth -= 1;
+    if (!this.depth) endHistoryGroup();
     this.request();
   }
 
@@ -85,12 +88,15 @@ export function scheduler() {
 }
 
 export function markScheduler(agent: Agent, m: GCMarker) {
+  markHistory(agent, m);
   queues.get(agent)?.mark(m);
 }
 
 // Retire active runs through normal delivery. Crossing the boundary cannot
 // revive a cached outcome, even if the worker has exited by the next pull.
 export function shareDomain(main: Agent, worker: Agent) {
+  shareHistory(main);
+  shareHistory(worker);
   markShared(main);
   markShared(worker);
   const queue = queues.get(main);
