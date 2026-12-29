@@ -1,4 +1,4 @@
-import { external, refused, read, changed } from '../reactivity/collector.mts';
+import { external, refused, read, changed, addedBrand } from '../reactivity/collector.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { ObjectValue, PrivateName, Value } from '../value.mts';
 import { Q, X } from '../completion.mts';
@@ -44,6 +44,7 @@ export function* PrivateGet(O: ObjectValue, P: PrivateName) {
   const entry = X(PrivateElementFind(P, O));
   // 2. If entry is empty, throw a TypeError exception.
   if (entry === undefined) {
+    read(O, P, 'presence');
     // #sec-typed-classes: a field with no initializer whose type has no default is
     // uninitialized until its constructor stores to it, and a read before that throws.
     if (UninitializedFieldsOf(O)?.has(P)) {
@@ -107,13 +108,13 @@ export function* PrivateSet(O: ObjectValue, P: PrivateName, value: Value, choice
     const typeObject = (P as { TypeObject?: { TypeRecord: unknown } }).TypeObject;
     if (surroundingAgent.feature('runtime-types') && typeObject !== undefined) {
       // a. Set entry.[[Value]] to the value of the type to be used.
-      entry.Value = Q(yield* RequireType(value, typeObject.TypeRecord as never, undefined, choices));
-      changed(O, P);
-      return;
+      value = Q(yield* RequireType(value, typeObject.TypeRecord as never, undefined, choices));
     }
     // a. Set entry.[[Value]] to value.
+    // Admission may have re-entered the setter. Compare at publication.
+    const previous = entry.Value;
     entry.Value = value;
-    changed(O, P);
+    changed(O, P, previous, value);
   } else if (entry.Kind === 'method') { // 4. Else if entry.[[Kind]] is method, then
     // a. Throw a TypeError exception.
     return Throw.TypeError('Private method $1 cannot be set', P);
@@ -134,6 +135,7 @@ export function* PrivateSet(O: ObjectValue, P: PrivateName, value: Value, choice
 
 /** https://tc39.es/ecma262/#sec-privatemethodoraccessoradd */
 export function* PrivateMethodOrAccessorAdd(O: ObjectValue, method: PrivateElementRecord) {
+  if (external(O)) return refused();
   // 1. Assert: method.[[Kind]] is either method or accessor.
   Assert(method.Kind === 'method' || method.Kind === 'accessor');
   if (Q(yield* IsExtensible(O)) === Value.false) {
@@ -147,6 +149,7 @@ export function* PrivateMethodOrAccessorAdd(O: ObjectValue, method: PrivateEleme
   }
   // 4. Append method to O.[[PrivateElements]].
   O.PrivateElements.push(method);
+  addedBrand(O, method.Key);
   // 5. NOTE: The values for private methods and accessors are shared across instances.
   //          This step does not create a new copy of the method or accessor.
   return undefined;
@@ -154,6 +157,7 @@ export function* PrivateMethodOrAccessorAdd(O: ObjectValue, method: PrivateEleme
 
 /** https://tc39.es/ecma262/#sec-privatefieldadd */
 export function* PrivateFieldAdd(O: ObjectValue, P: PrivateName, value: Value) {
+  if (external(O)) return refused();
   // 1. Let entry be ! PrivateElementFind(P, O).
   const entry = X(PrivateElementFind(P, O));
   if (Q(yield* IsExtensible(O)) === Value.false) {
@@ -169,6 +173,7 @@ export function* PrivateFieldAdd(O: ObjectValue, P: PrivateName, value: Value) {
     Kind: 'field',
     Value: value,
   }));
+  addedBrand(O, P);
   return undefined;
 }
 

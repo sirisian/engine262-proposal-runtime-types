@@ -1,5 +1,5 @@
 import { publishDefinition } from '../reactivity/publication.mts';
-import { read, readKeys, type Access, inherited, prototypeChanged, external, refused } from '../reactivity/collector.mts';
+import { read, readKeys, type KeyFilter, type Access, prototypeChanged, external, refused } from '../reactivity/collector.mts';
 import { HasIndexDomains, IndexDefinitionType } from '../type-system/indexed-storage.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
 import type { StoreAdmission } from '../type-system/store-admission.mts';
@@ -493,7 +493,6 @@ export function* OrdinaryHasProperty(O: ObjectValue, P: PropertyKeyValue): Value
   if (!(hasOwn instanceof UndefinedValue)) {
     return Value.true;
   }
-  inherited(O);
   const parent = Q(yield* O.GetPrototypeOf());
   if (!(parent instanceof NullValue)) {
     return Q(yield* parent.HasProperty(P));
@@ -518,7 +517,6 @@ export function* OrdinaryGet(O: ObjectValue, P: PropertyKeyValue, Receiver: Valu
 
   const desc = Q(yield* O.GetOwnProperty(P, 'value'));
   if (desc instanceof UndefinedValue) {
-    inherited(O);
     const parent = Q(yield* O.GetPrototypeOf());
     if (parent instanceof NullValue) {
       return Value.undefined;
@@ -560,7 +558,6 @@ export function* OrdinarySetWithOwnDescriptor(O: ObjectValue, P: PropertyKeyValu
 
   if (ownDesc instanceof UndefinedValue) {
     if (O.GetPrototypeOf !== ObjectValue.prototype.GetPrototypeOf) admission = undefined;
-    inherited(O);
     const parent = Q(yield* O.GetPrototypeOf());
     if (!(parent instanceof NullValue)) {
       // Only ordinary internal delegation carries successful admission. A Proxy
@@ -653,8 +650,8 @@ export function* OrdinaryDelete(O: ObjectValue, P: PropertyKeyValue): ValueEvalu
 }
 
 // 9.1.11.1
-export function OrdinaryOwnPropertyKeys(O: ObjectValue) {
-  readKeys(O);
+export function OrdinaryOwnPropertyKeys(O: ObjectValue, filter?: KeyFilter) {
+  readKeys(O, filter);
   const keys: PropertyKeyValue[] = [];
 
   // For each own property key P of O that is an array index, in ascending numeric index order, do

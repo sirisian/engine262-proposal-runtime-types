@@ -32,7 +32,7 @@ test('the standard module is shared per realm and remains separate from std:type
   const h = new TestHost().load('import * as a from "std:reactivity"; globalThis.saved = a;');
   h.load(`import * as b from "std:reactivity"; import * as kit from "std:types";
     globalThis.out = [b === saved, b.memo === saved.memo, "memo" in kit, Object.keys(b)];`, {}, 'again');
-  expect(h.sample()).toEqual([true, true, false, ['Changes', 'effect', 'isCycle', 'memo']]);
+  expect(h.sample()).toEqual([true, true, false, ['Changes', 'effect', 'isCycle', 'memo', 'view']]);
   const other = new TestHost().load('import * as b from "std:reactivity"; globalThis.saved = b;');
   expect(h.evaluate('saved.memo').Value === other.evaluate('saved.memo').Value).toBe(false);
 });

@@ -78,7 +78,7 @@ function* ObjectProto_propertyIsEnumerable([V = Value.undefined]: Arguments, { t
   // 2. Let O be ? ToObject(this value).
   const O = Q(ToObject(thisValue));
   // 3. Let desc be ? O.[[GetOwnProperty]](P).
-  const desc = Q(yield* O.GetOwnProperty(P));
+  const desc = Q(yield* O.GetOwnProperty(P, 'enumerable'));
   // 4. If desc is undefined, return false.
   if (desc instanceof UndefinedValue) {
     return Value.false;

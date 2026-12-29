@@ -81,7 +81,7 @@ function* Object_assign([target = Value.undefined, ...sources]: Arguments): Valu
       // iii. For each element nextKey of keys in List order, do
       for (const nextKey of keys) {
         // 1. Let desc be ? from.[[GetOwnProperty]](nextKey).
-        const desc = Q(yield* from.GetOwnProperty(nextKey));
+        const desc = Q(yield* from.GetOwnProperty(nextKey, 'enumerable'));
         // 2. If desc is not undefined and desc.[[Enumerable]] is true, then
         if (!(desc instanceof UndefinedValue) && desc.Enumerable === Value.true) {
           // a. Let propValue be ? Get(from, nextKey).
@@ -134,7 +134,7 @@ function* ObjectDefineProperties(O: Value, Properties: Value) {
   // 5. For each element nextKey of keys in List order, do
   for (const nextKey of keys) {
     // a. Let propDesc be ? props.[[GetOwnProperty]](nextKey).
-    const propDesc = Q(yield* props.GetOwnProperty(nextKey));
+    const propDesc = Q(yield* props.GetOwnProperty(nextKey, 'enumerable'));
     // b. If propDesc is not undefined and propDesc.[[Enumerable]] is true, then
     if (!(propDesc instanceof UndefinedValue) && propDesc.Enumerable === Value.true) {
       // i. Let descObj be ? Get(props, nextKey).
@@ -263,7 +263,7 @@ function* GetOwnPropertyKeys(O: Value, type: 'String' | 'Symbol'): ValueEvaluato
   // 1. Let obj be ? ToObject(O).
   const obj = Q(ToObject(O));
   // 2. Let keys be ? obj.[[OwnPropertyKeys]]().
-  const keys = Q(yield* obj.OwnPropertyKeys());
+  const keys = Q(yield* obj.OwnPropertyKeys(type === 'String' ? 'string' : 'symbol'));
   // 3. Let nameList be a new empty List.
   const nameList: PropertyKeyValue[] = [];
   // 4. For each element nextKey of keys in List order, do

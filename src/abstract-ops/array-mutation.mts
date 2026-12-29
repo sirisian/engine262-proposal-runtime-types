@@ -1,8 +1,9 @@
-import { trackMutation, hasPublicationInterest, type Method } from '../reactivity/publication.mts';
+import { viewIndices } from '../reactivity/collector.mts';
+import { trackMutation, type Method } from '../reactivity/publication.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleStorageRun, TupleResizePreserves, type TupleStorageShape } from '../type-system/tuple-storage.mts';
 import { type ThrowCompletion } from '../completion.mts';
 import { SameType } from '../type-system/relations.mts';
-import { type ObjectValue } from '../value.mts';
+import { Value, type ObjectValue } from '../value.mts';
 import { ArraySpanBackingOf } from './array-view.mts';
 import { Throw, surroundingAgent, CheckArrayLengthChange, ScalarRestLengthAllowed } from '#self';
 
@@ -20,6 +21,7 @@ export type ArrayMutationPlan = {
  * Work is bounded by declared positions, not the size of a homogeneous tail. */
 export function ValidateArrayMutation(object: ObjectValue, plan: ArrayMutationPlan): ThrowCompletion | undefined {
   if (!surroundingAgent.feature('runtime-types')) return undefined;
+  if (viewIndices.get(object)) return Throw.TypeError('$1', Value('A live view is read-only'));
   if (plan.writesLength) {
     const pinned = CheckArrayLengthChange(object, plan.length);
     if (pinned) return pinned;
@@ -65,7 +67,6 @@ export function ValidateArrayMutation(object: ObjectValue, plan: ArrayMutationPl
 
 /** Geometry uses the owner's coordinates, even for a method borrowed by a span. */
 export function beginMutation(receiver: ObjectValue, method: Method, start: number, removed: number, inserted: number) {
-  if (!hasPublicationInterest()) return;
   const window = ArraySpanBackingOf(receiver);
-  trackMutation(window?.Source ?? receiver, method, start + (window?.Offset ?? 0), removed, inserted);
+  return trackMutation(window?.Source ?? receiver, method, start + (window?.Offset ?? 0), removed, inserted);
 }

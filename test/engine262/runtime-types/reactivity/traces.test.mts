@@ -6,18 +6,22 @@ const cases = JSON.parse(fixture('cases.json')).cases as {
 }[];
 
 // Use the pinned modules verbatim. The manifest is data, never source code.
-function trace(id: string, setup: string, expose: string, actions: string[], expression: string, before = '') {
+function trace(id: string, setup: string, expose: string, actions: (string | string[])[], expression: string, before = '') {
   const scenario = cases.find((c) => c.id === id)!;
   const h = new TestHost();
   h.command('globalThis.out = []; globalThis.host = {};' + setup);
-  h.load(fixture(id + '.rt.js.txt') + '\n' + expose);
+  h.load(fixture(id + '.rt.js.txt') + '\n' + expose, { './jsx.js': fixture('macro.js.txt') });
   expect(h.sample()).toEqual([]);
   expect(actions).toHaveLength(scenario.steps.length);
   for (const [i, action] of actions.entries()) {
-    if (action) h.command(action);
+    const commands = Array.isArray(action) ? action : [action];
+    for (const [step, command] of commands.entries()) {
+      if (step) h.drain();
+      if (command) h.command(command);
+    }
     if (before) h.command(before);
     h.drain();
-    expect(h.sample(expression), action).toEqual(scenario.steps[i].expected);
+    expect(h.sample(expression), commands.join(' / ')).toEqual(scenario.steps[i].expected);
     expect(h.errors).toEqual([]);
   }
   return h;
@@ -61,3 +65,40 @@ test('the host samples its clock only at wake and ignores a queued wake after cl
   '[host.time, out[out.length-1], out.length, ui.time()]');
   expect(h.sample('host.wake')).toBeNull();
 });
+
+test('private row toggles, captured aliases and coalesced header paints', () => {
+  trace('bulk', 'host.header = s => out.push(s);',
+    `globalThis.ui={a,c,saved,toggleAll,empty(){rows=[];},restore(){rows=[b];},
+      read:()=>[header,rows.map(r=>r.checked?"1":"0").join(""),out.length]};`,
+    ['', 'ui.a.toggle()', 'ui.saved.toggle()', 'ui.c.toggle()', 'ui.toggleAll()', 'ui.toggleAll()',
+      'ui.empty()', 'ui.saved.toggle()', 'ui.restore()', 'ui.toggleAll()', 'ui.toggleAll()'], 'ui.read()');
+});
+
+test('scope closes a stale feed and releases a handle returned after stop', () => {
+  trace('feed', `globalThis.count=0;globalThis.pending=[];globalThis.released=0;
+    host.listen=(name,f)=>{count++;pending.push(f);if(name==="closing")ui.stop();
+      return ()=>{count--;released++;};};`,
+    'globalThis.ui={choose,stop,read:()=>[headline,count,released]};',
+    ['', 'pending[0]("First")', 'ui.choose("sports")', 'pending[0]("Late")', 'pending[1]("Score")',
+      'ui.choose("closing")', 'pending[2]("Late");ui.stop()'], 'ui.read()');
+});
+
+test('autosave handles ABA drafts, retry and both synchronous and asynchronous failure', () => {
+  trace('autosave', `globalThis.server="A";globalThis.current="—";globalThis.fail=false;
+    host.save=(text,cb)=>{if(fail){fail=false;throw new Error();}current=text;globalThis.pending=cb;};
+    host.report=()=>out.push("error");
+    globalThis.reply=ok=>{if(ok)server=current;current="—";pending(ok);};`,
+    'globalThis.ui={edit(v){draft=v;},retry,read:()=>[draft,saved,server,current,paused]};',
+    ['', 'ui.edit("B")', 'ui.edit("A")', 'reply(true)', 'reply(false)', 'ui.retry()', 'reply(true)',
+      'ui.edit("")', 'reply(true)', 'fail=true;ui.edit("C")', 'ui.retry()', 'reply(true)'], 'ui.read()');
+});
+
+test('search rejects the old reply to a repeated term and late delivery after disposal', () => {
+  trace('search', `globalThis.pending=[];globalThis.timer=null;
+    host.after=(ms,f)=>{if(ms!==200)throw new Error();timer=f;return ()=>{if(timer===f)timer=null;};};
+    host.search=(term,cb)=>{out.push(term);pending.push(cb);};
+    globalThis.tick=()=>{const f=timer;timer=null;f();};`,
+    'globalThis.ui={edit,stop,read:()=>[result,out.join(" · "),timer?1:0]};',
+    ['', 'ui.edit("ca")', 'ui.edit("cat")', 'tick()', 'ui.edit("dog");ui.edit("cat");pending[0]("old cat")',
+      'tick()', 'pending[1]("new cat")', ['ui.edit("dog")', 'tick()'], 'ui.stop();pending[2]("late dog")'], 'ui.read()');
+}, 75000);

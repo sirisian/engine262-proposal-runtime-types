@@ -117,3 +117,14 @@ test('reactivity.md distinguishes the position and borrowed allocation (#sec-rea
     out.push(logical);`);
   expect(h.sample()).toEqual([8, 8, 16, 16, 'TypeError', 16]);
 });
+
+test('reactivity.md combines bounded membership and receiver reads (#sec-reactive-cursors, #sec-reactive-records)', async () => {
+  const { mount } = await import('./reactivity/driver.mts');
+  const h = mount(`class Row {accessor done:boolean=false;}
+    const row=new Row();const rows:[].<Row>=[row];const old=rows;
+    const page=view(rows).take(1);
+    @memo const members=page.snapshot();@memo const checked=page[0].done;
+    const start=members;out.push(checked);old.push(new Row());row.done=true;
+    out.push(members===start,checked);old.shift();out.push(members===start,checked);`);
+  expect(h.sample()).toEqual([false, true, true, false, false]);
+});

@@ -1,5 +1,5 @@
 import { collectArrayBounds } from './abstract-ops/array-objects.mts';
-import { allocated, collecting, refused, external, type Access, read } from './reactivity/collector.mts';
+import { allocated, collecting, refused, external, type Access, type KeyFilter, inherited, read } from './reactivity/collector.mts';
 import type { NumericStoreInput, StoreAdmission } from './type-system/store-admission.mts';
 import type { ConstructionSelections } from './type-system/result-dependencies.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, type TupleStorageShape } from './type-system/tuple-storage.mts';
@@ -1033,7 +1033,7 @@ export interface ObjectInternalMethods<Self> {
   Get(this: Self, P: PropertyKeyValue, Receiver: Value): ValueEvaluator;
   Set(this: Self, P: PropertyKeyValue, V: Value, Receiver: Value, choices?: ConstructionSelections, admission?: StoreAdmission, input?: NumericStoreInput): ValueEvaluator<BooleanValue>;
   Delete(this: Self, P: PropertyKeyValue): ValueEvaluator<BooleanValue>;
-  OwnPropertyKeys(this: Self): PlainEvaluator<PropertyKeyValue[]>;
+  OwnPropertyKeys(this: Self, filter?: KeyFilter): PlainEvaluator<PropertyKeyValue[]>;
   Call?(this: Self, thisArg: Value, args: Arguments): ValueEvaluator;
   Construct?(this: Self, args: Arguments, newTarget: FunctionObject | UndefinedValue): ValueEvaluator<ObjectValue>;
 }
@@ -1076,6 +1076,9 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
   // If those methods aren't rewritten, it is an error.
   // eslint-disable-next-line require-yield
   * GetPrototypeOf(): ObjectSlotReturn['GetPrototypeOf'] {
+    // Includes GetSuperBase and explicit prototype reflection. Storage
+    // bookkeeping that consults the raw prototype still stays internal.
+    inherited(this);
     return OrdinaryGetPrototypeOf(this as unknown as OrdinaryObject);
   }
 
@@ -1601,11 +1604,11 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
   }
 
   // eslint-disable-next-line require-yield
-  * OwnPropertyKeys(): ObjectSlotReturn['OwnPropertyKeys'] {
+  * OwnPropertyKeys(filter?: KeyFilter): ObjectSlotReturn['OwnPropertyKeys'] {
     if (uncoveredStorage(this)) return refused();
     const readonlyTarget = ReadonlyElementTargetOf(this as unknown as object);
     if (readonlyTarget !== undefined) {
-      return yield* readonlyTarget.OwnPropertyKeys();
+      return yield* readonlyTarget.OwnPropertyKeys(filter);
     }
     // The indices in ascending order and then `length`, which is the order an
     // Array reports and the one anything walking a window will expect.
@@ -1618,7 +1621,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
       keys.push(Value('length'));
       return keys;
     }
-    return OrdinaryOwnPropertyKeys(this as unknown as OrdinaryObject);
+    return OrdinaryOwnPropertyKeys(this as unknown as OrdinaryObject, filter);
   }
 
   // NON-SPEC

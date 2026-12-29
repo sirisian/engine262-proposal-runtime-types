@@ -1,3 +1,4 @@
+import { viewIndices } from '../reactivity/collector.mts';
 import { contextualTypeFor, RuntimeTypeOf } from '../type-system/runtime.mts';
 import { IsNumericIndexType } from '../type-system/overloads.mts';
 import { Value, ReferenceRecord, ObjectValue } from '../value.mts';
@@ -53,7 +54,7 @@ export function* EvaluatePropertyAccessWithExpressionKey(baseValue: Value, expre
     // Resolution is by the number of indices supplied, so `[i]` and `[x, y]`
     // declared on one class are each reached by the access that matches.
     const arity = indexValues.length;
-    const op = LookupClassOperator(baseValue, `[]#${arity}`);
+    const op = (arity === 1 ? viewIndices.get(baseValue) : undefined) ?? LookupClassOperator(baseValue, `[]#${arity}`);
     // proposal-runtime-types (operatoroverloading.md): the write half. Carried on
     // the reference beside the read half so that `m[i] = v` reaches the class's own
     // declaration rather than quietly creating an ordinary property the dispatching

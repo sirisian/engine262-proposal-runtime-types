@@ -1,3 +1,4 @@
+import { gap } from '../reactivity/cursor.mts';
 import { borrowed, storageChanged, external, refused } from '../reactivity/collector.mts';
 import type { NumericStoreInput } from '../type-system/store-admission.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
@@ -949,6 +950,7 @@ export function* MaterializeArrayBytes(array: ObjectValue): PlainEvaluator<Array
     ByteExtent: length * stride,
   };
   views.set(array as unknown as object, backing);
+  gap(array);
   storageChanged(array);
   for (let i = 0; i < length; i += 1) {
     Q(yield* WriteArrayViewElement(backing, i, held[i]!));

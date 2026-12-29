@@ -18,7 +18,7 @@ test('isolated fixture inventory and observation requirements', () => {
   expect(manifest.version).toBe(1);
   expect(corpus.version).toBe(1);
   expect(new Set(corpus.cases.map((c) => c.id)).size).toBe(corpus.cases.length);
-  expect(corpus.cases).toHaveLength(26);
+  expect(corpus.cases).toHaveLength(33);
   for (const c of corpus.cases) {
     expect(c.clause).toMatch(/^sec-/u);
     expect(c.modes).toContain('automatic');
@@ -29,7 +29,7 @@ test('isolated fixture inventory and observation requirements', () => {
   const branches: string[] = [];
   for (const c of manifest.cases) {
     expect(c.input).toBe('src/' + c.id + '.rt.js');
-    expect(c.status).toBe(['bindings', 'cart', 'clock', 'cycle'].includes(c.id) ? 'executable' : 'deferred');
+    expect(c.status).toBe(['autosave', 'bindings', 'bulk', 'cart', 'clock', 'cycle', 'feed', 'search'].includes(c.id) ? 'executable' : 'deferred');
     expect(c.clause).toMatch(/^sec-/u);
     expect(c.mode).toMatch(/^typed(?:\+jsx)?$/u);
     expect(c.steps.length).toBeGreaterThan(0);
@@ -47,8 +47,8 @@ test('isolated fixture inventory and observation requirements', () => {
   }
   expect(branches.sort()).toEqual(['bindings', 'playlist']);
   expect(counts).toEqual({ smoke: 18, pattern: 87, application: 40 });
-  expect(fixture('reactivity.js.txt')).toBe('export { memo, effect, Changes, isCycle } from "std:reactivity";\n');
-  expect(readdirSync(new URL('./fixtures/', import.meta.url)).sort()).toEqual(['cases.json', 'reactivity.js.txt', 'sampler-core.rt.js.txt', ...files.keys()].sort());
+  expect(fixture('reactivity.js.txt')).toBe('export { memo, effect, Changes, isCycle, view } from "std:reactivity";\n');
+  expect(readdirSync(new URL('./fixtures/', import.meta.url)).sort()).toEqual(['cases.json', 'reactivity.js.txt', 'sampler-core.rt.js.txt', 'studio-core.rt.js.txt', ...files.keys()].sort());
   for (const [file, hash] of files) {
     expect(createHash('sha256').update(fixture(file)).digest('hex'), file).toBe(hash);
   }

@@ -243,5 +243,5 @@ export class TestHost {
 export function mount(body: string, setup = '') {
   const host = new TestHost();
   host.command('globalThis.out = []; globalThis.host = {};' + setup);
-  return host.load('import { memo, effect, Changes, isCycle } from "std:reactivity";\n' + body);
+  return host.load('import { memo, effect, Changes, isCycle, view } from "std:reactivity";\n' + body);
 }

@@ -1,3 +1,4 @@
+import { read } from '../reactivity/collector.mts';
 import {
   BigIntValue,
   BooleanValue, UndefinedValue,
@@ -158,6 +159,19 @@ export function IsStringPrefix(p: JSStringValue, q: JSStringValue) {
   Assert(p instanceof JSStringValue);
   Assert(q instanceof JSStringValue);
   return q.stringValue().startsWith(p.stringValue());
+}
+
+// #sec-reactive-records. An immutable numeric payload can be represented
+// by a distinct interpreter object. Conversely two equal mutable value
+// copies can redirect later field reads to different backing locations.
+export function SameStoredInput(x: Value, y: Value) {
+  if (x === y) return true;
+  if (x instanceof ObjectValue || y instanceof ObjectValue) {
+    if (!(x instanceof ObjectValue && y instanceof ObjectValue)) return false;
+    if (!isRationalObject(x) && !isComplexObject(x) && !isDecimalObject(x)
+        && !isFloat128Object(x) && !isRangeObject(x)) return false;
+  }
+  return SameValue(x, y);
 }
 
 /** https://tc39.es/ecma262/#sec-samevalue */
@@ -530,6 +544,7 @@ export function* CopyValueClassInstance(v: Value): ValueEvaluator {
       if (element.Kind === 'field') {
         const field = Object.assign(Object.create(Object.getPrototypeOf(element) as object), element);
         if (element.Value !== undefined) {
+          read(v, element.Key);
           field.Value = Q(yield* CopyValueClassInstance(element.Value));
         }
         targetPrivate.push(field);

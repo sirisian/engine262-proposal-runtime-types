@@ -504,7 +504,7 @@ export function EnumerableOwnProperties(O: ObjectValue, kind: 'key'): PlainEvalu
 export function EnumerableOwnProperties(O: ObjectValue, kind: 'value'): PlainEvaluator<Value[]>
 export function EnumerableOwnProperties(O: ObjectValue, kind: 'key' | 'value' | 'key+value'): PlainEvaluator<ObjectValue[]>
 export function* EnumerableOwnProperties(O: ObjectValue, kind: 'key' | 'value' | 'key+value'): PlainEvaluator<Value[]> {
-  const ownKeys = Q(yield* O.OwnPropertyKeys());
+  const ownKeys = Q(yield* O.OwnPropertyKeys('enumerable'));
   const results = [];
   for (const key of ownKeys) {
     if (key instanceof JSStringValue) {
@@ -568,7 +568,7 @@ export function* CopyDataProperties(target: ObjectValue, source: Value, excluded
       }
     }
     if (excluded === false) {
-      const desc = Q(yield* from.GetOwnProperty(nextKey));
+      const desc = Q(yield* from.GetOwnProperty(nextKey, 'enumerable'));
       if (!(desc instanceof UndefinedValue) && desc.Enumerable === Value.true) {
         const propResult = EnsureCompletion(yield* Get(from, nextKey));
         if (propResult.Type !== 'normal') return propResult;

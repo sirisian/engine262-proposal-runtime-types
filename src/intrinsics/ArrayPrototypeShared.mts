@@ -51,7 +51,7 @@ import {
 // %TypedArray.prototype%.
 
 /** https://tc39.es/ecma262/#sec-sortindexedproperties */
-export function* SortIndexedProperties(obj: ObjectValue, len: number, SortCompare: (x: Value, y: Value) => ValueEvaluator<NumberValue>, holes: 'skip-holes' | 'read-through-holes'): PlainEvaluator<Value[]> {
+export function* SortIndexedProperties(obj: ObjectValue, len: number, SortCompare: (x: Value, y: Value) => ValueEvaluator<NumberValue>, holes: 'skip-holes' | 'read-through-holes', order?: number[]): PlainEvaluator<Value[]> {
   const items: Value[] = [];
   let k = 0;
   while (k < len) {
@@ -70,12 +70,15 @@ export function* SortIndexedProperties(obj: ObjectValue, len: number, SortCompar
     k += 1;
   }
   let completion: ValueCompletion<NumberValue> = NormalCompletion(Value(0));
-  yield* sort(items, function* sort(a, b): PlainEvaluator<number> {
+  // Carry exact input positions through the same stable sort. This also
+  // distinguishes duplicate occurrences of a single reference.
+  const sortable: Value[] = order ? items.map((_, index) => F(index)) : items;
+  yield* sort(sortable, function* sort(a, b): PlainEvaluator<number> {
     if (completion instanceof ThrowCompletion) {
       return 0;
     }
     Assert(a && b && true);
-    completion = yield* SortCompare(a, b);
+    completion = order ? yield* SortCompare(items[R(a as NumberValue)], items[R(b as NumberValue)]) : yield* SortCompare(a, b);
     if (completion instanceof ThrowCompletion) {
       return 0;
     }
@@ -83,6 +86,10 @@ export function* SortIndexedProperties(obj: ObjectValue, len: number, SortCompar
   });
   if (completion instanceof ThrowCompletion) {
     return completion;
+  }
+  if (order) {
+    for (const index of sortable) order.push(R(index as NumberValue));
+    return order.map((index) => items[index]);
   }
   return items;
 }

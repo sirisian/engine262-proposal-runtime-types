@@ -1,5 +1,5 @@
 import { Fact, Graph, publish, type Reader } from './graph.mts';
-import { surroundingAgent, SameValue, JSStringValue, ObjectValue, Throw, Value, type Agent, type Realm, type BuiltinFunctionObject } from '#self';
+import { surroundingAgent, SameStoredInput, JSStringValue, ObjectValue, Throw, Value, type Agent, type Realm, type BuiltinFunctionObject } from '#self';
 
 // The agent's stack is purely synchronous. A generator resumption sees its
 // caller's collector. Never capture it in a function, a Job or a saved context.
@@ -64,16 +64,21 @@ export function refused() {
 
 // A predicate on a property need not subscribe to its value. Allocate the
 // secondary maps only on demand, independently of the number of elements.
-export type Access = 'value' | 'presence' | 'enumerable' | 'descriptor' | 'bounds';
+export type Access = 'value' | 'presence' | 'enumerable' | 'descriptor' | 'bounds' | 'placement';
 type Inputs = Partial<Record<Access, Map<unknown, Fact>>>;
 
 const prototype = Symbol('lookup');
-const keys = Symbol('own keys');
-export function readKeys(object: object) {
-  read(object, keys);
+const keys = { all: Symbol(), string: Symbol(), symbol: Symbol(), enumerable: Symbol() };
+export type KeyFilter = keyof typeof keys;
+export function readKeys(object: object, filter: KeyFilter = 'all') {
+  read(object, keys[filter]);
 }
-export function keysChanged(object: object) {
-  changed(object, keys);
+export function keysChanged(object: object, key: unknown, presence: boolean, visible: boolean) {
+  if (presence) {
+    changed(object, keys.all);
+    changed(object, typeof key === 'string' ? keys.string : keys.symbol);
+  }
+  if (visible && typeof key === 'string') changed(object, keys.enumerable);
 }
 export const generation = Symbol('borrow');
 function keyOf(key: unknown) {
@@ -122,7 +127,11 @@ export const lifetime = Symbol('element lifetime');
 // separate from effect delivery, which still compares the selected results.
 export function different(before: Value | undefined, after: Value | undefined) {
   return before !== after && (before === undefined || after === undefined
-    || before instanceof ObjectValue || after instanceof ObjectValue || !SameValue(before, after));
+    || !SameStoredInput(before, after));
+}
+export function addedBrand(object: object, name: object) {
+  const fact = inputsOf(object)?.presence?.get(name);
+  if (fact) publish(fact);
 }
 export function changed(object: object, key: unknown, before?: Value, after?: Value) {
   const fact = inputsOf(object)?.value?.get(keyOf(key));
@@ -142,6 +151,7 @@ export function borrowed(object: object) {
 // A user-supplied native named "get" or "map" receives no privilege.
 type Policy = 'read' | 'private' | 'target';
 const permitted = new WeakMap<object, Policy>();
+export const viewIndices = new WeakMap<ObjectValue, ObjectValue>();
 export function allowRead(fn: object) {
   permitted.set(fn, 'read');
 }
@@ -172,11 +182,11 @@ export function rememberOperations(realm: Realm) {
   }
   methods('Function.prototype', 'read', ['call', 'apply', 'bind']);
   methods('Object', 'read', ['is', 'create', 'hasOwn', 'keys', 'values', 'entries', 'getOwnPropertyNames',
-    'getOwnPropertySymbols', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors']);
-  methods('Reflect', 'read', ['get', 'has', 'apply', 'construct', 'ownKeys', 'getOwnPropertyDescriptor']);
+    'getOwnPropertySymbols', 'getPrototypeOf', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors']);
+  methods('Reflect', 'read', ['get', 'has', 'apply', 'construct', 'getPrototypeOf', 'ownKeys', 'getOwnPropertyDescriptor']);
   methods('Object', 'target', ['defineProperty', 'assign']);
   methods('Reflect', 'target', ['set', 'defineProperty', 'deleteProperty']);
-  methods('Object.prototype', 'read', ['hasOwnProperty', 'toString', 'valueOf']);
+  methods('Object.prototype', 'read', ['hasOwnProperty', 'propertyIsEnumerable', 'isPrototypeOf', 'toString', 'valueOf']);
   methods('Array', 'read', ['isArray', 'from', 'of', '']);
   methods('Array.prototype', 'read', ['map', 'filter', 'some', 'every', 'reduce', 'forEach', 'at', 'join', 'includes',
     'slice', 'find', 'findIndex', 'findLast', 'findLastIndex', 'indexOf', 'lastIndexOf', 'values', 'entries', 'keys',

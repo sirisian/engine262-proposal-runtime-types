@@ -1,3 +1,4 @@
+import { registerArray } from '../reactivity/cursor.mts';
 import { beginShrink, endShrink, relocated } from '../reactivity/publication.mts';
 import { external, refused, collecting, read } from '../reactivity/collector.mts';
 import type { ArrayStoreInput, NumericStoreInput } from '../type-system/store-admission.mts';
@@ -236,8 +237,11 @@ export function isArrayExoticObject(O: Value) {
 // Compare a real Array's data length without subscribing to the entire count.
 // Generic receivers and unsupported backings must take the ordinary Get path.
 export function collectArrayBounds(object: ObjectValue) {
-  return collecting() && isArrayExoticObject(object) && object.Get === ObjectValue.prototype.Get
-    && !ArrayViewBackingOf(object);
+  return collecting() && supportsOrderedRead(object);
+}
+
+export function supportsOrderedRead(object: ObjectValue) {
+  return isArrayExoticObject(object) && object.Get === ObjectValue.prototype.Get && !ArrayViewBackingOf(object);
 }
 
 /** https://tc39.es/ecma262/#sec-arraycreate */
@@ -256,6 +260,7 @@ export function ArrayCreate(length: number, proto?: ObjectValue): ValueCompletio
   array.Prototype = proto;
   array.DefineOwnProperty = InternalMethods.DefineOwnProperty;
   array.Delete = InternalMethods.Delete;
+  if (surroundingAgent.feature('runtime-types')) registerArray(array);
 
   X(OrdinaryDefineOwnProperty(array, Value('length'), Descriptor({
     Value: F(length),

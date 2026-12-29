@@ -4,6 +4,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 import { createEffects } from './effects.mts';
 import { allowRead } from './collector.mts';
 import { isCycle } from './memo.mts';
+import { createView } from './views.mts';
 import {
   SyntheticModuleRecord, FinishLoadingImportedModule, surroundingAgent, type Realm, type ScriptRecord, type CyclicModuleRecord,
   ResolveInitializedBinding, isModuleNamespaceObject, CreateBuiltinFunction, Value, Q, Throw, type PlainEvaluator,
@@ -49,7 +50,7 @@ export function LoadReactivityModule(referrer: CyclicModuleRecord | ScriptRecord
     let initialized = false;
     module = new SyntheticModuleRecord({
       Realm: realm, Environment: undefined, Namespace: undefined, HostDefined: { specifier: request.Specifier },
-      ExportNames: ['memo', 'effect', 'Changes', 'isCycle'].map((name) => Value(name)),
+      ExportNames: ['memo', 'effect', 'Changes', 'isCycle', 'view'].map((name) => Value(name)),
       * EvaluationSteps(record): PlainEvaluator {
         if (initialized) return;
         const memo = CreateBuiltinFunction(() => Throw.TypeError('$1', Value('Expected @memo const with one simple initializer')), 0, 'memo', []);
@@ -61,6 +62,7 @@ export function LoadReactivityModule(referrer: CyclicModuleRecord | ScriptRecord
         Q(yield* record.SetSyntheticExport(Value('effect'), effect));
         Q(yield* record.SetSyntheticExport(Value('Changes'), changes));
         Q(yield* record.SetSyntheticExport(Value('isCycle'), identify));
+        Q(yield* record.SetSyntheticExport(Value('view'), createView()));
         initialized = true;
       },
     });

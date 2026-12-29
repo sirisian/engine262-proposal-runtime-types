@@ -1,6 +1,7 @@
+import { activeSource, pendingEdit, finishEdit, gap, dataSlot, coverageLength } from './cursor.mts';
 import { capacity, changed, different, generation, inputsOf, keysChanged } from './collector.mts';
 import { publish } from './graph.mts';
-import { JSStringValue, NumberValue, R, Value, surroundingAgent, type Descriptor, type ObjectValue, type PropertyKeyValue } from '#self';
+import { TupleBackingLength, JSStringValue, NumberValue, R, Value, surroundingAgent, type Descriptor, type ObjectValue, type PropertyKeyValue } from '#self';
 
 // #sec-reactive-array-publication. The scalar graph is always synchronous.
 // A structural consumer can also distinguish an insertion from an equal
@@ -19,11 +20,20 @@ interface Entry {
   origin?: Origin;
 }
 const interests = new WeakMap<ObjectValue, Set<Entry[]>>();
-const scopes = new WeakMap<object, { owner: ObjectValue, origin: Origin }>();
-let count = 0;
-export function hasPublicationInterest() {
-  return count > 0;
+interface Scope {
+  owner: ObjectValue;
+  origin: Origin;
+  length: number;
+  low: number;
+  high: number;
+  prefix: number;
+  writes: number;
+  order?: number[];
+  epoch?: object;
+  revision?: bigint;
 }
+const scopes = new WeakMap<object, Scope>();
+let count = 0;
 
 // Engine conformance hook only. No callbacks or language-visible objects at
 // commit time. Each probe owns exactly its suffix of the publication stream.
@@ -50,17 +60,53 @@ export function observeArrayPublications(owner: ObjectValue) {
 // Each actual built-in invocation has its own context. A setter, index
 // conversion, comparator or nested method cannot impersonate its caller.
 export function trackMutation(owner: ObjectValue, method: Method, start: number, removed: number, inserted: number) {
-  if (!interests.has(owner)) return;
+  const source = activeSource(owner);
+  if (!interests.has(owner) && !source) return;
   const origin: Origin = { method, start, removed, inserted, outcome: 'active' };
-  scopes.set(surroundingAgent.runningExecutionContext, { owner, origin });
+  const scope: Scope = { owner, origin, length: TupleBackingLength(owner),
+    epoch: source?.epoch, revision: source?.revision,
+    low: Infinity, high: -1, prefix: 0, writes: 0 };
+  scopes.set(surroundingAgent.runningExecutionContext, scope);
+  if (method === 'sort' && source) {
+    scope.order = [];
+    return scope.order;
+  }
+  return undefined;
 }
 
 export function endMutation(context: object, normal: boolean) {
-  if (!count) return;
   const scope = scopes.get(context);
   if (!scope) return;
   scope.origin.outcome = normal ? 'normal' : 'abrupt';
   scopes.delete(context);
+  const { owner, length, low, high, origin, prefix, writes, order } = scope;
+  if (!writes || !finishEdit(owner, scope)) return;
+  // An ordinary pop/shift can delete a tail before a read-only length
+  // refuses the final shrink. Only a surviving hole changes eligibility.
+  if (!normal || origin.inserted > origin.removed) coverageLength(owner, TupleBackingLength(owner));
+  const source = activeSource(owner);
+  if (!source) return;
+  const { method, start: at, removed, inserted } = origin;
+  const size = TupleBackingLength(owner);
+  // A successfully committed prefix of an equal-width splice is still
+  // provable on throw. Never infer a move from a coincidentally equal row.
+  if (source.epoch !== scope.epoch || source.revision !== scope.revision) {
+    // A nested store can change placements without changing the count.
+    gap(owner);
+  } else if (method === 'splice' && removed === inserted && prefix === writes) {
+    source.commit({ kind: 'splice', at, removed: prefix, inserted: prefix });
+  } else if (method === 'fill' || method === 'copyWithin' || method === 'set') {
+    source.commit({ kind: 'replace', at: low, count: high - low + 1 });
+  } else if (!normal || size !== length + inserted - removed) {
+    gap(owner);
+  } else if (method === 'reverse') {
+    source.commit({ kind: 'reverse', at, count: removed });
+  } else if (method === 'sort') {
+    if (order && !at && order.length === size) source.commit({ kind: 'order', order });
+    else gap(owner);
+  } else {
+    source.commit({ kind: 'splice', at, removed, inserted });
+  }
 }
 
 function record(owner: ObjectValue, kind: Entry['kind'], key?: string) {
@@ -94,27 +140,84 @@ export function endShrink(owner: ObjectValue, previous: Descriptor) {
   publishDefinition(owner, key, previous, owner.properties.get(key));
 }
 
+function position(owner: ObjectValue, index: number, value: boolean, explicit: boolean) {
+  const source = activeSource(owner);
+  if (!source) return;
+  const scope = scopes.get(surroundingAgent.runningExecutionContext);
+  if (scope?.owner !== owner && !explicit && value && index < TupleBackingLength(owner)) {
+    gap(owner);
+    return;
+  }
+  if (scope?.owner === owner) {
+    const { method, start, removed, inserted } = scope.origin;
+    const move = method === 'shift' || method === 'unshift' || method === 'sort' || method === 'reverse'
+      || (method === 'splice' && (inserted !== removed || index < start + inserted));
+    if (!value && !(move && explicit)) return;
+    pendingEdit(owner, scope);
+    scope.writes += 1;
+    scope.low = Math.min(scope.low, index);
+    scope.high = Math.max(scope.high, index);
+    if (index === start + scope.prefix && scope.prefix < inserted) scope.prefix += 1;
+    if (move) {
+      const fact = inputsOf(owner)?.placement?.get(index);
+      if (fact) publish(fact);
+    }
+  } else if (value && index < TupleBackingLength(owner)) {
+    source.commit({ kind: 'replace', at: index, count: 1 });
+  }
+}
+
+function resize(owner: ObjectValue, old: number, size: number) {
+  const scope = scopes.get(surroundingAgent.runningExecutionContext);
+  // A rightward move can temporarily leave holes between the old suffix
+  // and the first moved item. Validate the final extent at completion.
+  const extending = scope?.owner === owner && scope.origin.inserted > scope.origin.removed;
+  if (!extending) coverageLength(owner, size);
+  const source = activeSource(owner);
+  if (!source) return;
+  if (scope?.owner === owner) {
+    pendingEdit(owner, scope);
+    scope.writes += 1;
+  } else {
+    const at = Math.min(old, size);
+    source.commit({ kind: 'splice', at, removed: old - at, inserted: size - at });
+  }
+}
+
 // One call per successful physical definition or removal. The immutable
 // descriptors are already in hand. Never Get the property again here.
 export function publishDefinition(owner: ObjectValue, property: PropertyKeyValue,
   before?: Descriptor, after?: Descriptor, explicit = false) {
   const inputs = inputsOf(owner);
-  if (!inputs && (!count || !interests.has(owner))) return;
   const key = property instanceof JSStringValue ? property.stringValue() : property;
+  const index = typeof key === 'string' ? Number(key) : NaN;
+  const indexed = Number.isInteger(index) && index >= 0 && index < 0xFFFFFFFF && String(index) === key;
+  if (indexed && (before?.Value === undefined || after?.Value === undefined)) {
+    const scope = !after && activeSource(owner) ? scopes.get(surroundingAgent.runningExecutionContext) : undefined;
+    const retiring = scope?.owner === owner && scope.origin.removed > scope.origin.inserted
+      && index >= scope.length - scope.origin.removed + scope.origin.inserted;
+    dataSlot(owner, index, before, after, retiring);
+  }
+  if (!inputs && !activeSource(owner) && (!count || !interests.has(owner))) return;
   if (key === 'length' && shrinking.has(owner)) return;
   const presence = !before || !after;
   const enumerable = before?.Enumerable !== after?.Enumerable;
   const value = presence || before.Getter !== after.Getter || different(before.Value, after.Value);
   const descriptor = value || enumerable || before?.Writable !== after?.Writable
     || before?.Configurable !== after?.Configurable || before?.Setter !== after?.Setter || before?.Type !== after?.Type;
+  if (indexed) position(owner, index, value, explicit);
+  if (key === 'length' && value && before?.Value instanceof NumberValue && after?.Value instanceof NumberValue) {
+    resize(owner, R(before.Value), R(after.Value));
+  }
   if (inputs && descriptor) {
-    if (presence) keysChanged(owner);
+    const visibility = (before?.Enumerable === Value.true) !== (after?.Enumerable === Value.true);
+    if (presence || visibility) keysChanged(owner, key, presence, visibility);
     if (value) changed(owner, key);
     const full = inputs.descriptor?.get(key);
     if (full) publish(full);
     const exists = presence && inputs.presence?.get(key);
     if (exists) publish(exists);
-    const visible = enumerable && inputs.enumerable?.get(key);
+    const visible = visibility && inputs.enumerable?.get(key);
     if (visible) publish(visible);
     if (key === 'length' && inputs.bounds && before?.Value instanceof NumberValue && after?.Value instanceof NumberValue) {
       const old = R(before.Value);

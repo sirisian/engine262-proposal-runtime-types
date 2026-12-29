@@ -1,3 +1,4 @@
+import { read } from '../reactivity/collector.mts';
 import { IsMaskReductionReceiver, vectorComparison } from '../type-system/vector-ops.mts';
 import { contextualTypeFor } from '../type-system/runtime.mts';
 import { displayType } from '../type-system/records.mts';
@@ -82,6 +83,7 @@ export function* Evaluate_RelationalExpression_PrivateIdentifier({ PrivateIdenti
   // 6. Let privateName be ! ResolvePrivateIdentifier(privateEnv, privateIdentifier).
   const privateName = X(ResolvePrivateIdentifier(privateEnv, privateIdentifier));
   // 7. If ! PrivateElementFind(privateName, rval) is not empty, return true.
+  read(rval, privateName, 'presence');
   if (X(PrivateElementFind(privateName, rval)) !== undefined) {
     return Value.true;
   }

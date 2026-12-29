@@ -1,3 +1,4 @@
+import { allowRead } from '../reactivity/collector.mts';
 import { X, Q } from '../completion.mts';
 import {
   TypeNodeToTypeRecord, pushTypeParameterFrame, popTypeParameterFrame, lookupTypeParameter,
@@ -240,6 +241,9 @@ export function* ClassFieldDefinitionEvaluation(FieldDefinition: ParseNode.Field
       }
       return Q(yield* PrivateGet(thisValue, backing));
     } as never, 0, name, []);
+    // #sec-reactive-records. This exact built-in still requires the
+    // receiver's private brand. Decorator replacements are separate calls.
+    allowRead(get);
     const set = CreateBuiltinFunction(function* accessorSet([value = Value.undefined]: Arguments, { thisValue }: FunctionCallContext) {
       if (!(thisValue instanceof ObjectValue)) {
         return Throw.TypeError('$1 is not an object', thisValue);

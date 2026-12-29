@@ -10,6 +10,7 @@ export * from './static-semantics/all.mts';
 export * from './runtime-semantics/all.mts';
 export * from './value.mts';
 // Internal conformance probe, never installed on an ECMAScript object.
+export { openArrayCursor, cursorStats, OrderedSource, prepareDisplay } from './reactivity/cursor.mts';
 export { observeArrayPublications } from './reactivity/publication.mts';
 // Test hook for the bounds proof (sec-check-elision), which is otherwise
 // unreachable: the elision is unobservable and the set is keyed on a root.

@@ -1,4 +1,4 @@
-import { borrowed, read, lifetime, collecting, external, refused } from '../reactivity/collector.mts';
+import { viewIndices, borrowed, read, lifetime, collecting, external, refused } from '../reactivity/collector.mts';
 import { CompletedBuilderOperand } from '../type-system/recursive-builders.mts';
 import { CheckWhereDependencies } from '../type-system/where-predicates.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
@@ -314,6 +314,9 @@ export function* PutValue(V: ReferenceRecord | Value, W: Value, choices?: Constr
   // applied to an index access: the accessor is a call whose result is a
   // reference, and an assignment whose target is such a call stores through it.
   if (V.IndexOperator !== undefined) {
+    if (V.Base instanceof ObjectValue && viewIndices.has(V.Base)) {
+      return Throw.TypeError('this index accessor has no set operator[], so the write would not be read back');
+    }
     // A read-modify-write applies the accessor once per direction, as it does
     // for a declared getter/setter pair: the read yields the value and the
     // write asks for the location again. Collapsing the two would mean the
