@@ -63,9 +63,36 @@ test('a macro that THROWS and one that returns the wrong shape are DIFFERENT err
   // different mistake and says so.
   const body = `import { m } from "./x.js" with { preprocessor: "true" };${NL}@m class C { x = 1; }`;
   expect(outcome(body, '(function (t) { return t; })')).toBe('ACCEPTED');
-  expect(outcome(body, '(function (t) { throw new TypeError("nope"); })')).toContain('rejected what it decorates');
+  expect(outcome(body, '(function (t) { throw new TypeError("nope"); })')).toBe('nope');
   expect(outcome(body, '(function (t) { return 42; })')).toContain('did not return tokens');
   expect(outcome(body, '(function (t) { return null; })')).toContain('did not return tokens');
+});
+
+test('ApplyReplacementDecorator preserves a thrown string and marks the decoration site', () => {
+  const macro = '(function () { throw "invalid $1"; })';
+  const source = PRE + NL + '  @m class C {}';
+  expect(outcome(source, macro)).toBe('invalid $1');
+  const realm = realmWithMacro('m', macro);
+  const compiled = realm.compileModule(source, { specifier: 'use.mjs' });
+  expect(compiled).toMatchObject({
+    Type: 'throw',
+    Value: {
+      HostDefinedMessageString: expect.stringContaining('use.mjs:2:3\n  @m class C {}\n  ^^'),
+      HostDefinedStack: [expect.objectContaining({ lineNumber: 2, columnNumber: 3 })],
+    },
+  });
+});
+
+test('a thrown value and a normal return of the same value have different meanings', () => {
+  const source = PRE + '@m class C {}';
+  expect(outcome(source, '(function () { throw ""; })')).toBe('');
+  expect(outcome(source, '(function () { throw undefined; })')).toBe('undefined');
+  expect(outcome(source, '(function () { return undefined; })')).toContain('did not return tokens');
+});
+
+test('reporting a macro failure does not evaluate an accessor on the thrown object', () => {
+  const macro = '(function () { throw { get message() { throw "inside getter"; } }; })';
+  expect(outcome(PRE + '@m class C {}', macro)).toBe('[object Object]');
 });
 
 test('every one of these is reachable BEFORE anything runs', () => {

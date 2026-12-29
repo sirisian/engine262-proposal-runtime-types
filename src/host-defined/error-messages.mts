@@ -1059,7 +1059,6 @@ export interface Throw {
   | 'the location bound by ref to $1 must have the same metadata type'
   | 'the location bound by ref to $1 must have the same storage type'
   | 'the replacement decorator $1 did not return tokens'
-  | 'the replacement decorator $1 rejected what it decorates'
   | 'the type evaluation budget was exhausted at $1'
   | 'the value bound by ref to $1 does not satisfy its type annotation'
   | 'this array is frozen, so $1 cannot be stored to'

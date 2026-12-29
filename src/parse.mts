@@ -9,6 +9,8 @@ import { RegExpParser, type RegExpParserContext } from './parser/RegExpParser.mt
 import {
   SourceTextModuleRecord, SyntheticModuleRecord, type LoadedModuleRequestRecord, type ModuleRecordHostDefined,
 } from './modules.mts';
+import { format } from './host-defined/error-messages.mts';
+import type { ErrorObject } from './intrinsics/Error.mts';
 import { JSStringValue, ObjectValue, Value } from './value.mts';
 import { Q, type PlainCompletion, type ThrowCompletion } from './completion.mts';
 import {
@@ -695,7 +697,12 @@ function ParseModuleInRealm(sourceText: string, realm: Realm, hostDefined: Modul
           const refusal = Throw.SyntaxError('a replacement decorator is not compile-time evaluable: it invoked an excluded built-in');
           RecordPreprocessorRefusal(refusal.Value as ObjectValue);
         }
-        return result.Type === 'normal' ? result.Value : undefined;
+        if (result.Type === 'normal') return { tokens: result.Value };
+        // Keep the macro's diagnostic without invoking getters, proxy traps or
+        // user code for string conversion during compilation.
+        const reason = result.Value;
+        const message = reason instanceof ObjectValue ? reason.properties.get('message')?.Value : reason;
+        return { message: message instanceof JSStringValue ? message.stringValue() : format(message ?? reason) };
       }),
       (tokens) => {
         const records = tokens === undefined ? undefined : TokenRecordsFrom(tokens as Value);
@@ -708,10 +715,14 @@ function ParseModuleInRealm(sourceText: string, realm: Realm, hostDefined: Modul
       const failure = expandedOnce.failures[0];
       const scriptId = hostDefined.doNotTrackScriptId ? undefined : surroundingAgent.addDynamicParsedSource(realm, sourceText);
       const completion = (failure.kind === 'threw'
-        ? Throw.SyntaxError('the replacement decorator $1 rejected what it decorates', Value(failure.name))
+        ? Throw.SyntaxError('$1', failure.message)
         : failure.kind === 'not-evaluable'
-          ? Throw.SyntaxError('the replacement decorator $1 is not compile-time evaluable: it names $2', Value(failure.name), Value(failure.detail ?? ''))
+          ? Throw.SyntaxError('the replacement decorator $1 is not compile-time evaluable: it names $2', Value(failure.name), Value(failure.detail))
           : Throw.SyntaxError('the replacement decorator $1 did not return tokens', Value(failure.name))) as ThrowCompletion;
+      if (failure.kind === 'threw') {
+        const parser = new Parser({ source: sourceText, specifier: hostDefined.specifier });
+        parser.decorateSyntaxError(completion.Value as ErrorObject, failure.location);
+      }
       Parser.decorateSyntaxErrorWithScriptId(completion.Value as ObjectValue, scriptId);
       return [completion.Value as ObjectValue];
     }

@@ -1,4 +1,4 @@
-import type { ParseNode } from '../parser/ParseNode.mts';
+import type { Location, ParseNode } from '../parser/ParseNode.mts';
 import { ReplacementDecoratorNames } from './ReplacementDecoratorNames.mts';
 
 /**
@@ -7,6 +7,12 @@ import { ReplacementDecoratorNames } from './ReplacementDecoratorNames.mts';
  * as written, for an ordinary decorator of that name at decoration time.
  */
 export const DECLINED: unique symbol = Symbol('replacement-declined');
+
+type ReplacementResult = typeof DECLINED | { tokens: unknown } | { message: string };
+type ExpansionFailure =
+  | { kind: 'threw', message: string, location: Location }
+  | { kind: 'not-tokens', name: string }
+  | { kind: 'not-evaluable', name: string, detail: string };
 
 /**
  * proposal-runtime-types `sec-expansion` and `sec-when-expansion-happens`.
@@ -196,10 +202,9 @@ export function ExpandSource(
   resolve: (name: string) => unknown,
   tokensOfRange: (from: number, to: number, mode?: string) => unknown,
   checkEvaluable: (fn: unknown) => string | undefined,
-  call: (fn: unknown, tokens: unknown, args: unknown, target: ParseNode) => unknown,
-
+  call: (fn: unknown, tokens: unknown, args: unknown, target: ParseNode) => ReplacementResult,
   textOf: (tokens: unknown) => string | undefined,
-): { text: string, expanded: number, failures: readonly { kind: 'threw' | 'not-tokens' | 'not-evaluable', name: string, detail?: string }[] } {
+): { text: string, expanded: number, failures: readonly ExpansionFailure[] } {
   // `sec-expansion` expands ONE site per pass - "let _d_ be the outermost such
   // decoration in source order" - and re-scans. Applying every site in one pass
   // is wrong whenever ranges nest, and they nest in the ordinary case: for
@@ -211,7 +216,7 @@ export function ExpandSource(
   const sites = ExpansionSites(root, names).slice(0, 1);
   let expanded = 0;
   const edits: { start: number, end: number, text: string }[] = [];
-  const failures: { kind: 'threw' | 'not-tokens' | 'not-evaluable', name: string, detail?: string }[] = [];
+  const failures: ExpansionFailure[] = [];
   for (const site of sites) {
     const fn = resolve(site.name);
     if (fn === undefined) {
@@ -285,15 +290,22 @@ export function ExpandSource(
       // it was given and which must not be ignored.
       continue;
     }
-    if (returned === undefined) {
+    if ('message' in returned) {
       // `sec-applyreplacementdecorator`: an ABRUPT completion from a macro
       // becomes a Syntax Error at the DECORATION SITE carrying the macro's own
       // message. A macro rejects its input by throwing, which is what a function
       // does to reject its arguments and which cannot be ignored.
-      failures.push({ kind: 'threw', name: site.name });
+      // Include the @, which precedes the Decorator node's own range.
+      const lines = sourceText.slice(0, start).split(/\r\n|[\r\n\u2028\u2029]/u);
+      const location = {
+        ...site.decorator.location,
+        startIndex: start,
+        start: { line: lines.length, column: lines[lines.length - 1].length + 1 },
+      };
+      failures.push({ kind: 'threw', message: returned.message, location });
       continue;
     }
-    let produced = textOf(returned);
+    let produced = textOf(returned.tokens);
     // A replacement in STATEMENT position must be a statement. A macro emitting
     // an expression - which is what a macro naturally emits, and what it must
     // emit in expression position - leaves the splice adjacent to whatever
