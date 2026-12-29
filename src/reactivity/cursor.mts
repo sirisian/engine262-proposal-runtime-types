@@ -70,6 +70,14 @@ export class OrderedSource<T> {
     return this.users !== 0;
   }
 
+  placement(index: number) {
+    this.flush();
+    const state = this.state;
+    if (!state || index >= state.placements.size) return undefined;
+    this.tokens += 1;
+    return { epoch: state.identity, ordinal: state.placements.extract(index, 1)[0] };
+  }
+
   visit() {
     this.flush();
     this.reads += 1;

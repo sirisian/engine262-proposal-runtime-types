@@ -415,7 +415,7 @@ class Out {
       case 'el': return this.element(node);
       case 'frag': return this.array(node.children.map((c) => this.emit(c)));
       case 'text': return [this.str(node.value)];
-      case 'expr': return this.parse(node.range);
+      case 'expr': return this.call('jsxEscape', [this.arrow([], this.parse(node.range))]);
       case 'js': return this.parse(node, 'statements');
       case 'if': return this.ifCall(node);
       case 'for': return this.forCall(node);
@@ -440,7 +440,7 @@ class Out {
       for (const prop of el.props) {
         if (prop.literal !== undefined) { constants.push([prop.name, [this.k('string', prop.literal)]]); } else if (prop.boolean) { constants.push([prop.name, [this.id('true')]]); } else {
           const idx = dynamics.length;
-          dynamics.push(this.call('jsxAttr', [[this.str(prop.name)], this.parse(prop.expr)]));
+          dynamics.push(this.call('jsxAttr', [[this.str(prop.name)], this.arrow([], this.parse(prop.expr))]));
           slotKinds.push('attr');
           slotTargets.push(name);
           attrSlots.push(idx);
@@ -485,7 +485,7 @@ class Out {
   createElement(node) {
     const entries = [];
     for (const prop of node.props) {
-      if (prop.literal !== undefined) { entries.push([prop.name, [this.k('string', prop.literal)]]); } else if (prop.boolean) { entries.push([prop.name, [this.id('true')]]); } else { entries.push([prop.name, this.parse(prop.expr)]); }
+      if (prop.literal !== undefined) { entries.push([prop.name, [this.k('string', prop.literal)]]); } else if (prop.boolean) { entries.push([prop.name, [this.id('true')]]); } else { entries.push([prop.name, this.call('jsxAttr', [[this.str(prop.name)], this.arrow([], this.parse(prop.expr))])]); }
     }
     if (node.children.length > 0) {
       entries.push(['children', this.array(node.children.filter((c) => !(c.k === 'text' && c.value.trim() === '')).map((c) => this.emit(c)))]);
@@ -494,19 +494,12 @@ class Out {
     return this.call('jsxCreate', [tag, this.object(entries)]);
   }
 
-  childrenValue(nodes) {
-    const values = nodes.map((n) => this.emit(n));
-    if (values.length === 0) { return [this.id('undefined')]; }
-    if (values.length === 1) { return values[0]; }
-    return this.array(values);
-  }
-
   ifCall(node) {
     const entries = [['when', this.arrow([], this.parse(node.cond))]];
-    const branches = [this.arrow([], this.childrenValue(node.body))];
-    if (node.alt) { branches.push(this.arrow([], this.childrenValue(node.alt))); }
+    const branches = [this.arrow([], this.emitRegion(node.body))];
+    if (node.alt) { branches.push(this.arrow([], this.emitRegion(node.alt))); }
     entries.push(['children', this.array(branches)]);
-    if (node.deco.persist) { entries.push(['persist', [this.id('true')]]); }
+    entries.push(['persist', this.array([node.deco, node.altDeco].map(d => [this.id(d.persist ? 'true' : 'false')]))]);
     return this.call('jsxCreate', [[this.str('if')], this.object(entries)]);
   }
 
@@ -517,11 +510,11 @@ class Out {
     if (!of) { throw new SyntaxError('a `for` in a jsx region is a `for...of`'); }
     const binding = head.slice(0, of.index).replace(/^\s*(const|let|var)\s+/, '').trim();
     const iterable = { from: node.head.from + of.index + 2, to: node.head.to };
-    const entries = [['items', this.parse(iterable)]];
+    const entries = [['items', this.arrow([], this.parse(iterable))]];
     if (node.deco.key) {
       entries.push(['key', [this.g('(', [this.id(binding)]), this.p('=>'), this.g('(', this.parse(node.deco.key))]]);
     }
-    entries.push(['children', this.array([[this.g('(', [this.id(binding)]), this.p('=>'), this.g('(', this.childrenValue(node.body))]])]);
+    entries.push(['children', this.array([[this.g('(', [this.id(binding)]), this.p('=>'), this.g('(', this.emitRegion(node.body))]])]);
     if (node.deco.persist) { entries.push(['persist', [this.id('true')]]); }
     return this.call('jsxCreate', [[this.str('for')], this.object(entries)]);
   }
@@ -529,7 +522,7 @@ class Out {
   matchCall(node) {
     const subject = this.gensym('s');
     const arms = node.arms.map((arm) => {
-      const factory = this.arrow([], this.childrenValue(arm.body));
+      const factory = this.arrow([], this.emitRegion(arm.body));
       if (arm.pattern === null) { return this.array([factory]); }
       // `when _:` is the wildcard, not a reference to a binding called `_`.
       // Emitting it as one produced `"_" is not defined` at RUN time - the arm
@@ -544,7 +537,8 @@ class Out {
       ]);
     });
     const entries = [
-      ['on', this.parse(node.subject)],
+      ['on', this.arrow([], this.parse(node.subject))],
+      ['persist', this.array(node.arms.map(arm => [this.id(arm.deco.persist ? 'true' : 'false')]))],
       ['children', this.array([this.array(arms)])],
     ];
     return this.call('jsxCreate', [[this.str(node.all ? 'matchAll' : 'match')], this.object(entries)]);

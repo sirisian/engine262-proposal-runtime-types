@@ -766,7 +766,7 @@ function isWideIntegral(v: Value): boolean {
   return t.Arguments?.[0] === 64;
 }
 
-function* OrderedComparison(x: Value, y: Value): PlainEvaluator<number | undefined> {
+export function* OrderedComparison(x: Value, y: Value): PlainEvaluator<number | undefined> {
   // Both must be typed, and to the SAME type: comparing a `uint8` against a
   // string has no order of its own and belongs on the String path.
   if (isTypedNumber(x) && isTypedNumber(y)) {

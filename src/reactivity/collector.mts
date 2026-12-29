@@ -180,6 +180,10 @@ export function rememberOperations(realm: Realm) {
   for (const group of ['ArrayIteratorPrototype', 'StringIteratorPrototype', 'MapIteratorPrototype', 'SetIteratorPrototype']) {
     methods(group, 'private');
   }
+  // A freshly constructed regular expression may update its own lastIndex.
+  methods('RegExp.prototype', 'private', ['test', 'exec']);
+  methods('Range.prototype', 'read', ['']);
+  methods('RangeIteratorPrototype', 'private', ['next']);
   methods('Function.prototype', 'read', ['call', 'apply', 'bind']);
   methods('Object', 'read', ['is', 'create', 'hasOwn', 'keys', 'values', 'entries', 'getOwnPropertyNames',
     'getOwnPropertySymbols', 'getPrototypeOf', 'getOwnPropertyDescriptor', 'getOwnPropertyDescriptors']);

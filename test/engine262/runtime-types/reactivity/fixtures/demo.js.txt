@@ -1,287 +1,37 @@
-// =============================================================================
-// A COMPLETE, RUNNABLE EXAMPLE - the real `@jsx { }` source, not its expansion.
-//
-// Run the `jsx.js` snippet first, then this one as a MODULE.
-//
-// The import declares no grammar, and there is none to declare: the engine
-// provides no lexical modes. Being a preprocessor decoration is what makes
-// `@jsx { ... }` a region, and being a REPLACEMENT DECORATOR is what makes its
-// text the macro's to read: `jsx.js` scans the region itself and hands the
-// ranges that ARE ECMAScript back through `stream.parse`.
-//
-// The import must be STATIC, which is why this file is a module: the
-// preprocessor import is found by a textual prescan before parsing, and a script
-// has no way to write one. The engine loads the module named there through the
-// ordinary loader and reads the macro out of its exports, so the specifier is
-// whatever your devtools calls the jsx.js snippet and nothing else is needed.
-// =============================================================================
-
 import jsx from "./jsx.js" with { preprocessor: "true" };
+import { memo, effect, view } from "std:reactivity";
 
-// -----------------------------------------------------------------------------
-// 1. SIGNALS
-// -----------------------------------------------------------------------------
+const stock = [{ id: "a", name: "red", count: 1 }, { id: "b", name: "amber", count: 0 }];
+const available = view(stock).filter(item => item.count > 0);
+@memo const title = String(available.length) + " available";
 
-const SIGNAL = Symbol.for('SIGNAL');
-const SUBSCRIBERS = Symbol.for('SUBSCRIBERS');
-
-function createSignal(initial) {
-  let value = initial;
-  const subscribers = new Set();
-  const signal = () => value;
-  signal[SIGNAL] = true;
-  signal[SUBSCRIBERS] = subscribers;
-  signal.set = (next) => {
-    if (next === value) { return; }
-    value = next;
-    for (const fn of [...subscribers]) { fn(); }
-  };
-  return signal;
+function sell(id) {
+  const current = available.snapshot().find(item => item.id === id);
+  if (!current) return false;
+  current.count--;
+  return true;
 }
 
-const isSignal = (v) => typeof v === 'function' && v[SIGNAL] === true;
-// A signal and a thunk read the same way, which is why a condition may be
-// either: `readSignal` is a call.
-const readSignal = (s) => (typeof s === 'function' ? s() : s);
-function watchSignal(s, onChange) {
-  if (!isSignal(s)) { return () => {}; }
-  s[SUBSCRIBERS].add(onChange);
-  return () => s[SUBSCRIBERS].delete(onChange);
-}
-
-// -----------------------------------------------------------------------------
-// 2. THE ELEMENT TREE
-// -----------------------------------------------------------------------------
-
-let nodeSeq = 0;
-function createLayoutElement(type, props) {
-  const el = {
-    id: (nodeSeq += 1), type, props: {}, children: [], bindings: [],
-  };
-  for (const key of Object.keys(props || {})) {
-    const value = props[key];
-    if (key === 'children') { continue; }
-    if (isSignal(value)) {
-      // FORWARDED, not thunked: the partition is `isSignal(value)`, so wrapping
-      // a prop would defeat the test and drop it.
-      el.bindings.push([key, value]);
-      el.props[key] = readSignal(value);
-      watchSignal(value, () => { el.props[key] = readSignal(value); });
-    } else {
-      el.props[key] = value;
+const Inventory = () => @jsx {
+  <panel role="inventory">
+    <label text={title} />
+    @for (const item of available) @key(item.id) {
+      const id = item.id;
+      <button text={item.name} click={() => sell(id)} />;
     }
-  }
-  for (const child of [].concat(props && props.children ? props.children : [])) {
-    appendChild(el, child);
-  }
-  return el;
-}
-
-function appendChild(parent, child) {
-  if (child === undefined || child === null || child === false) { return; }
-  if (Array.isArray(child)) {
-    for (const c of child) { appendChild(parent, c); }
-    return;
-  }
-  // Whitespace between tags reaches the template as a text child. The parser
-  // keeps every run because which whitespace matters is the CONSUMER's rule -
-  // and this consumer drops runs that are only spaces between elements, which is
-  // JSX's own rule.
-  if (typeof child === 'string' && child.trim() === '') { return; }
-  parent.children.push(child);
-}
-
-// -----------------------------------------------------------------------------
-// 3. THE JSX RUNTIME
-// -----------------------------------------------------------------------------
-
-const jsxAttr = (name, value) => ({ __attr: true, name, value });
-const jsxEscape = (v) => v;
-
-/** Walk a ParsedTemplate, filling its slots from the dynamics. */
-function jsxTemplate(template, ...dynamics) {
-  const build = (node) => {
-    const props = { ...node.constants };
-    for (const slotIndex of node.attrSlots || []) {
-      const a = dynamics[slotIndex];
-      if (a && a.__attr) { props[a.name] = a.value; }
-    }
-    const el = createLayoutElement(node.type, props);
-    for (const child of node.children || []) {
-      if (child && child.slotIndex !== undefined) {
-        appendChild(el, dynamics[child.slotIndex]);
-      } else {
-        appendChild(el, build(child));
-      }
-    }
-    return el;
-  };
-  return build(template.root);
-}
-
-/** The dispatch a control-flow construct compiles to. */
-function jsxCreate(type, props) {
-  switch (type) {
-    case 'if': return createIf(props);
-    case 'for': return createFor(props);
-    case 'forRange': return createForRange(props);
-    case 'match': return createMatch(props, false);
-    case 'matchAll': return createMatch(props, true);
-    default:
-      return typeof type === 'function'
-        ? type(props)
-        : createLayoutElement(type, props);
-  }
-}
-
-/** A wrapper whose children a controller replaces as its inputs change. */
-function controller(kind, rebuild, watched) {
-  const el = createLayoutElement(kind, {});
-  el.rebuild = () => { el.children = []; rebuild(el); };
-  el.rebuild();
-  for (const w of watched) { watchSignal(w, () => el.rebuild()); }
-  return el;
-}
-
-function createIf(props) {
-  // Branches are FACTORIES, called when the condition changes - which is what a
-  // macro lifting `if (c) { ... }` produces, so no controller change was needed.
-  const branches = [].concat(props.children || []);
-  return controller('if', (el) => {
-    const taken = readSignal(props.when) ? branches[0] : branches[1];
-    if (taken) { appendChild(el, taken()); }
-  }, [props.when]);
-}
-
-function createFor(props) {
-  const body = [].concat(props.children || [])[0];
-  const keyOf = props.key || ((item) => item.id);
-  return controller('for', (el) => {
-    for (const item of readSignal(props.items) || []) {
-      const child = body(item);
-      if (child) { child.key = keyOf(item); }
-      appendChild(el, child);
-    }
-  }, [props.items]);
-}
-
-function createForRange(props) {
-  const body = [].concat(props.children || [])[0];
-  return controller('forRange', (el) => {
-    const start = readSignal(props.start);
-    const end = readSignal(props.end) + (props.inclusive ? 1 : 0);
-    for (let i = start; i < end; i += 1) { appendChild(el, body(i)); }
-  }, [props.start, props.end]);
-}
-
-function createMatch(props, all) {
-  const arms = [].concat(props.children || [])[0] || [];
-  return controller(all ? 'matchAll' : 'match', (el) => {
-    const subject = readSignal(props.on);
-    for (const arm of arms) {
-      const [test, factory] = arm.length === 1 ? [() => true, arm[0]] : arm;
-      if (test(subject)) {
-        appendChild(el, factory());
-        // First-match, unless collecting - which is the whole difference.
-        if (!all) { return; }
-      }
-    }
-  }, [props.on]);
-}
-
-// The macro emits bare `jsxCreate(...)`, `jsxTemplate(...)`, `jsxAttr(...)` and
-// `jsxEscape(...)` calls, and each is a module-scope declaration above - so the
-// emitted code resolves them the way it resolves any other name in the module,
-// and nothing has to be published anywhere for it to work.
-//
-// The dispatch is NOT called `jsx`. It cannot be: see the fourth rule.
-
-// =============================================================================
-// 4. THE VIEW - the real thing, compiled by the macro at parse time
-// =============================================================================
-
-const Inventory = ({
-  items, character, capacity, showEmpty,
-}) => @jsx {
-  // Ordinary JavaScript: a region is a Block, so a view may compute before it
-  // builds, and the region's value is the last expression.
-  const visible = items.filter((i) => i.qty > 0);
-  const used = visible.length;
-
-  <panel layout="stack">
-    @match all (character) {
-      when 1: { <status-dot color="red" />; }
-      when 2: { <status-dot color="amber" />; }
-    };
-    <inventory-grid columns="8">
-      @for (const item of visible) @key(item.id) {
-        match (item.kind) {
-          when "weapon": <item-slot icon={item.icon} count={item.qty} />;
-          when _: <item-slot icon={item.icon} />;
-        };
-      }
-      @if (showEmpty) { <item-slot empty />; } else { <label text="hidden" />; }
-    </inventory-grid>
-    @match (used) {
-      when 0: <label text="Empty" />;
-      when _: <label text={used} />;
-    };
   </panel>;
 };
 
-// Three rules the view above follows, each established by running the macro:
-//
-//   - a construct BETWEEN TAGS takes the `@` sigil, because child text is
-//     possible there and a bare `if (` could be either. Inside a block there is
-//     no text to be ambiguous with, so the `match` in the loop body has none.
-//   - a `match` needs a trailing `;`, being an expression statement where `if`
-//     and `for` are statements.
-//   - `@key(item.id)` names the loop binding directly: the decorated position is
-//     the loop BODY, so the binding is already in scope where the key is written.
+const left = Inventory(), right = Inventory();
+console.log("shared", left.template === right.template);
+console.log("static", left.template.root.constants.role === "inventory");
+console.log("initial", title === "1 available");
+const frame = () => panelFrame(Inventory, view).root.children[1].children[0].children[0];
+const initial = frame();
+console.log("first", initial.props.text);
+stock[1].count++;
+initial.props.click();
+console.log("next", frame().props.text);
 
-// =============================================================================
-// 5. RUN IT
-// =============================================================================
-
-function render(el, depth = 0) {
-  const pad = '  '.repeat(depth);
-  const attrs = Object.keys(el.props)
-    .map((k) => ` ${k}=${JSON.stringify(el.props[k])}`).join('');
-  const key = el.key === undefined ? '' : ` (key ${el.key})`;
-  const lines = [`${pad}<${el.type}${attrs}>${key}`];
-  for (const child of el.children) {
-    lines.push(typeof child === 'string' ? `${pad}  ${JSON.stringify(child)}` : render(child, depth + 1));
-  }
-  return lines.join('\n');
-}
-
-const character = createSignal(1);
-const items = [
-  { id: 'a', kind: 'weapon', icon: 'sword', qty: 1 },
-  { id: 'b', kind: 'potion', icon: 'flask', qty: 3 },
-  { id: 'c', kind: 'armor', icon: 'shield', qty: 0 },
-];
-
-const tree = Inventory({
-  items, character, capacity: 8, showEmpty: true,
-});
-
-console.log('--- initial tree ---');
-console.log(render(tree));
-
-// Each static subtree is a `constant { }`, allocated once per SITE for the life
-// of the realm - so repeated calls build trees over the same templates.
-const a = Inventory({ items, character, capacity: 8, showEmpty: true });
-const b = Inventory({ items, character, capacity: 8, showEmpty: true });
-console.log('');
-console.log('--- checks ---');
-console.log('two renders, same shape :', render(a) === render(b));
-console.log('weapon slot has count   :', render(a).indexOf('count=1') >= 0);
-console.log('zero-qty item filtered  :', render(a).indexOf('shield') === -1);
-
-// A signal drives the controllers: changing it rebuilds only what reads it.
-console.log('');
-console.log('--- character 1 -> 2, matchAll re-evaluates ---');
-console.log('before:', render(tree).indexOf('"red"') >= 0 ? 'red' : 'none');
-character.set(2);
-console.log('after :', render(tree).indexOf('"amber"') >= 0 ? 'amber' : 'none');
+export const first = mountPanel(Inventory, effect, view);
+export const second = mountPanel(Inventory, effect, view);

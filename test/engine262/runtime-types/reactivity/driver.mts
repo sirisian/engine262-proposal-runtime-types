@@ -90,7 +90,7 @@ export class TestHost {
       FinishLoadingImportedModule(referrer, request, payload, compile(request.Specifier));
     };
     const main = compile(entry);
-    if (main.Type === 'throw') throw new Error(String(main.Value));
+    if (main.Type === 'throw') throw new Error((main.Value as { HostDefinedMessageString?: string }).HostDefinedMessageString ?? String(main.Value));
     let complete = false;
     let error;
     // Keep the embedding context until evaluateModule returns. Its automatic

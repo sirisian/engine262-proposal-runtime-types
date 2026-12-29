@@ -18,7 +18,7 @@ test('isolated fixture inventory and observation requirements', () => {
   expect(manifest.version).toBe(1);
   expect(corpus.version).toBe(1);
   expect(new Set(corpus.cases.map((c) => c.id)).size).toBe(corpus.cases.length);
-  expect(corpus.cases).toHaveLength(33);
+  expect(corpus.cases).toHaveLength(40);
   for (const c of corpus.cases) {
     expect(c.clause).toMatch(/^sec-/u);
     expect(c.modes).toContain('automatic');
@@ -29,7 +29,7 @@ test('isolated fixture inventory and observation requirements', () => {
   const branches: string[] = [];
   for (const c of manifest.cases) {
     expect(c.input).toBe('src/' + c.id + '.rt.js');
-    expect(c.status).toBe(['autosave', 'bindings', 'bulk', 'cart', 'clock', 'cycle', 'feed', 'search'].includes(c.id) ? 'executable' : 'deferred');
+    expect(c.status).toBe(['addresses', 'autosave', 'bindings', 'bulk', 'cart', 'clock', 'cycle', 'dispatch', 'editor', 'feed', 'ledger', 'picker', 'search', 'todo'].includes(c.id) ? 'executable' : 'deferred');
     expect(c.clause).toMatch(/^sec-/u);
     expect(c.mode).toMatch(/^typed(?:\+jsx)?$/u);
     expect(c.steps.length).toBeGreaterThan(0);
@@ -48,7 +48,7 @@ test('isolated fixture inventory and observation requirements', () => {
   expect(branches.sort()).toEqual(['bindings', 'playlist']);
   expect(counts).toEqual({ smoke: 18, pattern: 87, application: 40 });
   expect(fixture('reactivity.js.txt')).toBe('export { memo, effect, Changes, isCycle, view } from "std:reactivity";\n');
-  expect(readdirSync(new URL('./fixtures/', import.meta.url)).sort()).toEqual(['cases.json', 'reactivity.js.txt', 'sampler-core.rt.js.txt', 'studio-core.rt.js.txt', ...files.keys()].sort());
+  expect(readdirSync(new URL('./fixtures/', import.meta.url)).sort()).toEqual(['cases.json', 'reactivity.js.txt', 'sampler-core.rt.js.txt', 'studio-core.rt.js.txt', 'layout.js.txt', 'view-types.rt.js.txt', 'render-trace.js.txt', ...files.keys()].sort());
   for (const [file, hash] of files) {
     expect(createHash('sha256').update(fixture(file)).digest('hex'), file).toBe(hash);
   }
@@ -62,12 +62,12 @@ for (const c of corpus.cases) {
   }
 }
 
-test('the existing captured JSX macro and demo run unchanged', async () => {
+test('the inventory demo loads its own preprocessor and evaluates captured inputs', async () => {
   const result = await observeModuleGraph({
     "main": `import "setup"; import "demo";
       const checks = lines.filter(parts => parts.length === 2).map(parts => parts[1]);
       if (JSON.stringify(checks) !== '[true,true,true,"red","amber"]') throw new Error("demo output");`,
-    "setup": 'globalThis.lines = []; globalThis.console = { log(...parts) { lines.push(parts); } };',
+    "setup": fixture('layout.js.txt') + '\n' + 'Object.assign(globalThis,{jsxTemplate,jsxCreate,jsxAttr,jsxEscape,panelFrame,mountPanel});globalThis.lines = []; globalThis.console = { log(...parts) { lines.push(parts); } };',
     "demo": fixture('demo.js.txt'),
     './jsx.js': fixture('macro.js.txt'),
   }, 'main', { timeoutMs: 60000 });

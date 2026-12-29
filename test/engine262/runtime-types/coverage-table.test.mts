@@ -128,3 +128,13 @@ test('reactivity.md combines bounded membership and receiver reads (#sec-reactiv
     out.push(members===start,checked);old.shift();out.push(members===start,checked);`);
   expect(h.sample()).toEqual([false, true, true, false, false]);
 });
+
+test('reactivity.md and examples/jsx.md preserve current row and lazy handler (#sec-reactive-queries, #sec-reactive-captured-views)', async () => {
+  const { mount } = await import('./reactivity/driver.mts');
+  const h = mount(`const a=[{id:"x",label:"a"},{id:"x",label:"b"}];let calls=0;
+    const rows=view(a).distinctBy(x=>x.id);
+    @memo const control={text:rows[0].label,click:()=>{calls++;return rows[0].id}};
+    const saved=control.click;out.push(control.text);a.shift();
+    out.push(control.text,calls,saved(),calls);`);
+  expect(h.sample()).toEqual(['a', 'b', 0, 'x', 1]);
+});

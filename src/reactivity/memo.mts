@@ -11,7 +11,7 @@ export function isCycle(value: Value) {
   return cycles.has(value);
 }
 
-function cycle() {
+export function cycle() {
   const failure = Throw.TypeError('$1', Value('Cyclic memo evaluation'));
   cycles.add(failure.Value);
   if (failure.Value instanceof ObjectValue) X(CreateDataProperty(failure.Value, Value('name'), Value('ReactiveCycleError')));
@@ -35,6 +35,7 @@ export class Memo extends Reader {
   }
 
   mark(m: GCMarker) {
+    this.inputs.forEach((_, input) => m(input));
     m(this.context);
     m(this.outcome?.Value);
     this.frame?.forEach((value) => m(value));

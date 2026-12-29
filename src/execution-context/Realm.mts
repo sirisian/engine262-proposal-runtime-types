@@ -344,7 +344,6 @@ export function CreateIntrinsics(realmRec: Realm) {
 
   AddRestrictedFunctionProperties(intrinsics['%Function.prototype%'], realmRec);
 
-  if (surroundingAgent.feature('runtime-types')) rememberOperations(realmRec);
   RememberLibraryOperations(realmRec);
   RememberWhereLibrary(realmRec);
   RememberFragmentBuiltIns(realmRec);
@@ -395,6 +394,7 @@ export function SetDefaultGlobalBindings(realmRec: Realm) {
     // extension's deferred remainder.
     bootstrapRangeIteratorPrototype(realmRec);
     bootstrapRangePrototype(realmRec);
+    rememberOperations(realmRec);
     // proposal-runtime-types (rational.md): the rational value type and its global.
     bootstrapRationalPrototype(realmRec);
     bootstrapRational(realmRec);

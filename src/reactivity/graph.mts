@@ -23,6 +23,9 @@ export class Reader extends Fact {
     this.inputs.clear();
   }
 
+  // A second input can change while an owner is already queued.
+  notified(_fact: Fact) {}
+
   invalidate() {
     this.stale = true;
   }
@@ -35,9 +38,12 @@ export function publish(fact: Fact) {
     for (const edge of current.readers) {
       const reader = edge.deref();
       if (!reader) current.release(edge);
-      else if (!reader.stale) {
-        reader.invalidate();
-        work.push(reader);
+      else {
+        reader.notified(current);
+        if (!reader.stale) {
+          reader.invalidate();
+          work.push(reader);
+        }
       }
     }
   }
@@ -48,6 +54,9 @@ export function publish(fact: Fact) {
 export class Graph {
   private next = 0;
   private readonly stack: Reader[] = [];
+  // Transfer subscriptions across a refresh. Dropping the last edge at
+  // entry would close a shared cursor before the same reader reopens it.
+  private readonly previous = new Map<Reader, Reader['inputs']>();
   current?: Reader;
 
   get unresolved() {
@@ -70,7 +79,10 @@ export class Graph {
 
   enter(node: Reader) {
     const parent = this.current;
-    node.detach();
+    if (node.inputs.size) {
+      this.previous.set(node, new Map(node.inputs));
+      node.inputs.clear();
+    }
     node.stale = false;
     node.index = this.next++;
     node.low = node.index;
@@ -82,6 +94,11 @@ export class Graph {
 
   leave(node: Reader, parent: Reader | undefined): boolean {
     this.current = parent;
+    const old = this.previous.get(node);
+    if (old) {
+      this.previous.delete(node);
+      for (const [fact, edge] of old) fact.release(edge);
+    }
     if (node.low < node.index) {
       if (parent) parent.low = Math.min(parent.low, node.low);
       return true;
