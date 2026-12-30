@@ -66,7 +66,7 @@ export function ValidateArrayMutation(object: ObjectValue, plan: ArrayMutationPl
 }
 
 /** Geometry uses the owner's coordinates, even for a method borrowed by a span. */
-export function beginMutation(receiver: ObjectValue, method: Method, start: number, removed: number, inserted: number) {
+export function beginMutation(receiver: ObjectValue, method: Method, start: number, removed: number, inserted: number, hasComparator = false) {
   const window = ArraySpanBackingOf(receiver);
-  return trackMutation(window?.Source ?? receiver, method, start + (window?.Offset ?? 0), removed, inserted);
+  return trackMutation(window?.Source ?? receiver, method, start + (window?.Offset ?? 0), removed, inserted, hasComparator);
 }

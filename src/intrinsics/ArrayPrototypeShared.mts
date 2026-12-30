@@ -51,7 +51,8 @@ import {
 // %TypedArray.prototype%.
 
 /** https://tc39.es/ecma262/#sec-sortindexedproperties */
-export function* SortIndexedProperties(obj: ObjectValue, len: number, SortCompare: (x: Value, y: Value) => ValueEvaluator<NumberValue>, holes: 'skip-holes' | 'read-through-holes', order?: number[]): PlainEvaluator<Value[]> {
+export function* SortIndexedProperties(obj: ObjectValue, len: number, SortCompare: (x: Value, y: Value) => ValueEvaluator<NumberValue>,
+  holes: 'skip-holes' | 'read-through-holes', prepareOrder?: (items: Value[]) => number[] | undefined): PlainEvaluator<Value[]> {
   const items: Value[] = [];
   let k = 0;
   while (k < len) {
@@ -72,26 +73,28 @@ export function* SortIndexedProperties(obj: ObjectValue, len: number, SortCompar
   let completion: ValueCompletion<NumberValue> = NormalCompletion(Value(0));
   // Carry exact input positions through the same stable sort. This also
   // distinguishes duplicate occurrences of a single reference.
-  const sortable: Value[] = order ? items.map((_, index) => F(index)) : items;
-  yield* sort(sortable, function* sort(a, b): PlainEvaluator<number> {
+  const order = prepareOrder?.(items);
+  function* compare(a: Value, b: Value): PlainEvaluator<number> {
     if (completion instanceof ThrowCompletion) {
       return 0;
     }
     Assert(a && b && true);
-    completion = order ? yield* SortCompare(items[R(a as NumberValue)], items[R(b as NumberValue)]) : yield* SortCompare(a, b);
+    completion = yield* SortCompare(a, b);
     if (completion instanceof ThrowCompletion) {
       return 0;
     }
     return R(X(completion));
-  });
+  }
+  if (order) {
+    for (let index = 0; index < items.length; index += 1) order.push(index);
+    yield* sort(order, (a, b) => compare(items[a], items[b]));
+  } else {
+    yield* sort(items, compare);
+  }
   if (completion instanceof ThrowCompletion) {
     return completion;
   }
-  if (order) {
-    for (const index of sortable) order.push(R(index as NumberValue));
-    return order.map((index) => items[index]);
-  }
-  return items;
+  return order ? order.map((index) => items[index]) : items;
 }
 
 // #sec-intrinsic-array-contracts. Carry the evaluated occurrence to the

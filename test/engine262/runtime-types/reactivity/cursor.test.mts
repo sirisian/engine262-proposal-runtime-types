@@ -280,3 +280,63 @@ test.each([false, true])('a stable sort inside an offset window permutes only th
   cursor.close();
   expect(cursorStats(a)).toMatchObject({ edges: 0, runs: 0, bytes: 0 });
 });
+
+test('the first projection and journal can join during a stable sort of a typed window', () => {
+  const h = mount(`const a:[].<uint8>=[8,3,1,3,2,9];const w=a.window.<4>(1);
+    const q=view(a).map(n=>({n}));let before;let j;
+    w.sort((x,y)=>{
+      if(!before){before=q.snapshot();j=Changes.open(a);}
+      return Number(x)-Number(y);
+    });
+    const fields=j.baseline.definitions[0].fields;
+    const edits=j.next().edits;
+    out.push(q.snapshot().map(row=>before.indexOf(row)),edits.length,edits[0].kind,edits[0].start,
+      edits[0].inserted.map(slot=>fields.findIndex(s=>s.placement===slot.placement)),j.next()===undefined);
+    j.close();`);
+  expect(h.sample()).toEqual([[0, 2, 4, 1, 3, 5], 1, 'SpliceOperation', 1, [2, 4, 1, 3], true]);
+});
+
+test('a default comparison or species lookup can observe a row before the first write', () => {
+  const h = mount(`let key;const a=[{toString(){key=q[0];return "z";}},{toString(){return "a";}}];
+    const q=view(a).map(n=>({n}));a.sort();out.push(q[1]===key);
+    const b=[3,1,3,2];const rows=view(b).map(n=>({n}));let row;
+    b.constructor={get [Symbol.species](){row=rows[2];return Array;}};
+    b.splice(0,1);out.push(rows[1]===row,rows[1].n);`);
+  expect(h.sample()).toEqual([true, true, 3]);
+});
+
+test('opening and closing a persistent reader during comparison leaves earlier projections intact', () => {
+  const h = mount(`const a=[3,1,2];const q=view(a).map(n=>({n}));const row=q[0];
+    @memo const count=q.length;
+    a.sort((x,y)=>{const n=count;return x-y;});out.push(row===q[2]);
+    const b=[3,1,2];const r=view(b).map(n=>({n}));const other=r[0];
+    const off=effect(()=>r.length,()=>{});
+    globalThis.run=()=>{b.sort((x,y)=>{off();return x-y;});out.push(other===r[2]);};`);
+  h.drain();
+  h.command('run()');
+  expect(h.sample()).toEqual([true, true]);
+});
+
+test('a nested reinsertion before the first read still interrupts the outer sort', () => {
+  const h = mount(`const a=[3,1,3,2];const q=view(a).map(n=>({n}));let row;
+    a.sort((x,y)=>{if(!row){a.splice(0,1,3);row=q[0];}return x-y;});
+    out.push(q[2]===row,q[2].n);`);
+  expect(h.sample()).toEqual([false, 3]);
+});
+
+test('late observation across merged sort runs keeps duplicate positions without replaying comparisons', () => {
+  const h = mount(`const a=Array.from({length:65},(_,i)=>(i*37)%11);
+    const expected=[];const actual=[];
+    a.toSorted((x,y)=>{expected.push([x,y]);return x-y;});
+    const q=view(a).map(n=>({n}));let rows;
+    a.sort((x,y)=>{
+      actual.push([x,y]);
+      if(actual.length===40)rows=q.snapshot();
+      return x-y;
+    });
+    out.push(expected,actual,q.snapshot().map(row=>rows.indexOf(row)));`);
+  const [expected, actual, positions] = h.sample() as [number[][], number[][], number[]];
+  expect(actual).toEqual(expected);
+  const indices = Array.from({ length: 65 }, (_, i) => i);
+  expect(positions).toEqual(indices.sort((x, y) => (x * 37) % 11 - (y * 37) % 11));
+});

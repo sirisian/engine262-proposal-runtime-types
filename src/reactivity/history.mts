@@ -829,10 +829,6 @@ interface Write {
 }
 const ranges = new WeakMap<Scope, Write[]>();
 const interrupted = new WeakSet<Scope>();
-const versions = new WeakMap<ObjectValue, number>();
-export function historyVersion(owner: ObjectValue) {
-  return versions.get(owner);
-}
 export function recording(owner: ObjectValue) {
   return active !== 0 && byOwner.has(owner);
 }
@@ -840,7 +836,6 @@ export function recording(owner: ObjectValue) {
 function send(owner: ObjectValue, key: string, range?: Scope, copied = false) {
   const set = byOwner.get(owner);
   if (!set) return;
-  versions.set(owner, (versions.get(owner) ?? 0) + 1);
   const physical = identity();
   const group = groups.get(surroundingAgent) ?? identity();
   for (const journal of [...set]) journal.publish(owner, key, physical, group, range, copied);
@@ -889,7 +884,8 @@ export function finishHistory(scope: Scope, normal: boolean) {
   ranges.delete(scope);
   const { owner, origin, length, order } = scope;
   const { method, start, removed, inserted } = origin;
-  if (normal && scope.historyVersion === historyVersion(owner) && !interrupted.has(scope) && method !== 'copyWithin' && method !== 'fill' && method !== 'set'
+  if (normal && !scope.interfered && !scope.missedHistoryPrefix
+    && !interrupted.has(scope) && method !== 'copyWithin' && method !== 'fill' && method !== 'set'
     && length + inserted - removed === TupleBackingLength(owner) && start + removed <= length
     && (method !== 'sort' || order?.length === removed)) {
     send(owner, 'length', scope);

@@ -820,13 +820,13 @@ function* ArrayProto_sort([comparator = Value.undefined]: Arguments, { thisValue
   const obj = Q(ToObject(thisValue));
   const len = Q(yield* LengthOfArrayLike(obj));
   Q(ValidateArrayMutation(obj, { length: len, uniform: [{ start: 0, count: len }] }));
-  const order = beginMutation(obj, 'sort', 0, len, len);
+  const prepareOrder = beginMutation(obj, 'sort', 0, len, len, comparator !== Value.undefined);
   const ordered = useElementOrder(copyElementType(obj));
 
   const SortCompare = function* SortCompare(x: Value, y: Value) {
     return yield* CompareArrayElements(x, y, comparator, ordered);
   };
-  const sortedList = Q(yield* SortIndexedProperties(obj, len, SortCompare, 'skip-holes', order));
+  const sortedList = Q(yield* SortIndexedProperties(obj, len, SortCompare, 'skip-holes', prepareOrder));
   const itemCount = sortedList.length;
   let j = 0;
   while (j < itemCount) {

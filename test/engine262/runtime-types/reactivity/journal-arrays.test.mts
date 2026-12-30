@@ -164,3 +164,12 @@ test('descriptor boundaries extend a splice just far enough for forward and inve
   for (const [start, removed, inserted] of [reverse, unshift, shift]) apply([start, inserted, removed]);
   expect(copy).toEqual(base);
 });
+
+test('a silent comparison-time store keeps the exact permutation for an existing journal', () => {
+  const h = mount(`const a=[3,1,3,2];const j=Changes.open(a);let once=true;
+    a.sort((x,y)=>{if(once){once=false;a[1]=1;}return x-y;});
+    const edits=j.next().edits;
+    out.push(edits.length,edits[0].kind,edits[0].inserted.map(s=>s.placement),j.next()===undefined);
+    j.close();`);
+  expect(h.sample()).toEqual([1, 'SpliceOperation', [2, 4, 1, 3], true]);
+});

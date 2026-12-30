@@ -1,8 +1,8 @@
-import { recording, recordDefinition, finishHistory, historyBarrier, historyVersion } from './history.mts';
-import { activeSource, pendingEdit, finishEdit, gap, dataSlot, coverageLength } from './cursor.mts';
+import { recording, recordDefinition, finishHistory, historyBarrier } from './history.mts';
+import { type OrderedSource, activeSource, pendingEdit, finishEdit, gap, dataSlot, coverageLength } from './cursor.mts';
 import { capacity, changed, different, generation, inputsOf, keysChanged } from './collector.mts';
 import { publish } from './graph.mts';
-import { TupleBackingLength, JSStringValue, NumberValue, R, Value, surroundingAgent, type Descriptor, type ObjectValue, type PropertyKeyValue } from '#self';
+import { TupleBackingLength, JSStringValue, NumberValue, R, Value, surroundingAgent, type Descriptor, ObjectValue, supportsOrderedRead, type PropertyKeyValue } from '#self';
 
 // #sec-reactive-array-publication. The scalar graph is always synchronous.
 // A structural consumer can also distinguish an insertion from an equal
@@ -22,7 +22,6 @@ interface Entry {
 }
 const interests = new WeakMap<ObjectValue, Set<Entry[]>>();
 export interface Scope {
-  historyVersion?: number;
   historyLength?: number;
   owner: ObjectValue;
   origin: Origin;
@@ -32,10 +31,16 @@ export interface Scope {
   prefix: number;
   writes: number;
   order?: number[];
-  epoch?: object;
-  revision?: bigint;
+  outer?: Scope;
+  interfered?: boolean;
+  missedCursorPrefix?: boolean;
+  missedHistoryPrefix?: boolean;
 }
 const scopes = new WeakMap<object, Scope>();
+// Reader epochs can open and close inside a callback. Only a competing
+// write to this backing store invalidates the enclosing move.
+const writers = new WeakMap<ObjectValue, Scope>();
+let writing = 0;
 let count = 0;
 
 // Engine conformance hook only. No callbacks or language-visible objects at
@@ -62,21 +67,26 @@ export function observeArrayPublications(owner: ObjectValue) {
 
 // Each actual built-in invocation has its own context. A setter, index
 // conversion, comparator or nested method cannot impersonate its caller.
-export function trackMutation(owner: ObjectValue, method: Method, start: number, removed: number, inserted: number) {
-  const source = activeSource(owner);
+export function trackMutation(owner: ObjectValue, method: Method, start: number, removed: number, inserted: number, hasComparator = false) {
   // Keep the geometry through argument preparation. A callback can
   // establish the first journal even when there are no structural readers.
-  if (!interests.has(owner) && !source && !surroundingAgent.feature('runtime-types')) return;
+  if (!surroundingAgent.feature('runtime-types') && !interests.has(owner) && !activeSource(owner)) return;
   const origin: Origin = { method, start, removed, inserted, outcome: 'active' };
   const scope: Scope = { owner, origin, length: TupleBackingLength(owner),
-    epoch: source?.epoch, revision: source?.revision, historyVersion: historyVersion(owner),
+    outer: writers.get(owner),
     low: Infinity, high: -1, prefix: 0, writes: 0 };
   scopes.set(surroundingAgent.runningExecutionContext, scope);
-  if (method === 'sort' && (source || recording(owner))) {
+  writers.set(owner, scope);
+  writing += 1;
+  if (method !== 'sort') return;
+  // Collecting the items may itself have opened a reader. Comparison can
+  // do the same, including a default conversion that calls user code.
+  return (items: Value[]) => {
+    if (!activeSource(owner) && !recording(owner)
+      && !(supportsOrderedRead(owner) && (hasComparator || items.some((item) => item instanceof ObjectValue)))) return;
     scope.order = [];
     return scope.order;
-  }
-  return undefined;
+  };
 }
 
 export function mutationBarrier(context: object | undefined) {
@@ -89,6 +99,11 @@ export function endMutation(context: object, normal: boolean) {
   if (!scope) return;
   scope.origin.outcome = normal ? 'normal' : 'abrupt';
   scopes.delete(context);
+  writing -= 1;
+  if (scope.outer) {
+    writers.set(scope.owner, scope.outer);
+    if (scope.interfered) scope.outer.interfered = true;
+  } else writers.delete(scope.owner);
   finishHistory(scope, normal);
   const { owner, length, low, high, origin, prefix, writes, order } = scope;
   if (!writes || !finishEdit(owner, scope)) return;
@@ -101,7 +116,7 @@ export function endMutation(context: object, normal: boolean) {
   const size = TupleBackingLength(owner);
   // A successfully committed prefix of an equal-width splice is still
   // provable on throw. Never infer a move from a coincidentally equal row.
-  if (source.epoch !== scope.epoch || source.revision !== scope.revision) {
+  if (scope.interfered || scope.missedCursorPrefix) {
     // A nested store can change placements without changing the count.
     gap(owner);
   } else if (method === 'splice' && removed === inserted && prefix === writes) {
@@ -151,18 +166,20 @@ export function endShrink(owner: ObjectValue, previous: Descriptor) {
   publishDefinition(owner, key, previous, owner.properties.get(key));
 }
 
-function position(owner: ObjectValue, index: number, value: boolean, explicit: boolean) {
-  const source = activeSource(owner);
-  if (!source) return;
+function moves({ method, start, removed, inserted }: Origin, index: number) {
+  return method === 'shift' || method === 'unshift' || method === 'sort' || method === 'reverse'
+    || (method === 'splice' && (inserted !== removed || index < start + inserted));
+}
+
+function position(owner: ObjectValue, index: number, value: boolean, explicit: boolean, source: OrderedSource<Value>) {
   const scope = scopes.get(surroundingAgent.runningExecutionContext);
   if (scope?.owner !== owner && !explicit && value && index < TupleBackingLength(owner)) {
     gap(owner);
     return;
   }
   if (scope?.owner === owner) {
-    const { method, start, removed, inserted } = scope.origin;
-    const move = method === 'shift' || method === 'unshift' || method === 'sort' || method === 'reverse'
-      || (method === 'splice' && (inserted !== removed || index < start + inserted));
+    const { method, start, inserted } = scope.origin;
+    const move = moves(scope.origin, index);
     if (!value && !(move && explicit)) return;
     pendingEdit(owner, scope);
     scope.writes += 1;
@@ -211,17 +228,33 @@ export function publishDefinition(owner: ObjectValue, property: PropertyKeyValue
       && index >= scope.length - scope.origin.removed + scope.origin.inserted;
     dataSlot(owner, index, before, after, retiring);
   }
-  if (!inputs && !recording(owner) && !activeSource(owner) && (!count || !interests.has(owner))) return;
+  const writer = writing && (indexed || key === 'length') ? writers.get(owner) : undefined;
+  const history = recording(owner);
+  const ordered = activeSource(owner);
+  if (!writer && !inputs && !history && !ordered && (!count || !interests.has(owner))) return;
   if (key === 'length' && shrinking.has(owner)) return;
   const presence = !before || !after;
   const enumerable = before?.Enumerable !== after?.Enumerable;
   const value = presence || before.Getter !== after.Getter || different(before.Value, after.Value);
+  if (writer) {
+    const own = scopes.get(surroundingAgent.runningExecutionContext) === writer;
+    if (value || (own && indexed && explicit && moves(writer.origin, index))) {
+      const enclosing = own ? writer.outer : writer;
+      if (enclosing) enclosing.interfered = true;
+      // A reader joining after a prefix cannot apply the whole operation
+      // to its baseline, even when no earlier reader existed.
+      if (own) {
+        if (!ordered) writer.missedCursorPrefix = true;
+        if (!history) writer.missedHistoryPrefix = true;
+      }
+    }
+  }
   const descriptor = value || enumerable || before?.Writable !== after?.Writable
     || before?.Configurable !== after?.Configurable || before?.Setter !== after?.Setter || before?.Type !== after?.Type;
-  if ((descriptor || explicit) && recording(owner)) {
+  if ((descriptor || explicit) && history) {
     recordDefinition(owner, property, before, after, scopes.get(surroundingAgent.runningExecutionContext), shrinking.has(owner), indexed);
   }
-  if (indexed) position(owner, index, value, explicit);
+  if (indexed && ordered) position(owner, index, value, explicit, ordered);
   if (key === 'length' && value && before?.Value instanceof NumberValue && after?.Value instanceof NumberValue) {
     resize(owner, R(before.Value), R(after.Value));
   }

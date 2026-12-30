@@ -44,7 +44,6 @@ export class Occurrence extends Fact {
 
 class Occurrences {
   readonly slots = new Map<number, WeakRef<Occurrence>>();
-  revision = 0n;
   private last = -1;
   // A long-lived source can be read through many short-lived plans. A dead
   // slot must be reclaimable even if no further structural edit occurs.
@@ -72,7 +71,6 @@ class Occurrences {
   }
 
   commit(delta: Delta) {
-    this.revision += 1n;
     const { at = 0 } = delta;
     // Scalar replacements are published at their actual stores. Edits
     // beyond all reached positions (in particular pushes) require no scan.
@@ -137,15 +135,6 @@ export class OrderedSource<T> {
     this.load = load;
     this.covered = covered;
     this.flush = flush;
-  }
-
-  // Compare invocation baselines without flushing an in-progress edit.
-  get revision() {
-    return this.state?.revision ?? this.occurrences?.revision;
-  }
-
-  get epoch() {
-    return this.state?.identity ?? this.occurrences;
   }
 
   get active() {

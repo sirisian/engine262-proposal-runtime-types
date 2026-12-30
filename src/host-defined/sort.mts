@@ -50,7 +50,7 @@ function minRunLength(n: number) {
  * @param compare - Item comparison function.
  * @return The length of the run.
  */
-function* makeAscendingRun(array: Value[], lo: number, hi: number, compare: (x: Value, y: Value) => PlainEvaluator<number>): PlainEvaluator<number> {
+function* makeAscendingRun<T>(array: T[], lo: number, hi: number, compare: Comparer<T>): PlainEvaluator<number> {
   let runHi = lo + 1;
 
   if (runHi === hi) {
@@ -83,7 +83,7 @@ function* makeAscendingRun(array: Value[], lo: number, hi: number, compare: (x: 
  * @param lo - First element in the range (inclusive).
  * @param hi - Last element in the range.
  */
-function reverseRun(array: Value[], lo: number, hi: number) {
+function reverseRun<T>(array: T[], lo: number, hi: number) {
   hi--;
 
   while (lo < hi) {
@@ -103,7 +103,7 @@ function reverseRun(array: Value[], lo: number, hi: number) {
  * @param start - First element possibly out of order.
  * @param compare - Item comparison function.
  */
-function* binaryInsertionSort(array: Value[], lo: number, hi: number, start: number, compare: Comparer): PlainEvaluator {
+function* binaryInsertionSort<T>(array: T[], lo: number, hi: number, start: number, compare: Comparer<T>): PlainEvaluator {
   if (start === lo) {
     start++;
   }
@@ -173,7 +173,7 @@ function* binaryInsertionSort(array: Value[], lo: number, hi: number, start: num
  * @param compare - Item comparison function.
  * @return - The index where to insert value.
  */
-function* gallopLeft(value: Value, array: Value[], start: number, length: number, hint: number, compare: Comparer): PlainEvaluator<number> {
+function* gallopLeft<T>(value: T, array: T[], start: number, length: number, hint: number, compare: Comparer<T>): PlainEvaluator<number> {
   let lastOffset = 0;
   let maxOffset = 0;
   let offset = 1;
@@ -253,7 +253,7 @@ function* gallopLeft(value: Value, array: Value[], start: number, length: number
  * @param compare - Item comparison function.
  * @return - The index where to insert value.
  */
-function* gallopRight(value: Value, array: Value[], start: number, length: number, hint: number, compare: Comparer): PlainEvaluator<number> {
+function* gallopRight<T>(value: T, array: T[], start: number, length: number, hint: number, compare: Comparer<T>): PlainEvaluator<number> {
   let lastOffset = 0;
   let maxOffset = 0;
   let offset = 1;
@@ -325,7 +325,7 @@ function* gallopRight(value: Value, array: Value[], start: number, length: numbe
   return offset;
 }
 
-class TimSort {
+class TimSort<T> {
   minGallop = DEFAULT_MIN_GALLOPING;
 
   length = 0;
@@ -340,9 +340,9 @@ class TimSort {
 
   stackSize = 0;
 
-  tmp: Value[];
+  tmp: T[];
 
-  constructor(public array: Value[], public compare: Comparer) {
+  constructor(public array: T[], public compare: Comparer<T>) {
     this.length = array.length;
 
     if (this.length < 2 * DEFAULT_TMP_STORAGE_LENGTH) {
@@ -804,7 +804,7 @@ class TimSort {
   }
 }
 
-export type Comparer = (x: Value, y: Value) => PlainEvaluator<number>;
+export type Comparer<T = Value> = (x: T, y: T) => PlainEvaluator<number>;
 
 /**
  * Sort an array using TimSort.
@@ -812,7 +812,7 @@ export type Comparer = (x: Value, y: Value) => PlainEvaluator<number>;
  * @param array - The array to sort.
  * @param compare - Item comparison function.
  */
-export function* sort(array: Value[], compare: Comparer): PlainEvaluator {
+export function* sort<T>(array: T[], compare: Comparer<T>): PlainEvaluator {
   let lo = 0;
   const hi = array.length;
 
