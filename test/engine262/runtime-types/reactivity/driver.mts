@@ -73,7 +73,7 @@ export class TestHost {
   }
 
   /** Stop at module settlement, before dequeuing the first delivery. */
-  load(source: string, dependencies: Record<string, string> = {}, entry = 'main') {
+  load(source: string, dependencies: Record<string, string> = {}, entry = 'main', realm = this.realm) {
     setSurroundingAgent(this.agent);
     const sources: Record<string, string> = { './reactivity.js': fixture('reactivity.js.txt'), ...dependencies, [entry]: source };
     const modules = new Map<string, ReturnType<ManagedRealm['compileModule']>>();
@@ -81,7 +81,7 @@ export class TestHost {
       const cached = modules.get(key);
       if (cached) return cached;
       if (!Object.hasOwn(sources, key)) throw new Error('Unexpected host request for ' + key);
-      const compiled = this.realm.compileModule(sources[key], { specifier: key });
+      const compiled = realm.compileModule(sources[key], { specifier: key });
       modules.set(key, compiled);
       return compiled;
     };
@@ -95,9 +95,9 @@ export class TestHost {
     let error;
     // Keep the embedding context until evaluateModule returns. Its automatic
     // runOnce then leaves bootstrap and application jobs for our manual loop.
-    const pop = this.realm.pushTopContext();
+    const pop = realm.pushTopContext();
     try {
-      this.realm.evaluateModule(main.Value, undefined, (outcome) => {
+      realm.evaluateModule(main.Value, undefined, (outcome) => {
         const c = EnsureCompletion(outcome);
         complete = true;
         if (c.Type === 'throw') error = c.Value;

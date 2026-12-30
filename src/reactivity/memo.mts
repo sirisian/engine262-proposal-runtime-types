@@ -1,6 +1,5 @@
 import { currentTypeParameterFrame, popTypeParameterFrame, pushTypeParameterFrame } from '../type-system/runtime.mts';
-import { begin, end, session, sharedDomain, refused } from './collector.mts';
-import { Reader } from './graph.mts';
+import { ValidatingReader, begin, end, session, sharedDomain, refused } from './collector.mts';
 import {
   EnsureCompletion, Throw, Value, ObjectValue, surroundingAgent, CreateDataProperty, X,
   type GCMarker, type ValueEvaluator, type NormalCompletion, type ThrowCompletion,
@@ -20,7 +19,7 @@ export function cycle() {
 
 // Retain the declaration's lexical activation, receiver and specialization.
 // No suspended evaluator, promise capability or caller-owned generator is saved.
-export class Memo extends Reader {
+export class Memo extends ValidatingReader {
   private readonly context = surroundingAgent.runningExecutionContext.copy();
   private readonly frame = currentTypeParameterFrame();
   private readonly agent = surroundingAgent;
@@ -41,10 +40,25 @@ export class Memo extends Reader {
     this.frame?.forEach((value) => m(value));
   }
 
+  override validation() {
+    const before = this.outcome;
+    if (before?.Type !== 'normal' || !this.canValidate) return undefined;
+    const memo = this;
+    const version = this.failureVersion;
+    return function* validate() {
+      if (memo.agent !== surroundingAgent || memo.context.Realm !== surroundingAgent.currentRealmRecord
+          || memo.outcome !== before || memo.failureVersion !== version || memo.index >= 0) return false;
+      return !memo.stale || (yield* memo.unchanged());
+    };
+  }
+
   override invalidate() {
     super.invalidate();
-    this.outcome = undefined;
-    this.detach();
+    if (!this.canValidate || this.outcome?.Type !== 'normal') {
+      this.outcome = undefined;
+      this.resetProofs();
+      this.detach();
+    }
   }
 
   * pull(): ValueEvaluator {
@@ -54,7 +68,12 @@ export class Memo extends Reader {
     }
     session().graph.read(this);
     if (!this.stale) return this.outcome ?? cycle();
+    if (this.checking) return cycle();
+    if (this.outcome && (yield* this.unchanged())) return this.outcome;
 
+    const validationCycle = this.validationCycle;
+    this.outcome = undefined;
+    this.resetProofs();
     const saved = begin(this);
     const entry = this.context.copy();
     entry.TypeParameterFrame = this.frame;
@@ -67,9 +86,10 @@ export class Memo extends Reader {
     } finally {
       if (this.frame) popTypeParameterFrame();
       surroundingAgent.executionContextStack.pop(entry);
-      cyclic = end(this, saved);
+      cyclic = end(this, saved) || validationCycle;
     }
     if (cyclic && this.outcome.Type === 'normal') this.outcome = cycle();
+    if (!cyclic && this.outcome.Type === 'normal') this.remember();
     return this.outcome;
   }
 }

@@ -3,7 +3,7 @@ import type { TypeRecord } from '../type-system/records.mts';
 import { publishedReturnTypeOfFunction, SignatureTypeOf } from '../type-system/runtime.mts';
 import { ArrayViewBackingOf, StampTypedArray } from '../abstract-ops/array-view.mts';
 import { HasTypedArrayBacking, isArrayExoticObject, type ArrayBacking } from '../abstract-ops/array-objects.mts';
-import { Query, badQuery, placementPath, sameRow, type Operator, type Row, type Rows } from './queries.mts';
+import { Projection, Query, badQuery, sameRow, type Operator, type Row, type Rows } from './queries.mts';
 import { viewIndices, allowRead, begin, collecting, end, read, refused, sharedDomain } from './collector.mts';
 import { Reader } from './graph.mts';
 import { activeSource, readPosition, watchSource } from './cursor.mts';
@@ -25,7 +25,9 @@ interface Plan {
   source: ObjectValue;
   query?: Query;
   segments?: Value[];
-  projection?: { input: Value, fn: Value };
+  projection?: Projection;
+  sequence?: Query;
+  count?: Query;
   typed?: boolean;
   element?: TypeRecord;
   captures?: Value[];
@@ -37,6 +39,7 @@ interface Selection {
   source: ObjectValue;
   rows?: Rows;
   parts?: Selection[];
+  mapped?: { projection: Projection, input: Selection };
   start: bigint;
   count: bigint;
   limit: bigint;
@@ -98,7 +101,13 @@ function* select(receiver: Value, seen = new Map<Plan, Selection>()): PlainEvalu
   let rows: Rows | undefined;
   let parts: Selection[] | undefined;
   let size = 0n;
-  if (plan.segments) {
+  let mapped;
+  if (plan.projection) {
+    const input = Q(yield* select(plan.projection.input, seen));
+    observeCount(input);
+    size = input.count;
+    mapped = { projection: plan.projection, input };
+  } else if (plan.segments) {
     parts = [];
     const bound = plan.typed ? max : BigInt(Number.MAX_SAFE_INTEGER);
     for (const segment of plan.segments) {
@@ -117,13 +126,13 @@ function* select(receiver: Value, seen = new Map<Plan, Selection>()): PlainEvalu
     if (start > 0xFFFFFFFFn) start = 0xFFFFFFFFn;
   }
   const remaining = size > start ? size - start : 0n;
-  const page = { source, rows, parts, start, limit, count: limit < remaining ? limit : remaining };
+  const page = { source, rows, parts, mapped, start, limit, count: limit < remaining ? limit : remaining };
   seen.set(plan, page);
   return page;
 }
 
-function observeCount({ source, rows, parts, start, count, limit }: Selection) {
-  if (parts || rows || limit === 0n) return;
+function observeCount({ source, rows, parts, mapped, start, count, limit }: Selection) {
+  if (mapped || parts || rows || limit === 0n) return;
   if (!count) read(source, Number(start), 'bounds');
   else if (count === limit) read(source, Number(start + count - 1n), 'bounds');
   else read(source, 'length');
@@ -131,25 +140,76 @@ function observeCount({ source, rows, parts, start, count, limit }: Selection) {
 
 function reaches(page: Selection, position: bigint) {
   if (position < 0n || position >= page.limit) return false;
-  if (!page.rows && !page.parts && position <= 0xFFFFFFFFn) read(page.source, Number(page.start + position), 'bounds');
+  if (!page.mapped && !page.rows && !page.parts && position <= 0xFFFFFFFFn) read(page.source, Number(page.start + position), 'bounds');
   return position < page.count;
 }
 
-function locate(page: Selection, index: bigint, prefix = ''): { page: Selection, position: number, prefix: string } {
+// Descend in exact coordinates. A segment qualifies its *output*. A
+// projection inside a repeated segment therefore sees the original path.
+function* rowAt(page: Selection, index: bigint): PlainEvaluator<Row> {
   let at = page.start + index;
+  if (page.mapped) {
+    const input = Q(yield* rowAt(page.mapped.input, at));
+    return yield* page.mapped.projection.apply(input);
+  }
   if (page.parts) {
     for (const [i, part] of page.parts.entries()) {
-      if (at < part.count) return locate(part, at, prefix + 'c' + i + ':');
+      if (at < part.count) {
+        const row = Q(yield* rowAt(part, at));
+        return { ...row, path: `c${i}:${row.path}` };
+      }
       at -= part.count;
     }
-    throw new RangeError('Inconsistent live view count');
+    return bounds();
   }
-  return { page, position: Number(at), prefix };
+  const position = Number(at);
+  if (page.rows) return page.rows[position];
+  const cursor = activeSource(page.source);
+  const occurrence = cursor?.occurrence(position);
+  if (cursor && !occurrence) return refused();
+  readPosition(page.source, position);
+  const value = Q(yield* Get(page.source, Value(String(position))));
+  return { path: occurrence?.path ?? `local.${position}`, value, origins: occurrence ? [occurrence] : [] };
 }
 
-function* element(selection: Selection, index: bigint): ValueEvaluator {
-  const { page, position } = locate(selection, index);
-  if (page.rows) return yield* CopyValueClassInstance(page.rows[position].value);
+function derived(plan: Plan) {
+  return !!(plan.query || plan.segments || plan.projection);
+}
+
+// Each position read has its own demand, including a miss. Keep this
+// reader on the consuming edge, never in an unbounded plan-wide index map.
+function* positionOf(receiver: Value, index: bigint): PlainEvaluator<Rows> {
+  const page = Q(yield* select(receiver));
+  let k = index;
+  if (k < 0n) {
+    observeCount(page);
+    k += page.count;
+  }
+  if (!reaches(page, k)) return [];
+  const row = Q(yield* rowAt(page, k));
+  return [row];
+}
+
+function* element(receiver: Value, index: bigint): PlainEvaluator<Value | undefined> {
+  const plan = plans.get(receiver);
+  if (!plan || plan.realm !== surroundingAgent.currentRealmRecord || sharedDomain()) return invalid();
+  if (derived(plan)) {
+    const selection = new Query(() => positionOf(receiver, index), 'range');
+    const row = Q(yield* pull(selection)).rows[0];
+    return row ? yield* CopyValueClassInstance(row.value) : undefined;
+  }
+  const page = Q(yield* select(receiver));
+  let k = index;
+  if (k < 0n) {
+    observeCount(page);
+    k += page.count;
+  }
+  if (!reaches(page, k)) return undefined;
+  return yield* direct(page, k);
+}
+
+function* direct(page: Selection, index: bigint): ValueEvaluator {
+  const position = Number(page.start + index);
   readPosition(page.source, position);
   const item = Q(yield* Get(page.source, Value(String(position))));
   return yield* CopyValueClassInstance(item);
@@ -158,14 +218,9 @@ function* element(selection: Selection, index: bigint): ValueEvaluator {
 function lookup(relative: boolean): NativeSteps {
   return function* lookupIndex(args, { thisValue }): ValueEvaluator {
     if (args.length !== 1) return invalid();
-    let k = Q(exact(args[0]!, relative));
-    const page = Q(yield* select(thisValue));
-    if (k < 0n) {
-      observeCount(page);
-      k += page.count;
-    }
-    if (!reaches(page, k)) return relative ? Value.undefined : bounds();
-    return yield* element(page, k);
+    const k = Q(exact(args[0]!, relative));
+    const item = Q(yield* element(thisValue, k));
+    return item ?? (relative ? Value.undefined : bounds());
   };
 }
 
@@ -176,7 +231,10 @@ function native(name: string | PropertyKeyValue, length: number, steps: NativeSt
 }
 
 function make(proto: ObjectValue, plan: Plan) {
-  const result = OrdinaryObjectCreate(proto, ['HostCapturedValues']) as ObjectValue & { HostCapturedValues?: Value[] };
+  const result = OrdinaryObjectCreate(proto, ['HostCapturedValues', 'Projection']) as ObjectValue & {
+    HostCapturedValues?: Value[], Projection?: Projection,
+  };
+  result.Projection = plan.projection;
   result.HostCapturedValues = [plan.source, ...plan.captures ?? [], ...plan.ranges.map((r) => r.offset), plan.index];
   plans.set(result, plan);
   viewIndices.set(result, plan.index);
@@ -190,7 +248,7 @@ function eligible(owner: Value): owner is ObjectValue {
 }
 
 function elementType(plan: Plan) {
-  return plan.query || plan.segments ? plan.element : (plan.source as ArrayBacking).TypedElement;
+  return derived(plan) ? plan.element : (plan.source as ArrayBacking).TypedElement;
 }
 
 function* pull(query: Query) {
@@ -206,31 +264,43 @@ function* pull(query: Query) {
   }
 }
 
-function* project(receiver: Value): PlainEvaluator<Rows> {
+function* extract(receiver: Value): PlainEvaluator<Rows> {
   const page = Q(yield* select(receiver));
   if (page.count > 0xFFFFFFFFn) return bounds();
   if (page.rows) return page.rows.slice(Number(page.start), Number(page.start + page.count));
   observeCount(page);
   const rows: Row[] = [];
   for (let i = 0n; i < page.count; i += 1n) {
-    const { page: part, prefix, position } = locate(page, i);
-    if (part.rows) {
-      const row = part.rows[position];
-      rows.push({ path: prefix + row.path, value: row.value });
-      continue;
-    }
-    const cursor = activeSource(part.source);
-    const placement = cursor?.placement(position);
-    if (cursor && !placement) return refused();
-    const path = prefix + (placement ? placementPath(placement.epoch, placement.ordinal) : `local.${i}`);
-    const value = Q(yield* element(page, i));
-    rows.push({ path, value });
+    rows.push(Q(yield* rowAt(page, i)));
   }
   return rows;
 }
 
+function* project(receiver: Value): PlainEvaluator<Rows> {
+  const plan = plans.get(receiver);
+  if (!plan || plan.realm !== surroundingAgent.currentRealmRecord || sharedDomain()) return invalid();
+  if (!derived(plan)) return yield* extract(receiver);
+  // Only a full demand reaches this path. Never materialize an intermediate
+  // map or concatenation just to inspect its count or one of its elements.
+  plan.sequence ??= plan.query && !plan.ranges.length ? plan.query : new Query(() => extract(receiver), 'range');
+  return Q(yield* pull(plan.sequence)).rows;
+}
+
+function* countOf(receiver: Value, plan: Plan): ValueEvaluator {
+  const page = Q(yield* select(receiver));
+  observeCount(page);
+  const typed = derived(plan) ? plan.typed : HasTypedArrayBacking(page.source);
+  const count = page.count > BigInt(Number.MAX_SAFE_INTEGER) ? page.count : Number(page.count);
+  return typed ? new TypedNumberValue(count, INDEX_TYPE) : F(Number(count));
+}
+
 export function queryStats(view: Value) {
-  return plans.get(view)?.query?.stats();
+  const plan = plans.get(view);
+  if (!plan) return undefined;
+  if (!plan.projection) return (plan.sequence ?? plan.query)?.stats();
+  const stats = plan.sequence?.stats();
+  return { cells: plan.projection.cells.size, readers: stats?.readers ?? 0, evaluations: plan.projection.evaluations,
+    rows: stats?.rows ?? 0, indexed: false };
 }
 
 // Host-only ordered pull. Deltas are sequential in result coordinates.
@@ -314,28 +384,35 @@ export function createView() {
   }
 
   const length = native('get length', 0, function* length(_args, { thisValue }): ValueEvaluator {
-    const page = Q(yield* select(thisValue));
-    observeCount(page);
-    const plan = plans.get(thisValue)!;
-    const typed = plan.query || plan.segments ? plan.typed : HasTypedArrayBacking(page.source);
-    const count = page.count > BigInt(Number.MAX_SAFE_INTEGER) ? page.count : Number(page.count);
-    return typed ? new TypedNumberValue(count, INDEX_TYPE) : F(Number(count));
+    const plan = plans.get(thisValue);
+    if (!plan || plan.realm !== realm || sharedDomain()) return invalid();
+    if (!derived(plan)) return yield* countOf(thisValue, plan);
+    plan.count ??= new Query(function* count(): PlainEvaluator<Rows> {
+      return [{ path: 'length', origins: [], value: Q(yield* countOf(thisValue, plan)) }];
+    }, 'range');
+    return Q(yield* pull(plan.count)).rows[0].value;
   });
   X(DefinePropertyOrThrow(proto, Value('length'), Descriptor({ Getter: length, Configurable: Value.false })));
 
   method(Value('at'), 1, lookup(true));
   method(Value('snapshot'), 0, function* snapshot(args, { thisValue }): ValueEvaluator {
     if (args.length) return invalid();
-    const page = Q(yield* select(thisValue));
-    observeCount(page);
-    if (page.count > 0xFFFFFFFFn) return bounds();
+    const plan = plans.get(thisValue);
+    if (!plan || plan.realm !== realm || sharedDomain()) return invalid();
     const items: Value[] = [];
-    for (let k = 0n; k < page.count; k += 1n) {
-      const item = Q(yield* element(page, k));
-      items.push(item);
+    if (derived(plan)) {
+      const rows = Q(yield* project(thisValue));
+      for (const row of rows) {
+        items.push(Q(yield* CopyValueClassInstance(row.value)));
+      }
+    } else {
+      const page = Q(yield* select(thisValue));
+      observeCount(page);
+      for (let k = 0n; k < page.count; k += 1n) {
+        items.push(Q(yield* direct(page, k)));
+      }
     }
     const result = CreateArrayFromList(items);
-    const plan = plans.get(thisValue)!;
     const type = elementType(plan);
     if (type) StampTypedArray(result, type);
     return result;
@@ -346,9 +423,8 @@ export function createView() {
     const closure = function* values(): YieldEvaluator {
       let k = 0n;
       while (true) {
-        const page = Q(yield* select(thisValue));
-        if (!reaches(page, k)) return Value.undefined;
-        const item = Q(yield* element(page, k));
+        const item = Q(yield* element(thisValue, k));
+        if (item === undefined) return Value.undefined;
         k += 1n;
         Q(yield* GeneratorYield(CreateIteratorResultObject(item, Value.false)));
       }
@@ -365,25 +441,9 @@ export function createView() {
       const start = arity === 1 ? F(0) : args[0]!;
       if (!IsCallable(start)) Q(exact(start));
       const width = Q(exact(args[arity - 1]!));
-      return narrow(plan, { offset: start, width });
+      return make(proto, { ...plan, ranges: [...plan.ranges, { offset: start, width }],
+        count: undefined, sequence: undefined });
     });
-  }
-  function narrow(plan: Plan, range: Range): ObjectValue {
-    // A projection preserves cardinality and order, so the callback need
-    // only run for the demanded range. A global filter cannot do this.
-    if (plan.projection) {
-      const { input, fn } = plan.projection;
-      const part = narrow(plans.get(input)!, range);
-      const query = new Query(() => project(part), 'map', fn);
-      return make(proto, { ...plan, query, projection: { input: part, fn }, captures: [part, fn] });
-    }
-    const ranged = make(proto, { ...plan, ranges: [...plan.ranges, range] });
-    if (!plan.query) return ranged;
-    // Validate the selected sequence on its own. An edit
-    // outside the visible page can change the filter output but no UI input.
-    const query = new Query(() => project(ranged), 'range');
-    return make(proto, { source: plan.source, index, realm, query, ranges: [],
-      captures: [ranged], typed: plan.typed, element: plan.element });
   }
   // Keep shared indexes by the identity of both the right sequence and
   // its key selector. A differently filtered source has a different index.
@@ -414,7 +474,7 @@ export function createView() {
       const captures: Value[] = [thisValue, ...args as Value[]];
       let query;
       let type = elementType(plan);
-      let typed = plan.query || plan.segments ? plan.typed : HasTypedArrayBacking(plan.source);
+      let typed = derived(plan) ? plan.typed : HasTypedArrayBacking(plan.source);
       if (op === 'concat' || op === 'prepend') {
         if (op === 'prepend' && args.length !== 1) return invalid();
         for (const input of args) {
@@ -423,7 +483,7 @@ export function createView() {
           const other = plans.get(part)!;
           const element = elementType(other);
           type = type && element ? joinTypes(type, element) : undefined;
-          typed = typed || (other.query || other.segments ? other.typed : HasTypedArrayBacking(other.source));
+          typed = typed || (derived(other) ? other.typed : HasTypedArrayBacking(other.source));
           captures.push(part);
           if (op === 'concat') inputs.push(part);
           else inputs.unshift(part);
@@ -439,7 +499,7 @@ export function createView() {
         else if (args.length === 2 && other.query?.unique && !other.ranges.length) table = other.query;
         if (!table) return invalid();
         type = elementType(other);
-        typed = typed || (other.query || other.segments ? other.typed : HasTypedArrayBacking(other.source));
+        typed = typed || (derived(other) ? other.typed : HasTypedArrayBacking(other.source));
         captures.push(right);
         query = new Query(() => project(thisValue), op, args[1], undefined, table);
       } else {
@@ -450,12 +510,13 @@ export function createView() {
           const signature = SignatureTypeOf(args[0]! as ObjectValue);
           type = publishedReturnTypeOfFunction(args[0])
             ?? (signature.Kind === 'function' && signature.Signatures.length === 1 ? signature.Signatures[0].Return : undefined) ?? undefined;
+          const projection = new Projection(thisValue, args[0]!);
+          return make(proto, { realm, index, source: plan.source, ranges: [], typed, element: type, captures, projection });
         }
         query = op === 'indexBy' ? indexed(thisValue, args[0]!)
           : new Query(() => project(thisValue), op, args[0], args[1]);
       }
-      const projection = op === 'map' ? { input: thisValue, fn: args[0]! } : undefined;
-      return make(proto, { realm, index, source: plan.source, ranges: [], query, typed, element: type, captures, projection });
+      return make(proto, { realm, index, source: plan.source, ranges: [], query, typed, element: type, captures });
     });
   }
   for (const op of ['concat', 'prepend', 'map', 'filter', 'sortBy', 'distinctBy', 'indexBy', 'lookupBy'] as const) {
@@ -464,8 +525,12 @@ export function createView() {
   method(Value('has'), 1, function* has(args, { thisValue }): ValueEvaluator {
     const plan = plans.get(thisValue);
     if (!plan?.query?.unique || plan.ranges.length || plan.realm !== realm || sharedDomain() || args.length !== 1) return badQuery();
-    const table = Q(yield* pull(plan.query)).index!;
-    return table.find(args[0]!) ? Value.true : Value.false;
+    const index = plan.query;
+    const membership = new Query(function* hasKey(): PlainEvaluator<Rows> {
+      const table = Q(yield* index.pull()).index!;
+      return [{ path: 'has', origins: [], value: Value(!!table.find(args[0]!)) }];
+    }, 'range');
+    return Q(yield* pull(membership)).rows[0].value;
   });
   X(proto.PreventExtensions());
   return native('view', 1, (args) => {

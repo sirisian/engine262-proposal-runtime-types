@@ -3,7 +3,7 @@ import { Fact, Reader, publish } from './graph.mts';
 import { begin, end, external, inputsOf, read, session, sharedDomain } from './collector.mts';
 import { supportsOrderedRead, TupleBackingLength, Call, EnsureCompletion, skipDebugger, surroundingAgent, Value, type ObjectValue, type Descriptor } from '#self';
 
-// #sec-reactive-cursors. No journal, value copies or per-position table.
+// #sec-reactive-cursors. No journal, value copies or dense position table.
 // The delta suffix only transports coordinates. Missing a suffix requires
 // a fresh baseline, never a reconstruction from equal values.
 export type Delta =
@@ -34,10 +34,92 @@ function extent(value: number) {
   return value;
 }
 
+// The identity of an escaped mapping can outlive a cursor epoch. Keep only
+// reached occurrences, independent of the cursor's replay suffix. An array
+// must not own the projections, their callbacks or the projected objects.
+let nextOccurrence = 0n;
+export class Occurrence extends Fact {
+  readonly path = 's' + nextOccurrence++;
+}
+
+class Occurrences {
+  readonly slots = new Map<number, WeakRef<Occurrence>>();
+  revision = 0n;
+  private last = -1;
+  // A long-lived source can be read through many short-lived plans. A dead
+  // slot must be reclaimable even if no further structural edit occurs.
+  private readonly cleanup = new FinalizationRegistry<number>((index) => {
+    if (!this.slots.get(index)?.deref()) this.slots.delete(index);
+  });
+
+  at(index: number) {
+    let item = this.slots.get(index)?.deref();
+    if (!item) {
+      this.last = Math.max(this.last, index);
+      item = new Occurrence();
+      this.slots.set(index, new WeakRef(item));
+      this.cleanup.register(item, index, item);
+    }
+    return item;
+  }
+
+  clear() {
+    for (const ref of this.slots.values()) {
+      const item = ref.deref();
+      if (item) publish(item);
+    }
+    this.slots.clear();
+  }
+
+  commit(delta: Delta) {
+    this.revision += 1n;
+    const { at = 0 } = delta;
+    // Scalar replacements are published at their actual stores. Edits
+    // beyond all reached positions (in particular pushes) require no scan.
+    if (delta.kind === 'replace' || at > this.last) return;
+    const moved: [number, WeakRef<Occurrence>][] = [];
+    const inverse = new Map<number, number>();
+    if (delta.kind === 'order') {
+      delta.order.forEach((origin, i) => {
+        if (this.slots.has(at + origin)) inverse.set(origin, i);
+      });
+    }
+    for (const [index, ref] of this.slots) {
+      const item = ref.deref();
+      if (!item) {
+        this.slots.delete(index);
+        continue;
+      }
+      if (index < at) continue;
+      let dest = index;
+      if (delta.kind === 'splice') {
+        if (index < at + delta.removed) {
+          this.slots.delete(index);
+          this.cleanup.unregister(item);
+          publish(item);
+          continue;
+        }
+        dest += delta.inserted - delta.removed;
+      } else if (delta.kind === 'order') {
+        if (index < at + delta.order.length) dest = at + inverse.get(index - at)!;
+      } else if (index < at + delta.count) dest = at + delta.count - 1 - (index - at);
+      if (dest !== index) {
+        this.last = Math.max(this.last, dest);
+        this.slots.delete(index);
+        this.cleanup.unregister(item);
+        this.cleanup.register(item, dest, item);
+        moved.push([dest, ref]);
+      }
+    }
+    for (const [index, ref] of moved) this.slots.set(index, ref);
+  }
+}
+
 // The adapter guarantees stable data positions and reports commits
 // synchronously. The logical ten-million-row host uses this same protocol.
 export class OrderedSource<T> {
   private state?: Epoch;
+  private occurrences?: Occurrences;
   private users = 0;
   private reads = 0;
   private tokens = 0;
@@ -59,23 +141,31 @@ export class OrderedSource<T> {
 
   // Compare invocation baselines without flushing an in-progress edit.
   get revision() {
-    return this.state?.revision;
+    return this.state?.revision ?? this.occurrences?.revision;
   }
 
   get epoch() {
-    return this.state?.identity;
+    return this.state?.identity ?? this.occurrences;
   }
 
   get active() {
-    return this.users !== 0;
+    return this.users !== 0 || !!this.occurrences?.slots.size;
   }
 
-  placement(index: number) {
+  occurrence(index: number) {
     this.flush();
     const state = this.state;
     if (!state || index >= state.placements.size) return undefined;
     this.tokens += 1;
-    return { epoch: state.identity, ordinal: state.placements.extract(index, 1)[0] };
+    this.occurrences ??= new Occurrences();
+    return this.occurrences.at(index);
+  }
+
+  // A range of writes may include equal stores between changed elements.
+  // Only a change to this very placement invalidates its mapped value.
+  replaceOccurrence(index: number) {
+    const item = this.occurrences?.slots.get(index)?.deref();
+    if (item) publish(item);
   }
 
   visit() {
@@ -90,11 +180,17 @@ export class OrderedSource<T> {
     // Logical payload accounting in 64-bit words. Excludes object headers,
     // collector and allocator costs, which require production measurements.
     const bytes = this.state ? 8 * (4 + runs * 3 + this.users * 2 + suffix.length * 5 + indices) : 0;
-    return { runs, peak: this.peak, reads: this.reads, tokens: this.tokens, edges: this.users,
+    return { occurrences: this.occurrences?.slots.size ?? 0, runs, peak: this.peak, reads: this.reads, tokens: this.tokens, edges: this.users,
       opens: this.opens, closes: this.closes, retained: suffix.length, bytes };
   }
 
   gap() {
+    this.occurrences?.clear();
+    this.occurrences = undefined;
+    this.closeEpoch();
+  }
+
+  private closeEpoch() {
     if (this.state) {
       this.state.suffix.length = 0;
       this.state.placements = new Placements(0);
@@ -105,7 +201,10 @@ export class OrderedSource<T> {
 
   commit(delta: Delta) {
     const state = this.state;
-    if (!state) return;
+    if (!state) {
+      this.occurrences?.commit(delta);
+      return;
+    }
     const p = state.placements;
     if (delta.kind === 'splice') {
       if (extent(delta.at) > p.size || extent(delta.removed) > p.size - delta.at
@@ -123,6 +222,7 @@ export class OrderedSource<T> {
       if (extent(delta.at) > p.size || extent(delta.count) > p.size - delta.at) return this.gap();
       if (delta.kind === 'reverse') p.reverse(delta.at, delta.count);
     }
+    this.occurrences?.commit(delta);
     state.revision += 1n;
     this.peak = Math.max(this.peak, p.fragments);
     // Bound pending metadata even for a global permutation.
@@ -138,7 +238,7 @@ export class OrderedSource<T> {
     if (!this.covered()) throw new TypeError('Unsupported ordered source');
     const count = extent(this.size());
     if (this.state?.placements.size !== count) {
-      this.gap();
+      if (this.state) this.gap();
       this.state = { identity: {}, placements: new Placements(count), revision: 0n, suffix: [] };
       this.peak = Math.max(this.peak, this.state.placements.fragments);
     }
@@ -187,7 +287,7 @@ export class OrderedSource<T> {
         this.closes += 1;
         if (this.state !== state) return;
         this.users -= 1;
-        if (!this.users) this.gap();
+        if (!this.users) this.closeEpoch();
       },
     };
   }

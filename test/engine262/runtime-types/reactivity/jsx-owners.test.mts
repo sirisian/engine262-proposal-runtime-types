@@ -142,3 +142,35 @@ test('a promoted segment keeps its node, updates its consumed position and relea
   expect(h.sample('button.props.text')).toBe('fresh');
   h.command('ui.close()');
 });
+
+test('overlapping keyed projections retain focus and commands only for surviving occurrences', () => {
+  const h = panel('', `
+    const rows=[{id:1},{id:2},{id:3}];
+    const cards=renderView(rows).map(row=>({row}));
+    const picked=cards[1];
+    const draw=page=>@jsx {
+      <panel>
+        @for (const card of page) @key(card) {
+          <button text={card.row.id} click={()=>out.push(card===picked,card.row.id)} />;
+        }
+      </panel>;
+    };
+    const first=cards.take(2),second=cards.window(1,2);
+    globalThis.a=mountUI(()=>draw(first));globalThis.b=mountUI(()=>draw(second));
+    globalThis.move=()=>{rows.reverse();rows[1].id=42};
+    globalThis.remove=()=>rows.splice(1,1,rows[1]);
+    globalThis.current=()=>picked===cards[1];
+  `);
+  h.command(`globalThis.left=a.nodes("button")[1];globalThis.right=b.nodes("button")[0];
+    globalThis.click=right.events.click;globalThis.old=left.events.click;
+    b.select(right,0,0);a.close();move()`);
+  h.drain();
+  expect(h.sample('[old(),current(),right===b.nodes("button")[0],b.focus.node===right,right.props.text,click(),out]'))
+    .toEqual([false, true, true, true, 42, 2, [true, 42]]);
+  h.command('remove()');
+  h.drain();
+  expect(h.sample('[current(),click(),b.focus,right===b.nodes("button")[0],b.listeners]')).toEqual([false, false, null, false, 2]);
+  h.command('b.close()');
+  expect(h.sample('[a.listeners,b.listeners]')).toEqual([0, 0]);
+  expect(h.errors).toEqual([]);
+}, 120000);

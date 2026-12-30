@@ -169,11 +169,13 @@ function position(owner: ObjectValue, index: number, value: boolean, explicit: b
     scope.low = Math.min(scope.low, index);
     scope.high = Math.max(scope.high, index);
     if (index === start + scope.prefix && scope.prefix < inserted) scope.prefix += 1;
+    if (method === 'fill' || method === 'copyWithin' || method === 'set') source.replaceOccurrence(index);
     if (move) {
       const fact = inputsOf(owner)?.placement?.get(index);
       if (fact) publish(fact);
     }
   } else if (value && index < TupleBackingLength(owner)) {
+    source.replaceOccurrence(index);
     source.commit({ kind: 'replace', at: index, count: 1 });
   }
 }

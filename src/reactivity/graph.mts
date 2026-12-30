@@ -1,3 +1,5 @@
+import type { Evaluator } from '#self';
+
 // #sec-reactive-collection. A weak reverse edge cannot keep an abandoned
 // formula or its closed-over environment alive. The owner holds its inputs.
 export class Fact {
@@ -6,8 +8,9 @@ export class Fact {
   constructor(private readonly idle?: () => void) {}
 
   release(edge: WeakRef<Reader>) {
-    this.readers.delete(edge);
-    if (!this.readers.size) this.idle?.();
+    // Detaching a cyclic component can revisit this edge while closing
+    // its last reader. Only the transition to zero owns the cleanup.
+    if (this.readers.delete(edge) && !this.readers.size) this.idle?.();
   }
 }
 
@@ -17,6 +20,13 @@ export class Reader extends Fact {
   index = -1;
   low = -1;
   self = false;
+  failureVersion = 0n;
+
+  // Only an ordered dependency, or a memo holding a proof of one, can
+  // discharge a notification without evaluating the consuming expression.
+  validation(): (() => Evaluator<boolean>) | undefined {
+    return undefined;
+  }
 
   detach() {
     for (const [fact, edge] of this.inputs) fact.release(edge);
@@ -28,6 +38,20 @@ export class Reader extends Fact {
 
   invalidate() {
     this.stale = true;
+  }
+}
+
+// Invalidation only visits a stale reader once. A later *observed* failure
+// still breaks its proofs, even if a different reader repairs the query
+// before this reader is scheduled. Never retain the exception here.
+export function interrupted(reader: Reader) {
+  const work = new Set([reader]);
+  for (const current of work) {
+    current.failureVersion += 1n;
+    for (const edge of current.readers) {
+      const next = edge.deref();
+      if (next) work.add(next);
+    }
   }
 }
 
@@ -77,13 +101,15 @@ export class Graph {
     }
   }
 
-  enter(node: Reader) {
+  // Revalidating a reader follows its existing edges. It still participates
+  // in component discovery, since a callback may now read the checking memo.
+  enter(node: Reader, validating = false) {
     const parent = this.current;
-    if (node.inputs.size) {
+    if (!validating && node.inputs.size) {
       this.previous.set(node, new Map(node.inputs));
       node.inputs.clear();
     }
-    node.stale = false;
+    if (!validating) node.stale = false;
     node.index = this.next++;
     node.low = node.index;
     node.self = false;

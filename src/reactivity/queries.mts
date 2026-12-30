@@ -2,7 +2,7 @@ import { sort } from '../host-defined/sort.mts';
 import { SameType } from '../type-system/relations.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { begin, end, refused, session } from './collector.mts';
-import { Reader } from './graph.mts';
+import { interrupted, Reader, type Fact } from './graph.mts';
 import { cycle } from './memo.mts';
 import {
   BigIntValue, BooleanValue, Call, EnsureCompletion, CanonicalizeKeyedCollectionKey, CopyValueClassInstance, F, IsCallable, JSStringValue,
@@ -14,18 +14,12 @@ import {
 // application keys. A product records both partners and a sum its branch.
 export interface Row {
   path: string;
+  origins: readonly Fact[];
   value: Value;
 }
 export type Rows = readonly Row[];
 export type Project = () => PlainEvaluator<Rows>;
 export type Operator = 'map' | 'filter' | 'distinctBy' | 'indexBy' | 'sortBy' | 'lookupBy' | 'concat' | 'prepend';
-const epochs = new WeakMap<object, bigint>();
-let nextEpoch = 0n;
-export function placementPath(epoch: object, ordinal: bigint) {
-  if (!epochs.has(epoch)) epochs.set(epoch, nextEpoch++);
-  return `s${epochs.get(epoch)}.${ordinal}`;
-}
-
 export function badQuery() {
   return Throw.TypeError('$1', Value('Invalid live query, callback result or key domain'));
 }
@@ -42,26 +36,82 @@ class Cell extends Reader {
   input?: Value;
   output?: Value;
 
+  constructor(private readonly forget?: () => void) {
+    super(() => {
+      // Only an observable identity needs to survive a gap between readers.
+      if (this.output?.type !== 'Object' && this.output?.type !== 'Symbol') this.discard();
+    });
+  }
+
+  private discard() {
+    if (!this.forget) return;
+    this.forget();
+    this.detach();
+    this.input = this.output = undefined;
+  }
+
+  override invalidate() {
+    super.invalidate();
+    if (!this.forget) return;
+    // A live point and a snapshot can have different query readers of
+    // this placement. Keep their common failure boundary until both leave.
+    if (!this.readers.size) this.discard();
+    else {
+      this.detach();
+      this.input = this.output = undefined;
+    }
+  }
+
   mark(m: GCMarker) {
     m(this.input);
     m(this.output);
     this.inputs.forEach((_, input) => m(input));
   }
 
-  * apply(fn: Value, input: Value): ValueEvaluator {
+  * apply(fn: Value, input: Value, origins?: readonly Fact[]): ValueEvaluator {
     session().graph.read(this);
+    if (this.index >= 0 && !this.output) return cycle();
     if (!this.stale && this.input && this.output && SameStoredInput(input, this.input)) return this.output;
     const saved = begin(this);
     this.input = input;
     this.output = undefined;
     try {
+      origins?.forEach((origin) => session().graph.read(origin));
       const arg = Q(yield* CopyValueClassInstance(input));
       const result = Q(yield* invoke(fn, [arg]));
       this.output = Q(yield* CopyValueClassInstance(result));
     } finally {
       if (end(this, saved)) this.output = undefined;
+      if (!this.output && this.forget) interrupted(this);
     }
     return this.output ?? cycle();
+  }
+}
+
+// A projection is owned by its plan. Ranges over that plan share cells,
+// whereas mapping a concatenation sees the segment-qualified paths.
+export class Projection {
+  readonly cells = new Map<string, Cell>();
+  evaluations = 0;
+
+  constructor(readonly input: Value, private readonly fn: Value) {}
+
+  mark(m: GCMarker) {
+    this.cells.forEach(m);
+  }
+
+  * apply(row: Row): PlainEvaluator<Row> {
+    const { path, value, origins } = row;
+    let cell = this.cells.get(path);
+    if (!cell) {
+      cell = new Cell(() => {
+        if (this.cells.get(path) === cell) this.cells.delete(path);
+      });
+      this.cells.set(path, cell);
+    }
+    if (cell.stale || !cell.input || !SameStoredInput(value, cell.input) || !cell.output) this.evaluations += 1;
+    const result = Q(yield* cell.apply(this.fn, value, origins));
+    return { path, value: result, origins };
   }
 }
 
@@ -154,7 +204,7 @@ export class Query extends Reader {
   private failure?: ThrowCompletion;
   private evaluations = 0;
 
-  constructor(private readonly source: Project, private readonly op: Exclude<Operator, 'concat' | 'prepend'> | 'range',
+  constructor(private readonly source: Project, private readonly op: Exclude<Operator, 'concat' | 'prepend' | 'map'> | 'range',
     private readonly fn?: Value, private readonly order?: Value, private readonly right?: Query) {
     super(() => {
       this.detach();
@@ -166,8 +216,7 @@ export class Query extends Reader {
     });
   }
 
-  // A live reader may be the only owner of a projected object (even
-  // if it currently reads just the count). Follow forward edges only.
+  // Follow forward dependencies only. A reverse edge cannot keep a reader alive.
   mark(m: GCMarker) {
     m(this.fn);
     m(this.order);
@@ -180,10 +229,18 @@ export class Query extends Reader {
     return this.op === 'indexBy';
   }
 
-  // Indexed membership can change even with equal rows. Require normal
-  // selection in that case. Never suppress retries after a failed pull.
-  get accepted() {
-    return this.unique ? undefined : this.result?.rows;
+  override validation() {
+    const before = this.result?.rows;
+    if (!before || this.failure) return undefined;
+    const query = this;
+    const version = this.failureVersion;
+    return function* validate() {
+      if (query.failureVersion !== version || query.active) return false;
+      const outcome = EnsureCompletion(yield* query.pull());
+      if (outcome.Type === 'throw' || query.failureVersion !== version) return false;
+      const { rows } = outcome.Value;
+      return rows.length === before.length && before.every((row, i) => sameRow(row, rows[i]));
+    };
   }
 
   stats() {
@@ -212,7 +269,10 @@ export class Query extends Reader {
       this.cells = next;
       const cyclic = end(this, saved);
       if (!this.failure && cyclic) this.failure = cycle();
-      if (this.failure) this.result = undefined;
+      if (this.failure) {
+        this.result = undefined;
+        interrupted(this);
+      }
       this.active = false;
     }
     return this.failure ?? this.result!;
@@ -241,14 +301,13 @@ export class Query extends Reader {
         next.set(row.path, cell);
         key = Q(yield* cell.apply(this.fn, row.value));
       }
-      if (this.op === 'map') rows.push({ path: row.path, value: key });
-      else if (this.op === 'filter') {
+      if (this.op === 'filter') {
         if (!(key instanceof BooleanValue)) return badQuery();
         if (key === Value.true || key.booleanValue()) rows.push(row);
       } else if (this.op === 'sortBy') keys.push(key);
       else if (this.op === 'lookupBy') {
         const hit = matches!.find(key);
-        if (hit) rows.push({ path: `j${row.path.length}:${row.path}${hit.path}`, value: hit.value });
+        if (hit) rows.push({ path: `j${row.path.length}:${row.path}${hit.path}`, value: hit.value, origins: [...row.origins, ...hit.origins] });
       } else if (index) {
         const existing = index.find(key, row);
         if (existing && this.op === 'indexBy') return Throw.TypeError('$1', Value('Duplicate live lookup key'));

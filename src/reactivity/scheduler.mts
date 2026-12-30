@@ -2,7 +2,7 @@ import { reportJobError } from '../host-defined/job-queue.mts';
 import { beginHistoryGroup, endHistoryGroup, markHistory, shareHistory } from './history.mts';
 import { markShared } from './collector.mts';
 import { type Reader } from './graph.mts';
-import { type Agent, type GCMarker, HostEnqueuePromiseJob, type PlainEvaluator, type Realm, surroundingAgent, type Value } from '#self';
+import { type Agent, ExecutionContext, type GCMarker, HostEnqueuePromiseJob, type PlainEvaluator, type Realm, surroundingAgent, type Value } from '#self';
 
 export interface Subscription extends Reader {
   realm: Realm;
@@ -10,6 +10,20 @@ export interface Subscription extends Reader {
   select(): PlainEvaluator;
   deliver(): PlainEvaluator;
   mark(m: GCMarker): void;
+}
+
+// One checkpoint per agent. Run the owner-specific parts of a job in
+// its own realm, including validation, setup, cleanup and error creation.
+function* visit(owner: Subscription, phase: 'select' | 'deliver'): PlainEvaluator {
+  if (owner.realm === surroundingAgent.currentRealmRecord) return yield* owner[phase]();
+  const context = new ExecutionContext();
+  context.Realm = owner.realm;
+  surroundingAgent.executionContextStack.push(context);
+  try {
+    return yield* owner[phase]();
+  } finally {
+    surroundingAgent.executionContextStack.pop(context);
+  }
 }
 
 export class Scheduler {
@@ -61,11 +75,10 @@ export class Scheduler {
     try {
       // A write by an earlier sink can invalidate any staged selection. Do
       // another pass in a new job, never recursively during a user callback.
-      // Each job enters its own realm. A single agent may host many realms.
-      const batch = [...this.pending].filter((owner) => owner.realm === surroundingAgent.currentRealmRecord);
-      for (const owner of batch) this.pending.delete(owner);
-      for (const owner of batch) if (owner.active) yield* owner.select();
-      for (const owner of batch) if (owner.active && !owner.stale) yield* owner.deliver();
+      const batch = [...this.pending];
+      this.pending.clear();
+      for (const owner of batch) if (owner.active) yield* visit(owner, 'select');
+      for (const owner of batch) if (owner.active && !owner.stale) yield* visit(owner, 'deliver');
       const errors = this.errors.splice(0);
       for (const error of errors) {
         reportJobError(surroundingAgent, error);

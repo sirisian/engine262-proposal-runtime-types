@@ -132,3 +132,49 @@ test('slicing a projection reads only its page, filtering still needs offscreen 
   `);
   expect(h.sample()).toEqual([[2, 4], 'offscreen']);
 });
+
+test.each(['view(a).concat(b)', 'view(b).prepend(a)', 'view(a).concat(b).map(x=>x)'])(
+  'a full composite page observes its occurrence, while history retains the remote edits in %s', (source) => {
+    const h = mount(`const a=[{id:1}],b=[{id:2}];
+      const page=${source}.take(1), journal=Changes.open({a,b});
+      @memo const visible=page.snapshot();
+      const first=visible;
+      effect.scoped(()=>page.snapshot(),(rows,run)=>{
+        out.push(rows[0].id);run.defer(()=>out.push("close"));
+      });
+      globalThis.edit=()=>{
+        Changes.group(()=>{b.push({id:3});b.pop()});
+        out.push(first===visible,journal.next().edits.map(e=>e.kind));
+      };
+      globalThis.swap=()=>{a.splice(0,1,a[0]);out.push(first===visible)};`);
+    h.drain();
+    h.command('edit()');
+    h.drain();
+    expect(h.sample()).toEqual([1, true, ['SpliceOperation', 'SpliceOperation']]);
+    h.command('swap()');
+    h.drain();
+    expect(h.sample('out.slice(3)')).toEqual([false, 'close', 1]);
+    expect(h.errors).toEqual([]);
+  },
+);
+
+test('count and membership validate separately from positions and the unique index', () => {
+  const h = mount(`const a=[{k:"A"},{k:"B"}],q=view(a).indexBy(x=>x.k);
+    effect(()=>q.snapshot(),v=>out.push("rows"));
+    effect(()=>[q.has("B")],r=>out.push(r[0]));
+    effect(()=>[q.length],r=>out.push(r[0]));
+    globalThis.key=k=>{a[1].k=k};`);
+  h.drain();
+  h.command('key("C")');
+  h.drain();
+  expect(h.sample()).toEqual(['rows', true, 2, false]);
+  h.command('key("D")');
+  h.drain();
+  expect(h.sample('out.length')).toBe(4);
+  h.command('key("A")');
+  h.drain();
+  expect(h.errors).toHaveLength(3);
+  h.command('key("B")');
+  h.drain();
+  expect(h.sample('out.slice(4).sort()')).toEqual([2, true, 'rows'].sort());
+});

@@ -73,3 +73,112 @@ test('a cold reachable memo validates a generation after the last owner stops', 
   h.drain();
   expect(h.sample()).toEqual([8, 'TypeError', 8]);
 });
+
+test('per-reader failed demand survives an equal repair through a memo chain', () => {
+  const h = mount(`
+    let bad=false;
+    const q=view([1,2]).filter(x=>{if(bad)throw "hidden";return true});
+    @memo const first=q.snapshot();
+    @memo const second={first};
+    const original=second;
+    effect(()=>q.snapshot(),()=>out.push("direct"));
+    effect(()=>second,()=>out.push("chain"));
+    effect(()=>q.snapshot().length,()=>out.push("scalar"));
+    globalThis.edit=pull=>Changes.group(()=>{
+      bad=true;
+      if(pull)try{q.snapshot()}catch(e){out.push(e)}
+      bad=false;
+      out.push(original===second);
+    });`);
+  h.drain();
+  h.command('edit(false)');
+  h.drain();
+  expect(h.sample()).toEqual(['direct', 'chain', 'scalar', true]);
+  h.command('edit(true)');
+  h.drain();
+  expect(h.sample('out.slice(4)')).toEqual(['hidden', false, 'direct', 'chain']);
+  expect(h.errors).toEqual([]);
+});
+
+test('a failed borrowed read interrupts an ordered proof even with a rebind before delivery', () => {
+  const h = mount(`
+    const xs:[].<uint8>=[1,2];let ref p=xs[0];
+    const visible=view(["ok"]).filter(()=>Number(p)===1);
+    effect.scoped(()=>visible.snapshot(),(v,r)=>{
+      out.push(v[0]);r.defer(()=>out.push("close"));
+    });
+    globalThis.move=()=>xs.reserve(xs.capacity+1);
+    globalThis.pull=()=>{try{out.push(visible.snapshot())}catch(e){out.push(e.name)}};
+    globalThis.restore=()=>{ref p=xs[0]};`);
+  h.drain();
+  h.command('move();pull();restore()');
+  h.drain();
+  expect(h.sample()).toEqual(['ok', 'TypeError', 'close', 'ok']);
+  expect(h.errors).toEqual([]);
+  h.command('move()');
+  h.drain();
+  expect(h.errors).toHaveLength(1);
+  h.command('restore()');
+  h.drain();
+  expect(h.sample('out.slice(4)')).toEqual(['close', 'ok']);
+});
+
+test('revalidation preserves the cached array and still responds to independent control and field reads', () => {
+  const h = mount(`
+    let min=0,active=true;
+    const a=[{id:1,label:"A"},{id:2,label:"B"}];
+    const q=view(a).filter(x=>{if(min<0)throw "inactive";return x.id>=min});
+    @memo const selected=active?q.snapshot():[];
+    @memo const labels=selected.map(x=>x.label);
+    const first=labels;
+    effect.scoped(()=>labels,(v,r)=>{out.push(v.join(""));r.defer(()=>out.push("close"))});
+    globalThis.same=()=>{min=1;out.push(first===labels,q.snapshot()!==q.snapshot())};
+    globalThis.field=()=>{min=0;a[0].label="C"};
+    globalThis.leave=()=>{min=-1;active=false};`);
+  h.drain();
+  h.command('same()');
+  h.drain();
+  expect(h.sample()).toEqual(['AB', true, true]);
+  h.command('field()');
+  h.drain();
+  h.command('leave()');
+  h.drain();
+  expect(h.sample('out.slice(3)')).toEqual(['close', 'CB', 'close', '']);
+  expect(h.errors).toEqual([]);
+});
+
+test('a failed position breaks proofs for that occurrence across points and pages only', () => {
+  const h = mount(`
+    let bad=false;
+    const q=view([1,2]).map(x=>{if(bad&&x===1)throw "broken";return x});
+    @memo const head=[q[0]];
+    @memo const tail=[q[1]];
+    @memo const all=q.snapshot();
+    const a=head,b=tail,c=all;
+    bad=true;
+    try{q.take(1).at(-1)}catch(e){out.push(e)}
+    bad=false;
+    out.push(a===head,b===tail,c===all);
+    const d=head,e=all;
+    bad=true;bad=false;out.push(d===head,e===all);
+  `);
+  expect(h.sample()).toEqual(['broken', false, true, false, true, true]);
+});
+
+test('a cycle introduced during validation cannot be hidden by a callback catch', () => {
+  const h = mount(`
+    let linked=false;
+    function predicate(){if(linked)try{return !!rows}catch(e){return true}return true}
+    function project(x){if(linked)try{return items.length}catch(e){return x}return x}
+    const q=view([1,2]).filter(predicate),m=view([1,2]).map(project);
+    @memo const rows=q.snapshot();
+    @memo const items=m.snapshot();
+    function read(){
+      for(const f of [()=>rows,()=>items]){
+        try{out.push(f())}catch(e){out.push(isCycle(e))}
+      }
+    }
+    read();linked=true;read();linked=false;read();
+  `);
+  expect(h.sample()).toEqual([[1, 2], [1, 2], true, true, [1, 2], [1, 2]]);
+});

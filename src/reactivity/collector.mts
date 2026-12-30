@@ -1,6 +1,6 @@
 import { loseCoverage } from './coverage.mts';
-import { Fact, Graph, publish, type Reader } from './graph.mts';
-import { surroundingAgent, SameStoredInput, JSStringValue, ObjectValue, Throw, Value, type Agent, type Realm, type BuiltinFunctionObject } from '#self';
+import { Fact, Graph, publish, Reader } from './graph.mts';
+import { surroundingAgent, SameStoredInput, JSStringValue, ObjectValue, Throw, Value, type Agent, type Realm, type BuiltinFunctionObject, type Evaluator } from '#self';
 
 // The agent's stack is purely synchronous. A generator resumption sees its
 // caller's collector. Never capture it in a function, a Job or a saved context.
@@ -28,6 +28,59 @@ export function session() {
     sessions.set(surroundingAgent, state);
   }
   return state;
+}
+
+// A proof belongs to one successful observation. A separate direct read,
+// rebind or control change always wins, including after the first enqueue.
+export class ValidatingReader extends Reader {
+  private changes?: Set<Fact>;
+  private proofs?: Map<Fact, () => Evaluator<boolean>>;
+  protected checking = false;
+  protected validationCycle = false;
+
+  override notified(input: Fact) {
+    if (this.proofs) (this.changes ??= new Set()).add(input);
+  }
+
+  protected get canValidate() {
+    return this.proofs !== undefined;
+  }
+
+  protected resetProofs() {
+    this.changes = undefined;
+    this.proofs = undefined;
+    this.validationCycle = false;
+  }
+
+  protected remember() {
+    for (const fact of this.inputs.keys()) {
+      if (!(fact instanceof Reader)) continue;
+      const proof = fact.validation();
+      if (proof) (this.proofs ??= new Map()).set(fact, proof);
+    }
+  }
+
+  protected * unchanged(): Evaluator<boolean> {
+    if (this.checking || !this.proofs || !this.changes?.size) return false;
+    // Inspect all causes before pulling any of them. An independent
+    // control can switch away from a failing query without demanding it.
+    for (const fact of this.changes) if (!this.proofs.has(fact)) return false;
+    const graph = session().graph;
+    const outer = graph.enter(this, true);
+    this.checking = true;
+    try {
+      for (const fact of this.changes) {
+        if (!(yield* this.proofs.get(fact)!())) return false;
+      }
+    } finally {
+      this.checking = false;
+      this.validationCycle = graph.leave(this, outer);
+    }
+    if (this.validationCycle) return false;
+    this.changes.clear();
+    this.stale = false;
+    return true;
+  }
 }
 
 export function collecting() {

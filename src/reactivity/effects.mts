@@ -1,7 +1,5 @@
 import { historyMethod } from './history.mts';
-import { Reader, type Fact } from './graph.mts';
-import { Query, sameRow, type Rows } from './queries.mts';
-import { begin, collecting, end, refused, sharedDomain } from './collector.mts';
+import { ValidatingReader, begin, collecting, end, refused, sharedDomain } from './collector.mts';
 import { scheduler } from './scheduler.mts';
 import {
   Call, CreateBuiltinFunction, DefinePropertyOrThrow, Descriptor, EnsureCompletion, IsCallable,
@@ -55,7 +53,7 @@ class Scope {
   }
 }
 
-class Effect extends Reader {
+class Effect extends ValidatingReader {
   readonly realm = surroundingAgent.currentRealmRecord;
   readonly agent = surroundingAgent;
   active = true;
@@ -85,35 +83,7 @@ class Effect extends Reader {
     this.run?.mark(m);
   }
 
-  // Validate stale sequence dependencies before executing arbitrary selector
-  // code. This preserves ordinary SameValue delivery (even for a selector
-  // allocating fresh objects) when the projected sequence never changed.
-  private readonly changed = new Set<Fact>();
-  private readonly accepted = new Map<Query, Rows>();
   private settled = false;
-
-  override notified(input: Fact) {
-    this.changed.add(input);
-  }
-
-  private * unchanged(): PlainEvaluator<boolean> {
-    if (!this.settled || !this.changed.size) return false;
-    // Check every cause first. An independent control can switch away
-    // from a failing query and must be allowed to do so without a pull.
-    const queries: Query[] = [];
-    for (const fact of this.changed) {
-      if (!(fact instanceof Query) || !this.accepted.has(fact)) return false;
-      queries.push(fact);
-    }
-    for (const query of queries) {
-      const before = this.accepted.get(query)!;
-      const outcome = EnsureCompletion(yield* query.pull());
-      if (outcome.Type === 'throw') return false;
-      const { rows } = outcome.Value;
-      if (rows.length !== before.length || !before.every((row, i) => sameRow(row, rows[i]))) return false;
-    }
-    return true;
-  }
 
   override invalidate() {
     super.invalidate();
@@ -129,14 +99,9 @@ class Effect extends Reader {
       scheduler().report(refused().Value);
       return;
     }
-    const unchanged = yield* this.unchanged();
-    this.changed.clear();
-    if (unchanged === true) {
-      this.stale = false;
-      return;
-    }
+    if (this.settled && (yield* this.unchanged())) return;
     this.settled = false;
-    this.accepted.clear();
+    this.resetProofs();
     const saved = begin(this);
     try {
       const result = EnsureCompletion(yield* Call(this.selector, Value.undefined));
@@ -146,9 +111,7 @@ class Effect extends Reader {
     } finally {
       end(this, saved);
     }
-    for (const fact of this.inputs.keys()) {
-      if (fact instanceof Query && fact.accepted) this.accepted.set(fact, fact.accepted);
-    }
+    if (this.candidate !== undefined) this.remember();
   }
 
   private * retire(): PlainEvaluator {
@@ -195,8 +158,7 @@ class Effect extends Reader {
       scheduler().owners.delete(this);
       scheduler().pending.delete(this);
       this.detach();
-      this.changed.clear();
-      this.accepted.clear();
+      this.resetProofs();
       this.candidate = undefined;
       this.failure = undefined;
       yield* this.retire();

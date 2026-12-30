@@ -892,6 +892,116 @@
       }
     },
     {
+      "id": "mapped-identities",
+      "clause": "sec-reactive-queries",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst xs=[2,1],q=view(xs).map(n=>({n}));\nconst keys=q.indexBy(row=>row),p=q[0];\nif(!keys.has(keys[0])||q.take(1)[0]!==p)throw \"cold\";\np.n=9;xs.reverse();\nif(q.at(-1)!==p||q[1].n!==9)throw \"move\";\nxs.splice(1,1,2);if(q[1]===p||q[1].n!==2)throw \"new placement\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "mapped-demand",
+      "clause": "sec-reactive-queries",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst q=view([1,2]).map(n=>{if(n===2)throw \"hidden\";return n});\nif(q.length!==2||q.at(0)!==1||q[0]!==1||q.at(2)!==undefined)throw \"point\";\nlet failure;try{q.snapshot()}catch(e){failure=e}\nif(failure!==\"hidden\")throw \"full\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "mapped-wide",
+      "clause": "sec-reactive-queries",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:[].<uint8>=[7];let seq=view(a);\nfor(let i=0;i<63;i++)seq=seq.concat(seq);\nconst q=seq.map(n=>Number(n)+1);\nif(String(q.length)!==\"9223372036854775808\"||q.at(-1)!==8||q[0]!==8)throw \"wide\";\nlet refused=false;try{q.snapshot()}catch(e){refused=e instanceof RangeError}\nif(!refused)throw \"array limit\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "validated-memo",
+      "clause": "sec-reactive-queries",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a=[1,2],b=[3];let min=0;\nconst q=view(a).concat(b).filter(x=>x>=min).take(1);\n@memo const xs=q.snapshot();@memo const wrapper={xs};const before=wrapper;\nmin=1;b.push(4);if(wrapper!==before||q.snapshot()===xs)throw \"reuse\";\na.splice(0,1,1);if(wrapper===before)throw \"new placement\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
+      "id": "query-failure-interval",
+      "clause": "sec-reactive-queries",
+      "modes": [
+        "automatic"
+      ],
+      "comparison": "module",
+      "sources": {
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nlet bad=false;\nconst q=view([1]).filter(x=>{if(bad)throw \"failed\";return true});\n@memo const rows=q.snapshot();const before=rows;\nbad=true;bad=false;if(rows!==before)throw \"not demanded\";\nbad=true;let failed;try{q.snapshot()}catch(e){failed=e}bad=false;\nif(failed!==\"failed\"||rows===before)throw \"repair\";"
+      },
+      "expected": {
+        "status": "fulfilled",
+        "loaded": [
+          "main"
+        ],
+        "bodyEntries": [
+          "main"
+        ],
+        "errorClass": null,
+        "diagnostic": null
+      }
+    },
+    {
       "id": "live-filter",
       "clause": "sec-reactive-queries",
       "modes": [

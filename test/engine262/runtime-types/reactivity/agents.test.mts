@@ -73,3 +73,28 @@ test('a foreign caller on the same agent cannot inspect a baseline, consume, clo
   expect(h.sample('[reader.baseline.revision,reader.next().revision,out]')).toEqual([0, 1, [1]]);
   h.command('reader.close();stop()');
 });
+
+test('one agent stages all realms before delivery, in request order, and reports errors last', () => {
+  const h = mount(`
+    globalThis.addA=label=>effect(()=>0,()=>{
+      out.push(label);
+      if(label==="A1")throw "first";
+    });`);
+  h.drain();
+  const other = new ManagedRealm();
+  X(CreateDataPropertyOrThrow(other.GlobalObject, Value('out'), h.evaluate('out').Value as Value));
+  h.load(`import {effect,view} from "std:reactivity";
+    const q=view([1]).map(x=>({x}));
+    globalThis.addB=()=>effect.scoped(()=>q[0],(v,r)=>{
+      out.push(Object.getPrototypeOf(r)===Object.prototype&&v.x===1?"B":"wrong");
+      throw "second";
+    });`, {}, 'other', other);
+  h.drain();
+  h.command('addA("A1")');
+  expect(EnsureCompletion(other.evaluateScriptSkipDebugger('addB()')).Type).toBe('normal');
+  h.command('addA("A2")');
+  expect(h.step()).toBe(true);
+  expect(h.sample()).toEqual(['A1', 'B', 'A2']);
+  expect(h.errors.map((e) => (e as { stringValue(): string }).stringValue())).toEqual(['first', 'second']);
+  expect(h.step()).toBe(false);
+});
