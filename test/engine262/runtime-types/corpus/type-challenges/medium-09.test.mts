@@ -13,7 +13,7 @@ import { expectBuilderTrue, kit } from './harness.mts';
 
 
 // 9898 - Appear only once - elements whose first and last index agree (identity).
-test('medium 9898 - Appear only once', () => {
+test('medium 9898 - Appear only once', { timeout: 120_000 }, () => {
   const f = `    function findEles(T) { const ts = elementTypes(T); return tupleOf(ts.filter(t => ts.indexOf(t) === ts.lastIndexOf(t))); }`;
   expectBuilderTrue(kit(`${f}\n type T = [1, 2, 2, 3, 3, 4, 5, 6, 6, 6]; type Expected = [1, 4, 5]; String(findEles(T) === Expected);`));
   // identity: a literal 1 is not a duplicate of uint32

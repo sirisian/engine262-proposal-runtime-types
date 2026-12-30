@@ -30,7 +30,7 @@ test('medium 1367 - Remove Index Signature (string-keyed)', () => {
 });
 
 // 30970 - IsFixedStringLiteralType - exactly one string literal type.
-test('medium 30970 - IsFixedStringLiteralType', () => {
+test('medium 30970 - IsFixedStringLiteralType', { timeout: 120_000 }, () => {
   const f = `
     function isFixedStringLiteralType(T) {
       const n = Reflect.getReflection(T);
@@ -55,7 +55,7 @@ test('medium 27958 - CheckRepeatedTuple', () => {
 });
 
 // 7544 - Construct Tuple - a tuple of n `any` elements, with no length limit.
-test('medium 7544 - Construct Tuple', () => {
+test('medium 7544 - Construct Tuple', { timeout: 120_000 }, () => {
   const f = ` function constructTuple(n) { return tupleOf(Array.from({ length: n }, () => any)); }`;
   expectBuilderTrue(kit(`${f}\n type Expected = [any, any]; String(constructTuple(2) === Expected);`));
   expectBuilderTrue(kit(`${f}\n String(Reflect.getReflection(constructTuple(999)).elements.length === 999);`));

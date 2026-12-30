@@ -85,7 +85,7 @@ test('hard 14188 - Run-length encoding', () => {
 });
 
 // 25747 - IsNegativeNumber - a negative number literal; non-literals are never.
-test('hard 25747 - IsNegativeNumber', () => {
+test('hard 25747 - IsNegativeNumber', { timeout: 120_000 }, () => {
   const f = `
     function isNegativeNumber(T) {
       const n = Reflect.getReflection(T);

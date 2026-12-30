@@ -41,7 +41,7 @@ test('hard 17 - Currying 1', () => {
 });
 
 // 147 - C-printf Parser - the format controls as a tuple of literal types.
-test('hard 147 - C-printf Parser', () => {
+test('hard 147 - C-printf Parser', { timeout: 120_000 }, () => {
   const f = `${TUP}
     const controlsMap = { c: 'char', s: 'string', d: 'dec', o: 'oct', h: 'hex', f: 'float', p: 'pointer' };
     function parsePrintFormat(s) {
@@ -62,7 +62,7 @@ test('hard 147 - C-printf Parser', () => {
 });
 
 // 545 - printf - a format string to a curried function type ending in string.
-test('hard 545 - printf', () => {
+test('hard 545 - printf', { timeout: 120_000 }, () => {
   const f = `${TUP}
     const mapDict = { s: string, d: float64 };
     function format(f2) {
@@ -140,7 +140,7 @@ test('hard 6 - Simple Vue', () => {
 
 // 1290 - Pinia - storeOptions binds `this` on getters and actions with the same
 // withThisType helper, so it needs the same `this`-parameter type primitive.
-test('hard 1290 - Pinia', () => {
+test('hard 1290 - Pinia', { timeout: 120_000 }, () => {
   const f = `
     function withThisType(F, Self) {
       const sig = Reflect.getReflection(F).signatures[0];

@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest';
 import {
-  evaluated, evaluatedFlagOff, expectError, expectThrown, expectStaticTypeError, run,
+  evaluated, evaluatedFlagOff, evaluatedSeeded, expectError, expectThrown, expectStaticTypeError, run,
 } from '../harness.mts';
 
 /**
@@ -458,17 +458,25 @@ test('Math.random: a range bound is consumed rather than ignored', () => {
   expect(evaluated('let ok = true; for (let i = 0; i < 400; i += 1) { const v = Number(Math.random.<uint8>(1..=6)); if (v < 1 || v > 6) ok = false; } String(ok);')).toBe('true');
 });
 
-test('Math.random: each of the four intervals is a different draw', () => {
-  // "A die. 1 through 6" -- both endpoints attainable.
-  expect(evaluated('let lo = 99, hi = -1; for (let i = 0; i < 400; i += 1) { const v = Number(Math.random.<uint8>(1..=6)); if (v < lo) lo = v; if (v > hi) hi = v; } lo + "," + hi;')).toBe('1,6');
-  // "0 through 99" -- the end is excluded.
-  expect(evaluated('let hi = -1; for (let i = 0; i < 800; i += 1) { const v = Number(Math.random.<uint32>(0..<100)); if (v > hi) hi = v; } String(hi);')).toBe('99');
-  // An open start excludes its own endpoint too.
-  expect(evaluated('let lo = 99, hi = -1; for (let i = 0; i < 800; i += 1) { const v = Number(Math.random.<uint8>(0<..<10)); if (v < lo) lo = v; if (v > hi) hi = v; } lo + "," + hi;')).toBe('1,9');
-  // The float intervals, on float16's grid where an endpoint is observable.
-  expect(evaluated('let n = 0; for (let i = 0; i < 40000; i += 1) { if (Number(Math.random.<float16>(0..=1)) === 1) n += 1; } String(n > 0);')).toBe('true');
-  expect(evaluated('let bad = 0; for (let i = 0; i < 20000; i += 1) { const v = Number(Math.random.<float16>(0..<1)); if (v >= 1) bad += 1; } String(bad);')).toBe('0');
-  expect(evaluated('let bad = 0; for (let i = 0; i < 20000; i += 1) { const v = Number(Math.random.<float16>(0<..<1)); if (v <= 0 || v >= 1) bad += 1; } String(bad);')).toBe('0');
+// Restart the same two streams for every interval. Their first draws land in
+// the outermost cells even on the closed float16 grid (2049 possible draws).
+// A random sample can miss an attainable endpoint or never try an excluded one.
+const edgeSeeds = ['-1', '468'];
+const step = 2 ** -11;
+test.each([
+  ['uint8', '1..=6', 1, 6],
+  ['uint32', '0..<100', 0, 99],
+  ['uint8', '0<..=10', 1, 10],
+  ['uint8', '0<..<10', 1, 9],
+  ['float16', '0..=1', 0, 1],
+  ['float16', '0..<1', 0, 1 - step],
+  ['float16', '0<..=1', step, 1],
+  ['float16', '0<..<1', step, 1 - step],
+] as const)('Math.random: the endpoints of %s over %s', (type, range, low, high) => {
+  const source = `Number(Math.random.<${type}>(${range}));`;
+  // The open-start, closed-end float interval draws in reverse order.
+  const edges = edgeSeeds.map((seed) => Number(evaluatedSeeded(seed, source)));
+  expect(edges.sort((a, b) => a - b)).toEqual([low, high]);
 });
 
 test('Math.random: an open-ended range takes its missing endpoint from T', () => {

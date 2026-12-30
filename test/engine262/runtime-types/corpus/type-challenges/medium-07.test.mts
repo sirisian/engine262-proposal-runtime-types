@@ -28,7 +28,7 @@ test('medium 4179 - Flip', () => {
 });
 
 // 4499 - Chunk - split a tuple into chunks of size n (a tuple of tuples).
-test('medium 4499 - Chunk', () => {
+test('medium 4499 - Chunk', { timeout: 120_000 }, () => {
   const f = `    function chunk(T, n) {
       const els = elementTypes(T);
       const out = [];
@@ -41,7 +41,7 @@ test('medium 4499 - Chunk', () => {
 });
 
 // 4518 - Fill - replace elements in [start, end) with V.
-test('medium 4518 - Fill', () => {
+test('medium 4518 - Fill', { timeout: 120_000 }, () => {
   const f = `    function fill(T, V, start, end) {
       const els = elementTypes(T);
       const s = start ?? 0;

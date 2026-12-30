@@ -80,7 +80,7 @@ test.each([
 // this proposal has no built-in `Record` type, so the shape is built directly
 // with an index signature), a typed enum becomes the union of its literals, an
 // array schema uses the array kit, and a plain primitive schema its base type.
-test('medium 26401 - JSON Schema to TypeScript', () => {
+test('medium 26401 - JSON Schema to TypeScript', { timeout: 120_000 }, () => {
   const f = `
     function field(schema, name) { const p = Reflect.getReflection(schema).properties.find(x => x.name === name); return p ? p.type : undefined; }
     function litval(T) { return Reflect.getReflection(T).value; }

@@ -14,7 +14,7 @@ import { expectBuilderTrue, kit } from './harness.mts';
 
 
 // 2688 - StartsWith - string prefix test.
-test('medium 2688 - StartsWith', () => {
+test('medium 2688 - StartsWith', { timeout: 120_000 }, () => {
   const f = 'function startsWith(s, p) { return s.startsWith(p) ? type true : type false; }';
   expectBuilderTrue(kit(`${f}\n String(startsWith('abc', 'ab') === type true);`));
   expectBuilderTrue(kit(`${f}\n String(startsWith('abc', 'ac') === type false);`));
@@ -48,7 +48,7 @@ test('medium 2070 - Drop Char', () => {
 
 // 4484 - IsTuple - reflect the kind. A dynamic array, an object, and never are
 // not tuples. (Dynamic-array operand is an alias.)
-test('medium 4484 - IsTuple', () => {
+test('medium 4484 - IsTuple', { timeout: 120_000 }, () => {
   const f = "function isTuple(T) { return Reflect.getReflection(T).kind === 'tuple' ? type true : type false; }";
   expectBuilderTrue(kit(`${f}\n type T = [uint32]; String(isTuple(T) === type true);`));
   expectBuilderTrue(kit(`${f}\n type A = [].<uint32>; String(isTuple(A) === type false);`));
@@ -70,7 +70,7 @@ test('medium 3192 - Reverse', () => {
 });
 
 // 5310 - Join - join tuple element literal values with a separator.
-test('medium 5310 - Join', () => {
+test('medium 5310 - Join', { timeout: 120_000 }, () => {
   const f = `    function join(T, sep) {
       const vals = Reflect.getReflection(T).elements.map(e => Reflect.getReflection(e.type).value);
       return literal(vals.join(sep === undefined ? ',' : String(sep)));

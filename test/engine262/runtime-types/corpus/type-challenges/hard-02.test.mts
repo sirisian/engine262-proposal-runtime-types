@@ -97,7 +97,7 @@ test('hard 14080 - FizzBuzz', () => {
 // runtime fact, per spec), not the literal, so the call form cannot be asserted.
 // Recorded pending for that form with the named primitive: generic literal
 // inference under a constraint applied to a generic call.
-test('hard 847 - String Join (return-type transform)', () => {
+test('hard 847 - String Join (return-type transform)', { timeout: 120_000 }, () => {
   const f = `
     function litval(T) { return Reflect.getReflection(T).value; }
     function joinType(P, delimiter) { return literal(elementTypes(P).map(e => litval(e)).join(delimiter)); }

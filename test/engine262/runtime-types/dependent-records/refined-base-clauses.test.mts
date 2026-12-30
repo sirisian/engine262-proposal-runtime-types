@@ -313,7 +313,9 @@ test('a refusal is of the checks that run', async () => {
   expect((await settledAfterJobs(`${source} f({ age: 30 }).then(() => { globalThis.settled = 'kept'; }, (e) => { globalThis.settled = e.constructor.name; });`))).toContain('TypeError');
 });
 
-test('a sequence is answered as an exhaustive search allows, divided between declarations or not', () => {
+// Generate the seeded sequence once. Each pair of declarations is checked
+// independently, so a failing case can be rerun by name.
+function* refinementCases() {
   let state = 7;
   const random = (n: number): number => {
     state = (Math.imul(state, 1103515245) + 12345) >>> 0;
@@ -352,7 +354,6 @@ test('a sequence is answered as an exhaustive search allows, divided between dec
   const values = ['a', 'b'].flatMap((k) => numbers.flatMap((v) => numbers.map((w) => ({ k, v, w }))));
   const base = "{ k: 'a' | 'b', v: uint8, w: uint8 }";
   const where = (clauses: readonly Clause[], place: string): string => clauses.map(({ text }) => ` where ${text(place)}`).join('');
-  let refusals = 0;
   for (let n = 0; n < 24; n += 1) {
     const [first, second] = [Array.from({ length: 2 }, clause), Array.from({ length: 2 + random(2) }, clause)];
     const satisfiable = values.some((value) => [...first, ...second].every(({ holds }) => holds(value)));
@@ -366,13 +367,24 @@ test('a sequence is answered as an exhaustive search allows, divided between dec
       [tested, `${a}function f(x: ${base})${where(second, 'x')} where (x is A) {}`],
       [refined, `${a}type B = ${base}${where(second, 'this')}; type T = A & B;`],
     ] as const;
-    for (const [whole, divided] of [forms[n % forms.length]!, forms[(n + 3) % forms.length]!]) {
-      const message = messageOf(observeScript(divided));
-      // A test that the clauses settle can be refused, but no value is.
-      if (satisfiable) expect(message, divided).not.toMatch(/no value/);
-      else expect(message !== '', divided).toBe(messageOf(observeScript(whole)) !== '');
-      if (!satisfiable && message) refusals += 1;
+    for (const index of [n % forms.length, (n + 3) % forms.length]) {
+      const [whole, divided] = forms[index]!;
+      yield { sequence: n + 1, form: index + 1, satisfiable, whole, divided };
     }
   }
-  expect(refusals).toBeGreaterThan(10);
+}
+
+test.each([...refinementCases()])('exhaustive search over refinement sequence $sequence, declaration form $form', ({ satisfiable, whole, divided }) => {
+  if (satisfiable) {
+    // A test that the clauses settle can be refused, but no value is.
+    expect(messageOf(observeScript(divided)), divided).not.toMatch(/no value/);
+    return;
+  }
+  // The search found no witness. Both spellings must fail before execution,
+  // even if the divided form reports the conflict at an intersection.
+  for (const source of [whole, divided]) {
+    const observed = observeScript(source);
+    expect(observed, source).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError' });
+    expect(['rt-impossible-test', 'rt-empty-intersection'], source).toContain(observed.diagnostic?.rule);
+  }
 });

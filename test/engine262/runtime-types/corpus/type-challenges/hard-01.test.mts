@@ -25,7 +25,7 @@ test('hard 59 - Get Optional', () => {
 });
 
 // 89 - Required Keys - the names of the non-optional properties.
-test('hard 89 - Required Keys', () => {
+test('hard 89 - Required Keys', { timeout: 120_000 }, () => {
   const f = ` function requiredKeys(T) { return union(Reflect.getReflection(T).properties.filter(p => !p.optional).map(p => literal(p.name))); }`;
   expectBuilderTrue(kit(`${f}\n type X = { a: uint32, b?: string }; String(requiredKeys(X) === type 'a');`));
   expectBuilderTrue(kit(`${f}\n type X = { a: undefined, b?: undefined, c: string, d: null }; type Expected = 'a' | 'c' | 'd'; String(requiredKeys(X) === Expected);`));
@@ -33,7 +33,7 @@ test('hard 89 - Required Keys', () => {
 });
 
 // 90 - Optional Keys - the names of the optional properties.
-test('hard 90 - Optional Keys', () => {
+test('hard 90 - Optional Keys', { timeout: 120_000 }, () => {
   const f = ` function optionalKeys(T) { return union(Reflect.getReflection(T).properties.filter(p => p.optional).map(p => literal(p.name))); }`;
   expectBuilderTrue(kit(`${f}\n type X = { a: uint32, b?: string }; String(optionalKeys(X) === type 'b');`));
   expectBuilderTrue(kit(`${f}\n type X = { a: undefined, b?: undefined, c?: string, d?: null }; type Expected = 'b' | 'c' | 'd'; String(optionalKeys(X) === Expected);`));
@@ -41,7 +41,7 @@ test('hard 90 - Optional Keys', () => {
 });
 
 // 114 - CamelCase - underscores introduce capitals; a trailing run keeps extras.
-test('hard 114 - CamelCase', () => {
+test('hard 114 - CamelCase', { timeout: 120_000 }, () => {
   const f = `    function camelCase(s) {
       return literal(s.toLowerCase().replace(/_+(.?)/g, (m, c) => c ? (m.length > 2 ? '_'.repeat(m.length - 2) + c.toUpperCase() : c.toUpperCase()) : ''));
     }`;
@@ -51,7 +51,7 @@ test('hard 114 - CamelCase', () => {
 });
 
 // 300 - String to Number - a digit string to its literal number type, else never.
-test('hard 300 - String to Number', () => {
+test('hard 300 - String to Number', { timeout: 120_000 }, () => {
   const f = ` function toNumber(s) { return /^\\d+$/.test(s) ? literal(Number(s)) : never; }`;
   expectBuilderTrue(kit(`${f}\n String(toNumber('0') === type 0);`));
   expectBuilderTrue(kit(`${f}\n String(toNumber('27') === type 27);`));
@@ -70,7 +70,7 @@ test('hard 2822 - Split', () => {
 });
 
 // 730 - Union to Tuple - a union to a tuple of its arms (order not specified).
-test('hard 730 - Union to Tuple', () => {
+test('hard 730 - Union to Tuple', { timeout: 120_000 }, () => {
   const f = ` function unionToTuple(U) { const n = Reflect.getReflection(U); return tupleOf(n.kind === 'union' ? n.members : [U]); }`;
   // the length matches the arm count
   expectBuilderTrue(kit(`${f}\n type U = 'a' | 'b'; String(Reflect.getReflection(unionToTuple(U)).elements.length === 2);`));

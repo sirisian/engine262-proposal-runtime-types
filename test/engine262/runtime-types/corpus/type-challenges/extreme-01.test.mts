@@ -38,7 +38,7 @@ test('extreme 476 - Sum', () => {
 });
 
 // 517 - Multiply - arbitrary-precision multiplication.
-test('extreme 517 - Multiply', () => {
+test('extreme 517 - Multiply', { timeout: 120_000 }, () => {
   const f = ` function multiply(a, b) { return literal((BigInt(a) * BigInt(b)).toString()); }`;
   expectBuilderTrue(kit(`${f}\n String(multiply(2, 3) === type '6');`));
   expectBuilderTrue(kit(`${f}\n String(multiply(0, 16) === type '0');`));

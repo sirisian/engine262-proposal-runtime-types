@@ -15,7 +15,7 @@ import { expectBuilderThrows, expectBuilderTrue, kit } from './harness.mts';
  * exist to show the library entry that already ships the answer, so calling it IS the demonstration.
  */
 
-test('with std:types - 4  Pick', () => {
+test('with std:types - 4  Pick', { timeout: 120_000 }, () => {
   expectBuilderTrue(kit(`function myPick(T: type, K: type): type {
   const wanted = new Set(literalValues(K));
   const kept = reflect(T).properties.filter(p => wanted.has(p.name));

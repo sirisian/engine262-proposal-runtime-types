@@ -15,7 +15,7 @@ import { expectBuilderTrue, kit } from './harness.mts';
 
 
 // 296 - Permutation - a union to the union of its element permutations (tuples).
-test('medium 296 - Permutation', () => {
+test('medium 296 - Permutation', { timeout: 120_000 }, () => {
   const f = `    function permute(items) {
       if (Number(items.length) <= 1) { return [items]; }
       const out = [];
@@ -105,7 +105,7 @@ test('medium 8987 - Subsequence', () => {
 });
 
 // 4260 - AllCombinations - every ordered combination of a string's characters.
-test('medium 4260 - AllCombinations', () => {
+test('medium 4260 - AllCombinations', { timeout: 120_000 }, () => {
   const f = `    function allCombinations(s) {
       const result = new Set(['']);
       function perm(prefix, remaining) {

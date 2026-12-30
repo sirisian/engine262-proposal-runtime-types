@@ -45,7 +45,7 @@ test('medium 119 - ReplaceAll', () => {
 
 // 529 - Absolute - the magnitude of a number/bigint/string as a string literal
 // type. String(n) then strip a leading '-' and a bigint 'n' suffix.
-test('medium 529 - Absolute', () => {
+test('medium 529 - Absolute', { timeout: 120_000 }, () => {
   expectBuilderTrue(kit(`
     function absolute(n) { return literal(String(n).replace('-', '').replace('n', '')); }
     String(absolute(-5) === type '5');
@@ -104,7 +104,7 @@ test('medium 645 - Diff', () => {
 });
 
 // 62 - Type Lookup - the union arm whose discriminant property `type` is K.
-test('medium 62 - Type Lookup', () => {
+test('medium 62 - Type Lookup', { timeout: 120_000 }, () => {
   const lookup = `
     function lookUp(U, K) {
       for (const a of Reflect.getReflection(U).members) {

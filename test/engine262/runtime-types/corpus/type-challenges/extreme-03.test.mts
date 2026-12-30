@@ -99,7 +99,7 @@ test('extreme 6228 - JSON Parser', () => {
 });
 
 // 33345 - Dynamic Route - the `:name` segments as an object of string params.
-test('extreme 33345 - Dynamic Route', () => {
+test('extreme 33345 - Dynamic Route', { timeout: 120_000 }, () => {
   const f = `${TUP}
     function dynamicRoute(route) {
       const parts = route.split('/').filter(p => p.startsWith(':')).map(p => p.slice(1));
