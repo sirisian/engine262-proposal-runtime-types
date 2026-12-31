@@ -75,6 +75,18 @@ export function CheckArrayLengthChange(receiver: ObjectValue, length: number): T
   return undefined;
 }
 
+/** #sec-array-defaults-and-stores: a canonical numeric key cannot
+ * dispatch to a setter just because it names no element. A direct
+ * [[DefineOwnProperty]] must enforce the same rule as [[Set]]. */
+export function CheckArrayStoreKey(array: ObjectValue, key: PropertyKeyValue): ThrowCompletion | undefined {
+  if (!(key instanceof JSStringValue) || !HasTypedArrayBacking(array)) return undefined;
+  const text = key.stringValue();
+  const index = Number(text);
+  if (Number.isInteger(index) && index >= 0 && index < 2 ** 32 - 1) return undefined;
+  if (String(index) !== text) return undefined;
+  return Number.isInteger(index) && index >= 0 ? Throw.RangeError('Array length too big.') : Throw.RangeError('$1 is out of range for $2', key, Value('the array'));
+}
+
 function CheckArrayIndexGrowth(owner: ObjectValue, key: PropertyKeyValue): ThrowCompletion | undefined {
   if (IsLengthPinned(owner) && isArrayIndex(key)
       && Number((key as JSStringValue).stringValue()) >= TupleBackingLength(owner)) {
@@ -149,13 +161,7 @@ const InternalMethods = {
         Desc = Descriptor({ ...Desc, Value: admission.value });
       }
     }
-    if (surroundingAgent.feature('runtime-types') && HasTypedArrayBacking(array) && P instanceof JSStringValue && !isArrayIndex(P)) {
-      // #sec-array-defaults-and-stores: a Number that is a position of no array.
-      const index = Number(P.stringValue());
-      if (String(index) === P.stringValue()) {
-        return Number.isInteger(index) && index >= 0 ? Throw.RangeError('Array length too big.') : Throw.RangeError('$1 is out of range for $2', P, Value('the array'));
-      }
-    }
+    if (surroundingAgent.feature('runtime-types')) Q(CheckArrayStoreKey(array, P));
     // Conversion can reenter before this definition reaches its ordinary write.
     // Revalidate even if the callback has now created the destination itself.
     if (insertion) Q(CheckArrayInsertion(insertion));

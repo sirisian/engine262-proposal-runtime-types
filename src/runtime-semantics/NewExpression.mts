@@ -12,22 +12,23 @@ import { TransferTypeResultContext } from '../type-system/type-result-context.mt
 import { AbstractCallSignaturesOf, ConstructOperandView, ComputedConstructionOf, InferredConstructionOf, TargetTypedNewType } from '../type-system/check.mts';
 import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
-import { EnterCall, LeaveCall } from '../type-system/searches.mts';
 import { libraryConstructParameters } from '../type-system/std-signatures.mts';
 import { displayType, mentionsTypeParameter } from '../type-system/records.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { isArray } from '../utils/language.mts';
 import type { TypeRecord } from '../type-system/records.mts';
-import { currentTypeParameterFrame, instantiateTypeInFrame, contextualTypeFor, SetPendingCalleeContext, TypeNodeToTypeRecord, spreadElementsOf } from '../type-system/runtime.mts';
+import { EnterCall, LeaveCall, currentTypeParameterFrame, instantiateTypeInFrame, contextualTypeFor, SetPendingCalleeContext, TypeNodeToTypeRecord, spreadElementsOf } from '../type-system/runtime.mts';
 import { LookupClassType, StampTypedCollection, soleSignatureParameterTypes, RequireType } from '../abstract-ops/runtime-types.mts';
 import { NumberValue, ObjectValue, Value } from '../value.mts';
 import { bindLibraryTypeArguments, TakeLibraryApplication } from '../type-system/library-type-arguments.mts';
 import { typeArgumentNameOf } from '../type-system/type-argument-order.mts';
 import { NamedCallItemsOf, SetCheckedNumberView } from '../abstract-ops/named-call.mts';
 import { ResolveBinding } from '../execution-context/ExecutionContext.mts';
+import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { ArgumentListEvaluation } from './all.mts';
 import { ArgumentNumbers, ForwardedNumbers, ArgumentListEvaluationItems, BindCallArgumentItems, ArgumentContexts, parameterInfo } from './ArgumentListEvaluation.mts';
 import { ClassFamilyOf, ClassTypeContextOf, ConstructArrayOfType, GenericClassDeclarationOf, ResolveConstructorOperand, SpecializationForConstruction } from './RuntimeTypesDeclarations.mts';
+import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame, type ConstructResultContract } from './ConstructView.mts';
 import { isOrdinaryObject, surroundingAgent } from '#self';
 import {
   Assert,
@@ -39,8 +40,6 @@ import {
   Throw,
 } from '#self';
 import { ReferenceRecord } from '#self';
-import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
-import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame, type ConstructResultContract } from './ConstructView.mts';
 
 /** The type arguments that the checker found for a construction that writes none. One that it doesn't know is that of the value. */
 function foundArguments({ Declaration, Arguments }: Extract<TypeRecord, { Kind: 'nominal' }>): ReadonlyMap<string, TypeRecord> {

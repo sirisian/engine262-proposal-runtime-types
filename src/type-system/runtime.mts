@@ -92,7 +92,7 @@ import { ClassBodySelfOwner, MergePartialStructures, RuntimePartialContributions
 import { wrapToType } from './arithmetic.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
 import { bindFromWithin, IsMissing, receivedAt, unifyTypeParameters, mentionsParameterNamed, KeepsLiteral, ElementFormalOf, ShapeOf, unsupplied, type ArgumentValues } from './unify.mts';
-import { CalledFromPlainSource } from './searches.mts';
+import { IsInTypedSource } from './checked-code.mts';
 import { InstantiateCheckedBindings, InstantiateLexicalSymbolKeys } from './checked-bindings.mts';
 import { ClassTypeOfPrototype, WithClassesByDeclaration, WithClassesOf } from './repeated-classes.mts';
 import { beginResolvingAlias, endResolvingAlias, resolvingAlias, tieAliasKnot, resolvedAliasContext, resolvedNamespaceAliasContext, resolvedDeclaration, declarationModuleEnvironment } from './resolving-aliases.mts';
@@ -111,12 +111,12 @@ import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument, is
 import { rememberDeclaredConstraint } from './records.mts';
 import { matchesFamilyPattern } from './family-patterns.mts';
 import { SameTypeStructural } from './relations.mts';
+import { MethodContractDeclaration, operationBody, appendOperations, constructAlternatives, constructResult, type OperationSlots, type FunctionRecord, type ConstructContract } from './records.mts';
 import {
   LexicalClassFamily, ClassDeclarationIdentity, ClassFamilyOf, ClassFamilyIdentityOf, ClassFamilyConstructorOf, DeclaredReferenceLocationType, OrdinaryRestsOf, ScalarRestsOf, ScalarRestShape, type ScalarRestPattern, type ScalarRestStorage,
   Call, Get, GetValue, HasProperty, IsCallable, IsConstructor, IsDataDescriptor, OrdinaryFunctionCreate, R, ResolveBinding, SameValue, surroundingAgent, Throw, ToBoolean, SymbolKeyDependencyOf,
   NormalCompletion, RetainCheckedResult,
 } from '#self';
-import { MethodContractDeclaration, operationBody, appendOperations, constructAlternatives, constructResult, type OperationSlots, type FunctionRecord, type ConstructContract } from './records.mts';
 
 /**
  * proposal-runtime-types #sec-isoftype
@@ -2480,6 +2480,18 @@ function* proposeThroughDeclaredInverse(
   return proposals.get(paramName)!;
 }
 
+// The source of an explicit generic call or construction decides whether
+// type arguments could have been written. This is independent of searches.
+let inferenceSource: ParseNode | undefined;
+export function EnterCall(call: ParseNode): ParseNode | undefined {
+  const before = inferenceSource;
+  inferenceSource = call;
+  return before;
+}
+export function LeaveCall(before: ParseNode | undefined): void {
+  inferenceSource = before;
+}
+
 /**
  * The runtime's entry: bind a declaration's type parameters from a call's or a
  * construction's argument VALUES. A wrapper over `InferGenericBindingsFrom`
@@ -2493,7 +2505,7 @@ export function* InferGenericBindings(
   parameterRecords?: readonly TypeParameterRecord[],
   effectiveInputs?: readonly ParameterRecord[],
   defaulted?: Set<ParseNode.TypeParameter>,
-  plain = CalledFromPlainSource(),
+  plain = !!inferenceSource && !IsInTypedSource(inferenceSource),
 ): PlainEvaluator<Map<string, TypeRecord>> {
   return yield* InferGenericBindingsFrom(typeParameters, formals, valueArguments(args), preBound, parameterRecords, effectiveInputs, defaulted, plain);
 }

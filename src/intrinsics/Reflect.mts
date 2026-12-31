@@ -3,7 +3,7 @@ import { BuilderOperand, PendingBuilderType, type BuilderEdges } from '../type-s
 import { MetadataEntries } from '../type-system/metadata-keys.mts';
 import { registerIntrinsicEffectOrigins } from '../type-system/intrinsic-effect-origin.mts';
 import { ResolveConstructorOperand, SelectedDeclarationOf } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
-import { JSStringValue, ObjectValue, ReferenceRunValue, ReferenceValue, Value, type Arguments } from '../value.mts';
+import { JSStringValue, ObjectValue, ReferenceRunValue, ReferenceValue, Value, type Arguments, type FunctionCallContext } from '../value.mts';
 import { NormalCompletion, Q } from '../completion.mts';
 import {
   IsDecorationContextOpen, DeclareInverse } from '../abstract-ops/runtime-types.mts';
@@ -34,6 +34,9 @@ import { builtinTypeRecord, libraryTypeRecord, type TypeParameterRecord } from '
 import { bindIntrinsicArguments, intrinsicParameters } from '../type-system/intrinsic-generics.mts';
 import { finishFamilyPattern, type FamilyPatternRecord } from '../type-system/family-patterns.mts';
 import { SameValue } from '../abstract-ops/testing-comparison.mts';
+import { CallArgumentItems } from '../abstract-ops/named-call.mts';
+import { ArgumentResultOf, ConstructViewOfResult } from '../type-system/result-dependencies.mts';
+import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame } from '../runtime-semantics/ConstructView.mts';
 import { familyOfRecord } from './TypePrototype.mts';
 import { bootstrapPrototype } from './bootstrap.mts';
 import {
@@ -43,7 +46,6 @@ import {
   CreateListFromArrayLike,
   Descriptor,
   EnsureCompletion,
-  ForgetAwaitedFields,
   FromPropertyDescriptor,
   CreateDataProperty,
   Get,
@@ -63,12 +65,9 @@ import {
   type FunctionObject,
   surroundingAgent,
 } from '#self';
-import { CallArgumentItems } from '../abstract-ops/named-call.mts';
-import { ArgumentResultOf, ConstructViewOfResult } from '../type-system/result-dependencies.mts';
-import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame } from '../runtime-semantics/ConstructView.mts';
 
 /** https://tc39.es/ecma262/#sec-reflect.apply */
-export function* Reflect_apply(inputs: Arguments) {
+export function* Reflect_apply(inputs: Arguments, { searchCaller }: FunctionCallContext) {
   const [target = Value.undefined, thisArgument = Value.undefined, argumentsList = Value.undefined] = inputs;
   // 1. If IsCallable(target) is false, throw a TypeError exception.
   if (!IsCallable(target)) {
@@ -79,12 +78,14 @@ export function* Reflect_apply(inputs: Arguments) {
   // 3. Perform PrepareForTailCall().
   PrepareForTailCall();
   // 4. Return ? Call(target, thisArgument, args).
-  return yield* Call(target, thisArgument, args);
+  return yield* Call(target, thisArgument, args, searchCaller);
 }
 
 /** https://tc39.es/ecma262/#sec-reflect.construct */
 export function* Reflect_construct(inputs: Arguments) {
-  let [target = Value.undefined, argumentsList = Value.undefined, newTarget] = inputs;
+  const [constructor = Value.undefined, argumentsList = Value.undefined, requestedTarget] = inputs;
+  let target = constructor;
+  let newTarget = requestedTarget;
   const view = surroundingAgent.feature('runtime-types') ? ConstructGroupsInFrame(ConstructViewOfResult(ArgumentResultOf(inputs, 0))) : undefined;
   if (surroundingAgent.feature('runtime-types')) target = Q(yield* ResolveConstructorOperand(target));
   // 1. If IsConstructor(target) is false, throw a TypeError exception.
@@ -103,14 +104,11 @@ export function* Reflect_construct(inputs: Arguments) {
   // 5. Return ? Construct(target, args, newTarget).
   if (!view) {
     // The completion keeps what the construction says of its result.
-    const constructed = EnsureCompletion(yield* Construct(target, args, newTarget as FunctionObject));
-    if (constructed.Type === 'normal' && target !== newTarget) ForgetAwaitedFields(constructed.Value);
-    return constructed;
+    return EnsureCompletion(yield* Construct(target, args, newTarget as FunctionObject));
   }
   const contract = Q(yield* BindConstructView(view, target, CallArgumentItems(args)));
   const result = Q(yield* Construct(target, contract.args, newTarget as FunctionObject));
   if (target === newTarget) return yield* CheckConstructResult(NormalCompletion(result), contract.result);
-  ForgetAwaitedFields(result);
   return result;
 }
 

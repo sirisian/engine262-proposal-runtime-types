@@ -1,5 +1,7 @@
-import { collectArrayBounds } from './abstract-ops/array-objects.mts';
+import { CheckArrayStoreKey, collectArrayBounds, isArrayExoticObject } from './abstract-ops/array-objects.mts';
 import { allocated, collecting, refused, external, type Access, type KeyFilter, inherited, read } from './reactivity/collector.mts';
+import type { ConstructionFields } from './abstract-ops/function-operations.mts';
+import type { SearchCaller } from './type-system/searches.mts';
 import type { NumericStoreInput, StoreAdmission } from './type-system/store-admission.mts';
 import type { ConstructionSelections } from './type-system/result-dependencies.mts';
 import { TupleBackingLength, TupleStorageTypeAt, TupleResizePreserves, type TupleStorageShape } from './type-system/tuple-storage.mts';
@@ -1015,8 +1017,8 @@ export interface ObjectInternalMethods<Self> {
   Set(this: Self, P: PropertyKeyValue, V: Value, Receiver: Value, choices?: ConstructionSelections, admission?: StoreAdmission, input?: NumericStoreInput): ValueEvaluator<BooleanValue>;
   Delete(this: Self, P: PropertyKeyValue): ValueEvaluator<BooleanValue>;
   OwnPropertyKeys(this: Self, filter?: KeyFilter): PlainEvaluator<PropertyKeyValue[]>;
-  Call?(this: Self, thisArg: Value, args: Arguments): ValueEvaluator;
-  Construct?(this: Self, args: Arguments, newTarget: FunctionObject | UndefinedValue): ValueEvaluator<ObjectValue>;
+  Call?(this: Self, thisArg: Value, args: Arguments, caller?: SearchCaller): ValueEvaluator;
+  Construct?(this: Self, args: Arguments, newTarget: FunctionObject | UndefinedValue, fields?: ConstructionFields): ValueEvaluator<ObjectValue>;
 }
 
 type ObjectSlotReturn = {
@@ -1390,6 +1392,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
     // and is rejected. The check is skipped for the vast majority of objects,
     // which carry no readonly fields.
     if (surroundingAgent.feature('runtime-types')) {
+      if (isArrayExoticObject(this)) Q(CheckArrayStoreKey(this, P));
       // A store to a frozen typed array or tuple is a TypeError in every mode,
       // as a store to a field of a frozen instance of a typed class is: the
       // silent failure a non-writable property gives outside strict mode is
@@ -1876,6 +1879,8 @@ export type Arguments =
   Omit<readonly (Value | undefined)[], SafeAccessMethods> &
   Pick<readonly Value[], SafeAccessMethods>;
 export interface FunctionCallContext {
+  readonly searchCaller?: SearchCaller;
+  readonly fields?: ConstructionFields;
   readonly thisValue: Value;
   readonly NewTarget: FunctionObject | UndefinedValue;
 }

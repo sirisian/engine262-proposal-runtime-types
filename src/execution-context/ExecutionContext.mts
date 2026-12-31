@@ -53,6 +53,9 @@ export class ExecutionContext {
 
   Function: NullValue | FunctionObject = Value.null;
 
+  // #sec-searches. A job or an implicit call from ECMAScript starts plain.
+  CalledFromCheckedCode = false;
+
   // proposal-runtime-types #sec-generics: the specialization bindings a
   // suspended body resumes under, where this context runs one.
   TypeParameterFrame?: Map<string, TypeRecord>;
@@ -97,6 +100,7 @@ export class ExecutionContext {
     const e = new ExecutionContext();
     e.CodeEvaluationState = this.CodeEvaluationState;
     e.Function = this.Function;
+    e.CalledFromCheckedCode = this.CalledFromCheckedCode;
     e.Realm = this.Realm;
     e.ScriptOrModule = this.ScriptOrModule;
     e.VariableEnvironment = this.VariableEnvironment;

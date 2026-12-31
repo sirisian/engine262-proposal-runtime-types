@@ -679,7 +679,7 @@ const InternalMethods = {
     return trapResult;
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-call-thisargument-argumentslist */
-  * Call(thisArgument, argumentsList) {
+  * Call(thisArgument, argumentsList, caller) {
     if (collecting()) return refused();
     const O = this;
 
@@ -691,7 +691,7 @@ const InternalMethods = {
     const target = O.ProxyTarget;
     const trap = Q(yield* GetMethod(handler, Value('apply')));
     if (trap === Value.undefined) {
-      return Q(yield* Call(target, thisArgument, argumentsList));
+      return Q(yield* Call(target, thisArgument, argumentsList, caller));
     }
     const argArray = X(CreateArrayFromList(argumentsList));
     const applied = Q(yield* Call(trap, handler, [target, thisArgument, argArray]));
@@ -711,7 +711,7 @@ const InternalMethods = {
     return applied;
   },
   /** https://tc39.es/ecma262/#sec-proxy-object-internal-methods-and-internal-slots-construct-argumentslist-newtarget */
-  * Construct(argumentsList, newTarget) {
+  * Construct(argumentsList, newTarget, fields) {
     if (collecting()) return refused();
     const O = this;
 
@@ -724,7 +724,7 @@ const InternalMethods = {
     Assert(IsConstructor(target));
     const trap = Q(yield* GetMethod(handler, Value('construct')));
     if (trap === Value.undefined) {
-      return Q(yield* Construct(target, argumentsList, newTarget));
+      return Q(yield* Construct(target, argumentsList, newTarget, fields));
     }
     const argArray = X(CreateArrayFromList(argumentsList));
     const newObj = Q(yield* Call(trap, handler, [target, argArray, newTarget]));

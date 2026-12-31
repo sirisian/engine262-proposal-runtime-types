@@ -29,3 +29,22 @@ test('an index in range is accepted, and a dynamic array refuses what is no inde
   expect(evaluated('let d: [].<uint8> = [1]; let r = "no"; try { d[4]; } catch (e) { r = "run time"; } r;')).toBe('run time');
   expectStaticTypeError('let d: [].<uint8> = [1]; d[-1];');
 });
+
+test.each(['-1', '0.5', 'NaN', 'Infinity', '-Infinity', '01', '-0'])('an inherited setter for %s sees only ordinary names', (key) => {
+  const ordinary = key === '01' || key === '-0';
+  for (const store of ['receiver[key] = 2', 'Reflect.set(receiver, key, 2)']) {
+    const source = (annotation: string) => `
+      const a${annotation} = [1];
+      const receiver: any = a, key: any = "${key}";
+      let calls = 0;
+      Object.setPrototypeOf(receiver, { set "${key}"(v) { calls++; } });
+      let result = "ok";
+      try { ${store}; } catch (e) { result = e.name; }
+      result + "/" + calls;
+    `;
+    for (const annotation of [': [].<uint8>', ': [uint8]']) {
+      expect(evaluated(source(annotation))).toBe(ordinary ? 'ok/1' : 'RangeError/0');
+    }
+    expect(evaluated(source(''))).toBe('ok/1');
+  }
+});

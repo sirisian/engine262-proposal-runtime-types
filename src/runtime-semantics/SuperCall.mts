@@ -35,11 +35,11 @@ export function* Evaluate_SuperCall({ Arguments }: ParseNode.SuperCall) {
   }
   // 6. Let result be ? Construct(func, argList, newTarget).
   if (numbers.view) SetCheckedNumberView(argList, func, numbers.view);
-  const result = Q(yield* Construct(func, argList, newTarget as FunctionObject));
-  // 7. Let thisER be GetThisEnvironment().
+  // Get the constructor environment before entering the base so the
+  // provisional fields stay live across the rest of this super chain.
   const thisER = GetThisEnvironment();
-  // 8. Assert: thisER is a Function Environment Record.
   Assert(thisER instanceof FunctionEnvironmentRecord);
+  const result = Q(yield* Construct(func, argList, newTarget as FunctionObject, thisER.ConstructionFields));
   // 8. Perform ? thisER.BindThisValue(result).
   Q(thisER.BindThisValue(result));
   // 9. Let F be thisER.[[FunctionObject]].

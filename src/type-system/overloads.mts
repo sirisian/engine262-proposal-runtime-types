@@ -613,7 +613,10 @@ function constructMemberEvidence(value: Value, source: TypeRecord, target: TypeR
     for (const member of target.Properties) {
       const key = propertyKeyValue(member.key);
       const input = OrdinaryMemberEvidence(value, key);
-      if (input === 'unknown') { pending = true; continue; }
+      if (input === 'unknown') {
+        pending = true;
+        continue;
+      }
       if (input === 'missing') {
         if (!member.optional) return 'refuted';
         continue;
@@ -632,7 +635,10 @@ function constructMemberEvidence(value: Value, source: TypeRecord, target: TypeR
         for (const index of target.IndexSignatures) {
           if (constructMemberEvidence(key, runtimeArgumentType(key), index.Key, visiting) === 'refuted') continue;
           const input = OrdinaryMemberEvidence(value, key);
-          if (input === 'unknown') { pending = true; continue; }
+          if (input === 'unknown') {
+            pending = true;
+            continue;
+          }
           if (input === 'missing') continue;
           const child = constructMemberEvidence(input, runtimeArgumentType(input), index.Value, visiting);
           if (child === 'refuted') return 'refuted';
@@ -641,7 +647,9 @@ function constructMemberEvidence(value: Value, source: TypeRecord, target: TypeR
       }
     }
     return pending ? 'pending' : ordinary();
-  } finally { active.delete(target); }
+  } finally {
+    active.delete(target);
+  }
 }
 
 interface ConstructPlacement {

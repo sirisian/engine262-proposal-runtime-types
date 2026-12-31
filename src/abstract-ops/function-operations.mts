@@ -1,5 +1,6 @@
 import { endMutation, mutationBarrier } from '../reactivity/publication.mts';
 import { collecting, forbiddenNative, refused, session } from '../reactivity/collector.mts';
+import type { SearchCaller } from '../type-system/searches.mts';
 import { IsDefaultArraySpeciesFunction } from '../type-system/array-intrinsics.mts';
 import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, InTypeComputation, IsBudgetExhausted, CurrentTypeComputationSubject } from '../type-system/budget.mts';
@@ -107,8 +108,8 @@ export interface BaseFunctionObject extends OrdinaryObject {
   readonly Async: boolean;
   // https://github.com/tc39/ecma262/pull/3212/
   readonly IsClassConstructor: BooleanValue;
-  Call(thisValue: Value, args: Arguments): ValueEvaluator;
-  Construct(args: Arguments, newTarget: FunctionObject | UndefinedValue): ValueEvaluator<ObjectValue>;
+  Call(thisValue: Value, args: Arguments, caller?: SearchCaller): ValueEvaluator;
+  Construct(args: Arguments, newTarget: FunctionObject | UndefinedValue, fields?: ConstructionFields): ValueEvaluator<ObjectValue>;
 }
 export type Body = ParseNode.AsyncGeneratorBody | ParseNode.GeneratorBody | ParseNode.AsyncBody | ParseNode.FunctionBody | ParseNode.AsyncConciseBodyLike | ParseNode.ConciseBodyLike | ParseNode.ClassStaticBlockBody | ParseNode.AssignmentExpressionOrHigher;
 export interface ECMAScriptFunctionObject extends BaseFunctionObject {
@@ -362,8 +363,8 @@ type AwaitedField = {
   readonly key: unknown,
   readonly type: { TypeRecord: TypeRecord },
   readonly initialized: boolean,
-  /** Whether an initializer of the same class runs before the definition. */
-  readonly followsInitializer: boolean,
+  /** The first initializer can read its own field as well as the fields that follow. */
+  readonly visibleDuringInitialization: boolean,
 };
 const awaitedFields = new WeakMap<readonly ClassFieldDefinitionRecord[], readonly AwaitedField[]>();
 
@@ -375,7 +376,7 @@ function awaitedFieldsOf(fields: readonly ClassFieldDefinitionRecord[]): readonl
       const type = ((field as { StorageType?: object }).StorageType ?? (field as { TypeObject?: object }).TypeObject) as { TypeRecord: TypeRecord } | undefined;
       const name = field.Name;
       return !type || name instanceof PrivateName ? [] : [{ key: name instanceof JSStringValue ? name.stringValue() : name, type,
-        initialized: field.Initializer !== undefined, followsInitializer: first >= 0 && first < index }];
+        initialized: field.Initializer !== undefined, visibleDuringInitialization: first >= 0 && first <= index }];
     });
     awaitedFields.set(fields, awaited);
   }
@@ -387,11 +388,13 @@ function awaitedFieldsOf(fields: readonly ClassFieldDefinitionRecord[]): readonl
  * type, a read of the field gives the default of the type, and a store to it is
  * checked against the type.
  */
-function awaitField(O: ObjectValue, owner: ObjectValue, { key, type, initialized }: AwaitedField): void {
+function awaitField(O: ObjectValue, owner: ObjectValue, { key, type, initialized }: AwaitedField): UninitializedField {
   const awaited = ((O as { UninitializedFields?: Map<unknown, UninitializedField> }).UninitializedFields ??= new Map());
-  awaited.set(key, { owner, display: typeof key === 'string' ? key : 'a symbol-keyed field', type, initialized, ofInstance: O !== owner });
+  const record = { owner, display: typeof key === 'string' ? key : 'a symbol-keyed field', type, initialized, ofInstance: O !== owner };
+  awaited.set(key, record);
   const types = ((O as { TypedProperties?: Map<unknown, object> }).TypedProperties ??= new Map());
   types.set(key, type);
+  return record;
 }
 
 /** The static fields of a class, before its static initializers and blocks run. */
@@ -400,33 +403,41 @@ export function AwaitStaticFields(F: ObjectValue, fields: readonly ClassFieldDef
 }
 
 /** The fields of an instance that its base _F_ is about to initialize, of the classes that define theirs after _F_ has returned. */
-export function AwaitDerivedFields(O: ObjectValue, F: ObjectValue, newTarget: Value): void {
+export function AwaitDerivedFields(O: ObjectValue, F: ObjectValue, newTarget: Value, fields?: ConstructionFields): void {
   if (newTarget === F || !surroundingAgent.feature('runtime-types') || PlacementBackingOf(O as unknown as object) !== undefined) return;
   for (let at = newTarget as { Fields?: readonly ClassFieldDefinitionRecord[], Prototype?: Value }; at !== F && at?.Fields; at = at.Prototype as typeof at) {
     for (const field of awaitedFieldsOf(at.Fields)) {
-      if (!UninitializedFieldsOf(O)?.has(field.key)) awaitField(O, at as unknown as ObjectValue, field);
+      if (UninitializedFieldsOf(O)?.has(field.key)) continue;
+      const entry = awaitField(O, at as unknown as ObjectValue, field);
+      fields?.push({ receiver: O, key: field.key, entry });
     }
   }
 }
 
-/** The fields that a class defines after one of its own initializers. */
-function awaitLaterFields(O: ObjectValue, constructor: ECMAScriptFunctionObject | DefaultConstructorBuiltinFunction): void {
+/** Register fields before a class runs its first initializer. */
+function awaitInstanceFields(O: ObjectValue, constructor: ECMAScriptFunctionObject | DefaultConstructorBuiltinFunction): void {
   if (!surroundingAgent.feature('runtime-types') || !O.properties || PlacementBackingOf(O as unknown as object) !== undefined) return;
   for (const field of awaitedFieldsOf(constructor.Fields)) {
     const key = typeof field.key === 'string' ? Value(field.key) : field.key as PropertyKeyValue;
-    if (field.followsInitializer && !UninitializedFieldsOf(O)?.has(field.key) && !O.properties.has(key)) awaitField(O, constructor, field);
+    if (field.visibleDuringInitialization && !UninitializedFieldsOf(O)?.has(field.key) && !O.properties.has(key)) awaitField(O, constructor, field);
   }
 }
 
-/** Where the classes of _newTarget_ did not run, no definition of their fields follows. */
-export function ForgetAwaitedFields(O: ObjectValue): void {
-  const awaited = UninitializedFieldsOf(O);
-  for (const [key, field] of awaited ?? []) {
-    if (field.type !== undefined) {
-      awaited!.delete(key);
-      (O as { TypedProperties?: Map<unknown, object> }).TypedProperties?.delete(key);
-    }
+// A chain of super calls shares one list. Nested constructions have their
+// own lists even when their constructors return the same object.
+export type ConstructionFields = { receiver: ObjectValue, key: unknown, entry: UninitializedField }[];
+
+/** Discard only reservations still owned by this construction. A definition
+ * or an early store has already removed or replaced its pending entry. */
+export function ForgetAwaitedFields(fields: ConstructionFields): void {
+  for (const { receiver, key, entry } of fields) {
+    const pending = UninitializedFieldsOf(receiver);
+    if (pending?.get(key) !== entry) continue;
+    pending.delete(key);
+    const types = (receiver as { TypedProperties?: Map<unknown, object> }).TypedProperties;
+    if (types?.get(key) === entry.type) types?.delete(key);
   }
+  fields.length = 0;
 }
 
 // -decorator (removed in the decorator proposal)
@@ -630,7 +641,7 @@ export function* InitializeInstanceElements(O: ObjectValue, constructor: ECMAScr
     }
     // 3. Let fields be the value of constructor.[[Fields]].
     const fields = constructor.Fields;
-    awaitLaterFields(O, constructor);
+    awaitInstanceFields(O, constructor);
     // 4. For each element fieldRecord of fields, do
     for (const fieldRecord of fields) {
       // a. Perform ? DefineField(O, fieldRecord).
@@ -723,7 +734,7 @@ export function* InitializeFieldOrAccessor(receiver: ObjectValue, elementRecord:
 }
 
 /** https://tc39.es/ecma262/#sec-ecmascript-function-objects-call-thisargument-argumentslist */
-export function* FunctionCallSlot(this: FunctionObject, thisArgument: Value, argumentsList: Arguments): ValueEvaluator {
+export function* FunctionCallSlot(this: FunctionObject, thisArgument: Value, argumentsList: Arguments, caller?: SearchCaller): ValueEvaluator {
   const F = this;
 
   // 1. Assert: F is an ECMAScript function object.
@@ -745,6 +756,7 @@ export function* FunctionCallSlot(this: FunctionObject, thisArgument: Value, arg
     }
   }
   const calleeContext = PrepareForOrdinaryCall(F, Value.undefined);
+  calleeContext.CalledFromCheckedCode = caller === 'checked' || caller === 'tested';
   // 4. Assert: calleeContext is now the running execution context.
   Assert(surroundingAgent.runningExecutionContext === calleeContext);
   // 5. If F.[[IsClassConstructor]] is true, then
@@ -778,10 +790,10 @@ export function* FunctionCallSlot(this: FunctionObject, thisArgument: Value, arg
  * field initializers or earlier conversions have performed effects. */
 export function* ConstructSelectedOrdinaryConstructor(ctor: FunctionObject, argumentsList: Arguments, body: Value): ValueEvaluator<ObjectValue> {
   Assert(ctor.Construct === FunctionConstructSlot && isECMAScriptFunctionObject(body));
-  return Q(yield* FunctionConstructSlot.call(ctor, argumentsList, ctor, body));
+  return Q(yield* FunctionConstructSlot.call(ctor, argumentsList, ctor, undefined, body));
 }
 
-function* FunctionConstructSlot(this: FunctionObject, argumentsList: Arguments, newTarget: FunctionObject, selectedBody?: ECMAScriptFunctionObject): ValueEvaluator<ObjectValue> {
+function* FunctionConstructSlot(this: FunctionObject, argumentsList: Arguments, newTarget: FunctionObject, fields?: ConstructionFields, selectedBody?: ECMAScriptFunctionObject): ValueEvaluator<ObjectValue> {
   const F = this;
 
   // 1. Assert: F is an ECMAScript function object.
@@ -843,11 +855,12 @@ function* FunctionConstructSlot(this: FunctionObject, argumentsList: Arguments, 
     // the buffer. See the pending placement in placement.mts.
     if (surroundingAgent.feature('runtime-types')) {
       TakePendingPlacement(thisArgument);
-      AwaitDerivedFields(thisArgument, F, newTarget);
+      AwaitDerivedFields(thisArgument, F, newTarget, fields);
     }
   }
   // 6. Let calleeContext be PrepareForOrdinaryCall(F, newTarget).
   const calleeContext = PrepareForOrdinaryCall(F, newTarget);
+  if (fields && kind === 'derived') (calleeContext.LexicalEnvironment as FunctionEnvironmentRecord).ConstructionFields = fields;
   // 7. Assert: calleeContext is now the running execution context.
   Assert(surroundingAgent.runningExecutionContext === calleeContext);
   surroundingAgent.runningExecutionContext.callSite.constructCall = true;
@@ -1203,18 +1216,18 @@ export function SetFunctionLength(F: FunctionObject, length: number): void {
   })));
 }
 
-function BuiltinFunctionCall(this: BuiltinFunctionObject, thisArgument: Value, argumentsList: Arguments): ValueEvaluator {
-  return BuiltinCallOrConstruct(this, thisArgument, argumentsList, Value.undefined);
+function BuiltinFunctionCall(this: BuiltinFunctionObject, thisArgument: Value, argumentsList: Arguments, caller?: SearchCaller): ValueEvaluator {
+  return BuiltinCallOrConstruct(this, thisArgument, argumentsList, Value.undefined, caller);
 }
 
-function BuiltinFunctionConstruct(this: BuiltinFunctionObject, argumentsList: Arguments, newTarget: FunctionObject): ValueEvaluator<ObjectValue> {
+function BuiltinFunctionConstruct(this: BuiltinFunctionObject, argumentsList: Arguments, newTarget: FunctionObject, fields?: ConstructionFields): ValueEvaluator<ObjectValue> {
   // Assert in the BuiltinCallOrConstruct
-  return BuiltinCallOrConstruct(this, 'uninitialized', argumentsList, newTarget) as ValueEvaluator<ObjectValue>;
+  return BuiltinCallOrConstruct(this, 'uninitialized', argumentsList, newTarget, undefined, fields) as ValueEvaluator<ObjectValue>;
 }
 
 const { apply } = Reflect;
 /** https://tc39.es/ecma262/#sec-builtincallorconstruct */
-function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value | 'uninitialized', argumentsListInput: Arguments, newTarget: FunctionObject | UndefinedValue): ValueEvaluator {
+function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value | 'uninitialized', argumentsListInput: Arguments, newTarget: FunctionObject | UndefinedValue, searchCaller?: SearchCaller, fields?: ConstructionFields): ValueEvaluator {
   if (forbiddenNative(F, thisArgument, argumentsListInput)) return refused();
   let argumentsList = argumentsListInput;
   // A context handed to a built-in is consumed and dropped, so a user function
@@ -1239,6 +1252,7 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
   }
   const calleeContext = new ExecutionContext();
   calleeContext.Function = F;
+  calleeContext.CalledFromCheckedCode = searchCaller === 'checked' || searchCaller === 'tested';
   const calleeRealm = F.Realm;
   calleeContext.Realm = calleeRealm;
   calleeContext.ScriptOrModule = Value.null;
@@ -1263,6 +1277,8 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
   // Perform any necessary implementation-defined initialization of calleeContext.
   surroundingAgent.runningExecutionContext.callSite.constructCall = isNew;
   const functionCallContext: FunctionCallContext = {
+    searchCaller,
+    fields,
     thisValue,
     NewTarget: newTarget,
   };

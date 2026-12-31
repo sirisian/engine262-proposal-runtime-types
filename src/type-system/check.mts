@@ -11338,13 +11338,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const isNullish = (type: TypeRecord): boolean => isUndefined(type) || (type.Kind === 'primitive' && type.Name === 'null');
 
   // -- searches (#sec-searches) ----------------------------------------
-  interface SearchCall { readonly receiver: ParseNode, readonly name: string }
+  interface SearchCall { readonly receiver: ParseNode, readonly name: string | SymbolValue }
   /** The receiver and the name of a call whose member has the name of a search. */
   const searchCallOf = (node: ParseNode): SearchCall | null => {
     const call = node.type === 'OptionalExpression' ? optionalChainView(node, false).expression : node;
     const callee = call.type === 'CallExpression' ? unparenthesized(call.CallExpression) : null;
     const name = callee?.type === 'MemberExpression' ? memberKey(callee) : undefined;
-    return callee?.type === 'MemberExpression' && (IsArraySearch(name) || IsStringSearch(name)) ? { receiver: callee.MemberExpression, name } : null;
+    return callee?.type === 'MemberExpression' && (IsArraySearch(name) || IsStringSearch(name) || name === wellKnownSymbols.search) ? { receiver: callee.MemberExpression, name } : null;
   };
   const typedArrayName = /^(?:Uint8|Uint8Clamped|Int8|Uint16|Int16|Uint32|Int32|BigInt64|BigUint64|Float16|Float32|Float64)Array$/;
   /** Whether that call is one of a search, or null where the checker does not know what it reaches. */
@@ -11354,6 +11354,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const answers = partsOf(alternativesAtBase(type)).filter((part) => !isNullish(part)).map((part) => {
       const base = part.Kind === 'literal' ? part.Base : part;
       if (base.Kind === 'primitive' && base.Name === 'string') return IsStringSearch(name);
+      if (base.Kind === 'nominal' && base.LibraryName === 'RegExp' && name === wellKnownSymbols.search) return true;
       if (base.Kind === 'array' || base.Kind === 'tuple' || spanElementOfReceiver(base)
         || (base.Kind === 'nominal' && typedArrayName.test(base.LibraryName ?? ''))) return IsArraySearch(name);
       const members = structureOf(base);
@@ -11363,13 +11364,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   const searchCalls = new WeakMap<ParseNode, boolean | null>();
   /** The calls of a search whose result an expression can be. `a ?? b` and `a || b` put _b_ in place of a miss. */
-  const searchesOf = (expression: ParseNode, seen = new Set<ParseNode>()): readonly ParseNode[] => {
+  const searchesOf = (expression: ParseNode, sole = true, seen = new Set<ParseNode>()): { call: ParseNode.CallExpression | ParseNode.OptionalExpression, sole: boolean }[] => {
     const node = unparenthesized(expression);
     if (seen.has(node)) return [];
     seen.add(node);
-    const of = (...parts: readonly ParseNode[]) => parts.flatMap((part) => searchesOf(part, seen));
+    const of = (...parts: readonly ParseNode[]) => parts.flatMap((part) => searchesOf(part, sole && parts.length === 1, seen));
     switch (node.type) {
-      case 'CallExpression': case 'OptionalExpression': return searchCallOf(node) ? [node] : [];
+      // A computed member, a renamed function or a forwarding call can reach
+      // an intrinsic even where its spelling gives the checker no evidence.
+      case 'CallExpression': return [{ call: node, sole }];
+      case 'OptionalExpression': return node.OptionalChain.Arguments ? [{ call: node, sole }] : [];
       case 'IdentifierReference': return of(...ValuesGivenTo(node));
       case 'AssignmentExpression': return node.AssignmentOperator === '=' ? of(node.AssignmentExpression) : [];
       case 'CommaOperator': return of(node.ExpressionList.at(-1)!);
@@ -11403,16 +11407,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const known = !!type && type.Kind !== 'any';
       const place = narrowableName(part);
       if (known ? !partsOf(type).some(isUndefined) : place !== null && !!lookup(scalarKey(place, undefinedType))) continue;
-      // A variable that something else is stored to can hold a -1 of its own.
-      const reference = unparenthesized(part);
-      const sole = reference.type !== 'IdentifierReference' || ValuesGivenTo(reference).length === 1;
-      for (const call of searchesOf(part)) {
-        const search = searchCalls.has(call) ? searchCalls.get(call)! : reachesSearch(searchCallOf(call)!);
+      for (const { call, sole } of searchesOf(part)) {
+        const candidate = searchCallOf(call);
+        const search = searchCalls.has(call) ? searchCalls.get(call)! : candidate && reachesSearch(candidate);
         if (search) {
-          reportType('rt-search-miss', n, '$1 gives undefined when it finds nothing, so a test for -1 never finds a miss; test for undefined', Value(searchCallOf(call)!.name));
+          const name = candidate!.name;
+          reportType('rt-search-miss', n, '$1 gives undefined when it finds nothing, so a test for -1 never finds a miss; test for undefined', Value(typeof name === 'string' ? name : '[Symbol.search]'));
           break;
         }
-        if (search === null && !known && sole) TestForMinusOne(call);
+        // An annotation admitting undefined does not establish the callee.
+        // A chain can contain several calls. Only its final call supplies the result.
+        if (search === null && sole) TestForMinusOne(call.type === 'OptionalExpression' ? call.OptionalChain.Arguments! : call);
       }
     }
   };
@@ -11429,18 +11434,39 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     BitwiseORExpression: ['A', 'B'],
     AssignmentExpression: ['LeftHandSideExpression', 'AssignmentExpression'],
   };
+  // A spread occupies its actual positions. A fresh array preserves the
+  // source of each element, and a stored tuple supplies typed position views.
+  // An indeterminate width ends the definite prefix, but Math reads every argument.
+  const numericArguments = (args: readonly ParseNode[], all: boolean): ParseNode[] => {
+    const positions: ParseNode[] = [];
+    const append = (argument: ParseNode): boolean => {
+      if (argument.type === 'AssignmentRestElement' || argument.type === 'SpreadElement') {
+        const spread = unparenthesized(argument.AssignmentExpression);
+        if (spread.type === 'ArrayLiteral') return spread.ElementList.some(append);
+        const expanded = expandValueSpreads([argument]);
+        if (expanded[0] === argument) return !all;
+        return expanded.some(append);
+      }
+      if (argument.type !== 'Elision' && argument.type !== 'NamedArgument') positions.push(argument);
+      return !all;
+    };
+    args.some(append);
+    return positions;
+  };
   /** The positions of a call that a built-in function reads as a number and that a missing value does not leave out. */
   const numberPositions = (call: ParseNode.CallExpression): readonly ParseNode[] => {
     const callee = unparenthesized(call.CallExpression);
-    const args = (call.Arguments ?? []).filter((argument) => !/Spread|Rest|NamedArgument/.test(argument.type)) as readonly ParseNode[];
-    if (callee.type !== 'MemberExpression' || !args.length) return [];
-    if (callee.MemberExpression.type === 'IdentifierReference' && callee.MemberExpression.name === 'Math' && !shadowedByProgram('Math')) return args;
+    if (callee.type !== 'MemberExpression' || !call.Arguments?.length) return [];
+    const receiver = unparenthesized(callee.MemberExpression);
+    const math = isUnshadowedGlobal(receiver, 'Math') || (receiver.type === 'MemberExpression'
+      && isUnshadowedGlobal(receiver.MemberExpression, 'globalThis') && memberKey(receiver) === 'Math');
+    if (math) return numericArguments(call.Arguments, true);
     const of = staticType(callee.MemberExpression);
     if (!of || of.Kind === 'any') return [];
     const name = memberKey(callee) as string;
     const reads = partsOf(alternativesAtBase(of)).every((part) => (stringTyped(part) ? ['at', 'charAt', 'charCodeAt', 'codePointAt', 'padEnd', 'padStart', 'repeat'].includes(name)
       : (part.Kind === 'array' || part.Kind === 'tuple' || !!spanElementOfReceiver(part)) && ['at', 'splice', 'toSpliced', 'with'].includes(name)));
-    return reads ? [args[0]!] : [];
+    return reads ? numericArguments(call.Arguments, false) : [];
   };
   /**
    * An operator, an index and a position take no value that may be *undefined*
@@ -57762,7 +57788,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const receiver = staticType(view.expression);
       const unreachable = receiver !== null && SameType(receiver, neverType);
       if (chain.Arguments) {
-        const call = { type: 'CallExpression', CallExpression: view.expression, Arguments: chain.Arguments } as ParseNode.CallExpression;
+        const call = { type: 'CallExpression', parent: chain, location: chain.location, CallExpression: view.expression, Arguments: chain.Arguments } as ParseNode.CallExpression;
         const neverReturns = !unreachable && establishedNeverCall(call);
         if (visit) {
           // Question AI, AI1: an optional call on a typed class with one
@@ -57771,6 +57797,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (classConversion) {
             if (classConversion !== 'deferred') checkConversionOperand(chain.Arguments[0] as ParseNode, classConversion);
           } else if (!unreachable) {
+            judgeMissingOperands(call);
             const callee = callableForm(receiver);
             if (!typeObjectTarget(view.expression)) checkCallable(callee, chain);
             if (chain.OptionalChain && !chain.OptionalChain.Arguments) checkUndeclaredMemberCall(view.expression, chain as unknown as ParseNode);
@@ -57803,6 +57830,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const origin = remember(member);
         if (visit) {
           if (!unreachable) {
+            judgeMissingOperands(member);
             staticType(member);
             checkProtectedAccess(member);
           }

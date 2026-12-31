@@ -66,7 +66,7 @@ function NamedEvaluation_AsyncArrowFunction(AsyncArrowFunction: ParseNode.AsyncA
 
 /** https://tc39.es/ecma262/#sec-class-definitions-runtime-semantics-namedevaluation */
 //   ClassExpression : `class` ClassTail
-function* NamedEvaluation_ClassExpression(ClassExpression: ParseNode.ClassExpression, name: PropertyKeyValue | PrivateName) {
+function* NamedEvaluation_ClassExpression(ClassExpression: ParseNode.ClassExpression, name: PropertyKeyValue | PrivateName): ValueEvaluator<FunctionObject> {
   const { ClassTail, Decorators } = ClassExpression;
   // As Evaluate_ClassExpression: runtime-types decorators apply to the completed class, below,
   // and the reserved layout controls among them are never evaluated.

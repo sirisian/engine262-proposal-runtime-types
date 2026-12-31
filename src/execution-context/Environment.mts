@@ -1,4 +1,5 @@
 import { allocated, changed, external, read, refused } from '../reactivity/collector.mts';
+import type { ConstructionFields } from '../abstract-ops/function-operations.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { InvalidateParameterConstruction } from '../type-system/result-dependencies.mts';
 import { AbstractModuleRecord } from '../modules.mts';
@@ -566,6 +567,9 @@ export class FunctionEnvironmentRecord extends DeclarativeEnvironmentRecord {
   readonly FunctionObject: ECMAScriptFunctionObject;
 
   readonly NewTarget: UndefinedValue | ObjectValue;
+
+  // super() can run in an arrow closing over this constructor's environment.
+  ConstructionFields?: ConstructionFields;
 
   /** https://tc39.es/ecma262/#sec-bindthisvalue */
   BindThisValue(V: Value) {

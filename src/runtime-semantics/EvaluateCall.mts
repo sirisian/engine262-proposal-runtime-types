@@ -4,7 +4,7 @@ import { CheckWhereCall } from '../type-system/where-predicates.mts';
 import { OriginalFragmentFunction, ReplacedFragmentReach } from '../type-system/fragment-library.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { SameType } from '../type-system/relations.mts';
-import { EnterCall, IsSearch, IsTestedForMinusOne, LeaveCall } from '../type-system/searches.mts';
+import { SearchCallerOf } from '../type-system/searches.mts';
 import {
   JSStringValue, SymbolValue, NumberValue, ObjectValue, ReferenceRecord, ReferenceValue, TypedNumberValue, Value, isTypedNumber,
 } from '../value.mts';
@@ -20,7 +20,7 @@ import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribu
 import type { CallNumericInputs } from '../type-system/check.mts';
 import { CallArgumentItems, NamedCallArguments, CasePlacementOf, SetCasePlacement, NamedCallItemsOf, SetCheckedNumberView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
-import { contextualTypeFor, ConversionTargetContext, SetPendingCalleeContext, currentTypeParameterFrame, instantiateTypeInFrame, IsOfType, EnterCallee, LeaveCallee, WithoutCallFrame } from '../type-system/runtime.mts';
+import { contextualTypeFor, ConversionTargetContext, SetPendingCalleeContext, currentTypeParameterFrame, instantiateTypeInFrame, IsOfType, EnterCall, LeaveCall, EnterCallee, LeaveCallee, WithoutCallFrame } from '../type-system/runtime.mts';
 import { soleSignatureParameterTypes, LookupClassType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
 import { CopyArgumentResults } from '../type-system/result-dependencies.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
@@ -298,10 +298,6 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   }
   const invalidWhereCall = CheckWhereCall(callExpression, func);
   if (invalidWhereCall) return invalidWhereCall;
-  // #sec-searches: a miss is *undefined* here, so that the test finds none.
-  if (IsTestedForMinusOne(callExpression) && IsSearch(func)) {
-    return Throw.TypeError('$1 gives undefined when it finds nothing, so a test for -1 never finds a miss; test for undefined', func);
-  }
   if (surroundingAgent.feature('runtime-types')) EnterCallee(callExpression);
   // 6. If tailPosition is true, perform PrepareForTailCall().
   if (tailPosition) {
@@ -323,9 +319,10 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
       SetAbstractMethodCall(argList, { target: func, key, signature: methodView });
     }
     SetPendingCalleeContext(callContext);
-    const outerCall = EnterCall((callExpression ?? args) as ParseNode);
+    const site = (callExpression ?? args) as ParseNode;
+    const outerCall = EnterCall(site);
     try {
-      result = yield* invoke(func, thisValue, argList);
+      result = yield* invoke(func, thisValue, argList, SearchCallerOf(site, args));
     } finally {
       LeaveCall(outerCall);
       SetPendingCalleeContext(undefined);

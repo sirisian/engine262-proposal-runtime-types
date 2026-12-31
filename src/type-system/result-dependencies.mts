@@ -1,5 +1,6 @@
 import type { ECMAScriptFunctionObject } from '../abstract-ops/function-operations.mts';
 import { isNumericLiteralOperand } from '../runtime-semantics/EvaluateStringOrNumericBinaryExpression.mts';
+import { DeclaredPropertyLocationType, DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { constructGroups, FunctionStorageDeclaration, anyType, neverType, makePrimitive, mentionsTypeParameter, type TypeRecord, type FunctionRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
 import { FlattenUnionMembers } from './intern.mts';
 import { SameArgumentList, SameType } from './relations.mts';
@@ -8,12 +9,11 @@ import { ReadTypeResultContext, TransferTypeResultContext } from './type-result-
 import { currentTypeParameterFrame, instantiateTypeInFrame, SignatureTypeOf, TypeParameterBindingsFor } from './runtime.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { ProducingOperand } from './numeric-constants.mts';
+import { type ArrayNumericInput, ArrayNumericSourceOf, ConstructOperandView, IsSpreadNumberSource, PublishedReturnTypeOf } from './check.mts';
 import { ObjectValue, ReferenceRecord, JSStringValue, EnvironmentRecord, RefBindingHolder,
   surroundingAgent, EnsureCompletion, Evaluate, GetValue, isArrayIndex, IsDataDescriptor, type PropertyKeyValue, SymbolValue, NormalCompletion, type Value,
   type ValueEvaluator, type ParseNode, IsSymbolicPropertyKey, InitializedSymbolKey,
   ClassFamilyOf, NumberValue, isTypedNumber, Value as MakeValue } from '#self';
-import { type ArrayNumericInput, ArrayNumericSourceOf, ConstructOperandView, IsSpreadNumberSource, PublishedReturnTypeOf } from './check.mts';
-import { DeclaredPropertyLocationType, DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 
 // These keys are internal completions, immutable bindings or data descriptors, never returned values,
 // function values or shared syntax. A forwarded dependency is only a candidate

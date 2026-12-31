@@ -808,7 +808,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   // 14. If constructor is empty, then
   if (constructor === undefined) {
     // a. Let defaultConstructor be a new Abstract Closure with no parameters that captures nothing and performs the following steps when called:
-    const defaultConstructor = function* defaultConstructor(args: Arguments, { NewTarget }: FunctionCallContext) {
+    const defaultConstructor = function* defaultConstructor(args: Arguments, { NewTarget, fields }: FunctionCallContext) {
       // i. Let args be the List of arguments that was passed to this function by [[Call]] or [[Construct]].
       // ii. If NewTarget is undefined, throw a TypeError exception.
       if (NewTarget instanceof UndefinedValue) {
@@ -857,7 +857,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
           return Throw.TypeError('$1 is not a constructor', func);
         }
         // 4. Let result be ? Construct(func, args, NewTarget).
-        result = Q(yield* Construct(func, args, NewTarget));
+        result = Q(yield* Construct(func, args, NewTarget, fields));
       } else { // v. Else,
         // 1. NOTE: This branch behaves similarly to `constructor() {}`.
         // 2. Let result be ? OrdinaryCreateFromConstructor(NewTarget, "%Object.prototype%").
@@ -875,7 +875,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
           // (`FillClassFromObjectLiteral`). Only a class with no constructor in
           // its chain is filled, so this is the one creation path it takes.
           TakePendingLiteralFill(result);
-          AwaitDerivedFields(result, F, NewTarget);
+          AwaitDerivedFields(result, F, NewTarget, fields);
         }
       }
       Q(yield* InitializeInstanceElements(result, F));

@@ -122,3 +122,38 @@ test('a value of unknown type and code without types are left alone', () => {
   expect(evaluated('function g(): uint8 | undefined { return undefined; } function f() { return g() < 2; } String(f());')).toBe('false');
   expect(evaluated('function f(a, b) { return a < b; } String(f(undefined, 1)) + f(null, 1);')).toBe('falsetrue');
 });
+
+describe.each(['undefined', 'null'])('numeric positions that may be %s', (missing) => {
+  const use = (expression: string, receiver = '[].<uint8>') =>
+    `function f(xs: ${receiver}, s: string, i: number | ${missing}): any { return ${expression}; }`;
+
+  test('an optional receiver or method still needs a present position', () => {
+    for (const expression of ['xs?.[i]', 'xs?.splice(i, 1)', 'xs.splice?.(i, 1)', 'xs?.at?.(i)', 's?.[i]', 's.at?.(i)', 'Math.abs?.(i)', 'Math?.max(0, i)']) {
+      refused(use(expression));
+      accepted(use(expression.replace(/\bi\b/g, '(i ?? 0)')));
+    }
+    refused(use('xs?.splice(i, 1)', '[].<uint8> | undefined'));
+    accepted(use('i == null ? 0 : xs?.at(i)', '[].<uint8> | undefined'));
+  });
+
+  test('a spread occupies the positions that it supplies', () => {
+    for (const expression of ['xs.splice(...[i], 1)', 'xs?.splice(...[i, 1])', 's.repeat(...[i])', 'Math.max(...[1, i])', 'xs.at(...[], i)']) {
+      refused(use(expression));
+    }
+    refused(`function f(xs: [].<uint8>, args: [number | ${missing}, number]): any { return xs.splice(...args); }`);
+    accepted(use('xs.splice(...[1], i)'));
+    accepted(use('xs.splice(...[...[1]], i)'));
+    accepted(use('xs.slice(...[i])'));
+  });
+});
+
+test('a missed search cannot delete the first element through optional splice', () => {
+  refused('const xs: [].<uint8> = [1, 2]; const i = xs.indexOf(9); xs?.splice(i, 1);');
+  expect(evaluated('const xs: [].<uint8> = [1, 2]; const i = xs.indexOf(9); if (i !== undefined) xs?.splice(i, 1); xs.join();')).toBe('1,2');
+  expect(evaluated('function f(i: number | undefined): any { const xs: [].<uint8> = [1, 2]; xs.splice(...[1], i); return xs.join(); } f(undefined);')).toBe('1,2');
+});
+
+test('an unknown spread width leaves the next position uncertain', () => {
+  accepted('function f(xs: [].<uint8>, args: [].<number>, i: number | undefined): any { return xs.splice(...args, i); }');
+  refused('function f(args: [].<number>, i: number | undefined): any { return Math.max(...args, i); }');
+});

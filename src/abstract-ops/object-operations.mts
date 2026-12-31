@@ -1,4 +1,5 @@
 import { collecting, refused, session } from '../reactivity/collector.mts';
+import { IsSearch, type SearchCaller } from '../type-system/searches.mts';
 import type { ArrayStoreInput } from '../type-system/store-admission.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { BindCallArgumentItems } from '../runtime-semantics/ArgumentListEvaluation.mts';
@@ -25,7 +26,7 @@ import { __ts_cast__, isArray } from '../utils/language.mts';
 import { isBoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { RetainArrayLikeArgument } from '../type-system/result-dependencies.mts';
-import { IsDefaultDerivedConstructor } from './function-operations.mts';
+import { IsDefaultDerivedConstructor, isBuiltinFunctionObject, ForgetAwaitedFields, type ConstructionFields } from './function-operations.mts';
 import { NamedCallItemsOf } from './named-call.mts';
 import { RetainPropertyResult, ProjectResultDependency, RetainCopiedPropertyKey } from '#self';
 import {
@@ -231,7 +232,7 @@ export function* HasOwnProperty(O: ObjectValue, P: PropertyKeyValue): ValueEvalu
 }
 
 /** https://tc39.es/ecma262/#sec-call */
-export function* Call(F: Value, V: Value, argumentsList: Arguments = []): ValueEvaluator {
+export function* Call(F: Value, V: Value, argumentsList: Arguments = [], caller?: SearchCaller): ValueEvaluator {
   Assert(argumentsList.every((a) => a instanceof Value));
 
   if (collecting() && F instanceof ObjectValue && 'ProxyTarget' in F) return refused();
@@ -239,6 +240,15 @@ export function* Call(F: Value, V: Value, argumentsList: Arguments = []): ValueE
     return Throw.TypeError('$1 is not a function', F);
   }
 
+  // #sec-searches. A built-in's calls inherit its checked caller. An
+  // implicit call from ordinary code (such as a getter) has no call site.
+  if (caller === undefined && surroundingAgent.feature('runtime-types')) {
+    const context = surroundingAgent.runningExecutionContext;
+    caller = context?.CalledFromCheckedCode && isBuiltinFunctionObject(context.Function) ? 'checked' : 'plain';
+  }
+  if (caller === 'tested' && IsSearch(F)) {
+    return Throw.TypeError('$1 gives undefined when it finds nothing, so a test for -1 never finds a miss; test for undefined', F);
+  }
   if (surroundingAgent.breakpointsByFunction.has(F)) {
     const resumption = yield { suspend: 'debugger' };
     Assert(resumption.resume === 'debugger');
@@ -250,11 +260,11 @@ export function* Call(F: Value, V: Value, argumentsList: Arguments = []): ValueE
   }
   // Keep the call's internal completion: its admitted result dependency belongs
   // to this invocation and must survive direct forwarding by the caller.
-  return EnsureCompletion(yield* F.Call(V, argumentsList));
+  return EnsureCompletion(yield* F.Call(V, argumentsList, caller));
 }
 
 /** https://tc39.es/ecma262/#sec-construct */
-export function* Construct(F: FunctionObject, argumentsList: Arguments = [], newTarget?: FunctionObject | UndefinedValue): ValueEvaluator<ObjectValue> {
+export function* Construct(F: FunctionObject, argumentsList: Arguments = [], newTarget?: FunctionObject | UndefinedValue, fields?: ConstructionFields): ValueEvaluator<ObjectValue> {
   if (!newTarget) {
     newTarget = F;
   }
@@ -265,7 +275,18 @@ export function* Construct(F: FunctionObject, argumentsList: Arguments = [], new
   if (items && !IsDefaultDerivedConstructor(F) && !(F as { OverloadFunctions?: readonly Value[] }).OverloadFunctions?.length) {
     argumentsList = Q(yield* BindCallArgumentItems(items, F));
   }
-  return Q(yield* F.Construct(argumentsList, newTarget));
+  // Only a base allocation made for another class can reserve derived
+  // fields. Keep them across super(), up to the end of the outer construct.
+  if (!fields && surroundingAgent.feature('runtime-types')
+      && (F !== newTarget || ('ConstructorKind' in F && F.ConstructorKind === 'derived'))) {
+    const pending: ConstructionFields = [];
+    try {
+      return Q(yield* F.Construct(argumentsList, newTarget, pending));
+    } finally {
+      ForgetAwaitedFields(pending);
+    }
+  }
+  return Q(yield* F.Construct(argumentsList, newTarget, fields));
 }
 
 /** https://tc39.es/ecma262/#sec-setintegritylevel */

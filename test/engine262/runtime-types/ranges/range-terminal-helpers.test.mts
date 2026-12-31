@@ -59,3 +59,19 @@ test('Module retains callback entry check after helper replacement and await', a
   expect(result).toMatchObject({ status: 'rejected', bodyEntries: ['main'], errorClass: 'TypeError' });
   expect(result.diagnostic).toBeUndefined();
 });
+
+test('the retained counter binding is number even outside the original counter sequence', async () => {
+  const result = await observeModuleGraph({ main: `
+    let saved: any;
+    let seen: any;
+    const r: ClosedRange.<uint8> = 1..=1;
+    r.forEach = function (cb) { saved = cb; };
+    r.forEach((v, i) => { seen = i; });
+    await 0;
+    saved(1, -0.5);
+    if (seen !== -0.5 || Reflect.typeOf(seen) !== (type number)) throw new Error("counter");
+    saved(1, "invalid");
+  ` });
+  expect(result).toMatchObject({ status: 'rejected', bodyEntries: ['main'], errorClass: 'TypeError' });
+  expect(result.diagnostic).toBeUndefined();
+});

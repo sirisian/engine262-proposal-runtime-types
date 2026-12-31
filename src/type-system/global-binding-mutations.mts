@@ -988,7 +988,10 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       seen.add(cls);
       chain.push(tail);
       const parent = sourceOf(tail.ClassHeritage);
-      if (parent?.type === 'ClassDeclaration' || parent?.type === 'ClassExpression') { cls = parent; continue; }
+      if (parent?.type === 'ClassDeclaration' || parent?.type === 'ClassExpression') {
+        cls = parent;
+        continue;
+      }
       if (!capturedErrorName(tail.ClassHeritage)) return false;
       // Reading .prototype on these established class constructor values is
       // ordinary. This licenses only that read, never class initialization.

@@ -84,3 +84,71 @@ test('code without types keeps what JavaScript does', () => {
   expect(evaluated(source)).toBe('undefined');
   expect(evaluatedFlagOff(source)).toBe('undefined');
 });
+
+describe('the first initializer runs before its own field is defined', () => {
+  test.each(['', 'before: uint8;', 'before = 0;'])('reads the same default after "%s"', (before) => {
+    expect(evaluated(`class A { ${before} x: uint8 = this.x + 1; } String(new A().x);`)).toBe('1');
+  });
+
+  test('a method sees the default and an alias cannot store out of range', () => {
+    expect(evaluated('class A { x: uint8 = this.read(); read(): uint8 { return this.x; } } String(new A().x);')).toBe('0');
+    expect(evaluated('class A { static x: uint8 = this.x + 1; } String(A.x);')).toBe('1');
+    expectThrownKind('function put(o: any) { o.x = 300; } class A { x: uint8 = (put(this), 1); } new A();', 'RangeError');
+    expectThrown('class C { z: uint8 = 1; } class A { x: C = this.x; } new A();', 'before its initializer has run');
+  });
+});
+
+describe('provisional fields belong to a particular construction', () => {
+  test.each(['', 'static '])('returning the object of another initializer keeps %sfield checks', (kind) => {
+    const source = (store: string) => `
+      function poke(o: any) { Reflect.construct(function () { return o; }, [], Date); ${store} }
+      class A { ${kind}a: any = poke(this); ${kind}b: any = this.c; ${kind}c: uint8 = 3; }
+      String(${kind ? 'A' : 'new A()'}.b);
+    `;
+    expect(evaluated(source(''))).toBe('0');
+    expectThrownKind(source('o.c = "bad";'), 'TypeError');
+  });
+
+  test.each(['', 'return {};', 'throw 1;'])('cleans the originally allocated receiver on "%s"', (end) => {
+    const source = `
+      let escaped: any;
+      let before;
+      class Base { constructor() { escaped = this; before = escaped.x; ${end} } }
+      class Derived extends Base { x: uint8 = 7; }
+      try { Reflect.construct(Base, [], Derived); } catch {}
+      String(before) + "/" + String(escaped.x);
+    `;
+    expect(evaluated(source)).toBe('0/undefined');
+  });
+
+  test('a field remains pending through implicit, explicit and arrow super calls', () => {
+    expect(evaluated(`
+      let seen = "";
+      class B { constructor() { const o: any = this; seen += String(o.x); } }
+      class M extends B { constructor() { (() => super())(); const o: any = this; seen += String(o.x); } }
+      class N extends M {}
+      class D extends N { x: uint8 = 5; }
+      const d = new D();
+      seen + String(d.x);
+    `)).toBe('005');
+  });
+});
+
+test('abrupt completion removes only unfilled fields from an escaped receiver', () => {
+  expect(evaluated(`
+    let escaped: any;
+    class Base { constructor() { escaped = this; escaped.x = 3; throw 1; } }
+    class Derived extends Base { x: uint8 = 7; y: uint8 = 8; }
+    try { new Derived(); } catch {}
+    String(escaped.x) + "/" + String(escaped.y);
+  `)).toBe('3/undefined');
+});
+
+test('a throwing static initializer escapes named evaluation of a class expression', () => {
+  expect(evaluated(`
+    function fail() { throw 42; }
+    let seen = 0;
+    try { const K = class { static x: uint8 = fail(); }; } catch (e) { seen = e; }
+    String(seen);
+  `)).toBe('42');
+});

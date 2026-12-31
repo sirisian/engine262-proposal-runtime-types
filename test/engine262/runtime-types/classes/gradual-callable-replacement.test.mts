@@ -106,8 +106,8 @@ for (const kind of ['field', 'getter']) {
     };
     const order = ['lib', 'child', 'bad', 'check', 'good', 'main'];
     const results = await observeModuleSequence(modules, order);
-    expect(results.map(step => [step.status, step.bodyEntries, step.errorClass])).toEqual(
-      order.map(name => [name === 'bad' ? 'rejected' : 'fulfilled', [name], name === 'bad' ? 'TypeError' : undefined]));
+    expect(results.map((step) => [step.status, step.bodyEntries, step.errorClass])).toEqual(
+      order.map((name) => [name === 'bad' ? 'rejected' : 'fulfilled', [name], name === 'bad' ? 'TypeError' : undefined]));
   });
 }
 
@@ -129,7 +129,7 @@ test('a getter contributed by a partial meets the base arm in either module orde
     for (const first of ['replace', 'parent']) {
       const second = first === 'parent' ? 'replace' : 'parent';
       const results = await observeModuleSequence(modules, ['lib', 'child', first, second]);
-      expect(results.slice(0, 3).map(step => step.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled']);
+      expect(results.slice(0, 3).map((step) => step.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled']);
       if (domain === 'string') expect(results[3]).toMatchObject({ status: 'fulfilled', bodyEntries: [second] });
       else if (first === 'parent') expect(results[3]).toMatchObject({ status: 'rejected', bodyEntries: [],
         errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-inherited-contract' } });

@@ -1,3 +1,5 @@
+import type { ConstructionFields } from '../abstract-ops/function-operations.mts';
+import type { SearchCaller } from '../type-system/searches.mts';
 import { registerIntrinsicEffectOrigins } from '../type-system/intrinsic-effect-origin.mts';
 import {
   HostHasSourceTextAvailable,
@@ -58,7 +60,7 @@ function FunctionProto() {
 }
 
 /** https://tc39.es/ecma262/#sec-function.prototype.apply */
-export function* FunctionProto_apply(inputs: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+export function* FunctionProto_apply(inputs: Arguments, { thisValue, searchCaller }: FunctionCallContext): ValueEvaluator {
   const [thisArg = Value.undefined, argArray = Value.undefined] = inputs;
   // 1. Let func be the this value.
   const func = thisValue;
@@ -71,17 +73,17 @@ export function* FunctionProto_apply(inputs: Arguments, { thisValue }: FunctionC
     // a. Perform PrepareForTailCall().
     PrepareForTailCall();
     // b. Return ? Call(func, thisArg).
-    return yield* Call(func, thisArg);
+    return yield* Call(func, thisArg, [], searchCaller);
   }
   // 4. Let argList be ? CreateListFromArrayLike(argArray).
   const argList = Q(yield* CreateListFromArrayLike(argArray, 'arguments', ArgumentResultOf(inputs, 1)));
   // 5. Perform PrepareForTailCall().
   PrepareForTailCall();
   // 6. Return ? Call(func, thisArg, argList).
-  return yield* Call(func, thisArg, argList);
+  return yield* Call(func, thisArg, argList, searchCaller);
 }
 
-function* BoundFunctionExoticObjectCall(this: BoundFunctionObject, _thisArgument: ObjectValue, argumentsList: Arguments): ValueEvaluator {
+function* BoundFunctionExoticObjectCall(this: BoundFunctionObject, _thisArgument: ObjectValue, argumentsList: Arguments, caller?: SearchCaller): ValueEvaluator {
   const F = this;
 
   const target = F.BoundTargetFunction;
@@ -90,10 +92,10 @@ function* BoundFunctionExoticObjectCall(this: BoundFunctionObject, _thisArgument
   const args = [...boundArgs.values(), ...argumentsList.values()];
   ForwardArgumentResults(boundArgs, args, 0);
   ForwardArgumentResults(argumentsList, args, boundArgs.length);
-  return yield* Call(target, boundThis, args);
+  return yield* Call(target, boundThis, args, caller);
 }
 
-function* BoundFunctionExoticObjectConstruct(this: BoundFunctionObject, argumentsList: Arguments, newTarget: FunctionObject | UndefinedValue): ValueEvaluator<ObjectValue> {
+function* BoundFunctionExoticObjectConstruct(this: BoundFunctionObject, argumentsList: Arguments, newTarget: FunctionObject | UndefinedValue, fields?: ConstructionFields): ValueEvaluator<ObjectValue> {
   const F = this;
 
   const target = F.BoundTargetFunction;
@@ -105,7 +107,7 @@ function* BoundFunctionExoticObjectConstruct(this: BoundFunctionObject, argument
   if (SameValue(F, newTarget)) {
     newTarget = target;
   }
-  return Q(yield* Construct(target, args, newTarget));
+  return Q(yield* Construct(target, args, newTarget, fields));
 }
 
 /** https://tc39.es/ecma262/#sec-boundfunctioncreate */
@@ -161,7 +163,7 @@ function* FunctionProto_bind(inputs: Arguments, { thisValue }: FunctionCallConte
 }
 
 /** https://tc39.es/ecma262/#sec-function.prototype.call */
-export function* FunctionProto_call(inputs: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+export function* FunctionProto_call(inputs: Arguments, { thisValue, searchCaller }: FunctionCallContext): ValueEvaluator {
   const [thisArg = Value.undefined, ...argList] = inputs;
   // 1. Let func be the this value.
   const func = thisValue;
@@ -174,7 +176,7 @@ export function* FunctionProto_call(inputs: Arguments, { thisValue }: FunctionCa
   // 5. Perform PrepareForTailCall().
   PrepareForTailCall();
   // 6. Return ? Call(func, thisArg, argList).
-  return yield* Call(func, thisArg, argList as Arguments);
+  return yield* Call(func, thisArg, argList as Arguments, searchCaller);
 }
 
 /** https://tc39.es/ecma262/#sec-function.prototype.tostring */

@@ -1,8 +1,6 @@
 import { storageChanged } from '../reactivity/collector.mts';
 import { AcquireIndexDomains } from '../type-system/indexed-storage.mts';
 import { keyAdmittedBy, propertyContract } from '../type-system/literal-fit.mts';
-import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
-import { DecayReferenceValue } from './reference-operations.mts';
 import { BindingInitialization } from '../runtime-semantics/BindingInitialization.mts';
 import { BoundNames } from '../static-semantics/BoundNames.mts';
 import { DeclaringPatternsOf, type DeclaringPattern, ContractSubjectsOf, ContractPatternLayout, CorrespondingContractName, PotentialContractSubjects, ObservedContractElements, type ContractPatternSubject } from '../type-system/contract-patterns.mts';
@@ -79,6 +77,8 @@ import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mt
 import { rationalPartsFitWidth } from '../intrinsics/Rational.mts';
 import { FillGenericConstraintFrame, FrameBindsDeclaration, StartTypeFrames, UnbindTypeParameter, UnjudgedFrames } from '../type-system/runtime.mts';
 import { IsCheckedCode } from '../type-system/checked-code.mts';
+import { DecayReferenceValue } from './reference-operations.mts';
+import { ObserveContractIterator, ContractIteratorPlan } from './contract-iterator.mts';
 import { isOrdinaryObject } from './objects.mts';
 import { FunctionCallSlot, isECMAScriptFunctionObject, type FunctionObject } from './function-operations.mts';
 import { Construct, IsCallable, IsConstructor, PrivateFieldAdd, PrivateMethodOrAccessorAdd, RecordClassConstructors, SealTypedInstance, ToLength, SameValue } from './all.mts';
@@ -6365,7 +6365,10 @@ export function* VerifyContracts(fn: object, result: Value, args: readonly Value
       const attempt = EnsureCompletion(yield* VerifyContractClauses(fn, clauses, result, args, 'entry', scope(reading)));
       invocation.projection?.iteratorSubjects?.delete(entry);
       invocation.projection?.iteratorRests?.delete(entry);
-      if (attempt.Type !== 'throw') { refusal = undefined; break; }
+      if (attempt.Type !== 'throw') {
+        refusal = undefined;
+        break;
+      }
       refusal ??= attempt as ThrowCompletion;
     }
     if (refusal) return refusal;
@@ -6453,7 +6456,9 @@ function interfaceViewsForReceiver(method: object): InterfaceMethodClaim[] {
 }
 
 const inheritedCaseGroups = new WeakMap<object, readonly Value[]>();
-export function HasInheritedCaseGroup(method: Value): boolean { return inheritedCaseGroups.has(method); }
+export function HasInheritedCaseGroup(method: Value): boolean {
+  return inheritedCaseGroups.has(method);
+}
 export function SetInheritedCaseGroup(method: Value, group: readonly Value[]): void {
   inheritedCaseGroups.set(method, group);
 }
@@ -6682,7 +6687,10 @@ function* applyContractSelectors(fn: object, origins: ReadContract[], inputs: re
     let reachable = true;
     for (const method of origin.through ?? []) {
       const gate = { declaration: method.ECMAScriptCode!.parent!, captured: method };
-      if (Q(yield* matchContractSelector(fn, gate, inputs)) === false) { reachable = false; break; }
+      if (Q(yield* matchContractSelector(fn, gate, inputs)) === false) {
+        reachable = false;
+        break;
+      }
     }
     if (!reachable) continue;
     const { reading } = origin;
@@ -6727,7 +6735,9 @@ function bindingsOf(origin: ReadContract): ResultBindings {
     const positions = reading.positions;
     const offset = ContractTypeParameters(reading.declaration).length;
     const names = bindings.names.slice(0, offset);
-    positions.forEach((slot, i) => { names[offset + slot] = bindings.names[offset + i] ?? ''; });
+    positions.forEach((slot, i) => {
+      names[offset + slot] = bindings.names[offset + i] ?? '';
+    });
     reading.projectedBindings = { ...bindings, names, positions };
   }
   return reading.projectedBindings;
@@ -7132,7 +7142,7 @@ function beginContractIterator(activation: ContractActivation, id: ParseNode | n
       if (subject.fallbackName) {
         const reading = source.reading;
         const owner = observation.owner ?? observation;
-        (owner.pending ??= []).push({ observe: function* () {
+        (owner.pending ??= []).push({ observe: function* (): PlainEvaluator {
           let names = projection.names.get(reading);
           if (!names) projection.names.set(reading, names = new Map());
           if (!names.has(subject.name!) && (observation.value ?? Value.undefined) === Value.undefined) {
@@ -7244,7 +7254,10 @@ function* prepareDeclaringPattern(fn: object, activation: ContractActivation, re
     if (names.has(name)) return Value.undefined;
     const actual = matchingRest(formal, start);
     const binding = actual && activation.environment.bindings.get(Value(actual));
-    if (binding) { names.set(name, binding); return Value.undefined; }
+    if (binding) {
+      names.set(name, binding);
+      return Value.undefined;
+    }
     const id = contractSlotId(formal, program.position);
     let plan = activation.projection?.iterators?.get(id)?.get('');
     if (!plan) {

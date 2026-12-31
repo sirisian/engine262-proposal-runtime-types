@@ -94,6 +94,7 @@ import { ThrowCompletion } from '../completion.mts';
 import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, ResolveInitializedBinding } from '../execution-context/Environment.mts';
 import { intrinsicDeclarationName } from '../type-system/records.mts';
 import { libraryTypeRecord } from '../type-system/records.mts';
+import { operationBody, appendOperations, type ObjectRecord, type OperationSlots } from '../type-system/records.mts';
 import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, PartialClassPublication, OwnClassMemberContractsOf, OwnInstanceDeclarationsOf, InstallClassConversion, ValidatePartialClassConversions, type ClassAssociation, type PartialClassConversion } from './ClassDefinitionEvaluation.mts';
  import { Evaluate_PropertyName } from './PropertyName.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
@@ -103,7 +104,6 @@ import { MetadataObjectFor } from './ClassDefinitionEvaluation.mts';
 import { classTypeParameterFrame } from './CallExpression.mts';
 import { EnvironmentRecord, RefBindingHolder, Assert, IsConstructor, OrdinaryObjectCreate, CreateDataProperty, InCapturedTypeContext, BindTypeArgumentRecordsInto, specializationDepthExhausted, CompleteSpecializationResult, ClassMethodThisTypeOf, type CapturedTypeContext } from '#self';
 import { ClaimMetaKey, MetaTypeClaiming, OrdinaryFunctionCreate, R, RegisterMetaDefaultSnapshot, RegisterMetaShape, NormalizeMetadataRecord, MetadataSatisfiesShape, RegisterMetaHook, RegisterMetaTypeName, RegisterMetaTypeParameterName, SnapshotMetadataValue, Throw, surroundingAgent } from '#self';
-import { operationBody, appendOperations, type ObjectRecord, type OperationSlots } from '../type-system/records.mts';
 
 /**
  * proposal-runtime-types

@@ -121,3 +121,49 @@ test('a position has to be tested before it is used', () => {
 test('localeCompare is no search', () => {
   expect(evaluated("function f(a: string, b: string): any { return a.localeCompare(b) === -1 || a.localeCompare(b) < 0; } String(f('a', 'b'));")).toBe('true');
 });
+
+describe('a search is identified by the function reached at run time', () => {
+  test.each([
+    'xs.indexOf(n)', 'xs[key](n)', 'xs?.[key](n)', 'xs[key]?.(n)', 'xs.indexOf.call(xs, n)',
+    'Array.prototype.indexOf.apply(xs, [n])', 'Reflect.apply(Array.prototype.indexOf, xs, [n])',
+    'Array.prototype.indexOf.bind(xs)(n)', 'fn(n)', 'fn.call(null, n)', 'new Proxy(fn, {})(n)',
+  ])('%s refuses a test for -1 on both a hit and a miss', (expression) => {
+    for (const n of [1, 9]) {
+      const source = `
+        function f(xs: any, key: any, fn: any, n: any): any {
+          const i: number | undefined = ${expression};
+          if (i !== -1) xs.splice(i, 1);
+          return xs.join();
+        }
+        const xs = [1, 2];
+        f(xs, "indexOf", xs.indexOf.bind(xs), ${n});
+      `;
+      expectThrownKind(source, 'TypeError');
+    }
+  });
+
+  test('symbol-named RegExp search follows the same rule', () => {
+    expectStaticTypeError('function f(s: string): any { return /x/[Symbol.search](s) === -1; }');
+    expectThrownKind('function f(r: any): any { return r[Symbol.search]("abc") === -1; } f(/x/);', 'TypeError');
+    expect(evaluated('function f(r: any): any { return r[Symbol.search]("abc"); } String(f(/x/));')).toBe('undefined');
+  });
+
+  test('other results and callbacks do not inherit a test of the outer return', () => {
+    expect(evaluated('function f(xs: any): any { const i = xs.indexOf(9) ?? -1; return i === -1; } String(f([]));')).toBe('true');
+    expect(evaluated('function f(xs: any, b: boolean): any { const i = b ? xs.indexOf(9) : -1; return i === -1; } String(f([], true));')).toBe('false');
+    expect(evaluated('function f(fn: any): any { return fn() === -1; } String(f(() => -1));')).toBe('true');
+    expect(evaluated('function f(xs: any): any { return xs.map([].indexOf, []) === -1; } String(f([1]));')).toBe('false');
+    expect(evaluated('function f(xs: any): any { return xs?.indexOf(0).valueOf() === -1; } String(f([0]));')).toBe('false');
+    expect(evaluated('function f(xs: any): any { const i: number | undefined = xs.indexOf(1); if (i !== undefined) return i === -1; return false; } String(f([1]));')).toBe('false');
+  });
+});
+
+test('an implicit getter call does not inherit the caller of ordinary ECMAScript code', () => {
+  expect(evaluated(`
+    const a = [1];
+    Object.defineProperty(a, "miss", { get: Array.prototype.indexOf });
+    function plain(xs) { return xs.miss; }
+    function checked(xs: any): any { return plain(xs); }
+    String(plain(a)) + "/" + String(checked(a)) + "/" + String(plain(a));
+  `)).toBe('-1/-1/-1');
+});

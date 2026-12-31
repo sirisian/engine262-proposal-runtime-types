@@ -1,6 +1,7 @@
+import { surroundingAgent } from '../execution-context/Agent.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { type ObjectValue, Value } from '../value.mts';
-import { IsCheckedCode, IsInTypedSource } from './checked-code.mts';
+import { IsCheckedCode } from './checked-code.mts';
 
 // #sec-searches: a search that finds nothing gives -1, and *undefined* where
 // checked code calls it, as `find` and `at` do everywhere. The methods are one
@@ -19,26 +20,19 @@ export const RegisterSearch = (method: ObjectValue): void => {
 };
 export const IsSearch = (method: object): boolean => searches.has(method as ObjectValue);
 
-let caller: ParseNode | undefined;
-/** Whether the call that runs was made in checked code. A built-in function that calls another passes on who called it. */
-export const CalledFromCheckedCode = (): boolean => !!caller && IsCheckedCode(caller);
-/** Whether the call or the construction that runs is in a source text without types, which can't write a type argument. */
-export const CalledFromPlainSource = (): boolean => !!caller && !IsInTypedSource(caller);
-/** What a search gives when it finds nothing. */
-export const SearchMiss = (): Value => (CalledFromCheckedCode() ? Value.undefined : Value(-1));
-/** Note who makes a call. What it returns is to be given to LeaveCall when the call is over. */
-export function EnterCall(call: ParseNode): ParseNode | undefined {
-  const before = caller;
-  caller = call;
-  return before;
-}
-export function LeaveCall(before: ParseNode | undefined): void {
-  caller = before;
-}
+// The checked-code flag flows through built-ins. Only result-preserving
+// forwarding also passes on a test for -1. A callback invoked by map, for
+// example, contributes an element, not the result of map itself.
+export type SearchCaller = 'plain' | 'checked' | 'tested';
 
-const testedForMinusOne = new WeakSet<ParseNode>();
-/** The checker does not know what a call reaches, and the program tests its result for -1. */
-export const TestForMinusOne = (call: ParseNode): void => {
+const testedForMinusOne = new WeakSet<ParseNode | ParseNode.Arguments>();
+export const TestForMinusOne = (call: ParseNode | ParseNode.Arguments): void => {
   testedForMinusOne.add(call);
 };
-export const IsTestedForMinusOne = (call: ParseNode | undefined): boolean => !!call && testedForMinusOne.has(call);
+
+export function SearchCallerOf(node: ParseNode, args: ParseNode.Arguments | ParseNode.TemplateLiteral): SearchCaller {
+  if (!IsCheckedCode(node)) return 'plain';
+  return testedForMinusOne.has(node) || testedForMinusOne.has(args) ? 'tested' : 'checked';
+}
+
+export const SearchMiss = (): Value => (surroundingAgent.runningExecutionContext?.CalledFromCheckedCode ? Value.undefined : Value(-1));
