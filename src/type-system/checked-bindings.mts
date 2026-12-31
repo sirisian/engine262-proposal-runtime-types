@@ -3,6 +3,7 @@ import { RefinedBaseOf, SameType } from './relations.mts';
 import { EvaluatedRefinement, PublishedConstructContract } from './runtime.mts';
 import type { FunctionRecord, TypeRecord } from './records.mts';
 import { resolvedDeclaration, declarationModuleEnvironment, tieAliasKnot } from './resolving-aliases.mts';
+import { IsRepeatedClass, MentionsClassByDeclaration, WithClassesByDeclaration } from './repeated-classes.mts';
 import {
   type EnvironmentRecord, LexicalClassFamily, ClassFamilyIdentityOf, ClassTypeEnvironmentOf,
   SpecializedClassConstructor, LookupClassType, isTypeObject, IsSymbolicPropertyKey, InitializedSymbolKey,
@@ -14,17 +15,22 @@ import {
  */
 export function InstantiateCheckedBindings(bindings: ReadonlyMap<string, TypeRecord>,
   environment: EnvironmentRecord, application?: TypeRecord, unevaluated?: Extract<TypeRecord, { Kind: 'nominal' }>[]): Map<string, TypeRecord> {
-  return instantiateDependencies(bindings, environment, application, false, unevaluated);
+  return instantiateDependencies(bindings, environment, application, 'declarations', unevaluated);
+}
+
+/** #sec-dependent-result-instantiation: the type that a value is compared with where the type was worked out and not written. */
+export function InstantiateInferredType(type: TypeRecord, environment: EnvironmentRecord, unevaluated?: Extract<TypeRecord, { Kind: 'nominal' }>[]): TypeRecord {
+  return instantiateDependencies(new Map([['result', type]]), environment, undefined, 'inferred', unevaluated).get('result')!;
 }
 
 /** Close retained key declarations without changing nominal result evidence. */
 export function InstantiateLexicalSymbolKeys(type: TypeRecord, environment: EnvironmentRecord): TypeRecord {
   if (type.Kind === 'primitive' || type.Kind === 'any' || type.Kind === 'void' || type.Kind === 'literal') return type;
-  return instantiateDependencies(new Map([['result', type]]), environment, undefined, true).get('result')!;
+  return instantiateDependencies(new Map([['result', type]]), environment, undefined, 'keys').get('result')!;
 }
 
 function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, environment: EnvironmentRecord,
-  application: TypeRecord | undefined, keysOnly: boolean, unevaluated?: Extract<TypeRecord, { Kind: 'nominal' }>[]): Map<string, TypeRecord> {
+  application: TypeRecord | undefined, reading: 'declarations' | 'inferred' | 'keys', unevaluated?: Extract<TypeRecord, { Kind: 'nominal' }>[]): Map<string, TypeRecord> {
   const contexts = new Map<EnvironmentRecord, Map<TypeRecord, TypeRecord>>();
   const walk = (type: TypeRecord, context = environment): TypeRecord => {
     let seen = contexts.get(context);
@@ -35,7 +41,7 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
     // activation of the same source declaration visible at this call.
     if (type.Kind === 'nominal' && !type.LibraryName && (type.DeclarationIdentity || type.Constructor)
       && !(application?.Kind === 'nominal' && type.Declaration === application.Declaration
-        && type.DeclarationIdentity === application.DeclarationIdentity)) return type;
+        && type.DeclarationIdentity === application.DeclarationIdentity)) return reading === 'inferred' ? WithClassesByDeclaration(type) : type;
     const copy = { ...type };
     seen.set(type, copy);
     switch (copy.Kind) {
@@ -48,7 +54,7 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
         break;
       case 'nominal': {
         copy.Arguments = copy.Arguments.map((argument) => typeof argument === 'number' ? argument : walk(argument, context));
-        if (keysOnly) break;
+        if (reading === 'keys') break;
         // A refinement is the type its alias has here, which carries the
         // predicates that a declaration mentioning it was evaluated with.
         if (RefinedBaseOf(copy)) {
@@ -83,6 +89,13 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
           break;
         }
         if (copy.Declaration.type !== 'ClassDeclaration' && copy.Declaration.type !== 'ClassExpression') break;
+        if (reading === 'inferred' && (IsRepeatedClass(copy.Declaration) || copy.Arguments.some(MentionsClassByDeclaration))) {
+          copy.ByDeclaration = true;
+          copy.CapturedBindings = copy.CapturedBindings?.map((capture) => ({ ...capture, Type: walk(capture.Type, context) }));
+          copy.Base = copy.Base && walk(copy.Base, context);
+          copy.Implements = copy.Implements?.map((target) => walk(target, context));
+          break;
+        }
         // A specialization being verified has an actual identity and a local
         // interface graph, but deliberately has no published success record.
         if (application?.Kind === 'nominal' && copy.Declaration === application.Declaration
@@ -131,6 +144,7 @@ function instantiateDependencies(bindings: ReadonlyMap<string, TypeRecord>, envi
       case 'array':
         copy.Element = walk(copy.Element, context);
         if (typeof copy.Extent === 'object') copy.Extent = walk(copy.Extent, context);
+        if (copy.declared) copy.declared = walk(copy.declared, context);
         break;
       case 'tuple':
         copy.Elements = copy.Elements.map((entry) => ({ ...entry, Type: walk(entry.Type, context) }));

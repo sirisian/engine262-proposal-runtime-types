@@ -20,7 +20,7 @@ test('a clause reads `this` at the type the clauses before it leave', () => {
   accepted('type T = { v: uint8 | string } where this is { v: string } where this.v.length > 3;');
   refused('type T = { v: uint8 } where this is { v: 3 } where this.v > 3;');
   // Without the test, the member is not on every value.
-  refused('type T = uint8 | string where this.length > 3;', 'rt-undeclared-member');
+  refused('type T = uint8 | string where this.length > 3;', 'rt-undeclared-member-use');
 });
 
 test('the truth of `this` is a fact about it', () => {
@@ -46,6 +46,6 @@ test('what is known of one `this` says nothing of another', () => {
   const inside = (declaration: string) => `class C { x: uint8 = 1; m() { if (this.x === 3) { ${declaration} return 1; } return 0; } }`;
   accepted(inside('type R = { x: uint8 } where this.x === 4;'));
   accepted(inside('const o = { x: (1 := uint8), n(): uint8 where this.x === 4 { return 1; } };'));
-  // An arrow function reads the `this` around it.
-  refused(inside('const f = () => { if (this.x === 4) { return 1; } return 0; };'));
+  // An arrow function reads the `this` around it, whose member can change before a call that comes later.
+  accepted(inside('const f = () => { if (this.x === 4) { return 1; } return 0; };'));
 });

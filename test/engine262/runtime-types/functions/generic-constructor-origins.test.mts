@@ -42,12 +42,12 @@ for (const [name, declaration, head] of [
   ['expression alias', 'const P=class<T:type>{};const Alias=P;', 'Alias'],
   ['parenthesized alias', 'class P<T:type>{}const Alias=(P);', '(Alias)'],
 ]) {
-  test(`Module ${name} rejects another activation`, async () => {
+  test(`Module ${name} rejects another declaration`, async () => {
     const { observeModuleGraph } = await import('../module-observer.mts');
     const body = `new ${head}.<U>()`;
     const result = await observeModuleGraph({
-      dep: `export function make(){${declaration}function f<U:type>(v:U){return ${body};}return f;}`,
-      main: 'import {make} from "dep";const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error("identity");',
+      dep: ['make', 'make2'].map((factory) => `export function ${factory}(){${declaration}function f<U:type>(v:U){return ${body};}return f;}`).join(''),
+      main: 'import {make,make2} from "dep";const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error("identity");',
     });
     expect(result).toMatchObject({ status: 'fulfilled', bodyEntries: ['dep', 'main'] });
     expect(result.diagnostic).toBeUndefined();

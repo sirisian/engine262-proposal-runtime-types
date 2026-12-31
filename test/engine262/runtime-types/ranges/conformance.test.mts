@@ -192,6 +192,28 @@ test('sec-ranges: each of the four shapes is its own type, and each implements R
   expect(evaluated('String((5..) is RangeFrom.<number, Range.Bound.Closed>) + "," + String((5<..) is RangeFrom.<number, Range.Bound.Closed>);')).toBe('true,false');
 });
 
+test('sec-ranges: a shape is a `RangeBounds` wherever one is asked for', () => {
+  const accepted = [
+    'function f(r: ClosedRange.<uint8>): RangeBounds.<uint8> | null { return r; }',
+    'function f(r: ClosedRange.<uint8> | null): RangeBounds.<uint8> | null { return r; }',
+    'function f(r: RangeFrom.<uint8> | RangeTo.<uint8>): RangeBounds.<uint8> { return r; }',
+    'function f(r: RangeFull.<any> | RangeBounds.<any>): RangeBounds.<any> { return r; }',
+    'function f(r: () => ClosedRange.<uint8>): () => RangeBounds.<uint8> { return r; }',
+    'function f(r: { readonly b: ClosedRange.<uint8> }): { readonly b: RangeBounds.<uint8> } { return r; }',
+    'function f(r: ClosedRange.<uint8>): RangeBounds.<uint8 | string> | null { return r; }',
+    'const r: RangeBounds.<uint8> | null = (1 := uint8)..=(5 := uint8);',
+  ];
+  for (const source of accepted) expect(evaluated(`${source} 'ok';`), source).toBe('ok');
+  const refused = [
+    'function f(r: ClosedRange.<uint8> | null): RangeBounds.<uint16> | null { return r; }',
+    'function f(r: RangeBounds.<uint8> | null): ClosedRange.<uint8> | null { return r; }',
+    'function f(r: ClosedRange.<uint8> | string): RangeBounds.<uint8> | null { return r; }',
+    // A writable member is not wider in what may be stored there.
+    'function f(r: { b: ClosedRange.<uint8> }): { b: RangeBounds.<uint8> } { return r; }',
+  ];
+  for (const source of refused) expectStaticTypeError(source);
+});
+
 test('sec-ranges: an annotation naming an interval admits only that interval', () => {
   expect(evaluated('let r: Range.<uint8, Range.Bound.Closed, Range.Bound.Open> = 0..<10; "ok";')).toBe('ok');
   expectThrown('let r: Range.<uint8, Range.Bound.Open, Range.Bound.Open> = 0..<10; "ok";');

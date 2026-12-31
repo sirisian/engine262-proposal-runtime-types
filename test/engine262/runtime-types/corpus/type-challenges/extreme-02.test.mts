@@ -51,7 +51,7 @@ test('extreme 151 - Query String Parser', () => {
       const map = new Map();
       for (const part of s.split('&')) {
         const eq = part.indexOf('=');
-        const [key, value] = eq === -1 ? [part, true] : [part.slice(0, eq), part.slice(eq + 1)];
+        const [key, value] = eq === undefined ? [part, true] : [part.slice(0, eq), part.slice(eq + 1)];
         if (!map.has(key)) { map.set(key, []); }
         map.get(key).push(value);
       }

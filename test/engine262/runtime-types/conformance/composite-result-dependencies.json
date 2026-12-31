@@ -369,7 +369,7 @@
       "name": "replacement rejects member",
       "steps": [
         {
-          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:choose(true)};function mutate(o:any){o.p=choose(false);}mutate(h);try{const p=h.p;\"accepted\";}catch(e){e.name+\":\"+log;}",
+          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}function make2(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\"),other=make2(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:choose(true)};function mutate(o:any){o.p=other(\"x\");}mutate(h);try{const p=h.p;\"accepted\";}catch(e){e.name+\":\"+log;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -383,7 +383,7 @@
       "name": "replacement rejects destructure",
       "steps": [
         {
-          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:choose(true)};function mutate(o:any){o.p=choose(false);}mutate(h);try{const {p}=h;\"accepted\";}catch(e){e.name+\":\"+log;}",
+          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}function make2(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\"),other=make2(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:choose(true)};function mutate(o:any){o.p=other(\"x\");}mutate(h);try{const {p}=h;\"accepted\";}catch(e){e.name+\":\"+log;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -425,7 +425,7 @@
       "name": "replacement rejects copy",
       "steps": [
         {
-          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:choose(true)};function mutate(o:any){o.p=choose(false);}mutate(h);try{const copy=h;\"accepted\";}catch(e){e.name+\":\"+log;}",
+          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}function make2(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\"),other=make2(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:choose(true)};function mutate(o:any){o.p=other(\"x\");}mutate(h);try{const copy=h;\"accepted\";}catch(e){e.name+\":\"+log;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -523,7 +523,7 @@
       "name": "getter replacing checked backing rejects",
       "steps": [
         {
-          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:choose(true)};Object.defineProperty(h,\"p\",{get(){log+=\"g\";return choose(false);}});try{const p=h.p;\"accepted\";}catch(e){e.name+\":\"+log;}",
+          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}function make2(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\"),other=make2(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:choose(true)};Object.defineProperty(h,\"p\",{get(){log+=\"g\";return other(\"x\");}});try{const p=h.p;\"accepted\";}catch(e){e.name+\":\"+log;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -653,7 +653,7 @@
       "name": "whole decorator original contribution",
       "steps": [
         {
-          "source": "let log=\"\";const make=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const a=make(\"a\"),b=make(\"b\");const choose=function(flag:boolean){if(flag)return a(\"x\");return b(\"x\");};function replace(c){c.objectContext.p=choose(false);}try{const h=@replace {p:choose(true)};\"accepted\";}catch(e){e.name+\":\"+log;}",
+          "source": "let log=\"\";const make=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const make2=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const a=make(\"a\"),b=make(\"b\"),other=make2(\"b\");const choose=function(flag:boolean){if(flag)return a(\"x\");return b(\"x\");};function replace(c){c.objectContext.p=other(\"x\");}try{const h=@replace {p:choose(true)};\"accepted\";}catch(e){e.name+\":\"+log;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -667,7 +667,7 @@
       "name": "member decorator original contribution",
       "steps": [
         {
-          "source": "let log=\"\";const make=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const a=make(\"a\"),b=make(\"b\");const choose=function(flag:boolean){if(flag)return a(\"x\");return b(\"x\");};function replace(c){c.objectContext.p=choose(false);}try{const h={@replace p:choose(true)};\"accepted\";}catch(e){e.name+\":\"+log;}",
+          "source": "let log=\"\";const make=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const make2=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const a=make(\"a\"),b=make(\"b\"),other=make2(\"b\");const choose=function(flag:boolean){if(flag)return a(\"x\");return b(\"x\");};function replace(c){c.objectContext.p=other(\"x\");}try{const h={@replace p:choose(true)};\"accepted\";}catch(e){e.name+\":\"+log;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -709,7 +709,7 @@
       "name": "member return boundary",
       "steps": [
         {
-          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}function use(){const h={p:choose(true)};function mutate(o:any){o.p=choose(false);}mutate(h);return h.p;}try{use();\"accepted\";}catch(e){e.name+\":\"+log;}",
+          "source": "let log=\"\";function make(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}function make2(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};}const a=make(\"a\"),b=make(\"b\"),other=make2(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}function use(){const h={p:choose(true)};function mutate(o:any){o.p=other(\"x\");}mutate(h);return h.p;}try{use();\"accepted\";}catch(e){e.name+\":\"+log;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -741,7 +741,7 @@
       "name": "failed initialization state",
       "steps": [
         {
-          "source": "let log=\"\";const make=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const a=make(\"a\"),b=make(\"b\");const choose=function(flag:boolean){if(flag)return a(\"x\");return b(\"x\");};function replace(c){c.objectContext.p=choose(false);}const first={p:choose(true)};const second=@replace {p:choose(true)};",
+          "source": "let log=\"\";const make=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const make2=function(tag:string){value class P{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P=v;return p;};};const a=make(\"a\"),b=make(\"b\"),other=make2(\"b\");const choose=function(flag:boolean){if(flag)return a(\"x\");return b(\"x\");};function replace(c){c.objectContext.p=other(\"x\");}const first={p:choose(true)};const second=@replace {p:choose(true)};",
           "expected": {
             "completion": "throw",
             "errorClass": "TypeError",

@@ -8,6 +8,7 @@ import { OrdinaryDataReadSupported, OrdinaryMemberEvidence } from './runtime.mts
 import { ScalarRestOwner } from './scalar-rests.mts';
 import { CompletionPaths } from './completion-values.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { AcquiresResources } from './resource-declarations.mts';
 
 type Node = ParseNode & Record<string, unknown>;
 type AdmissionProof = (source: ParseNode | undefined, target: ParseNode.Type, admitted?: ParseNode.Type) => boolean;
@@ -1779,7 +1780,8 @@ export function GlobalEffectValues(nodes: readonly ParseNode[], options: {
         { source: expression(node.AssignmentExpression), site: node });
       pendingOperators.push({ sources: [expression(node.LeftHandSideExpression), expression(node.AssignmentExpression)], result, site: node });
     }
-    if (node.type === 'LexicalDeclaration' && node.LetOrConst === 'using') {
+    // The method that acquisition finds runs where the block, or the loop's step, ends.
+    if (AcquiresResources(node)) {
       opaqueEffects.add(node); opaqueEffects.add(node.parent ?? node);
     }
 

@@ -8331,10 +8331,10 @@ exports[`runtime-types type objects > (() => { type A = { x: int32 }; type B = {
 exports[`runtime-types type objects > (() => { type Node = { next: Node | null }; return Node; })() 1`] = `
 {
   "className": "Type",
-  "description": "{ next: null | { next: null | ... } }",
+  "description": "{ next: null | { next: ... } }",
   "objectId": "default:51",
   "preview": {
-    "description": "{ next: null | { next: null | ... } }",
+    "description": "{ next: null | { next: ... } }",
     "overflow": false,
     "properties": [
       {
@@ -8389,7 +8389,7 @@ exports[`runtime-types type objects > (() => { type Node = { next: Node | null }
           {
             "name": "next",
             "type": "object",
-            "value": "null | { next: null | ... }",
+            "value": "null | { next: ... }",
           },
         ],
         "type": "object",
@@ -8435,7 +8435,7 @@ exports[`runtime-types type objects > (() => { type Node = { next: Node | null }
             {
               "name": "next",
               "type": "object",
-              "value": "null | { next: null | ... }",
+              "value": "null | { next: ... }",
             },
           ],
           "type": "object",
@@ -8649,17 +8649,17 @@ exports[`runtime-types type objects > type [].<uint8> non-indexed owned properti
           {
             "name": "bitLength",
             "type": "number",
-            "value": "8 (uint64)",
+            "value": "8",
           },
           {
             "name": "byteLength",
             "type": "number",
-            "value": "1 (uint64)",
+            "value": "1",
           },
           {
             "name": "alignment",
             "type": "number",
-            "value": "1 (uint64)",
+            "value": "1",
           },
         ],
         "type": "object",
@@ -8710,17 +8710,17 @@ exports[`runtime-types type objects > type [].<uint8> properties 1`] = `
             {
               "name": "bitLength",
               "type": "number",
-              "value": "8 (uint64)",
+              "value": "8",
             },
             {
               "name": "byteLength",
               "type": "number",
-              "value": "1 (uint64)",
+              "value": "1",
             },
             {
               "name": "alignment",
               "type": "number",
-              "value": "1 (uint64)",
+              "value": "1",
             },
           ],
           "type": "object",

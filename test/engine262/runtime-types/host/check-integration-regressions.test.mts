@@ -20,7 +20,7 @@ test.each([
   ['generator constant', 'function* g(): uint8 { yield 1; } const x = g(); typeof x[Symbol.iterator];', 'function'],
   ['async generator constant', 'async function* g(): uint8 { yield 1; } const x = g(); typeof x[Symbol.asyncIterator];', 'function'],
   ['hoisted var before initialization', 'function f() { const before = x; var x: uint8; return `${before}/${x}`; } f();', 'undefined/0'],
-  ['heterogeneous rest storage', 'function f(...xs: [uint8, string]): string { return String(xs[0] is uint8) + "/" + xs[1] + "/" + String(xs.length is uint64); } f(1, "a");', 'true/a/true'],
+  ['heterogeneous rest storage', 'function f(...xs: [uint8, string]): string { return String(xs[0] is uint8) + "/" + xs[1] + "/" + String(xs.length); } f(1, "a");', 'true/a/2'],
   ['optional find result', 'let a: [].<uint8> = [1]; const n = a.find(() => false) ?? (2 := uint8); String(n);', '2'],
   ['typed numeric equality', 'function f(n: uint8): boolean { if (n === 2) return true; return false; } String(f(2));', 'true'],
   ['coercive equality', 'function f(n: string | number): string { return n == 5 ? "yes" : "no"; } f("5");', 'yes'],

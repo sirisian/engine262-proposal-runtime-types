@@ -339,7 +339,7 @@ export function ClassApplicationEffects(casesOf: (node: Class) => readonly Parse
     if (node.type === 'TypeAliasDeclaration' && node.TypeParameters) return true;
     if (node.type === 'EmptyStatement' || node.type === 'FunctionDeclaration' && !node.Decorators?.length) return true;
     if (node.type === 'ExpressionStatement') return expression(node.Expression, read);
-    if (node.type !== 'LexicalDeclaration' || node.Decorators?.length || node.LetOrConst === 'using' || node.BindingList.length !== 1) return false;
+    if (node.type !== 'LexicalDeclaration' || node.Decorators?.length || node.BindingList.length !== 1) return false;
     const [binding] = node.BindingList;
     if (!binding.BindingIdentifier || binding.Ref || binding.TypedInitializer) return false;
     const type = binding.TypeAnnotation?.Type;

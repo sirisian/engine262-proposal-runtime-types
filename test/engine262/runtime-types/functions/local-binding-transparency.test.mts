@@ -244,10 +244,12 @@ test('a destructured binding carries the type of its position', () => {
   const obj = 'const o: { p: string } = { p: "s" }; ';
   expectInferred(`${obj}const { p } = o; return p;`);
   expectInferred(`${obj}const { p: q } = o; return q;`);
-  // Mutable indexed storage does not constrain its replaceable iterator.
-  expectNotInferred('let arr: [].<uint8> = [1]; const [e] = arr; return e;');
-  expectNotInferred('let t: [uint8, string] = [1, "s"]; const [e0] = t; return e0;');
-  expectNotInferred('let t2: [uint8, string] = [1, "s"]; const [e0, e1] = t2; return e1;');
+  // An array and a tuple are taken to give what they hold.
+  expectInferred('let arr: [].<uint8> = [1]; const [e] = arr; return e;');
+  expectInferred('let t: [uint8, string] = [1, "s"]; const [e0] = t; return e0;');
+  expectInferred('let t2: [uint8, string] = [1, "s"]; const [e0, e1] = t2; return e1;');
+  // Mutable indexed storage does not constrain an iterator that is replaced here.
+  expectNotInferred('let arr: [].<uint8> = [1]; arr[Symbol.iterator] = function* () { yield 1; }; const [e] = arr; return e;');
   // Fresh literal positions retain their ordinary contribution judgment.
   expectInferred('const [e] = [1 := uint8]; return e;');
   expectInferred('const [e0, e1] = [1, "s"]; return e1;');
@@ -262,8 +264,8 @@ test('destructuring transparency keeps the same guards', () => {
   expectInferred('function legacy() { return { p: "s" }; } const { p } = legacy(); return p;');
   // A source whose type is genuinely unknown still yields nothing to read.
   expectNotInferred('function legacy(v) { return v; } const { p } = legacy({ p: "s" }); return p;');
-  // An unknown iterator contribution remains unknown after defaulting.
-  expectNotInferred('let t3: [uint8, string] = [1, "s"]; const [e0 = 5] = t3; return e0;');
+  // A default joins what the tuple gives.
+  expectInferred('let t3: [uint8, string] = [1, "s"]; const [e0 = 5] = t3; return e0;');
 });
 
 test('an OUTER binding is visible to the inference', () => {
@@ -274,7 +276,7 @@ test('an OUTER binding is visible to the inference', () => {
   // publication sees every type in its final form.
   expectInferred('return outerArr[0];');
   expectInferred('const v = outerArr[0]; return v;');
-  expectNotInferred('const [e] = outerArr; return e;');
+  expectInferred('const [e] = outerArr; return e;');
   expectInferred('return g();');
   expectThrows('function f(x: number) { return later[0]; } let later: [].<uint8> = [1];'
     + ' const a: (x: number) => number = f;');
@@ -340,15 +342,13 @@ test('a parameter shadows an outer binding of the same name', () => {
   // resolve, so the name was never bound at all. The type is unknown; the
   // BINDING is not optional.
   //
-  // The program below is now REFUSED, and correctly: `a.length` is a `uint64`
-  // for every array (#sec-array-and-tuple-types keeps `length` and `capacity` one type so
-  // that "a capacity is at least a length" is stateable), and the function
-  // declares `uint32`. Reading the outer `[4].<uint8>` was what made it pass.
+  // The program below is now REFUSED, and correctly: `a.length` is a `number`
+  // for every array (#index-type), and the function declares `uint32`. Reading the outer `[4].<uint8>` was what made it pass.
   expectThrows('let a: [4].<uint8> = [7, 8, 9, 10];'
     + ' function f<N: uint32>(a: [N].<uint8>): uint32 { return a.length; } f.<4>(a);');
   // Declaring the length's actual type is what the program should say.
   expectOk('let a2: [4].<uint8> = [7, 8, 9, 10];'
-    + ' function f2<N: uint32>(a2: [N].<uint8>): uint64 { return a2.length; } f2.<4>(a2);');
+    + ' function f2<N: uint32>(a2: [N].<uint8>): number { return a2.length; } f2.<4>(a2);');
   // An ordinary parameter shadows too, which always worked.
   expect(value('let v: string = "s"; function f3(v: uint8): uint8 { return v; } `${f3(3)}`;')).toBe('3');
 });

@@ -52,7 +52,7 @@ test('immutable bindings, evaluable functions, generic parameters and the librar
 });
 
 test('a const bound to a class names it as a declaration does', () => {
-  expect(evaluated('const C = class {}; type T = C; (new C() instanceof T) ? "ok" : "no";')).toBe('ok');
+  expect(evaluated('const C = class {}; type T = C; function f(v: any): string { return v instanceof T ? "ok" : "no"; } f(new C()) + f({});')).toBe('okno');
   // A construction in an enumerator is not a class declaration, though the
   // checker's record of the construction points at one.
   expect(evaluated('class K { constructor(v) { this.v = v; } } enum A: K { X = new K(1) } String(A.X.v);')).toBe('1');

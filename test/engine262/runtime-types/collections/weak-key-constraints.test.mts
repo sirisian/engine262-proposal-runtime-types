@@ -68,8 +68,9 @@ test('a typed (sealed) class is refused, its nullable union with it, as the clau
   expectStaticTypeError(`${A} const s = new WeakSet.<A>();`);
   expectStaticTypeError(`${A} type R = WeakRef.<A>;`);
   // ...and at the ARGUMENT, where the type is known: "statically when the type
-  // is known and at run time otherwise".
-  expectStaticTypeError(`${A} const b = new A(); new WeakRef(b);`);
+  // is known and at run time otherwise". Plain code meets it when it runs.
+  expectStaticTypeError(`${A} const b: A = new A(); new WeakRef(b);`);
+  expectThrownKind(`${A} const b = new A(); new WeakRef(b);`, 'TypeError');
   expectStaticTypeError(`${A} let e: A | null = new A(); new WeakRef(e);`);
   expectStaticTypeError('let a: uint8 = 0; new WeakRef(a);');
   // The boundary is the run time's exactly: a class with NO typed field is a

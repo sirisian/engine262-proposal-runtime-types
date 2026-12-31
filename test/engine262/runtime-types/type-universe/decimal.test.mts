@@ -181,8 +181,10 @@ test('a decimal mixes with no other TYPE, but a literal is not another type', ()
   // conversion the specification flags as hard - "the difficulty is not
   // arithmetic but WHICH COHORT MEMBER RESULTS" - so the mix is refused, and
   // refused EARLY: both operand types are written down, so #sec-type-errors
-  // makes it determinable and the script never runs.
-  expectThrown(`${D('1.0')} * uint8(2); "ok";`, 'do not mix');
+  // makes it determinable and the script never runs. Outside checked code the
+  // operator refuses it when it runs (#sec-checked-code).
+  expectThrown(`const product: decimal128 = ${D('1.0')} * uint8(2); "ok";`, 'do not mix');
+  expectThrownKind(`${D('1.0')} * uint8(2);`, 'TypeError');
   // A power takes an integer exponent (Question AS), which a decimal holding
   // one gives, and is refused where the exponent is no integer, a RangeError,
   // as for a Number exponent holding none (Question AY). This one is the RUN

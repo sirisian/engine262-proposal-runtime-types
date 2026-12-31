@@ -1,7 +1,9 @@
 import type { ECMAScriptFunctionObject } from '../abstract-ops/function-operations.mts';
+import { isNumericLiteralOperand } from '../runtime-semantics/EvaluateStringOrNumericBinaryExpression.mts';
 import { constructGroups, FunctionStorageDeclaration, anyType, neverType, makePrimitive, mentionsTypeParameter, type TypeRecord, type FunctionRecord, type PropertyTypeRecord, type SignatureRecord } from './records.mts';
 import { FlattenUnionMembers } from './intern.mts';
 import { SameArgumentList, SameType } from './relations.mts';
+import { HasOpenComputation, IsRepeatedClass } from './repeated-classes.mts';
 import { ReadTypeResultContext, TransferTypeResultContext } from './type-result-context.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, SignatureTypeOf, TypeParameterBindingsFor } from './runtime.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
@@ -176,6 +178,16 @@ export function CaptureArrayInput(node: ParseNode, result: { Value: Value }): vo
   const source = ArrayNumericSourceOf(node);
   if (source) arrayInputs.set(result, source);
 }
+// A number that is written as an argument has the type of the values beside it
+// (#sec-numbers-beside-values), also where only the call shows which they are.
+const writtenNumbers = new WeakSet<object>();
+export function CaptureWrittenNumber(node: ParseNode, result: { Value: Value }): void {
+  if (result.Value instanceof NumberValue && !isTypedNumber(result.Value) && isNumericLiteralOperand(node)) writtenNumbers.add(result);
+}
+export function IsWrittenNumberArgument(args: readonly (Value | undefined)[], index: number): boolean {
+  const result = ArgumentResultOf(args, index);
+  return !!result && writtenNumbers.has(result);
+}
 export function ArrayInputOf(args: readonly (Value | undefined)[], index: number) {
   const result = ArgumentResultOf(args, index);
   return result && arrayInputs.get(result);
@@ -204,7 +216,7 @@ const parameterResults = new WeakMap<object, { value: Value | undefined, result:
 
 export function RetainArgumentResult(args: readonly (Value | undefined)[], index: number, result: object | undefined): void {
   const value = args[index];
-  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result) && !literalArguments.has(result) && !arrayInputs.has(result))) return;
+  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result) && !literalArguments.has(result) && !arrayInputs.has(result) && !writtenNumbers.has(result))) return;
   let entries = argumentResults.get(args);
   if (!entries) argumentResults.set(args, entries = new Map());
   entries.set(index, { value, result });
@@ -434,6 +446,10 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
   const argumentSeen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
   const argumentSignatureSeen = new Map<TypeRecord, Map<TypeRecord | undefined, TypeRecord>>();
   const complete = (target: TypeRecord, evidence: TypeRecord | undefined, signature = false, argument = false): TypeRecord => {
+    // A class that can be made more than once is compared by its declaration, so which
+    // one it was says nothing. What was computed for its arguments says what they are.
+    const repeated = sourceNominal(evidence) && IsRepeatedClass(evidence.Declaration);
+    if (repeated && !(sourceNominal(target) && target.Arguments.some(HasOpenComputation))) evidence = undefined;
     if (!argument && target.Kind !== 'object' && target.Kind !== 'function' && target.Kind !== 'union' && target.Kind !== 'array' && !sourceNominal(target)) return target;
     const memo = argument ? (signature ? argumentSignatureSeen : argumentSeen) : (signature ? signatureSeen : seen);
     let alternatives = memo.get(target);
@@ -573,6 +589,7 @@ export function InstantiateReturnDependency(type: TypeRecord, completion?: objec
       copy.ConstructionArguments = evidence.ConstructionArguments;
       copy.Constructor = signature ? ClassFamilyOf(evidence.Constructor) : evidence.Constructor;
       copy.DeclarationIdentity = evidence.DeclarationIdentity;
+      if (repeated) Object.assign(copy, { ByDeclaration: true });
       return copy;
     }
     // These are type-argument descriptions, not evidence about array contents
@@ -783,6 +800,8 @@ export function TransferResultDependency<T extends object>(from: object, to: T, 
   const input = construction && arrayInputs.get(from);
   if (input) arrayInputs.set(to, input);
   else arrayInputs.delete(to);
+  if (construction && writtenNumbers.has(from)) writtenNumbers.add(to);
+  else writtenNumbers.delete(to);
   const args = construction && literalArguments.get(from);
   if (args) literalArguments.set(to, args);
   else literalArguments.delete(to);

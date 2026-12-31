@@ -29,6 +29,8 @@ const SUBCLASSES = [
   ['EvalError', 'new EvalError("x")'],
   ['URIError', 'new URIError("x")'],
   ['AggregateError', 'new AggregateError([], "x")'],
+  ['SuppressedError', 'new SuppressedError(1, 2, "x")'],
+  ['StaticTypeError', 'new StaticTypeError("x")'],
 ];
 
 test('every error subclass is assignable to Error', () => {
@@ -38,7 +40,7 @@ test('every error subclass is assignable to Error', () => {
   }
 });
 
-test('all seven in ONE program', () => {
+test('all of them in ONE program', () => {
   // The multi-subclass case is what exposed the misplacement: with the relation
   // in the wrong operation, the FIRST subclass in a program answered correctly
   // and every later one did not. One at a time would not have caught it.

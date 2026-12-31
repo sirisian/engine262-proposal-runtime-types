@@ -1,5 +1,5 @@
 // Generated from proposal-runtime-types/diagnostics.json.
-// Catalog SHA-256: 7ce3820d7c2796e5dc20ff6cd6d72bd204b58b78b889ff55f79376aefcd85161
+// Catalog SHA-256: 8dbd5002f82c3cb8ef9385562d50b50171ed7d80d857f4c3cae4d73666b9e14f
 export const TypeDiagnosticCatalog = [
   {
     "code": "RT_DEFAULT_EVALUATION",
@@ -193,6 +193,31 @@ export const TypeDiagnosticCatalog = [
       "sec-narrowfrom"
     ],
     "explanation": "The deciding test necessarily succeeds or necessarily fails under the specified stable facts.",
+    "arguments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "relatedLocations": [
+      "declaration",
+      "origin"
+    ]
+  },
+  {
+    "code": "RT_SEARCH_MISS",
+    "rule": "rt-search-miss",
+    "status": "provisional",
+    "applicability": "checked",
+    "phases": [
+      "static",
+      "pre-evaluation"
+    ],
+    "errorClass": "StaticTypeError",
+    "specification": [
+      "sec-searches"
+    ],
+    "explanation": "A test for -1 never finds a miss of a search, which gives undefined in checked code.",
     "arguments": {
       "type": "array",
       "items": {
@@ -435,7 +460,7 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_VOID_USE",
     "rule": "rt-void-use",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
@@ -495,7 +520,33 @@ export const TypeDiagnosticCatalog = [
       "sec-typed-storage",
       "sec-enums"
     ],
-    "explanation": "The required member is not declared for the established receiver alternatives.",
+    "explanation": "A store, a call, an object literal or a read of an enum names a member that the declared type does not have.",
+    "arguments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "relatedLocations": [
+      "declaration",
+      "origin"
+    ]
+  },
+  {
+    "code": "RT_UNDECLARED_MEMBER",
+    "rule": "rt-undeclared-member-use",
+    "status": "provisional",
+    "applicability": "checked",
+    "phases": [
+      "static",
+      "pre-evaluation"
+    ],
+    "errorClass": "StaticTypeError",
+    "specification": [
+      "sec-typed-storage",
+      "sec-enums"
+    ],
+    "explanation": "A read names a member that some alternative of the receiver, or a weak collection, does not have.",
     "arguments": {
       "type": "array",
       "items": {
@@ -689,7 +740,7 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_STRING_STORE",
     "rule": "rt-string-store",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
@@ -1066,15 +1117,14 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_ITERABLE_REQUIRED",
     "rule": "rt-iterable-required",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
     ],
     "errorClass": "StaticTypeError",
     "specification": [
-      "sec-static-iteration-contribution",
-      "sec-array-and-tuple-types"
+      "sec-static-iteration-contribution"
     ],
     "explanation": "The required iterable operation is impossible for the established source.",
     "arguments": {
@@ -1267,7 +1317,7 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_WEAK_TARGET",
     "rule": "rt-weak-target",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
@@ -1393,7 +1443,7 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_NUMERIC_OPERATOR",
     "rule": "rt-numeric-operator",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
@@ -1403,6 +1453,31 @@ export const TypeDiagnosticCatalog = [
       "sec-operators"
     ],
     "explanation": "The numeric categories do not admit this operator together.",
+    "arguments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "relatedLocations": [
+      "declaration",
+      "origin"
+    ]
+  },
+  {
+    "code": "RT_MISSING_OPERAND",
+    "rule": "rt-missing-operand",
+    "status": "provisional",
+    "applicability": "checked",
+    "phases": [
+      "static",
+      "pre-evaluation"
+    ],
+    "errorClass": "StaticTypeError",
+    "specification": [
+      "sec-missing-operands"
+    ],
+    "explanation": "An operand, an index or a position may be undefined or null beside another value, and nothing has tested it.",
     "arguments": {
       "type": "array",
       "items": {
@@ -1443,7 +1518,7 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_ZERO_DIVISOR",
     "rule": "rt-zero-divisor",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
@@ -1468,7 +1543,7 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_SHIFT_DISTANCE",
     "rule": "rt-shift-distance",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
@@ -1994,7 +2069,7 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_ATOMIC_ARGUMENT",
     "rule": "rt-atomic-argument",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
@@ -2019,7 +2094,7 @@ export const TypeDiagnosticCatalog = [
     "code": "RT_TYPED_ARRAY_STORE",
     "rule": "rt-typed-array-store",
     "status": "provisional",
-    "applicability": "always",
+    "applicability": "checked",
     "phases": [
       "static",
       "pre-evaluation"
@@ -2051,7 +2126,8 @@ export const TypeDiagnosticCatalog = [
     ],
     "errorClass": "StaticTypeError",
     "specification": [
-      "sec-type-errors"
+      "sec-type-errors",
+      "sec-array-and-tuple-types"
     ],
     "explanation": "No argument binding can satisfy the required callable contract.",
     "arguments": {
@@ -2481,6 +2557,31 @@ export const TypeDiagnosticCatalog = [
       "sec-enums"
     ],
     "explanation": "The enum switch names an invalid case or omits a required case.",
+    "arguments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "relatedLocations": [
+      "declaration",
+      "origin"
+    ]
+  },
+  {
+    "code": "RT_SEALED_CASE",
+    "rule": "rt-sealed-case",
+    "status": "provisional",
+    "applicability": "always",
+    "phases": [
+      "static",
+      "pre-evaluation"
+    ],
+    "errorClass": "StaticTypeError",
+    "specification": [
+      "sec-sealed-classes"
+    ],
+    "explanation": "The switch over a sealed class omits a required case.",
     "arguments": {
       "type": "array",
       "items": {
@@ -3022,4 +3123,4 @@ export const TypeDiagnosticCatalog = [
 ] as const;
 export type TypeDiagnosticCode = typeof TypeDiagnosticCatalog[number]['code'];
 export type TypeDiagnosticRule = typeof TypeDiagnosticCatalog[number]['rule'];
-export const TypeDiagnosticCatalogHash = '7ce3820d7c2796e5dc20ff6cd6d72bd204b58b78b889ff55f79376aefcd85161';
+export const TypeDiagnosticCatalogHash = '8dbd5002f82c3cb8ef9385562d50b50171ed7d80d857f4c3cae4d73666b9e14f';

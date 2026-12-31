@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, ok, observeScript } from '../harness.mts';
+import { evaluated, expectStaticTypeError, ok, observeScript } from '../harness.mts';
 
 /**
  * The remaining key families.
@@ -131,9 +131,21 @@ test('a captured constructor proves the wrong nominal key before body entry', ()
 });
 
 test('a mutable constructor is read after the method lookup and the key is still checked', () => {
-  expect(observeScript(classes + map + 'm.set(new D(), "x");')).toMatchObject({
+  const replace = (constructor: string): string => `Object.defineProperty(m,"set",{get(){D=${constructor};return Map.prototype.set;}});`;
+  expect(observeScript(classes + map + replace('class { x: uint8; }') + 'm.set(new D(), "x");')).toMatchObject({
     bodyEntered: true, errorClass: 'TypeError',
   });
-  const replace = 'Object.defineProperty(m,"set",{get(){D=C;return Map.prototype.set;}});';
-  expect(evaluated(classes + map + replace + 'm.set(new D(), "x");String(m.get(new C()));')).toBe('x');
+  expect(evaluated(classes + map + replace('C') + 'm.set(new D(), "x");String(m.get(new C()));')).toBe('x');
+});
+
+test('making an empty collection leaves the classes of a Script known', () => {
+  // #sec-class-value-origin-order: no code of the program runs, so `D` still names the class.
+  for (const collection of ['new Map();', 'const m = new Map();', 'const m: Map.<C, string> = new Map();', 'let m: Set.<C> = new Set();', 'const m = new Map.<C, string>();', 'const m = new WeakMap();', 'const m: WeakSet.<object> = new WeakSet();']) {
+    expectStaticTypeError(`${classes}${collection} const d: C = new D();`);
+  }
+  for (const use of ['m.set(new D(), "x");', 'm.get(new D());', 'm.has(new D());', 'const d = new D(); m.set(d, "x");']) {
+    expectStaticTypeError(`${classes}const m: Map.<C, string> = new Map(); ${use}`);
+  }
+  // Entries can run code, and so can what replaces the constructor.
+  expect(evaluated(`${classes}const m = new Map({ *[Symbol.iterator]() { globalThis.eval('D = C;'); } }); const d: C = new D(); String(d.x);`)).toBe('0');
 });

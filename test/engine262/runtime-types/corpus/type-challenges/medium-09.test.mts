@@ -33,7 +33,7 @@ test('medium 25170 - Replace First', () => {
   const f = `    function replaceFirst(T, S, R) {
       const els = elementTypes(T);
       const i = els.findIndex(t => Reflect.isAssignable(t, S));
-      return tupleOf(i === -1 ? els : els.map((t, j) => j === i ? R : t));
+      return tupleOf(i === undefined ? els : els.map((t, j) => j === i ? R : t));
     }`;
   expectBuilderTrue(kit(`${f}\n type T = [1, 2, 3]; type Expected = [1, 2, 4]; String(replaceFirst(T, type 3, type 4) === Expected);`));
   // 'two' is assignable to string, so it is the first match

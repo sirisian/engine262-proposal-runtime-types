@@ -78,7 +78,7 @@ export function CompletionPaths(list: readonly ParseNode[] = [], covers?: (node:
         return unique([normal('unknown'), ...body.filter((outcome) => outcome.kind === 'return' || outcome.kind === 'throw'
           || ((outcome.kind === 'break' || outcome.kind === 'continue') && outcome.target))]);
       }
-      case 'EmptyStatement': case 'DebuggerStatement': case 'VariableStatement': case 'LexicalDeclaration':
+      case 'EmptyStatement': case 'DebuggerStatement': case 'VariableStatement': case 'LexicalDeclaration': case 'UsingDeclaration': case 'AwaitUsingDeclaration':
       case 'FunctionDeclaration': case 'ClassDeclaration': case 'TypeAliasDeclaration': case 'InterfaceDeclaration':
         return [normal('empty', [node])];
       default: return [normal('unknown')];

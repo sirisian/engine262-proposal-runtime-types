@@ -81,7 +81,7 @@ test('a refinement of a type or null is read under a test of null', () => {
       accepted(`${X}function f(x: X) where ${guarded} {}`);
     }
     if (!read.includes('x.a')) accepted(`${X}function f(x: X) where x is { a: 3 } where ${read} {}`);
-    refused(`${X}function f(x: X) where ${read} {}`, 'rt-undeclared-member');
+    refused(`${X}function f(x: X) where ${read} {}`, 'rt-undeclared-member-use');
   }
   // A clause of the refinement may leave no null, and then nothing need guard the read.
   accepted('type I = { a: uint8 }; type X = (I | null) where this !== null; type Y = X where this.a > 1; function f(x: Y) where x.a > 3 {}');

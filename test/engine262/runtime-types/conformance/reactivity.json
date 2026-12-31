@@ -745,7 +745,7 @@
       ],
       "comparison": "module",
       "sources": {
-        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:[].<uint8>=[3,1];const p=view(a);\nconst max:uint64=18446744073709551615;\nconst count:uint64=p.window(max,max).window(2,1).length;\nif(count!==uint64(0)||p.at(max)!==undefined||p.at(-1)!==uint8(1))throw \"range\";\nlet errors=0;try{p[max];}catch(e){if(e instanceof RangeError)errors++;}\ntry{p[0]=3;}catch(e){if(e instanceof TypeError)errors++;}\nif(errors!==2)throw \"access\";"
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:[].<uint8>=[3,1];const p=view(a);\nconst max:uint64=18446744073709551615;\nconst count:number=p.window(max,max).window(2,1).length;\nif(count!==0||p.at(max)!==undefined||p.at(-1)!==uint8(1))throw \"range\";\nlet errors=0;try{p[max];}catch(e){if(e instanceof RangeError)errors++;}\ntry{p[0]=3;}catch(e){if(e instanceof TypeError)errors++;}\nif(errors!==2)throw \"access\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -943,7 +943,7 @@
       ],
       "comparison": "module",
       "sources": {
-        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:[].<uint8>=[7];let seq=view(a);\nfor(let i=0;i<63;i++)seq=seq.concat(seq);\nconst q=seq.map(n=>Number(n)+1);\nif(String(q.length)!==\"9223372036854775808\"||q.at(-1)!==8||q[0]!==8)throw \"wide\";\nlet refused=false;try{q.snapshot()}catch(e){refused=e instanceof RangeError}\nif(!refused)throw \"array limit\";"
+        "main": "import { memo, effect, Changes, isCycle, view } from \"std:reactivity\";\nconst a:[].<uint8>=[7];let seq=view(a);\nfor(let i=0;i<52;i++)seq=seq.concat(seq);\nconst q=seq.map(n=>Number(n)+1);\nif(String(q.length)!==\"4503599627370496\"||q.at(-1)!==8||q[0]!==8)throw \"wide\";\nlet refused=false;try{q.snapshot()}catch(e){refused=e instanceof RangeError}\nif(!refused)throw \"array limit\";"
       },
       "expected": {
         "status": "fulfilled",

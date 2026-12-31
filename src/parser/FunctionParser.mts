@@ -1,4 +1,4 @@
-import { IsSimpleParameterList } from '../static-semantics/all.mts';
+import { ExpressionVarDeclarations, IsSimpleParameterList } from '../static-semantics/all.mts';
 import { type Mutable } from '../utils/language.mts';
 import { Throw } from '../host-defined/error-messages.mts';
 import { getDeclarations, type ArrowInfo } from './Scope.mts';
@@ -225,6 +225,12 @@ export abstract class FunctionParser extends IdentifierParser {
         }
       }
     }
+    // #sec-expression-variables: a `var` in the block of a `do` expression or of
+    // an arm of a `match` in a parameter has no body to be declared in, since the
+    // one it would reach is the one being declared.
+    parameters.flatMap((parameter) => ExpressionVarDeclarations(parameter, true)).forEach((declaration) => {
+      this.addEarlyError(() => Throw.SyntaxError('a var declaration may not appear in an expression in a parameter'), declaration);
+    });
     const isStrict = body.strict;
     const hasStrictDirective = body.directives && body.directives.includes('use strict');
     if (wantsUnique === false && !IsSimpleParameterList(parameters)) {
@@ -306,7 +312,9 @@ export abstract class FunctionParser extends IdentifierParser {
         const BindingIdentifier = this.finishNode(ident, 'BindingIdentifier');
         const SingleNameBinding = this.startNode<ParseNode.SingleNameBinding>(node);
         SingleNameBinding.BindingIdentifier = BindingIdentifier;
-        SingleNameBinding.Initializer = null;
+        // `a: T = 5` was read as a named argument that stores to T.
+        SingleNameBinding.Initializer = node.AssignmentExpression.type === 'AssignmentExpression' && node.AssignmentExpression.AssignmentOperator === '='
+          ? node.AssignmentExpression.AssignmentExpression : null;
         if (candidate) {
           const ann = this.startNode<ParseNode.TypeAnnotation>(node);
           (ann as { Type?: ParseNode.Type }).Type = candidate;
@@ -345,6 +353,7 @@ export abstract class FunctionParser extends IdentifierParser {
       case 'Elision':
         return node;
       case 'ArrayLiteral': {
+        const { TypeAnnotation } = node;
         const BindingPattern = this.repurpose(node, 'ArrayBindingPattern', (asNew, asOld, asPartial) => {
           const BindingElementList: Mutable<ParseNode.BindingElementList> = [];
           asNew.BindingElementList = BindingElementList;
@@ -360,13 +369,16 @@ export abstract class FunctionParser extends IdentifierParser {
             }
           }
           delete asPartial.ElementList;
+          delete asPartial.TypeAnnotation;
         });
         const BindingElement = this.startNode<ParseNode.BindingElement>(node);
         BindingElement.BindingPattern = BindingPattern;
+        if (TypeAnnotation) BindingElement.TypeAnnotation = TypeAnnotation;
         BindingElement.Initializer = null;
         return this.finishNode(BindingElement, 'BindingElement');
       }
       case 'ObjectLiteral': {
+        const { TypeAnnotation } = node;
         const BindingPattern = this.repurpose(node, 'ObjectBindingPattern', (asNew, asOld, asPartial) => {
           const BindingPropertyList: Mutable<ParseNode.BindingPropertyList> = [];
           asNew.BindingPropertyList = BindingPropertyList;
@@ -379,9 +391,11 @@ export abstract class FunctionParser extends IdentifierParser {
             }
           }
           delete asPartial.PropertyDefinitionList;
+          delete asPartial.TypeAnnotation;
         });
         const BindingElement = this.startNode<ParseNode.BindingElement>(node);
         BindingElement.BindingPattern = BindingPattern;
+        if (TypeAnnotation) BindingElement.TypeAnnotation = TypeAnnotation;
         BindingElement.Initializer = null;
         return this.finishNode(BindingElement, 'BindingElement');
       }
@@ -401,6 +415,7 @@ export abstract class FunctionParser extends IdentifierParser {
       case 'PropertyDefinition': {
         let BindingProperty: ParseNode.BindingProperty | ParseNode.BindingRestProperty;
         if (node.PropertyName === null) {
+          if (node.AssignmentExpression.type !== 'IdentifierReference') return this.unexpected(node.AssignmentExpression);
           BindingProperty = this.repurpose(node, 'BindingRestProperty', (asNew, asOld, asPartial) => {
             asNew.BindingIdentifier = this.repurpose(asOld.AssignmentExpression, 'BindingIdentifier');
             delete asPartial.AssignmentExpression;
@@ -437,8 +452,7 @@ export abstract class FunctionParser extends IdentifierParser {
         return BindingRestElement;
       }
       default:
-        this.addEarlyError(() => Throw.SyntaxError('Unexpected token'), node);
-        return node;
+        return this.unexpected(node);
     }
   }
 
@@ -464,6 +478,7 @@ export abstract class FunctionParser extends IdentifierParser {
       default: false,
       lexical: true,
       variable: true,
+      variableFunctions: true,
     }, () => {
       node.ArrowParameters = this.scope.with({
         parameters: true,
@@ -495,7 +510,8 @@ export abstract class FunctionParser extends IdentifierParser {
     }
     const asyncBody = this.startNode<ParseNode.ConciseBody | ParseNode.AsyncConciseBody>();
     const exprBody = this.startNode<ParseNode.ExpressionBody>();
-    this.scope.with({ await: isAsync }, () => {
+    // The body of an arrow function in a parameter's default is no part of that parameter.
+    this.scope.with({ await: isAsync, parameters: false }, () => {
       exprBody.AssignmentExpression = this.parseAssignmentExpression();
     });
     asyncBody.ExpressionBody = this.finishNode(exprBody, 'ExpressionBody');

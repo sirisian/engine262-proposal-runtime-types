@@ -29,10 +29,10 @@ test('hard 32532 - Binary Addition', () => {
 test('hard 956 - DeepPick', () => {
   const f = `    function deepPick(T, path) {
       const dot = path.indexOf('.');
-      const head = dot === -1 ? path : path.slice(0, dot);
+      const head = dot === undefined ? path : path.slice(0, dot);
       const p = Reflect.getReflection(T).properties.find(x => x.name === head);
       if (!p) { return never; }
-      const valueType = dot === -1 ? p.type : deepPick(p.type, path.slice(dot + 1));
+      const valueType = dot === undefined ? p.type : deepPick(p.type, path.slice(dot + 1));
       return objectOf([{ name: head, type: valueType, optional: false, readonly: false }]);
     }`;
   expectBuilderTrue(kit(`${f}\n type T = { a: { b: { c: uint32 }, x: string } }; type Expected = { a: { b: { c: uint32 } } }; String(deepPick(T, 'a.b.c') === Expected);`));

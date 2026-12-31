@@ -8,10 +8,12 @@ import { ApplyGenericMap, GenericMapTypeOf } from '../abstract-ops/generic-map.m
 import { CreateGenericAliasRecord } from '../type-system/generic-alias-context.mts';
 import { DecidingClauses, LexicalFreeReferences, ResolveBindingDeclaration } from '../type-system/compile-time-evaluability.mts';
 import { InstallTypeLayoutProperties } from '../type-system/layout-properties.mts';
+import { InstallTypeObjectSurface } from '../intrinsics/TypePrototype.mts';
 import { RememberArrayCapacity } from '../type-system/array-capacity-origin.mts';
 import { IsPartialDeclaration, IsInstanceConversion, BareClassBodySelf, MergePartialStructures, RuntimePartialContributions, PartialBindings, type PartialStructureContribution } from '../type-system/partial-types.mts';
 import { ReplacementConstructorMismatch, ReplacementMemberMismatch, type ReplacementConstructor } from '../type-system/class-replacement.mts';
 import { ConstructorMethod } from '../static-semantics/ConstructorMethod.mts';
+import { NamesClassNotMade } from '../type-system/repeated-classes.mts';
 import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
 import { OwnOrdinaryConversions } from '../type-system/ordinary-conversions.mts';
 import { OrdinaryClassPrototype } from '../type-system/nominal-prototype.mts';
@@ -19,7 +21,7 @@ import { PublishedClassDenotation, RecordClassDenotation } from '../type-system/
 import { keyAdmittedBy } from '../type-system/literal-fit.mts';
 import { operatorTableKey } from '../type-system/overloads.mts';
 import { FixedTypeSubtrees } from '../type-system/component-patterns.mts';
-import { NominalRecordsOf } from '../type-system/intern.mts';
+import { ForgetClassConstructor, NominalRecordsOf, RegisterStampedClass } from '../type-system/intern.mts';
 import { bindIntrinsicArguments } from '../type-system/intrinsic-generics.mts';
 import { setCaseSpecializationLookup } from '../type-system/layout.mts';
 import { PatternBindingNames } from '../type-system/pattern-scopes.mts';
@@ -28,7 +30,7 @@ import { IsGenericBuiltin } from '../type-system/generic-builtins.mts';
 import { BigIntValue, NumberValue, ObjectValue, SymbolValue, Value, isTypedNumber, wellKnownSymbols, Descriptor } from '../value.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
 import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
-import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedConstructSignaturesOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral } from '../type-system/check.mts';
+import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedConstructSignaturesOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral, SelectedByConversion } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
 import { ResolvePatternTypes, SelectClassCase, CaseGroupMembers, ExplicitOrdinaryOverload, SelectExplicitCase, StoredCaseValue, RecordSelection, InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
@@ -55,7 +57,7 @@ import { ConversionResult } from '../type-system/result-dependencies.mts';
 import { RetainTypeResultContext } from '../type-system/type-result-context.mts';
 import { StringValue } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { FirstNonEvaluableForm } from '../type-system/evaluable-fragment.mts';
+import { FirstNonEvaluableValue } from '../type-system/evaluable-fragment.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from '../type-system/fragment-library.mts';
 import { IsBudgetExhausted, EvaluateWithTypeBudget } from '../type-system/budget.mts';
 import { Evaluate, type PlainEvaluator, type ValueEvaluator } from '../evaluator.mts';
@@ -71,7 +73,7 @@ import { BindTypeParameterTyped, toNumericArgument,
   SubstituteTypeArguments, GenericAliasDeclarationShape, ApplyGenericTypeDeclaration, IsOfType, TypeNodeToTypeRecord, evaluateTypeInitializer, spreadElementsOf,
   pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, operationSlotsFromMembers, RegisterSpecializedFunctionType, ResolveWrittenTypeArgument } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvironment, BindPartialClassSelf, BindTypeArgumentsInto, MetadataObjectFromType, publishedReturnTypeOfFunction, WithClassInterfaceChecks } from '../type-system/runtime.mts';
-import { CallableCaptureAtDomain, MetadataCaptureView, RuntimeTypeOf, InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, pushContextualType, popContextualType } from '../type-system/runtime.mts';
+import { CallableCaptureAtDomain, MarkFoundFrame, MetadataCaptureView, RuntimeTypeOf, InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, ConversionTargetContext, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { bindLibraryTypeArguments, RememberLibraryApplication } from '../type-system/library-type-arguments.mts';
 import { assignTypeArguments, needsComputedArgumentKinds, writtenArgumentParameter, typeArgumentNameOf } from '../type-system/type-argument-order.mts';
 import { TypeSubjectPattern } from '../type-system/component-patterns.mts';
@@ -80,11 +82,11 @@ import { builtinTypeRecord, displayType, makePrimitive, propertyKeyValue, valida
 import { markBuiltinFunctionAsConstructor } from '../abstract-ops/function-operations.mts';
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import { anyType, ArgumentWeight, GROWING_APPLICATION_LIMIT } from '../type-system/records.mts';
-import { ConvertValue, AssociateClassType, LookupClassType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
+import { ConvertValue, AssociateClassType, CompleteClassType, LookupClassType, ClassRecordConstructor, ToIndexType } from '../abstract-ops/runtime-types.mts';
 import { JSStringValue as JSStringValueClass } from '../value.mts';
 import {
   SameValue, SameValueZero, HasProperty, Get, Call, IsCallable, IteratorToList, GetIterator,
-  GetMethod, LengthOfArrayLike, ToBoolean, ToNumber, ArrayCreate, CreateBuiltinFunction,
+  GetMethod, LengthOfArrayLike, ToBoolean, ArrayCreate, CreateBuiltinFunction,
   GetPrototypeFromConstructor,
 } from '../abstract-ops/all.mts';
 import { R as MathematicalValue } from "../abstract-ops/all.mjs";
@@ -92,7 +94,7 @@ import { ThrowCompletion } from '../completion.mts';
 import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, ResolveInitializedBinding } from '../execution-context/Environment.mts';
 import { intrinsicDeclarationName } from '../type-system/records.mts';
 import { libraryTypeRecord } from '../type-system/records.mts';
-import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, PartialClassPublication, OwnClassMemberContractsOf, OwnInstanceDeclarationsOf, InstallClassConversion, ValidatePartialClassConversions, type PartialClassConversion } from './ClassDefinitionEvaluation.mts';
+import { ClassDefinitionEvaluation, PartialClassMergeEvaluation, PartialClassPublication, OwnClassMemberContractsOf, OwnInstanceDeclarationsOf, InstallClassConversion, ValidatePartialClassConversions, type ClassAssociation, type PartialClassConversion } from './ClassDefinitionEvaluation.mts';
  import { Evaluate_PropertyName } from './PropertyName.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
 import { InitializeBoundName } from './BindingInitialization.mts';
@@ -864,7 +866,7 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
         // by whatever its evaluation happens to do. An interface member and the
         // same member written in an object type are one thing, so both walks
         // apply it.
-        const outsideMember = FirstNonEvaluableForm(memberInitializer as never);
+        const outsideMember = FirstNonEvaluableValue(memberInitializer as never);
         if (outsideMember !== undefined) {
           return Throw.TypeError('a member default must be compile-time evaluable, and $1 is not', Value(outsideMember));
         }
@@ -1373,14 +1375,18 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
     case 'MatchBindingPattern': {
       // "A binding always matches and always binds", and an ANNOTATED binding
       // tests first - which is `catch (e: TypeError)` in a new position.
+      let record: TypeRecord | undefined;
       if (P.TypeAnnotation) {
-        const record = Q(yield* TypeNodeToTypeRecord(P.TypeAnnotation));
+        record = Q(yield* TypeNodeToTypeRecord(P.TypeAnnotation));
         if (!Q(yield* IsOfType(subject, record))) {
           return false;
         }
       }
       const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
       X(env.InitializeBinding(Value(P.Name), subject));
+      // As that of a declaration, the annotation holds for a later store too, and other source texts read it.
+      const binding = record && (env as DeclarativeEnvironmentRecord).bindings?.get(Value(P.Name));
+      if (binding) binding.declaredType = record;
       return true;
     }
     case 'MatchLiteralPattern': {
@@ -1733,26 +1739,32 @@ export function* Evaluate_TypedConversionExpression({ Expression, Type }: ParseN
   // A comparison converted to a vector type is told its result form by the
   // conversion's target, as at an annotation (#sec-vector-comparisons): the
   // README's ambiguity "requires explicit cast". The target is evaluated
-  // first for this one operand form only; any other operand is evaluated with
-  // no context, as before, since a context also ranks overloads.
-  let comparisonForm: TypeRecord | undefined;
+  // first for this operand form, and for a call that has a signature for each
+  // of several results and takes the one of the target
+  // (#sec-overloading-on-return-type). Any other operand is evaluated with no
+  // context.
+  let target: TypeRecord | undefined;
+  let context: TypeRecord | undefined;
   if (surroundingAgent.feature('runtime-types')) {
     let operand = Expression as ParseNode;
     while (operand.type === 'ParenthesizedExpression') operand = operand.Expression;
     if (operand.type === 'EqualityExpression' || operand.type === 'RelationalExpression') {
-      const target = Q(yield* TypeNodeToTypeRecord(Type));
-      if (target.Kind === 'primitive' && (target as { Name?: string }).Name === 'vector') comparisonForm = target;
+      const form = Q(yield* TypeNodeToTypeRecord(Type));
+      if (form.Kind === 'primitive' && (form as { Name?: string }).Name === 'vector') target = context = form;
+    } else if (SelectedByConversion(Expression)) {
+      target = Q(yield* TypeNodeToTypeRecord(Type));
+      context = ConversionTargetContext(target);
     }
   }
-  if (comparisonForm !== undefined) pushContextualType(comparisonForm, Expression as object);
+  if (context !== undefined) pushContextualType(context, Expression as object);
   let ref;
   try {
     ref = Q(yield* Evaluate(Expression));
   } finally {
-    if (comparisonForm !== undefined) popContextualType();
+    if (context !== undefined) popContextualType();
   }
   const value = Q(yield* GetValue(ref));
-  const record = comparisonForm ?? Q(yield* TypeNodeToTypeRecord(Type));
+  const record = target ?? Q(yield* TypeNodeToTypeRecord(Type));
   if (value instanceof NumberValue) {
     const selected = SelectedIntegerConversion(Expression, record);
     if (selected !== undefined) return ConversionResult(Q(yield* ConvertValue(Q(selected), record)), record);
@@ -2143,16 +2155,9 @@ export function ArrayTypeConstructorOf(record: TypeRecord & { Kind: 'array' }): 
   // the design writes it on - an earlier attempt attached it at GetTypeObject,
   // which never sees an array type.
   const withCapacity = CreateBuiltinFunction(function* withCapacitySteps([wanted0 = Value.undefined]: Arguments): ValueEvaluator {
-    // #sec-toindextype: a COUNT is checked as a count rather than coerced.
-    // `reserve` refuses `a.reserve("4")` because its parameter is the index
-    // type; `withCapacity` followed its clause's `ToLength` and accepted the
-    // String, so the two operations that take a count disagreed about what one
-    // is. Both clauses now say ToIndexType, and this is the second half.
-    if (!isTypedNumber(wanted0 as Value) && !(wanted0 instanceof NumberValue)) {
-      return Throw.TypeError('$1 is not assignable to $2', wanted0, Value('the index type'));
-    }
-    const wanted = Q(yield* ToNumber(wanted0));
-    const n = Math.max(0, Math.trunc(Number(wanted.numberValue()))); // eslint-disable-line @engine262/mathematical-value -- the stored payload is the Number, and R would normalize a negative zero away
+    // #sec-toindextype: a COUNT is checked as a count rather than coerced, as
+    // `reserve` checks its own.
+    const n = Q(yield* ToIndexType(wanted0));
     // #sec-array-type-withcapacity: the same ceiling `reserve` enforces. A
     // `[` `]` `.` `<` T `>` is an Array, so a capacity past (2 ** 32) - 1 is
     // room the array could never use. The clause specified this from the
@@ -2686,7 +2691,10 @@ export function DiscardFailedClassDeclaration(environment: EnvironmentRecord, de
   const binding = RefBindingHolder(environment, Value(name))?.bindings.get(Value(name));
   if (!binding || binding.initialized) return;
   const identity = ClassDeclarationIdentity(environment, name);
-  if (identity) classFamilyConstructors.delete(identity);
+  if (identity) {
+    classFamilyConstructors.delete(identity);
+    ForgetClassConstructor(identity);
+  }
   lexicalClassFamilies.get(environment)?.delete(declaration);
 }
 
@@ -2996,7 +3004,8 @@ function* declaredClassEvidence(node: ParseNode.ClassDeclaration | ParseNode.Cla
         const checked = field.Declaration && DeclaredClassFieldTypeOf(field.Declaration);
         const type = field.type ?? checked;
         properties.set(key, { ...properties.get(key), key, type: type ? instantiate(type) : anyType,
-          optional: false, readonly: !!field.readonly, protected: isProtected(field), ...(!field.type ? { writeType: anyType } : {}) });
+          optional: false, readonly: !!field.readonly, protected: isProtected(field),
+          ...(!field.type ? { writeType: anyType, ...(checked && !field.readonly ? { fromInitializer: true as const } : {}) } : {}) });
         continue;
       }
       // A computed declaration can install a different descriptor under a
@@ -3200,7 +3209,7 @@ function* verifyImplementedInterface(node: ParseNode.ClassDeclaration | ParseNod
       if (!actual) {
         if (!wanted.optional) return fail(`missing member ${String(wanted.key)}`);
       } else if (!DeclaredMemberImplements(actual, wanted)) {
-        return fail(`incompatible member ${String(wanted.key)}`);
+        if (!NamesClassNotMade(actual.type)) return fail(`incompatible member ${String(wanted.key)}`);
       } else if (DeclaredClassContractOf(node)?.UnresolvedInterfaceBase && actual.type.Kind === 'function' && wanted.type.Kind === 'function') {
         for (const body of actual.type.Signatures) for (const view of wanted.type.Signatures) {
           if (!verifyInterfaceMethodEntries(ctor, wanted.key, body, view, target, claims)) return fail(`incompatible entry condition for ${String(wanted.key)}`);
@@ -3261,6 +3270,52 @@ function* verifyImplementedInterface(node: ParseNode.ClassDeclaration | ParseNod
 }
 
 /** Resolve actual interface bindings when publishing a class's runtime contract. */
+/**
+ * #sec-typed-classes: the class value _ctor_ that _node_ made becomes a type. A
+ * class's Type Object IS its constructor, so `V === type V`, and a class name is
+ * the type wherever a type is a value: the record is stamped onto the
+ * constructor and the type-object surface installed on it.
+ *
+ * An unapplied generic class is a type CONSTRUCTOR rather than a type, and it is
+ * what a higher-kinded position binds. `isTypeObject` tells the two apart by the
+ * stamp, so it gets none.
+ */
+export function* AssociateDeclaredClass(node: ParseNode.ClassDeclaration | ParseNode.ClassExpression, ctor: ObjectValue,
+  statics: ReadonlySet<string>): PlainEvaluator<void> {
+  const published = PublishedClassTypeOf(node);
+  const known = published?.Kind === 'nominal' ? published : undefined;
+  const record: TypeRecord = {
+    Kind: 'nominal',
+    Declaration: node,
+    Arguments: [],
+    Constructor: ctor,
+    DeclarationIdentity: ClassFamilyIdentityOf(ctor),
+    // A relation walks [[Base]] and compares [[Structure]], which includes the
+    // inherited members, so both come from the record that the checker built.
+    Implements: Q(yield* ResolveImplementedInterfaces(node, ctor)),
+    InstanceFieldKeys: known?.InstanceFieldKeys,
+    Base: RuntimeClassBaseOf(ctor) ?? known?.Base,
+    Structure: known?.Structure,
+  };
+  const typeObject = GetTypeObject(record);
+  const name = node.type === 'ClassDeclaration' ? node.BindingIdentifier?.name : undefined;
+  const origin = name === undefined ? undefined : OriginOfNode(node, node.type, name);
+  if (node.TypeParameters?.TypeParameterList.length) {
+    AssociateClassType(ctor, typeObject);
+    if (origin) RecordTypeOrigin(typeObject, origin);
+  } else {
+    // Keep this constructor's resolved interfaces when an older activation
+    // of the same source has already populated the nominal intern table.
+    (ctor as { TypeRecord?: TypeRecord }).TypeRecord = record;
+    Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, ctor, record, statics));
+    AssociateClassType(ctor, ctor);
+    RegisterStampedClass(node, ctor);
+  }
+  // #sec-provenance: a tool may hold the constructor or the Type Object.
+  if (origin) RecordTypeOrigin(ctor, origin);
+  return undefined;
+}
+
 export function* ResolveImplementedInterfaces(node: ParseNode.ClassDeclaration | ParseNode.ClassExpression,
   ctor: Value, args?: readonly (TypeRecord | number)[]): PlainEvaluator<readonly TypeRecord[] | undefined> {
   if (!node.ClassTail.ImplementsClause?.length) return undefined;
@@ -3413,8 +3468,9 @@ export function contextualBindingsFor(
  * proposal-runtime-types #sec-constructing-a-generic-class: the specialization a BARE
  * construction of a generic class constructs.
  *
- * The ladder: a binding the contextual type fixes, then one inferred from the
- * argument a constructor formal annotated with the parameter receives, then the
+ * The ladder: a binding the contextual type fixes or the checker _found_, then
+ * one inferred from the argument a constructor formal annotated with the
+ * parameter receives, then the
  * declared default (InferGenericBindings, the same core a generic call runs).
  * The bindings name an application, and MaterializeSpecialization builds or
  * finds it, so a bare construction and `new Box.<uint8>(1)` reach one class
@@ -3426,13 +3482,16 @@ export function* SpecializationForConstruction(
   declaration: ParseNode.ClassDeclaration,
   ctor: Value,
   args: readonly Value[],
+  found?: ReadonlyMap<string, TypeRecord>,
 ): PlainEvaluator<Value | undefined> {
   const params = declaration.TypeParameters?.TypeParameterList ?? [];
   const formals = ((ctor as unknown as { FormalParameters?: readonly ParseNode[] }).FormalParameters) ?? [];
   // The contextual type is the CONSTRUCTION's own position, handed in by
   // EvaluateNew or the target-typed form (TakePendingCalleeContext); a
   // `Reflect.construct` has none. Read before the scope below changes.
-  const preBound = contextualBindingsFor(declaration, params, TakePendingCalleeContext(), ClassFamilyIdentityOf(ctor));
+  const positioned = contextualBindingsFor(declaration, params, TakePendingCalleeContext(), ClassFamilyIdentityOf(ctor));
+  const preBound = found?.size ? new Map([...positioned ?? [], ...found]) : positioned;
+  if (preBound && preBound !== positioned) MarkFoundFrame(preBound, 'checker');
   const family = ClassFamilyOf(ctor);
   const captured = classTypeContexts.get(family);
   if (!captured) return undefined;
@@ -3461,19 +3520,22 @@ export function* SpecializationForConstruction(
  * that evaluated to the declaration's constructor. A parameter with no default
  * is the naming TypeError the ladder gives an unreached parameter, since a
  * subclass of the open declaration would inherit a `v: T` that checks nothing.
+ * A source text without types can't name one, so it gets the constraint, and ~any~
+ * without one.
  * No contextual type takes part: a heritage is not a position that
  * requires a type.
  */
 export function* DefaultSpecializationOf(
   declaration: ParseNode.ClassDeclaration,
   ctor: Value,
+  plain = false,
 ): PlainEvaluator<Value | undefined> {
   const params = declaration.TypeParameters?.TypeParameterList ?? [];
   const family = ClassFamilyOf(ctor);
   const captured = classTypeContexts.get(family);
   if (!captured) return undefined;
   return yield* InCapturedTypeContext(captured, function* defaults(): PlainEvaluator<Value | undefined> {
-    const frame = Q(yield* InferGenericBindings(params, [], [], undefined));
+    const frame = Q(yield* InferGenericBindings(params, [], [], undefined, undefined, undefined, undefined, plain));
     const argRecords: TypeRecord[] = [];
     for (const param of params) {
       const name = (param as { BindingIdentifier?: { name?: string } }).BindingIdentifier?.name;
@@ -3621,6 +3683,36 @@ function* SpecializeFromFrame(
     specializationsInProgress.set(family, progress);
   }
   progress.set(cacheKey, { declaration, args: argRecords });
+  // The application is a type for the static initializers of its body, as any
+  // class is (#sec-typed-classes). The frame is the body's; what the
+  // declaration says of the application is read with its arguments. A member
+  // that an interface asks for can come from a part, and those follow.
+  const awaitsParts = (partialClassExtensions.get(family)?.length ?? 0) > 0;
+  let record: TypeRecord | undefined;
+  let formed: { readonly type: TypeRecord, readonly ctor: ObjectValue } | undefined;
+  const associate: ClassAssociation = function* associateApplication(ctor, statics): PlainEvaluator<void> {
+    popTypeParameterFrame();
+    try {
+      const published = PublishedClassTypeOf(body);
+      let Implements: readonly TypeRecord[] | undefined;
+      if (!awaitsParts) {
+        Implements = Q(yield* ResolveImplementedInterfaces(body, ctor, argRecords));
+      }
+      record = Q(mergePartialClassStructure({
+        ...(published?.Kind === 'nominal' ? published : {}),
+        Kind: 'nominal', Declaration: declaration as never, DeclarationIdentity: ClassFamilyIdentityOf(family), Arguments: argRecords, Constructor: ctor,
+        Implements,
+        Base: RuntimeClassBaseOf(ctor) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
+      }, body, RuntimePartialContributions(ClassFamilyIdentityOf(family))));
+      Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, ctor, record, statics));
+      const typeObject = GetTypeObject(record);
+      formed = { type: typeObject.TypeRecord, ctor };
+      AssociateClassType(ctor, typeObject);
+    } finally {
+      pushTypeParameterFrame(bodyFrame);
+    }
+    return undefined;
+  };
   // Keep recursive applications attached to this constructor until its
   // implemented-interface graph and layout have both been admitted.
   try {
@@ -3634,13 +3726,14 @@ function* SpecializeFromFrame(
         className,
         // The declaration's own source text, so that the constructor this
         // evaluation creates can be matched back to the declaration while its
-        // body is still running - the window in which `AssociateClassType`
-        // below has not happened yet and `LookupClassType` answers nothing.
+        // members are still evaluated - the window in which `associate` has not
+        // run yet and `LookupClassType` answers nothing.
         (body as unknown as { sourceText?: string }).sourceText ?? '',
         [],
         true,
         family,
         cacheKey,
+        associate,
       ));
       if (specialized.Type === 'normal') {
         // Applicable partial members, including computed keys, belong to the
@@ -3661,20 +3754,20 @@ function* SpecializeFromFrame(
       popTypeParameterFrame();
     }
     if (specialized.Type !== 'normal') {
+      // The next attempt evaluates the body again, and its constructor is the application's.
+      const type = formed?.type;
+      if (type?.Kind === 'nominal' && type.Constructor === formed!.ctor) delete (type as { Constructor?: Value }).Constructor;
       return specialized as never;
     }
-    const ctor = specialized.Value as Value;
-    const published = PublishedClassTypeOf(body);
-    const record = Q(mergePartialClassStructure({
-      ...(published?.Kind === 'nominal' ? published : {}),
-      Kind: 'nominal', Declaration: declaration as never, DeclarationIdentity: ClassFamilyIdentityOf(family), Arguments: argRecords, Constructor: ctor,
-      Implements: Q(yield* ResolveImplementedInterfaces(body, ctor, argRecords)),
-      Base: RuntimeClassBaseOf(ctor) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
-    }, body, RuntimePartialContributions(ClassFamilyIdentityOf(family))));
-    if (body !== declaration) Q(yield* verifyReplacementContract(declaration, body, ctor, primaryFrame, record));
+    const ctor = specialized.Value as ObjectValue;
+    if (awaitsParts) {
+      const Implements = Q(yield* ResolveImplementedInterfaces(body, ctor, argRecords));
+      record = { ...record!, Implements } as TypeRecord;
+      GetTypeObject(record);
+    }
+    if (body !== declaration) Q(yield* verifyReplacementContract(declaration, body, ctor, primaryFrame, record!));
     Q(ValidatePartialClassConversions(conversions));
-    Q(yield* InstallTypeLayoutProperties(ctor as ObjectValue, record));
-    Q(AssociateClassType(ctor, GetTypeObject(record)));
+    Q(CompleteClassType(ctor));
     conversions.forEach(InstallClassConversion);
     byArgs.set(cacheKey, ctor);
     selectedDeclarations.set(ctor as object, body);

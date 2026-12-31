@@ -19,8 +19,8 @@ test("accepts capacity good", () => {
   expect(ok("const a = [].<uint8>.withCapacity(4); globalThis.__observation = String(a.length);")).toBe(true);
 });
 
-test("accepts capacity uint64 control", () => {
-  expect(ok("const count: uint64 = 4; const values = [].<uint8>.withCapacity(count); globalThis.__observation = String(values.length);")).toBe(true);
+test("accepts a Number for a capacity", () => {
+  expect(ok("const count: number = 4; const values = [].<uint8>.withCapacity(count); globalThis.__observation = String(values.length);")).toBe(true);
 });
 
 test("accepts capacity bad result", () => {
@@ -40,7 +40,10 @@ test("extracted method retains dynamic boundary", () => {
 });
 
 test("capacity count type is the index type", () => {
-  expectStaticTypeError("const n: uint8 = 4; [].<uint8>.withCapacity(n);");
+  expectStaticTypeError("const n: string = '4'; [].<uint8>.withCapacity(n);");
+  // A count is a Number, and an integer of another width is converted to it by name.
+  expectStaticTypeError("const n: uint64 = 4; [].<uint8>.withCapacity(n);");
+  expect(ok("const n: uint64 = 4; [].<uint8>.withCapacity(Number(n));")).toBe(true);
 });
 
 test("valid literal capacity call", () => {

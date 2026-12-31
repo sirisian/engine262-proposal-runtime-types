@@ -1078,9 +1078,25 @@
       }
     },
     {
-      "name": "mutable-storage-not-iteration",
+      "name": "mutable-storage-iteration",
       "modules": {
         "main": "function unused(xs:[].<string>){const [x]=xs;const n:number=x;}"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_ASSIGNABILITY",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "mutable-storage-replaced-iterator",
+      "modules": {
+        "main": "function unused(xs:[].<string>){xs[Symbol.iterator]=function*(){yield 1;};const [x]=xs;const n:number=x;}"
       },
       "script": true,
       "expected": {
@@ -1729,9 +1745,25 @@
       }
     },
     {
-      "name": "mutable-tuple-not-iteration",
+      "name": "mutable-tuple-iteration",
       "modules": {
         "main": "function unused(xs:[string]){function make(){const [x]=xs;return x;}const n:number=make();}"
+      },
+      "script": true,
+      "expected": {
+        "status": "rejected",
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static"
+        }
+      }
+    },
+    {
+      "name": "mutable-tuple-iteration-in-plain-code",
+      "modules": {
+        "main": "function unused(xs){const [x]=xs;return x;}const n:number=unused([1]);"
       },
       "script": true,
       "expected": {

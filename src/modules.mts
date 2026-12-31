@@ -37,6 +37,7 @@ import {
   type ImportedNamesValue,
   type ModuleRequestRecord,
   type PlainCompletion, type PromiseObject, ModuleEnvironmentRecord,
+  DisposeResources,
 } from '#self';
 import {
   Assert,
@@ -1015,6 +1016,7 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
     // 2. Assert: module has been linked and declarations in its module environment have been instantiated.
     // 3. Let moduleContext be module.[[Context]].
     const moduleContext = module.Context!;
+    const env = module.Environment!;
     if (module.HasTLA === Value.false) {
       Assert(capability === undefined);
       // 4. Push moduleContext onto the execution context stack; moduleContext is now the running execution context.
@@ -1022,7 +1024,7 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
       // proposal-runtime-types #sec-type-errors: the checking pass runs per
       // module, after its dependencies have evaluated (InnerModuleEvaluation
       // reaches this module in evaluation order) and before its own body. A
-      // rejection rejects the module before its first statement. AsyncBlockStart
+      // rejection rejects the module before its first statement. The closure below
       // performs the same check in the context of a top-level-await module.
       if (surroundingAgent.feature('runtime-types')) {
         const check = EnsureCompletion(yield* RunPreEvaluationTypeCheck(module.ECMAScriptCode as ParseNode.Module));
@@ -1032,7 +1034,7 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
         }
       }
       // 5. Let result be the result of evaluating module.[[ECMAScriptCode]].
-      const result = EnsureCompletion(yield* (Evaluate(module.ECMAScriptCode)));
+      let result = EnsureCompletion(yield* Evaluate(module.ECMAScriptCode));
       // The body's COMPLETION VALUE - the value of its last statement, the same
       // thing a Script's evaluation yields. It is discarded by `Evaluate`, which
       // answers a promise, but the console wants it: an entry `... ; Expr;` that
@@ -1050,6 +1052,7 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
       if (result.Type === 'normal' && result.Value !== undefined && !(result.Value instanceof UndefinedValue)) {
         (module as { HostDefinedLastValue?: Value }).HostDefinedLastValue = result.Value as Value;
       }
+      result = yield* DisposeResources(env.DisposableResourceStack, result);
       // 6. Suspend moduleContext and remove it from the execution context stack.
       // 7. Resume the context that is now on the top of the execution context stack as the running execution context.
       surroundingAgent.executionContextStack.pop(moduleContext);
@@ -1062,7 +1065,14 @@ export class SourceTextModuleRecord extends CyclicModuleRecord {
       // The module is passed so its last value can be stashed there: an awaiting
       // module never reaches the synchronous stash above, and `AsyncBlockStart`
       // discards the body's value on its normal-completion arm.
-      X(yield* AsyncBlockStart(capability, module.ECMAScriptCode, moduleContext, module));
+      X(yield* AsyncBlockStart(capability, function* evaluateModule(): ValueEvaluator {
+        if (surroundingAgent.feature('runtime-types')) {
+          Q(yield* RunPreEvaluationTypeCheck(module.ECMAScriptCode as ParseNode.Module));
+        }
+        let result = EnsureCompletion(yield* Evaluate(module.ECMAScriptCode));
+        result = yield* DisposeResources(env.DisposableResourceStack, result);
+        return result;
+      }, moduleContext, module));
       // c. Return.
       return Value.undefined;
     }

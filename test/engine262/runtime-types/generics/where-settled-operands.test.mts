@@ -20,7 +20,7 @@ test('an operand that the truth of a place keeps from evaluation is refused', ()
   refused('function f(x: uint8, y: uint8 | null) where y === null where (y && x < 9) {}', 'rt-unreachable-operand');
   accepted('function f(x: uint8, y: uint8) where y > 3 where (y && x < 9) {}');
   accepted('function f(x: uint8, y: uint8) where y > 3 where (!y || x < 9) {}');
-  accepted('function f(x: uint8, y: uint8 | null) where y <= 3 where (!y && x < 9) {}');
+  accepted('function f(x: uint8, y: uint8 | null) where y !== 3 where (!y && x < 9) {}');
 });
 
 test('an operand that a comparison keeps from evaluation has the comparison refused', () => {

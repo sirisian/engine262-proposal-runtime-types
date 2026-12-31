@@ -9,6 +9,7 @@ import {
   NamedConstantUseCopy, StoreConstantCopy, ContextualNumericConstantMember, NumericConstantReads,
 } from './type-system/check.mts';
 import { currentStoreType } from './type-system/runtime.mts';
+import { HasOpenWidth, IntegerConstantValue, WithWidthInForce } from './type-system/open-widths.mts';
 import { wrapToType } from './type-system/arithmetic.mts';
 import { TransferResultDependency } from './type-system/result-dependencies.mts';
 import { BigIntValue, NumberValue, TypedNumberValue } from './value.mts';
@@ -173,8 +174,9 @@ export function* Evaluate(source: ParseNode): Evaluator<unknown> {
   if (value instanceof NumberValue && member.Kind === 'primitive' && member.Name === 'number') return result;
   // Use the checked boundary for a BigInt or a binary128 result. The
   // existing Number path preserves the sign of zero before wrapping.
-  const typed = value instanceof BigIntValue || (member.Kind === 'primitive' && member.Name === 'float128')
-    ? Q(yield* RequireType(value, member))
+  // At an open width the constant is judged here.
+  const typed = value instanceof BigIntValue || HasOpenWidth(member) || (member.Kind === 'primitive' && member.Name === 'float128')
+    ? Q(yield* RequireType(value, WithWidthInForce(member)))
     : new TypedNumberValue(wrapToType(value.value, member), member);
   return result instanceof NormalCompletion ? TransferResultDependency(result, NormalCompletion(typed)) : typed;
 }
@@ -278,13 +280,15 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
     case 'PrimitiveOperatorDeclaration':
       return yield* Evaluate_PrimitiveOperatorDeclaration(node);
     case 'LexicalDeclaration':
+    case 'UsingDeclaration':
+    case 'AwaitUsingDeclaration':
       return yield* Evaluate_LexicalDeclaration(node);
     case 'FunctionDeclaration':
       return yield* Evaluate_FunctionDeclaration(node);
     case 'GeneratorDeclaration':
     case 'AsyncFunctionDeclaration':
     case 'AsyncGeneratorDeclaration':
-      return Evaluate_HoistableDeclaration(node);
+      return yield* Evaluate_HoistableDeclaration(node);
     // Expressions
     case 'CommaOperator':
       return yield* Evaluate_CommaOperator(node);
@@ -349,7 +353,7 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
       const folded = FoldedConstantOf(node);
       if (folded !== undefined) {
         if (folded.type.Kind === 'primitive' && folded.type.Name === 'bigint') return Value(folded.value);
-        return new TypedNumberValue(folded.value, folded.type as never);
+        return IntegerConstantValue(folded);
       }
       // A CONSTANT EXPRESSION AT A RATIONAL CONTEXT is folded exactly, as a
       // fraction, and returned here rather than evaluated. Without this the
@@ -390,7 +394,7 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
       const foldedShift = FoldedConstantOf(node);
       if (foldedShift !== undefined) {
         if (foldedShift.type.Kind === 'primitive' && foldedShift.type.Name === 'bigint') return Value(foldedShift.value);
-        return new TypedNumberValue(foldedShift.value, foldedShift.type as never);
+        return IntegerConstantValue(foldedShift);
       }
       // At a decimal, a rational or a `float128`, the integer the checker
       // computed (Question AO, AO1).
@@ -418,7 +422,7 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
       const foldedBits = FoldedConstantOf(node);
       if (foldedBits !== undefined) {
         if (foldedBits.type.Kind === 'primitive' && foldedBits.type.Name === 'bigint') return Value(foldedBits.value);
-        return new TypedNumberValue(foldedBits.value, foldedBits.type as never);
+        return IntegerConstantValue(foldedBits);
       }
       const foldedDecBits = FoldedDecimalOf(node);
       if (foldedDecBits !== undefined) {
@@ -496,7 +500,7 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
       const foldedUnary = FoldedConstantOf(node);
       if (foldedUnary !== undefined) {
         if (foldedUnary.type.Kind === 'primitive' && foldedUnary.type.Name === 'bigint') return Value(foldedUnary.value);
-        return new TypedNumberValue(foldedUnary.value, foldedUnary.type as never);
+        return IntegerConstantValue(foldedUnary);
       }
       const foldedDecUnary = FoldedDecimalOf(node);
       if (foldedDecUnary !== undefined) {

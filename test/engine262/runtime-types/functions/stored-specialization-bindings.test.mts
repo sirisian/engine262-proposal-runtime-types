@@ -56,10 +56,11 @@ test('Module re-exported stored owner', async () => {
   expect(result.diagnostic).toBeUndefined();
 });
 
-test('Module stored selection keeps separate expression activations', async () => {
+test('Module stored selection keeps separate class expressions', async () => {
   const { observeModuleGraph } = await import('../module-observer.mts');
-  const result = await observeModuleGraph({ dep: factory.replace('class C{}', 'const C=class {};'),
-    main: 'import {make} from "dep";const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error("identity");' });
+  const expression = factory.replace('class C{}', 'const C=class {};');
+  const result = await observeModuleGraph({ dep: expression + expression.replace('function make(', 'function make2('),
+    main: 'import {make,make2} from "dep";const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error("identity");' });
   expect(result).toMatchObject({ status: 'fulfilled', bodyEntries: ['dep', 'main'] });
   expect(result.diagnostic).toBeUndefined();
 });

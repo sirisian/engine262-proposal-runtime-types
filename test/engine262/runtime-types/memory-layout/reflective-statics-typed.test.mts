@@ -27,10 +27,10 @@ test('a reflective quantity combines with another', () => {
 });
 
 test('the statics report the same type the instance accessors do', () => {
-  expect(evaluated(`${V}String(Reflect.typeOf(V.byteLength) === uint64);`)).toBe('true');
-  expect(evaluated(`${V}String(Reflect.typeOf(V.alignment) === uint64);`)).toBe('true');
-  expect(evaluated('String(Reflect.typeOf(uint32.byteLength) === uint64);')).toBe('true');
-  expect(evaluated(`${V}String(Reflect.typeOf(a.length) === uint64);`)).toBe('true');
+  expect(evaluated(`${V}String(Reflect.typeOf(V.byteLength) === number);`)).toBe('true');
+  expect(evaluated(`${V}String(Reflect.typeOf(V.alignment) === number);`)).toBe('true');
+  expect(evaluated('String(Reflect.typeOf(uint32.byteLength) === number);')).toBe('true');
+  expect(evaluated(`${V}String(Reflect.typeOf(a.length) === number);`)).toBe('true');
 });
 
 test('the untyped positions a static reaches still accept it', () => {
@@ -48,7 +48,7 @@ test('a narrower counter still writes the conversion', () => {
     'different numeric types');
   // The explicit conversion the previous assertion demands:
   expect(evaluated(`${M}const count: uint8 = 2;
-    String(Span.<uint8>(mesh).slice(0, (count := uint64) * Vertex.byteLength).length);`)).toBe('24');
+    String(Span.<uint8>(mesh).slice(0, (count := number) * Vertex.byteLength).length);`)).toBe('24');
 });
 
 test('a type with no layout still has neither', () => {

@@ -81,7 +81,8 @@ test('a reference class has an identity, so it can be held weakly', () => {
 });
 
 test('a value type class still cannot be held weakly', () => {
-  expectStaticTypeError('value class V { x: uint8 = 1; } new WeakRef(new V());');
+  expectStaticTypeError('value class V { x: uint8 = 1; } const v: V = new V(); new WeakRef(v);');
+  expectStaticTypeError('value class V { x: uint8 = 1; } const r: any = new WeakRef(new V());');
 });
 
 test('an array of a reference type holds references', () => {

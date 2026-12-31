@@ -2327,7 +2327,7 @@
     {
       "name": "generic-Alias-named-missing",
       "modules": {
-        "main": "import {Alias as Alias} from \"dep\";new Alias();",
+        "main": "import {Alias as Alias} from \"dep\";const typed:uint8=0;new Alias();",
         "dep": "class E<T:type>{}export const Alias=E;"
       },
       "expected": {
@@ -2525,7 +2525,7 @@
     {
       "name": "generic-Alias-namespace-missing",
       "modules": {
-        "main": "import * as ns from \"dep\";new ns.Alias();",
+        "main": "import * as ns from \"dep\";const typed:uint8=0;new ns.Alias();",
         "dep": "class E<T:type>{}export const Alias=E;"
       },
       "expected": {
@@ -2723,7 +2723,7 @@
     {
       "name": "generic-default-named-missing",
       "modules": {
-        "main": "import {default as Alias} from \"dep\";new Alias();",
+        "main": "import {default as Alias} from \"dep\";const typed:uint8=0;new Alias();",
         "dep": "class E<T:type>{}export default E;"
       },
       "expected": {
@@ -2921,7 +2921,7 @@
     {
       "name": "generic-default-namespace-missing",
       "modules": {
-        "main": "import * as ns from \"dep\";new ns.default();",
+        "main": "import * as ns from \"dep\";const typed:uint8=0;new ns.default();",
         "dep": "class E<T:type>{}export default E;"
       },
       "expected": {

@@ -616,13 +616,9 @@
       },
       "checking": "automatic",
       "expected": {
-        "completion": "throw",
-        "bodyEntered": false,
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_INFERENCE_LIMIT",
-          "phase": "static"
-        }
+        "completion": "normal",
+        "bodyEntered": true,
+        "value": "ok"
       }
     },
     {

@@ -58,7 +58,7 @@ test('comparison keys use the receiver narrowed on the evaluated logical edge', 
 
 test('an arm that the test does not narrow is still refused', () => {
   expect(observeScript('function f(s: string | undefined, c: boolean): string { const n = c ? s.length : 0; return String(n); }')).toMatchObject({
-    bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-undeclared-member' },
+    bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-undeclared-member-use' },
   });
   expect(observeScript('function f(s: string | undefined): string { const n = s !== undefined ? 0 : s.length; return String(n); }')).toMatchObject({
     bodyEntered: false, errorClass: 'StaticTypeError',

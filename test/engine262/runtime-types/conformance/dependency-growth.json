@@ -457,16 +457,9 @@
       "source": "function a(){return [b()];} function b(){return a();} \"ok\";",
       "checking": "automatic",
       "expected": {
-        "completion": "throw",
-        "bodyEntered": false,
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_RETURN_INFERENCE",
-          "phase": "static",
-          "location": {
-            "nodeType": "FunctionDeclaration"
-          }
-        }
+        "completion": "normal",
+        "bodyEntered": true,
+        "value": "ok"
       }
     },
     {

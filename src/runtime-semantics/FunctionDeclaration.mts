@@ -17,19 +17,8 @@ import { CreateDataProperty, OrdinaryObjectCreate, ResolveBinding, X, surroundin
 // FunctionDeclaration :
 //   function BindingIdentifier ( FormalParameters ) { FunctionBody }
 //   function ( FormalParameters ) { FunctionBody }
-export function* Evaluate_FunctionDeclaration(
-  FunctionDeclaration: ParseNode.FunctionDeclaration,
-  // `@dec export function f() {}` parses with the decorators on the EXPORT node,
-  // not on the declaration, so ExportDeclaration passes them here rather than
-  // reimplementing the application. Without this they reached an assertion that
-  // only classes carry decorators through an export, and every decorated
-  // exported function was refused - which is every builder in the standard kit,
-  // since the kit exports each one.
-  externalDecorators?: readonly ParseNode.Decorator[] | null,
-): PlainEvaluator {
-  const decorators = FunctionDeclaration.Decorators?.length
-    ? FunctionDeclaration.Decorators
-    : externalDecorators;
+export function* Evaluate_FunctionDeclaration(FunctionDeclaration: ParseNode.HoistableDeclaration): PlainEvaluator {
+  const decorators = (FunctionDeclaration as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators;
   // proposal-runtime-types decorators.md "Order": "A DECORATED FUNCTION
   // DECLARATION DOES NOT HOIST. `@dec function f() {}` behaves as
   // `var f = @dec function () {};`"
@@ -47,34 +36,32 @@ export function* Evaluate_FunctionDeclaration(
   // ClassElementEvaluation, which does not ask whether the member is decorated.
   if (surroundingAgent.feature('runtime-types')
       && (decorators?.length || HasSubTargetDecorators(FunctionDeclaration as never))) {
+    // An unnamed one is an `export default`.
     const name = (FunctionDeclaration.BindingIdentifier as { name?: string } | undefined)?.name;
-    let fn: Value = Value.undefined;
-    if (typeof name === 'string') {
-      // A DECORATED declaration is not initialized by hoisting - decorators.md
-      // makes it behave as `var f = @dec function () {};` - so the function is
-      // instantiated HERE, at its written position, and assigned through the
-      // binding hoisting left holding *undefined*.
-      const running = surroundingAgent.runningExecutionContext;
-      fn = InstantiateFunctionObject(
-        FunctionDeclaration as never,
-        running.LexicalEnvironment,
-        running.PrivateEnvironment,
-      ) as Value;
-      Q(yield* PutValue(Q(yield* ResolveBinding(Value(name))), fn));
-    }
-    Q(yield* ApplySubTargetDecorators(FunctionDeclaration as never, 'Function', typeof name === 'string' ? Value(name) : Value.undefined, fn));
+    const binding = Value(name ?? '*default*');
+    // A DECORATED declaration is not initialized by hoisting - decorators.md
+    // makes it behave as `var f = @dec function () {};` - so the function is
+    // instantiated HERE, at its written position, and assigned through the
+    // binding hoisting left holding *undefined*.
+    const running = surroundingAgent.runningExecutionContext;
+    const fn = InstantiateFunctionObject(
+      FunctionDeclaration as never,
+      running.LexicalEnvironment,
+      running.PrivateEnvironment,
+    ) as Value;
+    const { strict } = FunctionDeclaration;
+    Q(yield* PutValue(Q(yield* ResolveBinding(binding, undefined, strict)), fn));
+    Q(yield* ApplySubTargetDecorators(FunctionDeclaration as never, 'Function', Value(name ?? 'default'), fn));
     if (decorators?.length) {
-      const replacement = Q(yield* ApplyDecorators(decorators, Q(yield* FunctionDecoratorContext(
-        typeof name === 'string' ? Value(name) : Value.undefined, fn, FunctionDeclaration as never,
-      ))));
+      const replacement = Q(yield* ApplyDecorators(decorators, Q(yield* FunctionDecoratorContext(Value(name ?? 'default'), fn, FunctionDeclaration as never))));
       // decorators.md's table: a `Reflect.Function` decorator's return "replaces
       // the function". The binding is already initialized by the time the
       // decorators run - hoisting sees to that - so the replacement is WRITTEN
       // BACK through it, exactly as a class declaration's is: assigning the
       // local read of it would replace nothing, since every later reference
       // resolves the name again.
-      if (replacement !== undefined && typeof name === 'string') {
-        Q(yield* PutValue(Q(yield* ResolveBinding(Value(name))), replacement));
+      if (replacement !== undefined) {
+        Q(yield* PutValue(Q(yield* ResolveBinding(binding, undefined, strict)), replacement));
       }
     }
   }

@@ -1,25 +1,19 @@
 import { isBoundFunctionObject } from '../intrinsics/FunctionPrototype.mts';
 import { isProxyExoticObject } from '../intrinsics/Proxy.mts';
-import type { TypeRecord } from '../type-system/records.mts';
 import { IsPartialDeclaration, RememberExecutedModulePart } from '../type-system/partial-types.mts';
 import { Value, ObjectValue } from '../value.mts';
 import { StringValue } from '../static-semantics/all.mts';
 import { Q, NormalCompletion, EnsureCompletion } from '../completion.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
-import { GetTypeObject } from '../type-system/intern.mts';
-import { AssociateClassType } from '../abstract-ops/runtime-types.mts';
-import { RecordTypeOrigin, OriginOfNode } from '../type-system/provenance.mts';
-import { PublishedClassTypeOf } from '../type-system/check.mts';
-import { InstallTypeObjectSurface } from '../intrinsics/TypePrototype.mts';
-import { RegisterStampedClass } from '../type-system/intern.mts';
-import { RegisterPartialClass, ResolveImplementedInterfaces, RuntimeClassBaseOf, RetainClassDeclarationBinding, DiscardFailedClassDeclaration } from './RuntimeTypesDeclarations.mts';
+import { CompleteClassType } from '../abstract-ops/runtime-types.mts';
+import { AssociateDeclaredClass, RegisterPartialClass, RetainClassDeclarationBinding, DiscardFailedClassDeclaration } from './RuntimeTypesDeclarations.mts';
 import {
   InitializeBoundName, ClassDefinitionEvaluation, type DecoratorDefinitionRecord, DecoratorListEvaluation,
-  ApplyDecorators, ClassDecoratorContext,
+  ApplyDecorators, ClassDecoratorContext, type ClassAssociation,
 } from './all.mts';
 import {
-  ClassFamilyIdentityOf, surroundingAgent, ResolveBinding, GetValue, PutValue, IsConstructor, Throw,
+  surroundingAgent, ResolveBinding, GetValue, PutValue, IsConstructor, Throw,
 } from '#self';
 
 /** https://tc39.es/ecma262/#sec-runtime-semantics-bindingclassdeclarationevaluation */
@@ -67,27 +61,11 @@ function* BindingClassDeclarationEvaluationImpl(ClassDeclaration: ParseNode.Clas
     RememberExecutedModulePart(surroundingAgent.runningExecutionContext.ScriptOrModule, ClassDeclaration);
     return existing;
   }
+  const associate: ClassAssociation | undefined = surroundingAgent.feature('runtime-types')
+    ? (F, statics) => AssociateDeclaredClass(ClassDeclaration, F, statics) : undefined;
   if (!BindingIdentifier) {
-    const anon = Q(yield* ClassDefinitionEvaluation(ClassTail, Value.undefined, Value('default'), sourceText, decorators));
-    if (surroundingAgent.feature('runtime-types')) {
-      const published = PublishedClassTypeOf(ClassDeclaration);
-      const record: TypeRecord = {
-        ...(published?.Kind === 'nominal' ? published : {}),
-        Kind: 'nominal', Declaration: ClassDeclaration, Arguments: [], Constructor: anon,
-        DeclarationIdentity: ClassFamilyIdentityOf(anon),
-        Implements: Q(yield* ResolveImplementedInterfaces(ClassDeclaration, anon)),
-        Base: RuntimeClassBaseOf(anon) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
-      };
-      const typeObject = GetTypeObject(record);
-      if (!ClassDeclaration.TypeParameters?.TypeParameterList.length) {
-        (anon as unknown as { TypeRecord?: TypeRecord }).TypeRecord = record;
-        Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, anon));
-        Q(AssociateClassType(anon, anon));
-        RegisterStampedClass(ClassDeclaration, anon);
-      } else {
-        Q(AssociateClassType(anon, typeObject));
-      }
-    }
+    const anon = Q(yield* ClassDefinitionEvaluation(ClassTail, Value.undefined, Value('default'), sourceText, decorators, undefined, undefined, undefined, associate));
+    if (associate) Q(CompleteClassType(anon));
     return anon;
   }
   // 1. Let className be StringValue of BindingIdentifier.
@@ -96,69 +74,8 @@ function* BindingClassDeclarationEvaluationImpl(ClassDeclaration: ParseNode.Clas
   // Construction already specializes through SpecializationForConstruction;
   // publishing the generic declaration must not evaluate omitted arguments.
   // 2. Let value be ? ClassDefinitionEvaluation of ClassTail with arguments className, className, decorators.
-  const value = Q(yield* ClassDefinitionEvaluation(ClassTail, className, className, sourceText, decorators));
-  // proposal-runtime-types: associate the class type with its constructor.
-  if (surroundingAgent.feature('runtime-types')) {
-    const published = PublishedClassTypeOf(ClassDeclaration as unknown as object);
-    const runtimeRecord: TypeRecord = {
-      Kind: 'nominal',
-      Declaration: ClassDeclaration,
-      Arguments: [],
-      Constructor: value,
-      DeclarationIdentity: ClassFamilyIdentityOf(value),
-      // The relation walks [[Base]] for the
-      // inheritance chain and compares [[Structure]] to satisfy an interface,
-      // and this record carried neither - so reflection answered *false* for
-      // relations the checker decides correctly. Taken from the checker's own
-      // record for this declaration rather than rebuilt, since the structure
-      // must include inherited members and there must be exactly one builder.
-      Implements: Q(yield* ResolveImplementedInterfaces(ClassDeclaration, value)),
-      InstanceFieldKeys: published?.Kind === 'nominal' ? published.InstanceFieldKeys : undefined,
-      Base: RuntimeClassBaseOf(value) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
-      Structure: published?.Kind === 'nominal' ? published.Structure : undefined,
-    };
-    const typeObject = GetTypeObject(runtimeRecord);
-    // "A class's type object IS its constructor" (README, and the specification
-    // twice). The record is stamped onto the constructor and the type-object
-    // surface installed on it, so `V === type V` and a class name is the type
-    // wherever a type is a value.
-    //
-    // Stamped on EVERY class, generic or not: the stamp is what makes the
-    // accessors answer, while whether the bare NAME resolves to the constructor
-    // is GetTypeObject's decision and excludes a generic one.
-    // Only a NON-GENERIC class is stamped. An unapplied generic class is a type
-    // CONSTRUCTOR rather than a type, and it is what a higher-kinded position
-    // binds; giving its constructor a [[TypeRecord]] makes `isTypeObject` answer
-    // *true* for it, and the kinded machinery tells a type object from a bare
-    // generic declaration by exactly that test.
-    const genericParameters = (typeObject as unknown as {
-      TypeRecord?: { Declaration?: { TypeParameters?: { TypeParameterList?: readonly unknown[] } | null } },
-    }).TypeRecord?.Declaration?.TypeParameters?.TypeParameterList?.length ?? 0;
-    if (genericParameters === 0) {
-      // Keep this constructor's resolved interfaces when an older activation
-      // of the same source has already populated the nominal intern table.
-      (value as unknown as { TypeRecord?: unknown }).TypeRecord = runtimeRecord;
-      Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, value as unknown as ObjectValue));
-      Q(AssociateClassType(value, value));
-      // #sec-provenance: a class type carried NO origin, while an alias, an
-      // interface and an enum all do - so a tool could say where every other
-      // declaration form was written and nothing about a class, which is the
-      // form most often asked about. Recorded here because this is where a class
-      // becomes its own Type Object.
-      RecordTypeOrigin(value as unknown as object,
-        OriginOfNode(ClassDeclaration as never, 'ClassDeclaration', className.stringValue()));
-      RegisterStampedClass((typeObject as unknown as { TypeRecord: { Declaration: object } }).TypeRecord.Declaration, value as unknown as ObjectValue);
-    } else {
-      Q(AssociateClassType(value, typeObject));
-      // A GENERIC class: recorded on BOTH the generic Type Object and the
-      // constructor, because a tool may hold either. `G` in a type position is
-      // the generic; `G` in expression position is the constructor, and asking
-      // where it was declared is the same question.
-      const origin = OriginOfNode(ClassDeclaration as never, 'ClassDeclaration', className.stringValue());
-      RecordTypeOrigin(typeObject as unknown as object, origin);
-      RecordTypeOrigin(value as unknown as object, origin);
-    }
-  }
+  const value = Q(yield* ClassDefinitionEvaluation(ClassTail, className, className, sourceText, decorators, undefined, undefined, undefined, associate));
+  if (associate) Q(CompleteClassType(value));
   // 4. Let env be the running execution context's LexicalEnvironment.
   const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
   // 5. Perform ? InitializeBoundName(className, value, env).

@@ -42,6 +42,8 @@ import {
   CreateArrayFromList,
   CreateListFromArrayLike,
   Descriptor,
+  EnsureCompletion,
+  ForgetAwaitedFields,
   FromPropertyDescriptor,
   CreateDataProperty,
   Get,
@@ -99,10 +101,16 @@ export function* Reflect_construct(inputs: Arguments) {
   // 4. Let args be ? CreateListFromArrayLike(argumentsList).
   const args = Q(yield* CreateListFromArrayLike(argumentsList, 'arguments', ArgumentResultOf(inputs, 1)));
   // 5. Return ? Construct(target, args, newTarget).
-  if (!view) return Q(yield* Construct(target, args, newTarget as FunctionObject));
+  if (!view) {
+    // The completion keeps what the construction says of its result.
+    const constructed = EnsureCompletion(yield* Construct(target, args, newTarget as FunctionObject));
+    if (constructed.Type === 'normal' && target !== newTarget) ForgetAwaitedFields(constructed.Value);
+    return constructed;
+  }
   const contract = Q(yield* BindConstructView(view, target, CallArgumentItems(args)));
   const result = Q(yield* Construct(target, contract.args, newTarget as FunctionObject));
   if (target === newTarget) return yield* CheckConstructResult(NormalCompletion(result), contract.result);
+  ForgetAwaitedFields(result);
   return result;
 }
 

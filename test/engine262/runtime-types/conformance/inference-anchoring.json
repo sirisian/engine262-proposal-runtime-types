@@ -819,12 +819,18 @@
       }
     },
     {
-      "name": "mutable array storage does not anchor its iterator contribution",
+      "name": "the elements of a mutable array anchor what an array pattern takes",
       "source": "function g(){let source: [].<string> = [\"s\"]; const [s] = source; return s;} const q: number = g();",
       "expected": {
         "completion": "throw",
-        "bodyEntered": true,
-        "errorClass": "TypeError"
+        "bodyEntered": false,
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "rule": "rt-return-contract",
+          "phase": "static",
+          "errorClass": "StaticTypeError"
+        }
       }
     },
     {

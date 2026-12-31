@@ -54,8 +54,10 @@ test('a class name denotes its class type', () => {
 });
 
 test('class membership follows the prototype chain', () => {
-  expect(evaluated('class A {} class B extends A {} const T = type A; (new A() instanceof T) && (new B() instanceof T) && !({} instanceof T) ? "ok" : "no";')).toBe('ok');
-  expect(evaluated('class A {} class B extends A {} const U = type B; !(new A() instanceof U) && (new B() instanceof U) ? "ok" : "no";')).toBe('ok');
+  expect(evaluated('class A {} class B extends A {} const T = type A; const a: any = new A(); const b: any = new B(); (a instanceof T) && (b instanceof T) && !({} instanceof T) ? "ok" : "no";')).toBe('ok');
+  expect(evaluated('class A {} class B extends A {} const U = type B; const a: any = new A(); const b: any = new B(); !(a instanceof U) && (b instanceof U) ? "ok" : "no";')).toBe('ok');
+  // The copy denotes the class (#sec-denoted-declarations), so a test of a known instance is decided through it too.
+  expectStaticTypeError('class A {} const T = type A; if (new A() instanceof T) { }');
   // A plain object with a matching shape is still not a class instance.
   expect(evaluated('class Point { constructor() { this.x = 0; } } const T = type Point; !({ x: 0 } instanceof T) ? "ok" : "no";')).toBe('ok');
 });
@@ -74,7 +76,7 @@ test('class types compose with is and unions', () => {
 });
 
 test('class expressions bind class types too', () => {
-  expect(evaluated('const C = class {}; type T = C; (new C() instanceof T) ? "ok" : "no";')).toBe('ok');
+  expect(evaluated('const C = class {}; type T = C; function f(v: any): string { return v instanceof T ? "ok" : "no"; } f(new C()) + f({});')).toBe('okno');
 });
 
 test('feature off: class-name-as-type stays an error', () => {

@@ -85,8 +85,8 @@ test.each([
 test('an effectful compound RHS can replace the capacity descriptor', () => {
   expect(evaluated(`
     let a: [].<uint8> = [1];
-    function replace(): uint64 {
-      Object.defineProperty(a, "capacity", {value: 1 := uint64, writable: true});
+    function replace(): number {
+      Object.defineProperty(a, "capacity", {value: 1, writable: true});
       return 1;
     }
     a.capacity += replace();

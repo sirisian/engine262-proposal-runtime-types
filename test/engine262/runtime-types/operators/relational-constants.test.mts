@@ -32,14 +32,13 @@ test.each([
 
 test.each([
   ['function f(x: boolean) { return x < true ? 1 : 2; } [f(false), f(true)].join();', '1,2'],
-  ['function f(x: boolean | null) { return x <= false ? 1 : 2; } [f(null), f(false), f(true)].join();', '1,1,2'],
-  ['function f(x: boolean | undefined) { return x >= false ? 1 : 2; } [f(undefined), f(false)].join();', '2,1'],
+  ['function f(x: boolean | null) { return x === null || x <= false ? 1 : 2; } [f(null), f(false), f(true)].join();', '1,1,2'],
+  ['function f(x: boolean | undefined) { return x !== undefined && x >= true ? 1 : 2; } [f(undefined), f(false), f(true)].join();', '2,2,1'],
   ['function f(x: null | undefined) { return x <= 0 ? 1 : 2; } [f(null), f(undefined)].join();', '1,2'],
   [`${Wide}function f(x: Wide) { return x < Wide.b ? 1 : 2; } [f(Wide.a), f(Wide.b)].join();`, '1,2'],
   ['function f(x: uint64) { return x >= 18446744073709551615 ? 1 : 2; } [f(18446744073709551614), f(18446744073709551615)].join();', '2,1'],
   ['function f(x: uint64) { return x > 18446744073709551614 ? 1 : 2; } [f(18446744073709551614), f(18446744073709551615)].join();', '2,1'],
-  // `null` throws beside an enumerator, so the test is not one that never fails.
-  [`${E}function f(x: E | null) { return x >= E.a ? 1 : 2; } [f(E.a), f(E.b)].join();`, '1,1'],
+  [`${E}function f(x: E | null) { return x !== null && x > E.a ? 1 : 2; } [f(null), f(E.a), f(E.b)].join();`, '2,2,1'],
 ])('a comparison that the values answer differently is accepted: %s', (source, answer) => expect(evaluated(source)).toBe(answer));
 
 test('no value is ordered with NaN', () => {

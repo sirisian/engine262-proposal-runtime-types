@@ -63,6 +63,7 @@ test('tuple rest elements match', () => {
 });
 
 test('class nominal membership via the prototype chain', () => {
-  expect(evaluated('class A {} class B extends A {} const T = type A; (new A() instanceof T) && (new B() instanceof T) && !({} instanceof T) ? "ok" : "no";')).toBe('ok');
-  expect(evaluated('class A {} class B extends A {} const U = type B; !(new A() instanceof U) && (new B() instanceof U) ? "ok" : "no";')).toBe('ok');
+  const values = 'class A {} class B extends A {} const a: any = new A(); const b: any = new B(); ';
+  expect(evaluated(`${values}const T = type A; (a instanceof T) && (b instanceof T) && !({} instanceof T) ? "ok" : "no";`)).toBe('ok');
+  expect(evaluated(`${values}const U = type B; !(a instanceof U) && (b instanceof U) ? "ok" : "no";`)).toBe('ok');
 });

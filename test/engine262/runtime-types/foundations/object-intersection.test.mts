@@ -258,7 +258,9 @@ test('the class rule spares every pair that shares a value', () => {
   expect(ok('value class A { x: uint8 = 1; } interface J { y: uint8; }'
     + ' value class M extends A implements J { y: uint8 = 1; } let v: A & J = new M();')).toBe(true);
   expect(ok('interface I { x: uint8; } interface J { y: uint8; } let v: I & J = { x: 1, y: 1 };')).toBe(true);
-  expect(ok('enum E: uint8 { A = 1 } value class A { x: uint8 = 1; } type T = E & A;')).toBe(true);
+  expect(ok('value class A { x: uint8 = 1; } enum E: A { One = new A() } type T = E & A;')).toBe(true);
+  // The values of an enum are values of its underlying type, and a number is no instance.
+  expect(ok('enum E: uint8 { A = 1 } value class A { x: uint8 = 1; } type T = E & A;')).toBe(false);
   // A class against an OBJECT type stays live too: a subclass may have the
   // member, so the pair is not empty.
   expect(ok('value class A { x: uint8 = 1; } type T = A & { y: uint8 };')).toBe(true);

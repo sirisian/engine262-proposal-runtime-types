@@ -11,7 +11,7 @@ import { ConvertValue, ConversionTargetConstructor, type ConversionSource } from
 import { isECMAScriptFunctionObject, SealTypedInstance } from './function-operations.mts';
 import {
   Construct, CreateDataPropertyOrThrow, Get, Throw, IsCallable, OrdinaryInboundConversions, OrdinaryGetOwnProperty, OrdinaryCreateFromConstructor,
-  InitializeInstanceElements, RequireFieldsInitialized, UninitializedFieldsOf,
+  AwaitDerivedFields, InitializeInstanceElements, RequireFieldsInitialized, UninitializedFieldsOf,
   Descriptor, JSStringValue, NumberValue, ObjectValue, PrivateName, Value, isTypedNumber, type FunctionObject, type ECMAScriptFunctionObject,
 } from '#self';
 
@@ -386,6 +386,7 @@ function* initializeChain(F: FunctionObject, newTarget: FunctionObject): PlainEv
   } else {
     instance = Q(yield* OrdinaryCreateFromConstructor(newTarget, '%Object.prototype%'));
     TakePendingLiteralFill(instance);
+    AwaitDerivedFields(instance, F, newTarget);
   }
   Q(yield* InitializeInstanceElements(instance, F as ECMAScriptFunctionObject));
   return instance;

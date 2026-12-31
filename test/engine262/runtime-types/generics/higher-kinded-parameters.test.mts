@@ -389,7 +389,7 @@ test('an unbounded type evaluation exhausts the budget and reports', () => {
 test('an exact self-alias is rejected without exhausting the budget', () => {
   const completion = EnsureCompletion(run('type R<T: type> = R.<T>; const a: R.<uint8> = 1;'));
   expect(completion.Type).toBe('throw');
-  expect(TypeDiagnosticOf(completion.Value)).toMatchObject({ code: 'RT_TYPE_EVALUATION', phase: 'pre-evaluation' });
+  expect(TypeDiagnosticOf(completion.Value)).toMatchObject({ code: 'RT_UNPRODUCTIVE_TYPE', phase: 'static' });
   expect((completion.Value as { HostDefinedMessageString?: string }).HostDefinedMessageString).toContain('defined as itself');
 });
 

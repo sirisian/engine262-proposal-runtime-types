@@ -7,20 +7,23 @@ import {
   ReturnCompletion,
 } from '../completion.mts';
 import { Evaluate, type StatementEvaluator, type ValueEvaluator } from '../evaluator.mts';
-import { IsAnonymousFunctionDefinition, type FunctionDeclaration } from '../static-semantics/all.mts';
+import { ExpressionVarDeclarations, IsAnonymousFunctionDefinition, type FunctionDeclaration } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { Mutable } from '../utils/language.mts';
-import { pushTypeParameterFrame, popTypeParameterFrame, currentTypeParameterFrame, TakeBodyContext } from '../type-system/runtime.mts';
+import { popTypeParameterFrame, TakeBodyContext } from '../type-system/runtime.mts';
 import { pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import { returnTypeRecordOf, SetGeneratorProtocolType } from '../abstract-ops/runtime-types.mts';
 import type { TypeRecord } from '../type-system/records.mts';
+import { DeclareVariables } from './FunctionDeclarationInstantiation.mts';
 import { CopyReturnedValue } from './ReturnStatement.mts';
 import {
   Evaluate_FunctionStatementList,
   FunctionDeclarationInstantiation,
   NamedEvaluation,
 } from './all.mts';
-import { surroundingAgent, ForwardResultDependency, TransferResultDependency } from '#self';
+import {
+  surroundingAgent, DisposeResources, ForwardResultDependency, TransferResultDependency, DeclarativeEnvironmentRecord,
+} from '#self';
 import {
   Assert,
   AsyncFunctionStart,
@@ -38,7 +41,7 @@ import {
   EnforceParameterTypes,
   EnforceReturnType, ConversionResultTypeNode,
   VerifyContracts,
-  InferGenericCallBindings,
+  BindTypeParameters,
   functionTypeParameters,
 } from '#self';
 
@@ -75,23 +78,7 @@ export function* EvaluateBody_FunctionBody({ FunctionStatementList }: ParseNode.
       && (functionHasAnnotations(functionObject) || functionTypeParameters(functionObject as never) !== null)) {
     // Capability B: a generic function infers its type parameters from the call
     // arguments and evaluates its parameter and return types over those bindings.
-    const bindings = Q(yield* InferGenericCallBindings(functionObject, argumentsList, currentTypeParameterFrame(), callContext));
-    // proposal-runtime-types #sec-generics: a parameter already bound by a
-    // frame in scope - a specialization's, or the explicit arguments of
-    // `f.<4>()` - keeps that binding. The inference above falls back to `any` for a
-    // method of a generic class, which is right when nothing better is known
-    // and wrong here - pushed over the captured frame it shadowed `W` with
-    // `any`, so a body reading it got a Type Object and its arithmetic gave
-    // NaN. The fallback is kept for the names the specialization does not bind.
-    const alreadyBound = currentTypeParameterFrame();
-    if (bindings && alreadyBound !== undefined) {
-      for (const name of alreadyBound.keys()) {
-        bindings.delete(name);
-      }
-    }
-    if (bindings) {
-      pushTypeParameterFrame(bindings);
-    }
+    const bound = Q(yield* BindTypeParameters(functionObject, argumentsList, callContext));
     try {
       Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment as never, argumentsList));
       // #sec-generic-where: a clause over the call's own values is checked
@@ -139,13 +126,15 @@ export function* EvaluateBody_FunctionBody({ FunctionStatementList }: ParseNode.
           return contract;
         }
       }
-      if (result.Type === 'normal' && ConversionResultTypeNode(functionObject)) {
+      // #sec-check-elision: so is its declared type, where a function that is written never to return has been replaced by one that does.
+      const declared = declaredReturn.Type === 'normal' ? declaredReturn.Value as TypeRecord | null : null;
+      if (result.Type === 'normal' && (ConversionResultTypeNode(functionObject) || declared && declared.Kind !== 'void')) {
         const value = Q(yield* EnforceReturnType(functionObject, Value.undefined));
         return new Completion({ Type: 'return', Value: value, Target: undefined });
       }
       return result;
     } finally {
-      if (bindings) {
+      if (bound) {
         popTypeParameterFrame();
       }
     }
@@ -178,23 +167,7 @@ export function* EvaluateBody_ConciseBody({ ExpressionBody }: ParseNode.ConciseB
   if (surroundingAgent.feature('runtime-types') && functionObject.ECMAScriptCode
       && (functionHasAnnotations(functionObject) || functionTypeParameters(functionObject as never) !== null)) {
     // Capability B: infer generic type parameters from the call arguments.
-    const bindings = Q(yield* InferGenericCallBindings(functionObject, argumentsList, currentTypeParameterFrame(), callContext));
-    // proposal-runtime-types #sec-generics: a parameter already bound by a
-    // frame in scope - a specialization's, or the explicit arguments of
-    // `f.<4>()` - keeps that binding. The inference above falls back to `any` for a
-    // method of a generic class, which is right when nothing better is known
-    // and wrong here - pushed over the captured frame it shadowed `W` with
-    // `any`, so a body reading it got a Type Object and its arithmetic gave
-    // NaN. The fallback is kept for the names the specialization does not bind.
-    const alreadyBound = currentTypeParameterFrame();
-    if (bindings && alreadyBound !== undefined) {
-      for (const name of alreadyBound.keys()) {
-        bindings.delete(name);
-      }
-    }
-    if (bindings) {
-      pushTypeParameterFrame(bindings);
-    }
+    const bound = Q(yield* BindTypeParameters(functionObject, argumentsList, callContext));
     try {
       Q(yield* EnforceParameterTypes(functionObject, surroundingAgent.runningExecutionContext.VariableEnvironment as never, argumentsList));
       // #sec-generic-where: a clause over the call's own values is checked
@@ -225,7 +198,7 @@ export function* EvaluateBody_ConciseBody({ ExpressionBody }: ParseNode.ConciseB
       }
       return result;
     } finally {
-      if (bindings) {
+      if (bound) {
         popTypeParameterFrame();
       }
     }
@@ -242,21 +215,33 @@ function* InitializeAsyncParameters(functionObject: ECMAScriptFunctionObject, ar
   return yield* VerifyContracts(functionObject, Value.undefined, argumentsList as readonly Value[], 'entry');
 }
 
-/** https://tc39.es/ecma262/#sec-async-arrow-function-definitions-EvaluateBody */
-// AsyncConciseBody : ExpressionBody
-function* EvaluateBody_AsyncConciseBody({ ExpressionBody }: ParseNode.AsyncConciseBody, functionObject: ECMAScriptFunctionObject, argumentsList: Arguments): StatementEvaluator {
+function* EvaluateAsyncBody(body: ParseNode.AsyncBody | ParseNode.ExpressionBody, functionObject: ECMAScriptFunctionObject, argumentsList: Arguments): StatementEvaluator {
+  const generic = surroundingAgent.feature('runtime-types') && functionTypeParameters(functionObject as never) !== null;
+  // Read FIRST: a parameter default below may call something that sets another.
+  const callContext = generic ? TakeBodyContext() : undefined;
   // 1. Let promiseCapability be ! NewPromiseCapability(%Promise%).
   const promiseCapability = X(NewPromiseCapability(surroundingAgent.intrinsic('%Promise%')));
-  const declResult = EnsureCompletion(yield* InitializeAsyncParameters(functionObject, argumentsList));
-  if (declResult.Type === 'normal') {
-    // a. Perform ! AsyncFunctionStart(promiseCapability, ExpressionBody).
-    X(yield* AsyncFunctionStart(promiseCapability, ExpressionBody));
-  } else { // 4. Else
-    // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « declResult.[[Value]] »).
-    X(yield* Call(promiseCapability.Reject, Value.undefined, [declResult.Value!]));
+  const bound = EnsureCompletion(generic ? yield* BindTypeParameters(functionObject, argumentsList, callContext) : false);
+  try {
+    const declResult = bound.Type === 'normal' ? EnsureCompletion(yield* InitializeAsyncParameters(functionObject, argumentsList)) : bound;
+    if (declResult.Type === 'normal') {
+      // a. Perform ! AsyncFunctionStart(promiseCapability, body).
+      X(yield* AsyncFunctionStart(promiseCapability, body));
+    } else { // 4. Else,
+      // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « declResult.[[Value]] »).
+      X(yield* Call(promiseCapability.Reject, Value.undefined, [declResult.Value as Value]));
+    }
+  } finally {
+    if (bound.Type === 'normal' && bound.Value) popTypeParameterFrame();
   }
   // 5. Return Completion { [[Type]]: return, [[Value]]: promiseCapability.[[Promise]], [[Target]]: empty }.
   return new Completion({ Type: 'return', Value: promiseCapability.Promise, Target: undefined });
+}
+
+/** https://tc39.es/ecma262/#sec-async-arrow-function-definitions-EvaluateBody */
+// AsyncConciseBody : ExpressionBody
+function EvaluateBody_AsyncConciseBody({ ExpressionBody }: ParseNode.AsyncConciseBody, functionObject: ECMAScriptFunctionObject, argumentsList: Arguments): StatementEvaluator {
+  return EvaluateAsyncBody(ExpressionBody, functionObject, argumentsList);
 }
 
 /** https://tc39.es/ecma262/#sec-generator-function-definitions-runtime-semantics-evaluatebody */
@@ -325,19 +310,8 @@ export function* EvaluateBody_AsyncGeneratorBody(FunctionBody: ParseNode.AsyncGe
 
 /** https://tc39.es/ecma262/#sec-async-function-definitions-EvaluateBody */
 // AsyncBody : FunctionBody
-export function* EvaluateBody_AsyncFunctionBody(FunctionBody: ParseNode.AsyncBody, functionObject: ECMAScriptFunctionObject, argumentsList: Arguments): StatementEvaluator {
-  // 1. Let promiseCapability be ! NewPromiseCapability(%Promise%).
-  const promiseCapability = X(NewPromiseCapability(surroundingAgent.intrinsic('%Promise%')));
-  const declResult = EnsureCompletion(yield* InitializeAsyncParameters(functionObject, argumentsList));
-  if (declResult.Type === 'normal') {
-    // a. Perform ! AsyncFunctionStart(promiseCapability, FunctionBody).
-    X(yield* AsyncFunctionStart(promiseCapability, FunctionBody));
-  } else { // 4. Else,
-    // a. Perform ! Call(promiseCapability.[[Reject]], undefined, « declResult.[[Value]] »).
-    X(yield* Call(promiseCapability.Reject, Value.undefined, [declResult.Value!]));
-  }
-  // 5. Return Completion { [[Type]]: return, [[Value]]: promiseCapability.[[Promise]], [[Target]]: empty }.
-  return new Completion({ Type: 'return', Value: promiseCapability.Promise, Target: undefined });
+export function EvaluateBody_AsyncFunctionBody(FunctionBody: ParseNode.AsyncBody, functionObject: ECMAScriptFunctionObject, argumentsList: Arguments): StatementEvaluator {
+  return EvaluateAsyncBody(FunctionBody, functionObject, argumentsList);
 }
 
 // Initializer :
@@ -354,6 +328,8 @@ export function* EvaluateBody_AssignmentExpression(AssignmentExpression: ParseNo
   }
   // 2. Assert: functionObject.[[ClassFieldInitializerName]] is not empty.
   Assert(functionObject.ClassFieldInitializerName !== undefined);
+  // #sec-do-expressions: the initializer is the code that a `var` in it belongs to.
+  DeclareVariables(ExpressionVarDeclarations(AssignmentExpression, true), surroundingAgent.runningExecutionContext.VariableEnvironment as DeclarativeEnvironmentRecord);
   let valueResult;
   // 3. If IsAnonymousFunctionDefinition(AssignmentExpression) is true, then
   if (IsAnonymousFunctionDefinition(AssignmentExpression)) {
@@ -376,11 +352,13 @@ export function* EvaluateBody_AssignmentExpression(AssignmentExpression: ParseNo
 
 /** https://tc39.es/ecma262/#sec-runtime-semantics-evaluateclassstaticblockbody */
 //    ClassStaticBlockBody : ClassStaticBlockStatementList
-function* EvaluateClassStaticBlockBody({ ClassStaticBlockStatementList }: ParseNode.ClassStaticBlockBody, functionObject: ECMAScriptFunctionObject) {
-  // 1. Perform ? FunctionDeclarationInstantiation(functionObject, « »).
+export function* EvaluateClassStaticBlockBody({ ClassStaticBlockStatementList }: ParseNode.ClassStaticBlockBody, functionObject: ECMAScriptFunctionObject): StatementEvaluator {
   Q(yield* FunctionDeclarationInstantiation(functionObject, []));
-  // 2. Return the result of evaluating ClassStaticBlockStatementList.
-  return yield* Evaluate_FunctionStatementList(ClassStaticBlockStatementList);
+  const result = EnsureCompletion(yield* Evaluate_FunctionStatementList(ClassStaticBlockStatementList));
+  const envRecord = surroundingAgent.runningExecutionContext.LexicalEnvironment;
+  Assert(envRecord instanceof DeclarativeEnvironmentRecord);
+  Q(yield* DisposeResources(envRecord.DisposableResourceStack, result));
+  return ReturnCompletion(Value.undefined);
 }
 
 // FunctionBody : FunctionStatementList

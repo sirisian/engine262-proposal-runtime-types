@@ -8,9 +8,9 @@ import {
   IsConstantDeclaration,
   BoundNames,
 } from '../static-semantics/all.mts';
-import { X, NormalCompletion } from '../completion.mts';
+import { EnsureCompletion, X, NormalCompletion } from '../completion.mts';
+import { DisposeResources } from '../abstract-ops/disposable-operations.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { DisposeResources } from '../abstract-ops/disposal.mts';
 import { CreateTokenStream } from '../intrinsics/TokenStream.mts';
 import { TokensOf } from '../parser/TokensOf.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
@@ -143,11 +143,8 @@ export function* Evaluate_Block(node: ParseNode.Block & {
   // 4. Set the running execution context's LexicalEnvironment to blockEnv.
   surroundingAgent.runningExecutionContext.LexicalEnvironment = blockEnv;
   // 5. Let blockValue be the result of evaluating StatementList.
-  let blockValue = yield* Evaluate_StatementList(StatementList);
-  // proposal-runtime-types (explicit resource management): the resources a `using`
-  // declaration registered in this block are disposed as the block is left, in
-  // reverse order, whether the block completed normally or abruptly.
-  blockValue = (yield* DisposeResources(blockEnv, blockValue)) as typeof blockValue;
+  let blockValue = EnsureCompletion(yield* Evaluate_StatementList(StatementList));
+  blockValue = yield* DisposeResources(blockEnv.DisposableResourceStack, blockValue);
   // 6. Set the running execution context's LexicalEnvironment to oldEnv.
   surroundingAgent.runningExecutionContext.LexicalEnvironment = oldEnv;
   // 7. Return blockValue.

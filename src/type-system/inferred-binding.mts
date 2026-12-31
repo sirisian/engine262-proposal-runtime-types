@@ -8,8 +8,9 @@ import { HasCompletedSequence } from './result-dependencies.mts';
 import { type StructuralValueObservations, type SequenceObservation, IsOfType, BindTypeArgumentRecords, EvaluateRefinementApplication, currentTypeParameterFrame, InCapturedTypeContext, instantiateTypeInFrame } from './runtime.mts';
 import { InferredConstTypeOf } from './check.mts';
 import { SameArgumentList } from './relations.mts';
+import { WithClassesOf, WithFoundParts } from './repeated-classes.mts';
 import { makePrimitive, type TypeRecord } from './records.mts';
-import { InstantiateReturnDependency, ForwardResultDependency, RetainCheckedResult, CheckedPropertyKeyOf, InstantiateCheckedBindings, CompleteCreatedFunctionResult, surroundingAgent } from '#self';
+import { InstantiateReturnDependency, ForwardResultDependency, RetainCheckedResult, CheckedPropertyKeyOf, InstantiateCheckedBindings, InstantiateInferredType, CompleteCreatedFunctionResult, surroundingAgent } from '#self';
 
 /** Reify the checker's compact numeric arguments before runtime admission. */
 export function* NormalizeInferredClassArguments(target: TypeRecord): PlainEvaluator<TypeRecord> {
@@ -43,16 +44,15 @@ export function* NormalizeInferredClassArguments(target: TypeRecord): PlainEvalu
 /** The type the checker inferred, with the dependencies that the running context gives it. */
 export function* CompleteCheckedType(target: TypeRecord): PlainEvaluator<TypeRecord> {
   const environment = surroundingAgent.runningExecutionContext.LexicalEnvironment;
-  const checked = new Map([['result', target]]);
   const unevaluated: Extract<TypeRecord, { Kind: 'nominal' }>[] = [];
-  const completed = InstantiateCheckedBindings(checked, environment, undefined, unevaluated).get('result')!;
+  const completed = InstantiateInferredType(target, environment, unevaluated);
   if (!unevaluated.length) return completed;
   // A function evaluates its annotations when its type is first asked for, so
   // an alias that is applied only in one of them may have no evaluated type yet.
   for (const application of unevaluated) {
     Q(yield* EvaluateRefinementApplication(application, environment));
   }
-  return InstantiateCheckedBindings(checked, environment).get('result')!;
+  return InstantiateInferredType(target, environment);
 }
 
 /**
@@ -78,6 +78,14 @@ export function WithoutFreshAccessors(target: TypeRecord, literal: ParseNode | n
   }
   if (!accessors.size) return target;
   return { ...target, Properties: target.Properties.filter((property) => !accessors.has(property.keyDependency ?? property.key)) };
+}
+
+/** The type that a counter takes from its tests (#sec-static-type-of-an-expression), with the type arguments that are in force. */
+export function CounterTypeOf(node: object): TypeRecord | null {
+  const counter = InferredConstTypeOf(node);
+  const parameters = currentTypeParameterFrame();
+  const type = counter && parameters ? instantiateTypeInFrame(counter, parameters) : counter;
+  return type?.Kind === 'primitive' ? type : null;
 }
 
 /** The inferred initialization boundary, shared by plain and extracted bindings. */
@@ -111,10 +119,13 @@ export function* EnforceInferredBinding(node: object, value: Value, initializer?
     ? { object: value, elements: new Map() } : undefined;
   const observations: StructuralValueObservations | undefined = sequence ? new Map() : undefined;
   if (!Q(yield* IsOfType(value, admission, undefined, undefined, sequence, undefined, observations))) {
-    value = Q(yield* RequireType(value, admission, sequence, undefined, observations));
+    const found = WithFoundParts(admission, value);
+    let admitted = false;
+    if (found !== admission) admitted = Q(yield* IsOfType(value, found));
+    if (!admitted) value = Q(yield* RequireType(value, admission, sequence, undefined, observations));
   }
   // The completion certifies only fields admitted here. A later accessor
   // read obtains its own result and its own captured declaration identity.
   RetainCheckedResult(completion, admission);
-  return { value, type: target };
+  return { value, type: WithClassesOf(target, value) };
 }

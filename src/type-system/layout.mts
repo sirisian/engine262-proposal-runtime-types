@@ -1,5 +1,6 @@
 import type { PrivateName } from '../value.mts';
 import type { TypeRecord } from './records.mts';
+import { SameTypeStructural } from './relations.mts';
 
 /**
  * proposal-runtime-types (memorylayout.md): the laid-out size of a type. A type
@@ -1375,12 +1376,22 @@ export function IsSharableValueType(t: TypeRecord): boolean {
 
 type AliasCycle = { kind: 'inline', member: string } | { kind: 'unproductive' };
 
+/** The alternatives of a union, with those of the unions in it. `never` has none. */
+const alternativesOf = (t: TypeRecord, met: readonly TypeRecord[] = []): readonly TypeRecord[] => (
+  t.Kind !== 'union' || met.includes(t) ? [t] : t.Members.flatMap((m) => alternativesOf(m, [...met, t])));
+
 /**
  * #sec-type-alias-declarations. An object alias need never reach class layout.
  * Check its cycles here, including those reachable through signatures.
  * `crossed` is the depth of the last out-of-line position. Only a position
  * deeper than the record revisited lies on this cycle. The cycle must also
  * describe a member, element or signature beyond the original subject.
+ *
+ * A union is such a position where it leaves a choice: `null` in the place of
+ * the member, or another member. It has no single layout then, so it is held by
+ * reference (#table-layout-by-type), and `type E = { v: uint8 } | { l: E, r: E }`
+ * has values. An index signature is one as well. An object holds as many of its
+ * properties as it has, none among them.
  */
 export function FirstInvalidAliasCycle(t: TypeRecord): AliasCycle | null {
   const walk = (
@@ -1412,7 +1423,7 @@ export function FirstInvalidAliasCycle(t: TypeRecord): AliasCycle | null {
           }
         }
         for (const ix of record.IndexSignatures) {
-          const found = walk(ix.Value, within, crossed, memberName);
+          const found = walk(ix.Value, within, here, memberName);
           if (found !== null) {
             return found;
           }
@@ -1429,10 +1440,10 @@ export function FirstInvalidAliasCycle(t: TypeRecord): AliasCycle | null {
         return walk(record.Base, within, crossed, memberName);
       case 'union':
       case 'intersection': {
-        const nullable = record.Kind === 'union'
-          && record.Members.some((m) => isNullOrUndefinedPrimitive(m));
+        const [first, ...others] = record.Kind === 'union' ? alternativesOf(record) : [];
+        const chooses = others.some((m) => !SameTypeStructural(m, first!));
         for (const m of record.Members) {
-          const found = walk(m, within, nullable ? here : crossed, memberName);
+          const found = walk(m, within, chooses ? here : crossed, memberName);
           if (found !== null) {
             return found;
           }

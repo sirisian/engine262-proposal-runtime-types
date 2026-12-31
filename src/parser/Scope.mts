@@ -87,6 +87,10 @@ export function getDeclarations(node: ParseNode | readonly ParseNode[]): Declara
       return getDeclarations(node.BindingPattern);
     case 'BindingProperty':
       return getDeclarations(node.BindingElement);
+    case 'MatchBindingPattern':
+      return [{ name: node.Name, node }];
+    case 'CaptureBinding':
+      return [{ name: node.BindingIdentifier.name, node }];
     case 'BindingIdentifier':
     case 'IdentifierName':
     case 'LabelIdentifier':
@@ -108,6 +112,8 @@ export function getDeclarations(node: ParseNode | readonly ParseNode[]): Declara
       Assert(!!node.BindingIdentifier);
       return getDeclarations(node.BindingIdentifier);
     case 'LexicalDeclaration':
+    case 'UsingDeclaration':
+    case 'AwaitUsingDeclaration':
       return getDeclarations(node.BindingList);
     case 'VariableStatement':
       return getDeclarations(node.VariableDeclarationList);
@@ -148,6 +154,8 @@ export type ScopeFlagSetters =
     readonly private?: boolean;
     readonly label?: LabelType | 'boundary';
     readonly strict?: boolean;
+    /** The scope holds the names that a pattern binds. */
+    readonly pattern?: boolean;
   };
 
 export interface ScopeInfo {
@@ -155,8 +163,8 @@ export interface ScopeInfo {
   readonly lexicals: Set<string>;
   readonly variables: Set<string>;
   readonly functions: Set<string>;
-  /** Names declared here by a FUNCTION declaration, for recognising a later one as a possible overload. */
-  readonly lexicalFunctions: Set<string>;
+  /** The FUNCTION declarations of a name here, for recognising a later one as a possible overload. */
+  readonly lexicalFunctions: Map<string, ParseNode[]>;
   readonly parameters: Set<string>;
   /**
    * proposal-runtime-types #sec-type-parameters-static-semantics-early-errors:
@@ -181,6 +189,8 @@ export interface UndefinedPrivateAccessInfo {
 export interface ArrowInfo {
   readonly isAsync: boolean;
   hasTrailingComma: boolean;
+  /** The result annotation after parameters that can only be those of an async arrow function. */
+  TypeAnnotation?: ParseNode.TypeAnnotation | null;
   readonly yieldExpressions: ParseNode[];
   readonly awaitExpressions: ParseNode[];
   readonly awaitIdentifiers: ParseNode[];
@@ -205,6 +215,13 @@ export class Scope {
   private readonly parser: Parser;
 
   private readonly scopeStack: ScopeInfo[] = [];
+
+  /**
+   * Function declarations that repeat a name of their block. They overload it
+   * where one of them is checked code (#sec-checked-code), which is known once
+   * the source text has been parsed.
+   */
+  readonly repeatedFunctions: { readonly node: ParseNode, readonly all: readonly ParseNode[], readonly name: string }[] = [];
 
   /** proposal-runtime-types: lets speculative parses verify no scope was pushed. */
   get depth() {
@@ -347,7 +364,7 @@ export class Scope {
         lexicals: new Set(),
         variables: new Set(),
         functions: new Set(),
-        lexicalFunctions: new Set(),
+        lexicalFunctions: new Map(),
         parameters: new Set(),
         typeParameters: new Set(),
       });
@@ -531,7 +548,10 @@ export class Scope {
               || scope.variables.has(d.name)
               || scope.functions.has(d.name)
               || scope.parameters.has(d.name)) {
-            this.parser.addEarlyError(() => Throw.SyntaxError('Identifier $1 already declared', d.name), d.node);
+            // #sec-is-pattern: this name is declared by a test, not by a declaration a reader would look for.
+            this.parser.addEarlyError(() => (scope.flags.pattern ? Throw.SyntaxError('Identifier $1 is bound by two patterns of this test', d.name)
+              : ['MatchBindingPattern', 'CaptureBinding'].includes((d.node as ParseNode).type) ? Throw.SyntaxError('Identifier $1 already declared: the code after this test sees the name that the test binds, because the other outcome of the test leaves', d.name)
+              : Throw.SyntaxError('Identifier $1 already declared', d.name)), d.node);
           }
           this.rebindsTypeParameter(scope, d as never, 'a declaration at the top of its body', 'rename the binding, or declare it in a nested block');
           scope.lexicals.add(d.name);
@@ -557,6 +577,8 @@ export class Scope {
             && scope.lexicalFunctions.has(d.name);
           if (scope.lexicals.has(d.name) && !mayOverload) {
             this.parser.addEarlyError(() => Throw.SyntaxError('Function $1 already declared', d.name), d.node);
+          } else if (mayOverload) {
+            this.repeatedFunctions.push({ node: d.node, all: scope.lexicalFunctions.get(d.name)!, name: d.name });
           }
           if (scope.flags.variableFunctions) {
             scope.functions.add(d.name);
@@ -565,7 +587,8 @@ export class Scope {
               this.parser.addEarlyError(() => Throw.SyntaxError('Function $1 already declared', d.name), d.node);
             }
             scope.lexicals.add(d.name);
-            scope.lexicalFunctions.add(d.name);
+            if (mayOverload) scope.lexicalFunctions.get(d.name)!.push(d.node);
+            else scope.lexicalFunctions.set(d.name, [d.node]);
           }
           if (scope === this.scopeStack[0] && this.undefinedExports.has(d.name)) {
             this.undefinedExports.delete(d.name);

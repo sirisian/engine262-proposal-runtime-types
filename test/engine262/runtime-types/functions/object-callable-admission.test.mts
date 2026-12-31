@@ -57,7 +57,7 @@ test('Module refuses an incompatible known generic property bound before entry',
 });
 
 for (const [kind, source, program] of [
-  ['native', '(0..<1).map;', 'const r:any=1..<3;const o:{f:(callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>}={f:foreignFunction};const callback:any=v=>v;const f:any=o.f;const it:any=f.call(r,callback);String(f===foreignFunction.<string>)+"/"+typeof it.next().value;'],
+  ['native', '(0..<1).map;', 'const r:any=1..<3;const o:{f:(callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>}={f:foreignFunction};const callback:any=v=>v;const f:any=o.f;const it:any=f.call(r,callback);String(f===foreignFunction.<string>)+"/"+typeof it.next().value;'],
   ['source', 'function make<T:type>():T{const value:any=1;return value;}make;', 'const o:{f:()=>string}={f:foreignFunction};const f:any=o.f;String(f===foreignFunction.<string>)+"/"+typeof f();'],
 ]) {
   test(`${kind} object property reuses a foreign specialization`, () => {

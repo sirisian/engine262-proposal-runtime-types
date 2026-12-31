@@ -90,9 +90,12 @@ test('a previous script can replace the intrinsic before checking', () => {
 
 test('replaced or shadowed String calls can invalidate an array dependency', () => {
   const replacement = 'function replaceArray() { Array.prototype.with = function(i,x) { return x; }; }';
-  expect(evaluatedSequence([replacement, 'String = replaceArray; String(1); const a: [].<uint8> = [1]; a.with(0, "own");'])).toBe('own');
-  expect(evaluatedSequence([replacement, 'globalThis.String = replaceArray; String(1); const a: [].<uint8> = [1]; a.with(0, "own");'])).toBe('own');
-  expect(evaluatedSequence([`${replacement} let String = replaceArray;`, 'String(1); const a: [].<uint8> = [1]; a.with(0, "own");'])).toBe('own');
+  // The type of the array gives the method its signature where this text shows no replacement, and that proves nothing.
+  const use = 'const a: [].<uint8> = [1]; const b: any = a; b.with(0, "own");';
+  expect(evaluatedSequence([replacement, `String = replaceArray; String(1); ${use}`])).toBe('own');
+  expect(evaluatedSequence([replacement, `globalThis.String = replaceArray; String(1); ${use}`])).toBe('own');
+  expect(evaluatedSequence([`${replacement} let String = replaceArray;`, `String(1); ${use}`])).toBe('own');
+  expect(evaluatedSequence([replacement, 'String = replaceArray; String(1); const a: [].<uint8> = [1]; const r = a.with(0, 7); let k = "live"; if (r === 7) k = "replaced"; k;'])).toBe('replaced');
 });
 
 test('copy storage is enforced at an erased receiving boundary', () => {

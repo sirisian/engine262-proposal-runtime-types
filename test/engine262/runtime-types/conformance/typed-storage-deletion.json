@@ -200,12 +200,26 @@
       "name": "noncanonical and ordinary keys remain deletable",
       "steps": [
         {
-          "source": "const a:[].<uint8>=[7];const raw:any=a;const s=Symbol();for(const key of [\"01\",\"-0\",\"1.0\",\"4294967295\",\"label\",s]){raw[key]=9;if(!Reflect.deleteProperty(raw,key))throw new Error(\"failed\");}raw.join(\",\")+\"/\"+Object.keys(raw).join(\",\");",
+          "source": "const a:[].<uint8>=[7];const raw:any=a;const s=Symbol();for(const key of [\"01\",\"-0\",\"1.0\",\"label\",s]){raw[key]=9;if(!Reflect.deleteProperty(raw,key))throw new Error(\"failed\");}raw.join(\",\")+\"/\"+Object.keys(raw).join(\",\");",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
             "scriptBodies": 1,
             "value": "7/0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a number that is a position of no array takes no value",
+      "steps": [
+        {
+          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}const a:[].<uint8>=[7];const raw:any=a;const out=[];for(const key of [\"4294967295\",\"-1\",\"0.5\"])out.push(attempt(()=>{raw[key]=9;}));out.join()+\"/\"+Object.keys(raw).join(\",\");",
+          "expected": {
+            "completion": "normal",
+            "bodyEntered": true,
+            "scriptBodies": 1,
+            "value": "RangeError,RangeError,RangeError/0"
           }
         }
       ]

@@ -136,3 +136,54 @@ export function FirstNonEvaluableForm(node: ParseNode | undefined | null): strin
   };
   return visit(node);
 }
+
+/** The forms that read what a call, or a class body, has beyond its bindings. */
+const CONTEXT_TYPES: ReadonlyMap<string, string> = new Map([
+  ['ThisExpression', 'this'],
+  ['NewTarget', 'new.target'],
+  ['SuperProperty', 'super'],
+  ['SuperCall', 'super'],
+  ['PrivateIdentifier', 'a private name'],
+]);
+
+/**
+ * #sec-iscompiletimeevaluable: the first thing in an expression that only the
+ * call or the class around it has, or *undefined*. A function in it has a
+ * `this` and a `new.target` of its own, and a class in it is excluded already.
+ */
+function firstContextForm(node: ParseNode | undefined | null): string | undefined {
+  const visit = (value: unknown, own: boolean): string | undefined => {
+    if (!value || typeof value !== 'object') return undefined;
+    if (Array.isArray(value)) {
+      for (const element of value) {
+        const found = visit(element, own);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    }
+    const { type } = value as { type?: string };
+    if (typeof type !== 'string') return undefined;
+    const form = CONTEXT_TYPES.get(type);
+    if (form !== undefined && !(own && (type === 'ThisExpression' || type === 'NewTarget' || type === 'SuperProperty'))) return form;
+    const inner = own || /^(Function|Generator|Async(Function|Generator))(Declaration|Expression)$|Method(Definition)?$/.test(type);
+    for (const [key, child] of Object.entries(value)) {
+      if (key === 'parent' || key === 'location') continue;
+      const found = visit(child, inner);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  return visit(node, false);
+}
+
+/**
+ * What keeps the default of a type, or an enumerator, from being evaluated: a
+ * form that the fragment excludes, or one that reads the call or the class
+ * around it. The value is made while checking, outside both.
+ */
+export function FirstNonEvaluableValue(node: ParseNode | undefined | null): string | undefined {
+  const form = FirstNonEvaluableForm(node);
+  if (form !== undefined) return form;
+  const context = firstContextForm(node);
+  return context === undefined ? undefined : `a use of ${context}`;
+}

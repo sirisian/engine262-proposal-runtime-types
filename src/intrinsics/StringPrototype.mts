@@ -21,6 +21,7 @@ import {
 import { Q, X } from '../completion.mts';
 import type { ValueEvaluator, YieldEvaluator } from '../evaluator.mts';
 import { UNPAIRED_SURROGATE, Utf8Encode, Utf8Length } from '../abstract-ops/utf8.mts';
+import { SearchMiss } from '../type-system/searches.mts';
 import { assignProps } from './bootstrap.mts';
 import {
   surroundingAgent,
@@ -199,7 +200,8 @@ function* StringProto_indexOf([searchString = Value.undefined, position = Value.
   // 7. Let start be min(max(pos, 0), len).
   const start = Math.min(Math.max(pos, 0), len);
   // 8. Return ! StringIndexOf(S, searchStr, start).
-  return X(StringIndexOf(S, searchStr, start));
+  const index = X(StringIndexOf(S, searchStr, start));
+  return R(index) === -1 ? SearchMiss() : index;
 }
 
 /** https://tc39.es/ecma262/#sec-string.prototype.iswellformed */
@@ -230,7 +232,7 @@ function* StringProto_lastIndexOf([searchString = Value.undefined, position = Va
   const start = Math.min(Math.max(pos, 0), len);
   const searchLen = searchStr.length;
   if (len < searchLen) {
-    return F(-1);
+    return SearchMiss();
   }
   let k = start;
   while (k >= 0) {
@@ -248,7 +250,7 @@ function* StringProto_lastIndexOf([searchString = Value.undefined, position = Va
     }
     k -= 1;
   }
-  return F(-1);
+  return SearchMiss();
 }
 
 /** https://tc39.es/ecma262/#sec-string.prototype.localecompare */

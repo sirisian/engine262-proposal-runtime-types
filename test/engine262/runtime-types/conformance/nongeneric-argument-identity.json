@@ -4,7 +4,7 @@
       "name": "nongeneric nested nominal argument distinguishes activations",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(1),b=make(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<C>=v;return p;};}function make2(n:uint8){class C{}return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(1),b=make2(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -18,7 +18,7 @@
       "name": "receiving binding C different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(1),b=make(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<C>=v;return p;};}function make2(n:uint8){class C{}return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(1),b=make2(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -46,7 +46,7 @@
       "name": "receiving binding [].<C> different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<[].<C>>=v;return p;};}const a=make(1),b=make(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<[].<C>>=v;return p;};}function make2(n:uint8){class C{}return(v:any)=>{const p:P.<[].<C>>=v;return p;};}const a=make(1),b=make2(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -74,7 +74,7 @@
       "name": "receiving binding [C] different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<[C]>=v;return p;};}const a=make(1),b=make(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<[C]>=v;return p;};}function make2(n:uint8){class C{}return(v:any)=>{const p:P.<[C]>=v;return p;};}const a=make(1),b=make2(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -102,7 +102,7 @@
       "name": "receiving binding {c:C} different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<{c:C}>=v;return p;};}const a=make(1),b=make(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<{c:C}>=v;return p;};}function make2(n:uint8){class C{}return(v:any)=>{const p:P.<{c:C}>=v;return p;};}const a=make(1),b=make2(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -130,7 +130,7 @@
       "name": "receiving binding C|null different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<C|null>=v;return p;};}const a=make(1),b=make(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<C|null>=v;return p;};}function make2(n:uint8){class C{}return(v:any)=>{const p:P.<C|null>=v;return p;};}const a=make(1),b=make2(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -158,7 +158,7 @@
       "name": "receiving binding P.<C> different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<P.<C>>=v;return p;};}const a=make(1),b=make(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}return(v:any)=>{const p:P.<P.<C>>=v;return p;};}function make2(n:uint8){class C{}return(v:any)=>{const p:P.<P.<C>>=v;return p;};}const a=make(1),b=make2(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -480,7 +480,7 @@
       "name": "recursive factory does not borrow inner activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}if(n)make(0);return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(1),b=make(1);const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C{}if(n)make(0);return(v:any)=>{const p:P.<C>=v;return p;};}function make2(n:uint8){class C{}if(n)make(0);return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(1),b=make2(1);const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -494,7 +494,7 @@
       "name": "generic callable argument retains class identity",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return function f<T:type>(v:any){const p:P.<C>=v;return p;};}const a=make(),b=make();const h={p:a.<uint8>(\"x\")};function write(o:any){o.p=b.<uint8>(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return function f<T:type>(v:any){const p:P.<C>=v;return p;};}function make2(){class C{}return function f<T:type>(v:any){const p:P.<C>=v;return p;};}const a=make(),b=make2();const h={p:a.<uint8>(\"x\")};function write(o:any){o.p=b.<uint8>(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -522,7 +522,7 @@
       "name": "wrapped argument Map.<C,string> different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<Map.<C,string>>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<Map.<C,string>>=v;return p;};}function make2(){class C{}return(v:any)=>{const p:P.<Map.<C,string>>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -550,7 +550,7 @@
       "name": "wrapped argument (x:C)=>void different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<(x:C)=>void>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<(x:C)=>void>=v;return p;};}function make2(){class C{}return(v:any)=>{const p:P.<(x:C)=>void>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -578,7 +578,7 @@
       "name": "wrapped argument ()=>C different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<()=>C>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<()=>C>=v;return p;};}function make2(){class C{}return(v:any)=>{const p:P.<()=>C>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -606,7 +606,7 @@
       "name": "wrapped argument {[key:string]:C} different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<{[key:string]:C}>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<{[key:string]:C}>=v;return p;};}function make2(){class C{}return(v:any)=>{const p:P.<{[key:string]:C}>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -634,7 +634,7 @@
       "name": "wrapped argument {c:[C]} different activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<{c:[C]}>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){class C{}return(v:any)=>{const p:P.<{c:[C]}>=v;return p;};}function make2(){class C{}return(v:any)=>{const p:P.<{c:[C]}>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

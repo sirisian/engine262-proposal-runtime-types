@@ -9,6 +9,7 @@ const rounded = '9007199254740992';
 const local = `const x=${exact};`;
 const one = 'const a:[].<uint64>=[1];';
 const owned = local + one;
+const hidden = owned + 'const c:any=a;';
 const span = owned + 'const s:Span.<uint64>=a;';
 const readonly = owned + 'const s:ReadonlySpan.<uint64>=a;';
 const viewed = local + 'const buf=new ArrayBuffer(8,{maxByteLength:16});const s=Span.<uint64>(buf,0,1,8);';
@@ -59,7 +60,7 @@ for (const name of ['with', 'toSpliced']) {
   }
 
   for (const [label, start, input] of [
-    ['any', 'const v:any=x;', 'v'], ['number', 'const v:number=x;', 'v'], ['let', 'let v=x;', 'v'],
+    ['any', 'const v:any=x;', 'v'], ['let', 'let v=x;', 'v'],
     ['stored spread', 'const v=[x];', '...v'], ['getter', 'const v={get x(){return x;}};', 'v.x'],
     ['call result', 'function f(){return x;}', 'f()'],
   ]) {
@@ -102,16 +103,24 @@ for (const name of ['with', 'toSpliced']) {
     expect(evaluated(owned + `let n=0;const t:any=null;${call('(n++,x)', `t?.${name}`)};String(n);`)).toBe('0');
   });
 
+  test(`${name} respects the number boundary`, () => {
+    expectStaticTypeError(owned + 'const v:number=x;' + copy('v'));
+    expect(evaluated(hidden + 'const v:number=x;' + copy('v', `c.${name}`) + read)).toBe(rounded);
+  });
+
   test(`${name} keeps its operand across reentry and skips unsupported names`, () => {
-    expect(evaluated(owned + `function f(c){const b=${call('c?x:0,c?(f(false),2):1')};return String(b[0]);}f(true);`)).toBe(exact);
-    expectThrownKind(owned + call('value:x') + ';', 'TypeError');
+    expect(evaluated(hidden + `function f(d){const b=${call('d?x:0,d?(f(false),2):1', `c.${name}`)};return String(b[0]);}f(true);`)).toBe(exact);
+    expectStaticTypeError(owned + call('value:x') + ';');
+    expectThrownKind(hidden + call('value:x', `c.${name}`) + ';', 'TypeError');
   });
 
   test(`${name} checks proved replacements and defers unresolved ones`, () => {
     expectStaticTypeError(`if(false){${one}${call('1e-900')};}`);
     expectStaticTypeError(`if(false){${one}${call('"bad"', `a["${name}"]`)};}`);
-    expect(ok(`function f(a:[].<uint64>){if(false)${call('"bad"')};}`)).toBe(true);
-    expectThrownKind(`function f(a:[].<uint64>){return ${call('1e-900')};}f([1]);`, 'RangeError');
+    expectStaticTypeError(`function f(a:[].<uint64>){if(false)${call('"bad"')};}`);
+    expectStaticTypeError(`function f(a:[].<uint64>){return ${call('1e-900')};}`);
+    expect(ok(`function f(a:any){if(false)${call('"bad"')};}`)).toBe(true);
+    expectThrownKind(`function f(a:any){return ${call('1e-900')};}const b:[].<uint64>=[1];f(b);`, 'RangeError');
   });
 }
 
@@ -151,7 +160,7 @@ test('a numeric source can fit several possible positions independently', () => 
 test('with skips a replacement if its index is outside the fixed domain', () => {
   expectThrownKind('const a:[1].<uint64>=[1];a.with(1,1e-900);', 'RangeError');
   expectThrownKind('const a:[uint64]=[1];a.with(-2,"bad");', 'RangeError');
-  expect(evaluated(owned + 'let n=0;try{a.with({valueOf(){n++;throw "first";}},1e-900);}catch(e){n+"/"+e;}')).toBe('1/first');
+  expect(evaluated(hidden + 'let n=0;try{c.with({valueOf(){n++;throw "first";}},1e-900);}catch(e){n+"/"+e;}')).toBe('1/first');
 });
 
 test('a tuple alone gives toSpliced no insertion or result contract', () => {
@@ -180,7 +189,7 @@ test('index and count coercions run once, after arguments and before item conver
   const setup = local + 'const a:[].<uint64>=[1,2];let log="";';
   expect(evaluated(setup + 'const b=a.toSpliced({valueOf(){log+="s";return -1;}},{valueOf(){log+="c";return 1;}},'
     + '(log+="i",x),x+2);log+"/"+b.join("/");')).toBe(`isc/1/${exact}/9007199254740995`);
-  expect(evaluated(setup + 'try{a.toSpliced(0,{valueOf(){log+="c";throw "bad";}},1e-900);}catch(e){log+"/"+e;}')).toBe('c/bad');
+  expect(evaluated(setup + 'const c:any=a;try{c.toSpliced(0,{valueOf(){log+="c";throw "bad";}},1e-900);}catch(e){log+"/"+e;}')).toBe('c/bad');
 });
 
 test('spread iteration decides the first inserted item and later positions', () => {
@@ -188,7 +197,10 @@ test('spread iteration decides the first inserted item and later positions', () 
   expect(evaluated(owned + 'const b=a.toSpliced(...[0,1,x,x+2]);b.join("/");')).toBe(`${exact}/9007199254740995`);
   expect(evaluated(owned + 'const iter=Array.prototype.values;Array.prototype[Symbol.iterator]=function(){const it=iter.call(this);it.next();return it;};'
     + 'const b=a.with(...[2,0,x]);' + read)).toBe(exact);
-  expect(evaluated(owned + 'Array.prototype[Symbol.iterator]=function*(){yield this[0];};const b=a.with(0,...[x]);' + read)).toBe(rounded);
+  const iterated = hidden + 'Array.prototype[Symbol.iterator]=function*(){yield this[0];};';
+  expect(evaluated(iterated + 'const b=c.with(0,...[x]);' + read)).toBe(rounded);
+  // The signature gives the literal its type where it is written, and the iterator yields that value.
+  expect(evaluated(iterated + 'const b=a.with(0,...[x]);' + read)).toBe(exact);
 });
 
 test('the selected intrinsic determines positions under an alias', () => {

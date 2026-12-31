@@ -2,14 +2,14 @@ import { joinTypes } from '../type-system/logical-types.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { publishedReturnTypeOfFunction, SignatureTypeOf } from '../type-system/runtime.mts';
 import { ArrayViewBackingOf, StampTypedArray } from '../abstract-ops/array-view.mts';
-import { HasTypedArrayBacking, isArrayExoticObject, type ArrayBacking } from '../abstract-ops/array-objects.mts';
+import { isArrayExoticObject, type ArrayBacking } from '../abstract-ops/array-objects.mts';
 import { Projection, Query, badQuery, sameRow, type Operator, type Row, type Rows } from './queries.mts';
 import { viewIndices, allowRead, begin, collecting, end, read, refused, sharedDomain } from './collector.mts';
 import { Reader } from './graph.mts';
 import { activeSource, readPosition, watchSource } from './cursor.mts';
 import {
   EnsureCompletion, skipDebugger, TupleBackingLength, Call, CopyValueClassInstance, CreateArrayFromList, CreateBuiltinFunction, CreateIteratorFromClosure,
-  CreateIteratorResultObject, DefinePropertyOrThrow, Descriptor, F, GeneratorYield, Get, INDEX_TYPE,
+  CreateIteratorResultObject, DefinePropertyOrThrow, Descriptor, F, GeneratorYield, Get,
   IsCallable, NumberValue, ObjectValue, OrdinaryObjectCreate, Q, R, Throw, TypedNumberValue, Value, X,
   surroundingAgent, wellKnownSymbols, type NativeSteps, type PlainCompletion, type PlainEvaluator,
   type PropertyKeyValue, type ValueEvaluator, type YieldEvaluator, type Realm,
@@ -28,7 +28,6 @@ interface Plan {
   projection?: Projection;
   sequence?: Query;
   count?: Query;
-  typed?: boolean;
   element?: TypeRecord;
   captures?: Value[];
   ranges: Range[];
@@ -109,7 +108,8 @@ function* select(receiver: Value, seen = new Map<Plan, Selection>()): PlainEvalu
     mapped = { projection: plan.projection, input };
   } else if (plan.segments) {
     parts = [];
-    const bound = plan.typed ? max : BigInt(Number.MAX_SAFE_INTEGER);
+    // #sec-index-type: a count is a Number.
+    const bound = BigInt(Number.MAX_SAFE_INTEGER);
     for (const segment of plan.segments) {
       const page = Q(yield* select(segment, seen));
       observeCount(page);
@@ -286,12 +286,10 @@ function* project(receiver: Value): PlainEvaluator<Rows> {
   return Q(yield* pull(plan.sequence)).rows;
 }
 
-function* countOf(receiver: Value, plan: Plan): ValueEvaluator {
+function* countOf(receiver: Value): ValueEvaluator {
   const page = Q(yield* select(receiver));
   observeCount(page);
-  const typed = derived(plan) ? plan.typed : HasTypedArrayBacking(page.source);
-  const count = page.count > BigInt(Number.MAX_SAFE_INTEGER) ? page.count : Number(page.count);
-  return typed ? new TypedNumberValue(count, INDEX_TYPE) : F(Number(count));
+  return F(Number(page.count));
 }
 
 export function queryStats(view: Value) {
@@ -386,9 +384,9 @@ export function createView() {
   const length = native('get length', 0, function* length(_args, { thisValue }): ValueEvaluator {
     const plan = plans.get(thisValue);
     if (!plan || plan.realm !== realm || sharedDomain()) return invalid();
-    if (!derived(plan)) return yield* countOf(thisValue, plan);
+    if (!derived(plan)) return yield* countOf(thisValue);
     plan.count ??= new Query(function* count(): PlainEvaluator<Rows> {
-      return [{ path: 'length', origins: [], value: Q(yield* countOf(thisValue, plan)) }];
+      return [{ path: 'length', origins: [], value: Q(yield* countOf(thisValue)) }];
     }, 'range');
     return Q(yield* pull(plan.count)).rows[0].value;
   });
@@ -474,7 +472,6 @@ export function createView() {
       const captures: Value[] = [thisValue, ...args as Value[]];
       let query;
       let type = elementType(plan);
-      let typed = derived(plan) ? plan.typed : HasTypedArrayBacking(plan.source);
       if (op === 'concat' || op === 'prepend') {
         if (op === 'prepend' && args.length !== 1) return invalid();
         for (const input of args) {
@@ -483,12 +480,11 @@ export function createView() {
           const other = plans.get(part)!;
           const element = elementType(other);
           type = type && element ? joinTypes(type, element) : undefined;
-          typed = typed || (derived(other) ? other.typed : HasTypedArrayBacking(other.source));
           captures.push(part);
           if (op === 'concat') inputs.push(part);
           else inputs.unshift(part);
         }
-        return make(proto, { realm, index, source: plan.source, ranges: [], segments: inputs, typed, element: type, captures });
+        return make(proto, { realm, index, source: plan.source, ranges: [], segments: inputs, element: type, captures });
       } else if (op === 'lookupBy') {
         if ((args.length !== 3 && args.length !== 2) || !IsCallable(args[1]!)) return invalid();
         const right = segment(args[0]!);
@@ -499,7 +495,6 @@ export function createView() {
         else if (args.length === 2 && other.query?.unique && !other.ranges.length) table = other.query;
         if (!table) return invalid();
         type = elementType(other);
-        typed = typed || (derived(other) ? other.typed : HasTypedArrayBacking(other.source));
         captures.push(right);
         query = new Query(() => project(thisValue), op, args[1], undefined, table);
       } else {
@@ -511,12 +506,12 @@ export function createView() {
           type = publishedReturnTypeOfFunction(args[0])
             ?? (signature.Kind === 'function' && signature.Signatures.length === 1 ? signature.Signatures[0].Return : undefined) ?? undefined;
           const projection = new Projection(thisValue, args[0]!);
-          return make(proto, { realm, index, source: plan.source, ranges: [], typed, element: type, captures, projection });
+          return make(proto, { realm, index, source: plan.source, ranges: [], element: type, captures, projection });
         }
         query = op === 'indexBy' ? indexed(thisValue, args[0]!)
           : new Query(() => project(thisValue), op, args[0], args[1]);
       }
-      return make(proto, { realm, index, source: plan.source, ranges: [], query, typed, element: type, captures });
+      return make(proto, { realm, index, source: plan.source, ranges: [], query, element: type, captures });
     });
   }
   for (const op of ['concat', 'prepend', 'map', 'filter', 'sortBy', 'distinctBy', 'indexBy', 'lookupBy'] as const) {

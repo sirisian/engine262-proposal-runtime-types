@@ -182,7 +182,9 @@ test('a clause reads the default of a parameter that the call leaves out', () =>
 test('a construct signature reads undefined for a parameter that the construction leaves out', () => {
   const F7 = 'function F(n = 7) { this.n = n; } ';
   expect(evaluated(`type C = { new(n: number = 3): object where n === undefined }; ${F7}function make(k: C) { return new k(); } String(make(F).n);`)).toBe('7');
-  refused(`type C = { new(n: number = 3): object where n > 2 }; ${F7}function make(k: C) { return new k(); } make(F);`);
+  refused(`type C = { new(n: number = 3): object where n !== undefined && n > 2 }; ${F7}function make(k: C) { return new k(); } make(F);`);
+  // So the clause can't order it without a test for that (#sec-missing-operands).
+  refused('type C = { new(n: number = 3): object where n > 2 };', 'rt-missing-operand');
 });
 
 test('what the arguments do not decide is left to the call', () => {

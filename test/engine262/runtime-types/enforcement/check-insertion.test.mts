@@ -532,7 +532,8 @@ test('two typed operands of different types do not mix, exactly as BigInt does n
   // cannot type.
   expectStatic('(1 := uint8) + (1 := uint16);');
   expectStatic('(1 := int32) * (2 := float64);');
-  expect(thrownKind('(5 := uint8) + 5n;')).toBe('TypeError');
+  expectStatic('(5 := uint8) + 5n;');
+  expect(thrownKind('function add(x: any): any { return (5 := uint8) + x; } add(5n);')).toBe('TypeError');
   // The same type is fine, and stays that type.
   expect(evaluated('String((1 := uint8) + (2 := uint8)) + "/" + String(((1 := uint8) + (2 := uint8)) is uint8);')).toBe('3/true');
   // Untyped arithmetic is untouched.
@@ -740,12 +741,12 @@ test('every narrowing form the checker reads, and where it applies', () => {
 });
 
 test('a typed array length and element-preserving results flow statically', () => {
-  // #sec-array-and-tuple-types: length has the index type, uint64.
+  // #index-type: a length is a Number, and a sized integer is made of it on purpose.
   expectStaticTypeError('function nc(a: [].<uint8>) { let n: string = a.length; }');
   expectStaticTypeError('function nc(a: [].<uint8>) { let n: uint8 = a.length; }');
-  expect(evaluated('function nc(a: [].<uint8>) { let n: uint64 = a.length; } "ok";')).toBe('ok');
+  expect(evaluated('function nc(a: [].<uint8>) { let n: number = a.length; let m: uint64 = uint64(a.length); } "ok";')).toBe('ok');
 
-  // #sec-intrinsic-array-contracts: result inference needs a proved intrinsic.
+  // #sec-intrinsic-array-contracts: the type of the array gives the results.
   const a = 'const a: [].<uint8> = [3, 1]; ';
   expectStaticTypeError(`${a} let b: string = a.filter(x => true);`);
   expectStaticTypeError(`${a} let b: [].<string> = a.filter(x => true);`);
@@ -756,9 +757,10 @@ test('a typed array length and element-preserving results flow statically', () =
   expectStaticTypeError(`${a} let b: [].<string> = a.map(x => x);`);
   expect(evaluated(`${a} let b: [].<string> = a.map(x => "s"); "ok";`)).toBe('ok');
 
-  // An annotation on a parameter does not establish the selected method.
+  // In a function too, where the array is a parameter.
   for (const call of ['filter(x => true)', 'slice(0)', 'sort()', 'map(x => x)']) {
-    expect(evaluated(`function nc(a: [].<uint8>) { let b: [].<string> = a.${call}; } "ok";`)).toBe('ok');
+    expectStaticTypeError(`function nc(a: [].<uint8>) { let b: [].<string> = a.${call}; }`);
+    expect(evaluated(`function nc(a: [].<uint8>) { let b: [].<uint8> = a.${call}; } "ok";`)).toBe('ok');
   }
   expect(evaluated('function nc(a) { let n: string = a.length; } "ok";')).toBe('ok');
   expect(evaluated(`${a} String(a.filter(x => true)[0] is uint8) + "/" + String(a.length);`)).toBe('true/2');
@@ -869,8 +871,9 @@ test('a BLOCK-bodied callback\'s return type is inferred', () => {
   // A FunctionExpression callback, not only an arrow.
   expectStaticTypeError(`${a} { let b: [].<uint8> = a.map(function (x) { return "s"; }); }`);
   // The parameters the position supplies are visible in the body, so the INDEX TYPE flows into the inference too.
-  // That type is `uint64` (#index-type, #sec-array-and-tuple-types).
-  expect(evaluated(`${a} { let b: [].<uint64> = a.map((x, i) => { return i; }); } "ok";`)).toBe('ok');
+  // That type is `number` (#index-type, #sec-array-and-tuple-types).
+  expect(evaluated(`${a} { let b: [].<number> = a.map((x, i) => { return i; }); } "ok";`)).toBe('ok');
+  expectStaticTypeError(`${a} { let b: [].<uint64> = a.map((x, i) => { return i; }); }`);
 
   // SEVERAL returns join into a union.
   expectStaticTypeError(`${a} { let b: [].<uint8> = a.map(x => { if (x) { return x; } return "s"; }); }`);
@@ -940,7 +943,7 @@ test('the PARAMETER boundary is a different decision, and this is why', () => {
 
 test('a callback takes its parameter types from the call site', () => {
   // #sec-intrinsic-array-contracts: a fresh receiver and stable method give
-  // callback literals the element, uint64 index, and receiver parameter types.
+  // callback literals the element, the index as a Number, and receiver parameter types.
   const a = 'const a: [].<uint8> = [1, 2]; ';
   for (const method of ['forEach', 'map', 'filter']) {
     expectStaticTypeError(`${a} a.${method}(x => { let y: string = x; return true; });`);
@@ -948,7 +951,7 @@ test('a callback takes its parameter types from the call site', () => {
   expect(evaluated(`${a} a.forEach(x => { let y: uint8 = x; }); "ok";`)).toBe('ok');
   expectStaticTypeError(`${a} a.forEach((x, i) => { let y: string = i; });`);
   expectStaticTypeError(`${a} a.forEach((x, i, arr) => { let y: string = arr; });`);
-  expect(evaluated(`${a} a.forEach((x, i, arr) => { let n: uint64 = i; let b: [].<uint8> = arr; }); "ok";`)).toBe('ok');
+  expect(evaluated(`${a} a.forEach((x, i, arr) => { let n: number = i; let b: [].<uint8> = arr; }); "ok";`)).toBe('ok');
   expect(evaluated(`${a} a.forEach((x: uint8) => { let y: uint8 = x; }); "ok";`)).toBe('ok');
 
   // Both callback body forms contribute the result element type.
@@ -1176,44 +1179,29 @@ test('a typed collection takes its needle at the element type', () => {
   expect(evaluated('String([1n].includes(1));')).toBe('false');
 });
 
-test('a typed array reads its length at the index type, and an untyped one does not', () => {
-  // "`length` is of the index type" (#index-type), which is `uint64`. The STORED length
-  // stays a plain Number - the array exotic object asserts that it is one and
-  // ArraySetLength computes with it - so the typing is applied at the read
-  // at the read.
-  expect(evaluated('let a: [].<uint8> = [1,2,3]; String(a.length is uint64) + "/" + String(a.length);')).toBe('true/3');
+test('a typed array reads its length as an untyped one does', () => {
+  // "`length` is of the index type" (#index-type), which is `number`.
+  expect(evaluated('let a: [].<uint8> = [1,2,3]; String(a.length is uint64) + "/" + String(a.length);')).toBe('false/3');
   expect(evaluated('const b = [1,2,3]; String(b.length is uint64) + "/" + String(b.length);')).toBe('false/3');
   // Everything that computes with the length still works: growing, truncating,
   // the library methods, and iteration.
-  expect(evaluated('let a: [].<uint8> = [1]; a.push((2 := uint8)); String(a.length) + "/" + String(a.length is uint64);')).toBe('2/true');
+  expect(evaluated('let a: [].<uint8> = [1]; a.push((2 := uint8)); String(a.length) + "/" + String(a.length is number);')).toBe('2/true');
   expect(evaluated('let a: [].<uint8> = [1,2,3]; a.length = 2; String(a.length) + "/" + String(a.join(","));')).toBe('2/1,2');
   expect(evaluated('let a: [].<uint8> = [1,2,3]; String(a.slice(1).length) + "/" + String(a.join(","));')).toBe('2/1,2,3');
   expect(evaluated('let a: [].<uint8> = [1,2,3]; let n = 0; for (const x of a) { n += 1; } String(n);')).toBe('3');
 });
 
-test('the price of a typed length, pinned so it is a decision and not a surprise', () => {
-  // TWO idioms change for a typed array, and both follow from rules this
-  // proposal states elsewhere rather than from anything about length.
-  //
-  // The canonical counting loop needs a typed counter, because i declared as
-  // let i = 0 is a Number and a Number does not mix with a uint32
-  // (#sec-arithmetic-never-promotes). Every statically typed language asks for
-  // this - it is size_t in C - but it is the most common loop in JavaScript,
-  // so it is pinned here rather than left to be discovered.
-  // A literal-initialized counter takes the type of the bound it is tested
-  // against (#sec-static-type-of-an-expression), so the canonical loop needs
-  // no annotation; a Number counter still does not mix with the length.
+test('the counting loop and a comparison with a length need nothing', () => {
+  // #index-type: a length is a Number, so a counter, a literal and a variable
+  // that holds a Number are each compared with it as in plain JavaScript.
   expect(evaluated('let a: [].<uint8> = [1,2,3]; let n = 0; for (let i = 0; i < a.length; ++i) { n += 1; } String(n);')).toBe('3');
-  expect(thrownKind('let a: [].<uint8> = [1,2,3]; let i = Number("0"); i < a.length;')).toBe('TypeError');
-  expect(evaluated('let a: [].<uint8> = [1,2,3]; let n = 0; for (let i = (0 := uint64); i < a.length; ++i) { n += 1; } String(n);')).toBe('3');
-  // And strict equality against a plain literal is false, because a typed value
-  // and a Number are different types - the same reason (3 := uint8) === 3
-  // is false. Loose equality still coerces.
-  // A literal adopts, so `a.length === 3` is *true*. The
-  // remaining cost is the comparison against a variable.
+  expect(evaluated('let a: [].<uint8> = [1,2,3]; let i = Number("0"); String(i < a.length);')).toBe('true');
   expect(evaluated('let a: [].<uint8> = [1,2,3]; String(a.length === 3) + "/" + String(a.length == 3);')).toBe('true/true');
-  expect(evaluated('let a: [].<uint8> = [1,2,3]; let n = Number("3"); String(a.length === n);')).toBe('false');
+  expect(evaluated('let a: [].<uint8> = [1,2,3]; let n = Number("3"); String(a.length === n);')).toBe('true');
   expect(evaluated('let a: [].<uint8> = [1,2,3]; let n = 3; String(a.length === n);')).toBe('true');
+  // A counter of a sized type doesn't mix with it (#sec-arithmetic-never-promotes).
+  expectStaticTypeError('let a: [].<uint8> = [1,2,3]; for (let i: uint64 = 0; i < a.length; ++i) { }');
+  expect(evaluated('let a: [].<uint8> = [1,2,3]; let n = 0; for (let i = (0 := uint64); i < uint64(a.length); ++i) { n += 1; } String(n);')).toBe('3');
 });
 
 // -- The deletion rule of the same clause ----------------------------------

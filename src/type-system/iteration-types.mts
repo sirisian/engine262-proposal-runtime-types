@@ -13,7 +13,7 @@ import {
   anyType, makePrimitive, parameter, iterationArguments, libraryTypeRecord, iteratorCompletionValue,
 } from './records.mts';
 import { CanonicalizeType } from './intern.mts';
-import { SameType } from './relations.mts';
+import { SameType, type VarianceOf } from './relations.mts';
 import { wellKnownSymbols, Value, surroundingAgent } from '#self';
 
 const BUILTIN_INTERFACES = new Set([
@@ -150,6 +150,12 @@ type ProtocolDeclaration = {
   Extends?: readonly TypeRecord[],
 };
 const protocolDeclarations = new Map<string, ProtocolDeclaration>();
+/** #sec-iteration-types: an iterator gives out its elements and its completion, and takes in what it is sent. */
+const iteratorVariance: readonly VarianceOf[] = [{ Variance: 'covariant' }, { Variance: 'covariant', Discarded: true }, { Variance: 'contravariant' }];
+/** The declared variance of a built-in iteration type. */
+export function IterationVariance(libraryName: string): readonly VarianceOf[] | undefined {
+  return ['Generator', 'AsyncGenerator', 'Iterator', 'AsyncIterator', 'IteratorHelper', 'AsyncIteratorHelper'].includes(libraryName) ? iteratorVariance : undefined;
+}
 /**
  * The declaration of a protocol, in the shape a parsed generic interface
  * declaration has: type parameters `T`, or `T`, `R` and `N`, a structural form
@@ -161,7 +167,7 @@ function protocolDeclaration(name: string): ProtocolDeclaration {
   const existing = protocolDeclarations.get(name);
   if (existing) return existing;
   const names = name === 'Iterable' || name === 'AsyncIterable' ? ['T'] : ['T', 'R', 'N'];
-  const parameterNodes = names.map((each) => ({ type: 'TypeParameter', BindingIdentifier: { type: 'BindingIdentifier', name: each }, ProtocolParameter: true }));
+  const parameterNodes = names.map((each, index) => ({ type: 'TypeParameter', BindingIdentifier: { type: 'BindingIdentifier', name: each }, ProtocolParameter: true, ...iteratorVariance[index] }));
   const Parameters = parameterNodes.map((node) => ({ Kind: 'parameter', Name: node.BindingIdentifier.name, Declaration: node }) as unknown as TypeRecord);
   const declaration = {
     type: 'InterfaceDeclaration' as const,
@@ -507,8 +513,9 @@ function generatorImplements(name: 'Generator' | 'AsyncGenerator', args: readonl
  * is also a claim kept true by hand, which is why every one has a test.
  */
 const LIBRARY_EXTENDS: Record<string, string> = {
-  AggregateError: 'Error', EvalError: 'Error', RangeError: 'Error',
+  AggregateError: 'Error', SuppressedError: 'Error', EvalError: 'Error', RangeError: 'Error',
   ReferenceError: 'Error', SyntaxError: 'Error', TypeError: 'Error', URIError: 'Error',
+  StaticTypeError: 'Error',
 };
 export function libraryExtends(name: string | undefined, target: string | undefined): boolean {
   if (name === undefined || target === undefined) {
@@ -613,17 +620,21 @@ export function GeneratorTypeOfProtocol(wanted: TypeRecord | null | undefined, i
 
 /**
  * The protocol applications a built-in class declares, as interface types:
- * `Set.<T>` declares `Iterable.<T>`. These name WHICH protocols it declares.
- * How it is compared with one is still through the structural form
- * (`BUILTIN_IMPLEMENTS`), since a generator's operations return more than the
- * application it would name; the declared list decides only where an argument
- * of the target is `any`, and so asks nothing of that position.
+ * `Set.<T>` declares `Iterable.<T>`. It is compared with one by the variance of
+ * the application, and else through the structural form (`BUILTIN_IMPLEMENTS`).
  */
 export function builtinDeclaredProtocols(libraryName: string | undefined, args: readonly (TypeRecord | number)[]): TypeRecord[] {
-  const element = args[0];
+  // The class without its arguments, as `new Map()` makes it, holds anything.
+  const element = args[0] ?? anyType;
   const named = (name: string, list: readonly (TypeRecord | number)[]): TypeRecord[] => {
     const record = protocolInterfaceRecord(name, list);
     return record ? [record] : [];
+  };
+  // A generator that has ended completes with *undefined* from then on.
+  const completed = (of: string, list: readonly (TypeRecord | number)[]): readonly (TypeRecord | number)[] => {
+    if (!of.endsWith('Generator')) return list;
+    const [Y, R, N] = iterationArguments(list);
+    return [Y, R.Kind === 'void' ? R : generatorCompletionValue(R), N];
   };
   switch (libraryName) {
     case 'Set': return named('Iterable', [element]);
@@ -631,12 +642,12 @@ export function builtinDeclaredProtocols(libraryName: string | undefined, args: 
     case 'Span': case 'ReadonlySpan': return named('Iterable', [element]);
     case 'Map': return named('Iterable', [{
       Kind: 'tuple',
-      Elements: [args[0], args[1]].map((type) => ({ Type: type as TypeRecord, Rest: false, Initial: 'none' })),
+      Elements: [element, args[1] ?? anyType].map((type) => ({ Type: type as TypeRecord, Rest: false, Initial: 'none' })),
     } as unknown as TypeRecord]);
     case 'Generator': case 'Iterator': case 'IteratorHelper':
-      return [...named('IterableIterator', args), ...named('Iterator', args), ...named('Iterable', [element])];
+      return [...named('IterableIterator', completed(libraryName, args)), ...named('Iterator', completed(libraryName, args)), ...named('Iterable', [element])];
     case 'AsyncGenerator': case 'AsyncIterator': case 'AsyncIteratorHelper':
-      return [...named('AsyncIterableIterator', args), ...named('AsyncIterator', args), ...named('AsyncIterable', [element])];
+      return [...named('AsyncIterableIterator', completed(libraryName, args)), ...named('AsyncIterator', completed(libraryName, args)), ...named('AsyncIterable', [element])];
     default: return [];
   }
 }

@@ -4,7 +4,9 @@ import {
 } from '../value.mts';
 import { Evaluate, type PlainEvaluator } from '../evaluator.mts';
 import { EnsureCompletion, Q, X } from '../completion.mts';
-import { ConvertValue, soleSignatureParameterTypes } from '../abstract-ops/runtime-types.mts';
+import { ConvertValue, LookupClassType, soleSignatureParameterTypes } from '../abstract-ops/runtime-types.mts';
+import { IsCheckedCode } from '../type-system/checked-code.mts';
+import { isTypeObject } from '../type-system/intern.mts';
 import { OutOfRange, isArray } from '../utils/language.mts';
 import { registerTemplateArgument } from '../type-system/template-argument.mts';
 import { TemplateStrings } from '../static-semantics/all.mts';
@@ -17,7 +19,7 @@ import { NamedCallArguments, NamedCallItemsOf, SetNamedParameterCounts, BuiltinN
 import { assignArguments, resolveOverloadChecked, type NumericEvidence, type NumericInputs, type CheckedNumberView } from '../type-system/overloads.mts';
 import { AssignRuntimeArguments } from '../abstract-ops/argument-distribution.mts';
 import { RuntimeTypeOf, SpecializedFunctionSignatureOf, pushContextualType, popContextualType } from '../type-system/runtime.mts';
-import { ArraySpreadInputs, CaptureArrayInput, EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
+import { ArraySpreadInputs, CaptureArrayInput, CaptureWrittenNumber, EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
 import { anyType, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
 export { ArgumentContexts } from '../type-system/argument-construction.mts';
 import { BeginIteratorConstruction, CompleteIteratorConstruction, EndIteratorConstruction } from '../type-system/iteration-construction.mts';
@@ -170,12 +172,13 @@ export function ForwardedNumbers(source?: NumericInputs) {
 //   Arguments :
 //     `(` ArgumentList `)`
 //     `(` ArgumentList `,` `)`
-function* ArgumentListEvaluation_Arguments(Arguments: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numbers?: SpreadNumbers, arrayInput = false): PlainEvaluator<Arguments> {
+function* ArgumentListEvaluation_Arguments(Arguments: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numbers?: SpreadNumbers, arrayInput = false,
+  callee?: ArgumentCallee): PlainEvaluator<Arguments> {
   // Runtime spread mode depends on the evaluated value, including variables,
   // calls and properties. Keep the base-language/no-spread path allocation-light.
   if (surroundingAgent.feature('runtime-types')
       && Arguments.some((element) => element.type === 'AssignmentRestElement' || element.type === 'NamedArgument')) {
-    const items = Q(yield* ArgumentListEvaluationItems(Arguments, contexts, undefined, numbers, arrayInput));
+    const items = Q(yield* ArgumentListEvaluationItems(Arguments, contexts, undefined, numbers, arrayInput, callee));
     if (items.some((item) => item.name !== undefined || item.referenceRun) || EmptyReferenceRunsOf(items).length) {
       return NamedCallArguments(items);
     }
@@ -228,6 +231,7 @@ function* ArgumentListEvaluation_Arguments(Arguments: ParseNode.Arguments, conte
       const result = EnsureCompletion(yield* EvaluateArgument(AssignmentExpression, contexts));
       if (result.Type !== 'normal') return result;
       if (arrayInput) CaptureArrayInput(AssignmentExpression, result);
+      if (surroundingAgent.feature('runtime-types')) CaptureWrittenNumber(AssignmentExpression, result);
       precedingArgs.push(result.Value);
       RetainArgumentResult(precedingArgs, precedingArgs.length - 1, result);
       // 5. Return precedingArgs.
@@ -241,10 +245,11 @@ function* ArgumentListEvaluation_Arguments(Arguments: ParseNode.Arguments, conte
   return precedingArgs as Arguments;
 }
 
-export function ArgumentListEvaluation(ArgumentsOrTemplateLiteral: ParseNode.TemplateLiteral | ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numbers?: SpreadNumbers, arrayInput = false) {
+export function ArgumentListEvaluation(ArgumentsOrTemplateLiteral: ParseNode.TemplateLiteral | ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numbers?: SpreadNumbers, arrayInput = false,
+  callee?: ArgumentCallee) {
   switch (true) {
     case isArray(ArgumentsOrTemplateLiteral):
-      return ArgumentListEvaluation_Arguments(ArgumentsOrTemplateLiteral, contexts, numbers, arrayInput);
+      return ArgumentListEvaluation_Arguments(ArgumentsOrTemplateLiteral, contexts, numbers, arrayInput, callee);
     case ('type' in ArgumentsOrTemplateLiteral && ArgumentsOrTemplateLiteral.type === 'TemplateLiteral'):
       return ArgumentListEvaluation_TemplateLiteral(ArgumentsOrTemplateLiteral);
     default:
@@ -383,9 +388,28 @@ function* EvaluateArgument(node: ParseNode.AssignmentExpressionOrHigher, context
   }
 }
 
+/** What a call reaches: the called value, or a declared type that the call goes through. */
+export type ArgumentCallee = Value | 'declared';
+
+/**
+ * #sec-named-arguments: a call outside checked code of a function that is
+ * outside it too keeps the argument lists of the pinned edition, where an
+ * object without an iterator is no source of arguments.
+ */
+function suppliesNames(element: ParseNode, callee: ArgumentCallee | undefined): boolean {
+  if (callee === 'declared' || IsCheckedCode(element)) return true;
+  if (!(callee instanceof ObjectValue)) return false;
+  const { ECMAScriptCode, OverloadFunctions } = callee as { ECMAScriptCode?: ParseNode | null, OverloadFunctions?: readonly Value[] };
+  // A class with no constructor of its own has no code. Its type leads to it.
+  const type = LookupClassType(callee);
+  const record = type && isTypeObject(type) ? type.TypeRecord : undefined;
+  const declaration = record?.Kind === 'nominal' && record.LibraryName === undefined ? record.Declaration : ECMAScriptCode;
+  return !!OverloadFunctions || !!SpecializedFunctionSignatureOf(callee) || !!declaration && IsCheckedCode(declaration);
+}
+
 /** Evaluate source-order argument items once, before an overload binds their names. */
 export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts?: ReadonlyMap<object, TypeRecord>, numericInputs?: CallNumericInputs,
-  numbers?: SpreadNumbers, arrayInput = false): PlainEvaluator<ArgumentItem<Value>[]> {
+  numbers?: SpreadNumbers, arrayInput = false, callee?: ArgumentCallee): PlainEvaluator<ArgumentItem<Value>[]> {
   const items: ArgumentItem<Value>[] = [];
   const emptyRuns: number[] = [];
 
@@ -398,6 +422,7 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
       const named = element as ParseNode.NamedArgument;
       const result = EnsureCompletion(yield* EvaluateArgument(named.AssignmentExpression, contexts));
       if (result.Type !== 'normal') return result;
+      CaptureWrittenNumber(named.AssignmentExpression, result);
       items.push(TransferResultDependency(result, { name: named.Name, value: result.Value,
         ...(numericInputs?.has(named.AssignmentExpression) ? { source: named.AssignmentExpression } : {}) }));
     } else if ((element as { type?: string }).type === 'AssignmentRestElement') {
@@ -418,7 +443,7 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
         ? Q(yield* GetMethod(spreadObj, wellKnownSymbols.iterator))
         : Value.undefined;
       const capture = (arrayInput || spread) && spreadObj instanceof ObjectValue ? ArraySpreadInputs(spreadResult, spreadObj) : undefined;
-      if (spreadObj instanceof ObjectValue && !tupleComposite && method === Value.undefined) {
+      if (spreadObj instanceof ObjectValue && !tupleComposite && method === Value.undefined && suppliesNames(element, callee)) {
         const construction = SpreadConstructionOf(spreadResult, spreadObj);
         const keys = Q(yield* spreadObj.OwnPropertyKeys());
         for (const key of keys) {
@@ -436,8 +461,9 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
         }
       } else {
         let iteratorRecord;
-        if (method instanceof UndefinedValue) iteratorRecord = Q(yield* GetIterator(spreadObj, 'sync'));
-        else iteratorRecord = Q(yield* GetIteratorFromMethod(spreadObj, method));
+        if (!(method instanceof UndefinedValue)) iteratorRecord = Q(yield* GetIteratorFromMethod(spreadObj, method));
+        else if (spreadObj instanceof ObjectValue && !tupleComposite) return Throw.TypeError('$1 is not iterable', spreadObj);
+        else iteratorRecord = Q(yield* GetIterator(spreadObj, 'sync'));
         const construction = spreadObj instanceof ObjectValue ? SpreadConstructionOf(spreadResult, spreadObj) : undefined;
         const start = items.length;
         while (true) {
@@ -460,6 +486,7 @@ export function* ArgumentListEvaluationItems(args: ParseNode.Arguments, contexts
       const result = EnsureCompletion(yield* EvaluateArgument(element as ParseNode.AssignmentExpressionOrHigher, contexts));
       if (result.Type !== 'normal') return result;
       if (arrayInput) CaptureArrayInput(element, result);
+      CaptureWrittenNumber(element, result);
       items.push(TransferResultDependency(result, { value: result.Value, ...(numericInputs?.has(element) ? { source: element } : {}) }));
     }
   }

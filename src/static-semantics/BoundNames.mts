@@ -14,7 +14,13 @@ export function BoundNames(node: ParseNode | readonly ParseNode[]): JSStringValu
   switch (node.type) {
     case 'BindingIdentifier':
       return [StringValue(node)];
+    case 'MatchBindingPattern':
+      return [Value(node.Name)];
+    case 'CaptureBinding':
+      return BoundNames(node.BindingIdentifier);
     case 'LexicalDeclaration':
+    case 'UsingDeclaration':
+    case 'AwaitUsingDeclaration':
       return BoundNames(node.BindingList);
     case 'LexicalBinding':
       if (node.BindingIdentifier) {

@@ -1,8 +1,8 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
-import type { StatementEvaluator } from '../evaluator.mts';
-import { DisposeResources } from '../abstract-ops/disposal.mts';
+import { EnsureCompletion } from '../completion.mts';
+import { DisposeResources } from '../abstract-ops/disposable-operations.mts';
 import { Evaluate_StatementList } from './all.mts';
-import { surroundingAgent } from '#self';
+import { Assert, DeclarativeEnvironmentRecord, Q, surroundingAgent, type StatementEvaluator } from '#self';
 
 /** https://tc39.es/ecma262/#sec-function-definitions-runtime-semantics-evaluation */
 //   FunctionStatementList : [empty]
@@ -10,9 +10,8 @@ import { surroundingAgent } from '#self';
 // (implicit)
 //   FunctionStatementList : StatementList
 export function* Evaluate_FunctionStatementList(FunctionStatementList: ParseNode.FunctionStatementList): StatementEvaluator {
-  // The body owns the resources registered directly in its lexical environment,
-  // just as an explicit Block does. Suspension keeps them alive until exit.
+  const result = EnsureCompletion(yield* Evaluate_StatementList(FunctionStatementList));
   const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
-  const result = yield* Evaluate_StatementList(FunctionStatementList);
-  return (yield* DisposeResources(env, result)) as typeof result;
+  Assert(env instanceof DeclarativeEnvironmentRecord);
+  return Q(yield* DisposeResources(env.DisposableResourceStack, result));
 }

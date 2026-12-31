@@ -9,10 +9,12 @@ import { SetPendingPromiseTypes } from '../type-system/promise-contracts.mts';
 import { Q, EnsureCompletion, NormalCompletion } from '../completion.mts';
 import { ConstructViewOfResult, RetainCheckedResult } from '../type-system/result-dependencies.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
-import { AbstractCallSignaturesOf, ConstructOperandView, ComputedConstructionOf, TargetTypedNewType } from '../type-system/check.mts';
+import { AbstractCallSignaturesOf, ConstructOperandView, ComputedConstructionOf, InferredConstructionOf, TargetTypedNewType } from '../type-system/check.mts';
+import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
+import { EnterCall, LeaveCall } from '../type-system/searches.mts';
 import { libraryConstructParameters } from '../type-system/std-signatures.mts';
-import { displayType } from '../type-system/records.mts';
+import { displayType, mentionsTypeParameter } from '../type-system/records.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { isArray } from '../utils/language.mts';
 import type { TypeRecord } from '../type-system/records.mts';
@@ -39,6 +41,19 @@ import {
 import { ReferenceRecord } from '#self';
 import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribution.mts';
 import { BindConstructView, CheckConstructResult, ConstructGroupsInFrame, type ConstructResultContract } from './ConstructView.mts';
+
+/** The type arguments that the checker found for a construction that writes none. One that it doesn't know is that of the value. */
+function foundArguments({ Declaration, Arguments }: Extract<TypeRecord, { Kind: 'nominal' }>): ReadonlyMap<string, TypeRecord> {
+  const around = currentTypeParameterFrame();
+  const found = new Map<string, TypeRecord>();
+  (Declaration as ParseNode.ClassDeclaration).TypeParameters!.TypeParameterList.forEach((parameter, i) => {
+    const argument = Arguments[i];
+    if (!argument || typeof argument === 'number' || argument.Kind === 'any' || parameter.IsValueParameter) return;
+    const closed = around ? instantiateTypeInFrame(argument, around) : argument;
+    if (!mentionsTypeParameter(closed)) found.set(parameter.BindingIdentifier.name, closed);
+  });
+  return InstantiateCheckedBindings(found, surroundingAgent.runningExecutionContext.LexicalEnvironment);
+}
 
 /** https://tc39.es/ecma262/#sec-evaluatenew */
 function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: undefined | ParseNode.Arguments, placementArgs?: readonly ParseNode.AssignmentExpressionOrHigher[] | null, newExpression?: ParseNode.NewExpression) {
@@ -124,7 +139,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     const sole = view[0][0].Signatures.length === 1 ? view[0][0].Signatures[0] : undefined;
     const checkedCall = args && AbstractCallSignaturesOf(args);
     const contexts = checkedCall?.contexts ?? (args && sole ? ArgumentContexts(args, sole.Parameters) : undefined);
-    const items = args ? Q(yield* ArgumentListEvaluationItems(args, contexts, checkedCall?.numericInputs, numbers?.spread)) : [];
+    const items = args ? Q(yield* ArgumentListEvaluationItems(args, contexts, checkedCall?.numericInputs, numbers?.spread, false, 'declared')) : [];
     const forwarded = ForwardedNumbers(numberView?.numericEvidence);
     const checked = Q(yield* BindConstructView(view, constructor, items, checkedCall?.numericInputs, forwarded));
     numberView = forwarded && { numericEvidence: forwarded.placed };
@@ -146,7 +161,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
         if (types) contexts = ArgumentContexts(args, info.names.map((Name, i) => ({ Name, Rest: info.rests[i], Ref: info.refs[i], Optional: info.omittable[i], Type: types[i] })));
       }
     }
-    argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers?.spread));
+    argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers?.spread, false, constructor));
   }
   if (libraryParameters) {
     const items = NamedCallItemsOf(argList);
@@ -233,6 +248,8 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
   // 8. Return ? Construct(constructor, argList).
   let actualConstructor = constructor;
   let completion;
+  let entered = false;
+  let outerCall: ParseNode | undefined;
   // The context is handed to [[Construct]] as the placement is: set just
   // before, taken at the constructor's entry, cleared whatever happened.
   if (surroundingAgent.feature('runtime-types')) {
@@ -250,12 +267,23 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     SetPendingCalleeContext(constructionContext);
   }
   try {
+    if (surroundingAgent.feature('runtime-types')) {
+      outerCall = EnterCall(constructExpr);
+      entered = true;
+    }
     // Retain the constructor chosen by inference for the result boundary.
     // An explicit application already supplies that constructor directly.
     if (newExpression && ComputedConstructionOf(newExpression)) {
       const declaration = GenericClassDeclarationOf(constructor);
       if (declaration?.TypeParameters?.TypeParameterList.some((p) => p.IsValueParameter && p.IsVariadic)) {
         const selected = Q(yield* SpecializationForConstruction(declaration, constructor, argList as readonly Value[]));
+        if (selected && IsConstructor(selected)) actualConstructor = selected;
+      }
+    } else {
+      // The type of a value can be narrower than the one that its expression has.
+      const inferred = newExpression && InferredConstructionOf(newExpression);
+      if (inferred && GenericClassDeclarationOf(constructor) === inferred.Declaration) {
+        const selected = Q(yield* SpecializationForConstruction(inferred.Declaration as ParseNode.ClassDeclaration, constructor, argList as readonly Value[], foundArguments(inferred)));
         if (selected && IsConstructor(selected)) actualConstructor = selected;
       }
     }
@@ -267,6 +295,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
   } finally {
     // Cleared whatever happened, so a failed construction cannot leave a
     // placement waiting for the next unrelated one.
+    if (entered) LeaveCall(outerCall);
     if (threadLocalTypes) SetPendingThreadLocalTypeArguments(undefined);
     SetPendingPlacement(undefined);
     if (surroundingAgent.feature('runtime-types')) {

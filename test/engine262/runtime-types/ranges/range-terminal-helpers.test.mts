@@ -49,7 +49,7 @@ test('Module rejects missing find exhaustion before entry', async () => {
 
 test('Module preserves helper result and callback contracts across await', async () => {
   const result = await observeModuleGraph({ main: 'import { read } from "dep";await 0;const r:ClosedRange.<uint8>=1..=3;if(String(read(r))!=="1,2,3")throw new Error("items");',
-    dep: 'export function read(r:RangeBounds.<uint8>){r.forEach((v,i)=>{if(Reflect.typeOf(i)!==(type uint64))throw new Error("index");});return r.toArray();}' });
+    dep: 'export function read(r:RangeBounds.<uint8>){r.forEach((v,i)=>{if(Reflect.typeOf(i)!==(type number))throw new Error("index");});return r.toArray();}' });
   expect(result).toMatchObject({ status: 'fulfilled', bodyEntries: ['dep', 'main'] });
   expect(result.diagnostic).toBeUndefined();
 });

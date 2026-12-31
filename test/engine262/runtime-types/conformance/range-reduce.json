@@ -465,7 +465,7 @@
       "name": "adopted bindings have their carriers",
       "steps": [
         {
-          "source": "const r:ClosedRange.<uint8>=1..=2;r.reduce((a,v,i)=>{const aa:any=a;const vv:any=v;const ii:any=i;if(!(aa is uint8)||!(vv is uint8)||!(ii is uint64))throw new Error(\"types\");return a;});\"ok\";",
+          "source": "const r:ClosedRange.<uint8>=1..=2;r.reduce((a,v,i)=>{const aa:any=a;const vv:any=v;const ii:any=i;if(!(aa is uint8)||!(vv is uint8)||!(ii is number))throw new Error(\"types\");return a;});\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -1078,10 +1078,23 @@
       ]
     },
     {
-      "name": "written return cannot widen recurrence",
+      "name": "written return anchors a recurrence whose parameter has no type",
       "steps": [
         {
           "source": "function f(r:ClosedRange.<uint8>){r.reduce((a,v):uint8|string=>a,1);}\"entered\";",
+          "expected": {
+            "completion": "normal",
+            "bodyEntered": true,
+            "value": "entered"
+          }
+        }
+      ]
+    },
+    {
+      "name": "written return cannot widen a written parameter",
+      "steps": [
+        {
+          "source": "function f(r:ClosedRange.<uint8>){r.reduce((a:uint8,v):uint8|string=>a,1);}\"entered\";",
           "expected": {
             "completion": "throw",
             "bodyEntered": false,
@@ -1177,10 +1190,23 @@
       ]
     },
     {
+      "name": "generic callback may take fewer arguments",
+      "steps": [
+        {
+          "source": "function f(r:ClosedRange.<uint8>,cb:<T:type>(a:T,v:uint8)=>T){return r.reduce(cb,1);}String(f(1..=2,(a,v)=>a));",
+          "expected": {
+            "completion": "normal",
+            "bodyEntered": true,
+            "value": "1"
+          }
+        }
+      ]
+    },
+    {
       "name": "generic callback retains existing assignability gate",
       "steps": [
         {
-          "source": "function f(r:ClosedRange.<uint8>,cb:<T:type>(a:T,v:uint8)=>T){r.reduce(cb,1);}\"entered\";",
+          "source": "function f(r:ClosedRange.<uint8>,cb:<T:type>(a:T,v:string)=>T){r.reduce(cb,1);}\"entered\";",
           "expected": {
             "completion": "throw",
             "bodyEntered": false,
@@ -1197,7 +1223,7 @@
       "name": "fresh rest tuple anchors one argument",
       "steps": [
         {
-          "source": "const r:ClosedRange.<uint8>=1..=2;const x:uint8=r.reduce((...xs:[uint8,uint8,uint64]):uint8=>xs[0],1);if(x!==1)throw new Error(\"rest\");\"ok\";",
+          "source": "const r:ClosedRange.<uint8>=1..=2;const x:uint8=r.reduce((...xs:[uint8,uint8,number]):uint8=>xs[0],1);if(x!==1)throw new Error(\"rest\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -1210,7 +1236,7 @@
       "name": "existing rest tuple anchors one argument",
       "steps": [
         {
-          "source": "const r:ClosedRange.<uint8>=1..=2;const cb=(...xs:[uint8,uint8,uint64]):uint8=>xs[0];const x:uint8=r.reduce(cb,1);if(x!==1)throw new Error(\"rest\");\"ok\";",
+          "source": "const r:ClosedRange.<uint8>=1..=2;const cb=(...xs:[uint8,uint8,number]):uint8=>xs[0];const x:uint8=r.reduce(cb,1);if(x!==1)throw new Error(\"rest\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -1223,7 +1249,7 @@
       "name": "rest string accumulator",
       "steps": [
         {
-          "source": "const r:ClosedRange.<uint8>=1..=2;const x:string=r.reduce((...xs:[string,uint8,uint64]):string=>xs[0],\"\");if(x!==\"\")throw new Error(\"rest\");\"ok\";",
+          "source": "const r:ClosedRange.<uint8>=1..=2;const x:string=r.reduce((...xs:[string,uint8,number]):string=>xs[0],\"\");if(x!==\"\")throw new Error(\"rest\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

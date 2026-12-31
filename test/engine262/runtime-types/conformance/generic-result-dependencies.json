@@ -267,10 +267,10 @@
       ]
     },
     {
-      "name": "wrong activation after ordinary alias write",
+      "name": "wrong class after ordinary alias write",
       "steps": [
         {
-          "source": "let log=\"\";function make(tag:string){class P<T: type>{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P.<uint8>=v;return p;};}const a=make(\"a\"),b=make(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:a(\"x\")};function change(o:any,v:any){o.p=v;}change(h,b(\"x\"));try{const p=h.p;\"accepted\";}catch(e){e.name+\":\"+log;}",
+          "source": "let log=\"\";function make(tag:string){class P<T: type>{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P.<uint8>=v;return p;};}function make2(tag:string){class P<T: type>{tag:string=tag;constructor(v:string){log+=tag;}}return(v:any)=>{const p:P.<uint8>=v;return p;};}const a=make(\"a\"),b=make2(\"b\");function choose(flag:boolean){if(flag)return a(\"x\");return b(\"x\");}const h={p:a(\"x\")};function change(o:any,v:any){o.p=v;}change(h,b(\"x\"));try{const p=h.p;\"accepted\";}catch(e){e.name+\":\"+log;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -634,7 +634,7 @@
       "name": "generic result failure leaves prior binding",
       "steps": [
         {
-          "source": "function make(n:uint8){class P<T:type>{n:uint8=n;constructor(v:string){}}return(v:any)=>{const p:P.<uint8>=v;return p;};}const a=make(1),b=make(2);const seed={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(seed);const bad=seed.p;",
+          "source": "function make(n:uint8){class P<T:type>{n:uint8=n;constructor(v:string){}}return(v:any)=>{const p:P.<uint8>=v;return p;};}function make2(n:uint8){class P<T:type>{n:uint8=n;constructor(v:string){}}return(v:any)=>{const p:P.<uint8>=v;return p;};}const a=make(1),b=make2(2);const seed={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(seed);const bad=seed.p;",
           "expected": {
             "completion": "throw",
             "bodyEntered": true,
@@ -686,10 +686,10 @@
       ]
     },
     {
-      "name": "nested nominal argument identity distinguishes activations",
+      "name": "nested nominal argument identity distinguishes declarations",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C<T:type>{}return(v:any)=>{const p:P.<C.<uint8>>=v;return p;};}const a=make(1),b=make(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){class C<T:type>{}return(v:any)=>{const p:P.<C.<uint8>>=v;return p;};}function make2(n:uint8){class C<T:type>{}return(v:any)=>{const p:P.<C.<uint8>>=v;return p;};}const a=make(1),b=make2(2);const h={p:a(\"x\")};function mutate(o:any){o.p=b(\"y\");}mutate(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

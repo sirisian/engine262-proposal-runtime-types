@@ -166,6 +166,9 @@ export abstract class ModuleParser extends StatementParser {
   //   DecoratorList? `export` `default` ClassDeclaration
   //   `export` `default` AssignmentExpression `;`
   //
+  // proposal-runtime-types: a decorated export means what the declaration
+  // means without `export`. The list stands on either side of the keyword.
+  //
   // ExportFromClause :
   //   `*`
   //   `*` as ModuleExportName
@@ -192,6 +195,12 @@ export abstract class ModuleParser extends StatementParser {
           break;
         case Token.AT: {
           const decorators = this.parseDecorators();
+          const isAsync = this.test('async') && this.testAhead(Token.FUNCTION) && !this.peekAhead().hadLineTerminatorBefore;
+          if (surroundingAgent.feature('runtime-types') && (isAsync || this.test(Token.FUNCTION))) {
+            node.HoistableDeclaration = this.scope.with({ default: true }, () => this.parseFunctionDeclaration(isAsync ? FunctionKind.ASYNC : FunctionKind.NORMAL));
+            this.decorateExported(node, node.HoistableDeclaration, decorators);
+            break;
+          }
           node.ClassDeclaration = this.scope.with({ default: true }, () => this.parseClassDeclaration(decorators));
           break;
         }
@@ -224,7 +233,16 @@ export abstract class ModuleParser extends StatementParser {
           break;
         case Token.AT:
         case Token.CLASS:
-          node.Declaration = this.parseClassDeclaration(null);
+          node.Declaration = surroundingAgent.feature('runtime-types') && this.test(Token.AT)
+            ? this.parseDecoratedDeclaration(this.parseDecorators()) ?? this.unexpected()
+            : this.parseClassDeclaration(null);
+          this.scope.declare(node.Declaration, 'export');
+          break;
+        case Token.ENUM:
+          if (!surroundingAgent.feature('runtime-types')) {
+            this.unexpected();
+          }
+          node.Declaration = this.parseEnumDeclaration();
           this.scope.declare(node.Declaration, 'export');
           break;
         case Token.FUNCTION:
@@ -302,7 +320,33 @@ export abstract class ModuleParser extends StatementParser {
           }
       }
     }
+    if (decoratorsBeforeExportKeyword?.length && surroundingAgent.feature('runtime-types')) {
+      this.decorateExported(node, node.Declaration ?? node.HoistableDeclaration ?? node.ClassDeclaration, decoratorsBeforeExportKeyword);
+    }
     return this.finishNode(node, 'ExportDeclaration');
+  }
+
+  /**
+   * Give a declaration the decorators of its export. A class keeps the ones
+   * before `export` on the export. An export that declares none of these forms
+   * is marked, as any other decorated statement is: only a replacement
+   * decorator can rewrite it.
+   */
+  private decorateExported(node: ParseNode.Unfinished<ParseNode.ExportDeclaration>, declaration: ParseNode | null | undefined, decorators: readonly ParseNode.Decorator[] | null) {
+    if (declaration?.type === 'ClassDeclaration') {
+      return;
+    }
+    if (declaration?.type === 'FunctionDeclaration' || declaration?.type === 'GeneratorDeclaration' || declaration?.type === 'AsyncFunctionDeclaration'
+      || declaration?.type === 'AsyncGeneratorDeclaration' || declaration?.type === 'LexicalDeclaration' || declaration?.type === 'EnumDeclaration') {
+      const decorated = declaration as { Decorators?: readonly ParseNode.Decorator[] | null };
+      if (decorated.Decorators?.length) {
+        this.addEarlyError(() => Throw.SyntaxError('Decorators cannot appear on both sides of the export keyword'), decorated.Decorators[0]);
+      }
+      decorated.Decorators = decorators;
+      node.Decorators = null;
+    } else {
+      (node as { DecoratedStatement?: boolean }).DecoratedStatement = true;
+    }
   }
 
   // NamedExports :

@@ -9,7 +9,8 @@ export interface InferenceLimits {
   depth?: number;
 }
 
-export type InferenceComponent = 'return' | 'yield' | 'resolve' | 'generator-return';
+/** What is asked of a function's body. The last is the type of its first parameter where the result is true. */
+export type InferenceComponent = 'return' | 'yield' | 'resolve' | 'generator-return' | 'let-through';
 
 export class InferenceResources {
   readonly limits: Required<InferenceLimits>;

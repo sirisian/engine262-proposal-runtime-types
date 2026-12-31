@@ -29,10 +29,10 @@
       ]
     },
     {
-      "name": "class C{} written wrong activation",
+      "name": "class C{} written wrong class",
       "steps": [
         {
-          "source": "function make(){class C{}function f(v:string):C{return new C();}function f(v:number):C{return new C();}return f;}const a=make(),b=make();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
+          "source": "function make(){class C{}function f(v:string):C{return new C();}function f(v:number):C{return new C();}return f;}function make2(){class C{}function f(v:string):C{return new C();}function f(v:number):C{return new C();}return f;}const a=make(),b=make2();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -99,10 +99,10 @@
       ]
     },
     {
-      "name": "class C{} written reversed wrong activation",
+      "name": "class C{} written reversed wrong class",
       "steps": [
         {
-          "source": "function make(){class C{}function f(v:number):C{return new C();}function f(v:string):C{return new C();}return f;}const a=make(),b=make();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
+          "source": "function make(){class C{}function f(v:number):C{return new C();}function f(v:string):C{return new C();}return f;}function make2(){class C{}function f(v:number):C{return new C();}function f(v:string):C{return new C();}return f;}const a=make(),b=make2();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -169,10 +169,10 @@
       ]
     },
     {
-      "name": "class C{} inferred wrong activation",
+      "name": "class C{} inferred wrong class",
       "steps": [
         {
-          "source": "function make(){class C{}function f(v:string){return new C();}function f(v:number){return new C();}return f;}const a=make(),b=make();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
+          "source": "function make(){class C{}function f(v:string){return new C();}function f(v:number){return new C();}return f;}function make2(){class C{}function f(v:string){return new C();}function f(v:number){return new C();}return f;}const a=make(),b=make2();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -239,10 +239,10 @@
       ]
     },
     {
-      "name": "class C{} inferred reversed wrong activation",
+      "name": "class C{} inferred reversed wrong class",
       "steps": [
         {
-          "source": "function make(){class C{}function f(v:number){return new C();}function f(v:string){return new C();}return f;}const a=make(),b=make();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
+          "source": "function make(){class C{}function f(v:number){return new C();}function f(v:string){return new C();}return f;}function make2(){class C{}function f(v:number){return new C();}function f(v:string){return new C();}return f;}const a=make(),b=make2();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -309,10 +309,10 @@
       ]
     },
     {
-      "name": "const C=class {}; written wrong activation",
+      "name": "const C=class {}; written wrong class",
       "steps": [
         {
-          "source": "function make(){const C=class {};function f(v:string):C{return new C();}function f(v:number):C{return new C();}return f;}const a=make(),b=make();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
+          "source": "function make(){const C=class {};function f(v:string):C{return new C();}function f(v:number):C{return new C();}return f;}function make2(){const C=class {};function f(v:string):C{return new C();}function f(v:number):C{return new C();}return f;}const a=make(),b=make2();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -379,10 +379,10 @@
       ]
     },
     {
-      "name": "const C=class {}; written reversed wrong activation",
+      "name": "const C=class {}; written reversed wrong class",
       "steps": [
         {
-          "source": "function make(){const C=class {};function f(v:number):C{return new C();}function f(v:string):C{return new C();}return f;}const a=make(),b=make();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
+          "source": "function make(){const C=class {};function f(v:number):C{return new C();}function f(v:string):C{return new C();}return f;}function make2(){const C=class {};function f(v:number):C{return new C();}function f(v:string):C{return new C();}return f;}const a=make(),b=make2();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -449,10 +449,10 @@
       ]
     },
     {
-      "name": "const C=class {}; inferred wrong activation",
+      "name": "const C=class {}; inferred wrong class",
       "steps": [
         {
-          "source": "function make(){const C=class {};function f(v:string){return new C();}function f(v:number){return new C();}return f;}const a=make(),b=make();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
+          "source": "function make(){const C=class {};function f(v:string){return new C();}function f(v:number){return new C();}return f;}function make2(){const C=class {};function f(v:string){return new C();}function f(v:number){return new C();}return f;}const a=make(),b=make2();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -519,10 +519,10 @@
       ]
     },
     {
-      "name": "const C=class {}; inferred reversed wrong activation",
+      "name": "const C=class {}; inferred reversed wrong class",
       "steps": [
         {
-          "source": "function make(){const C=class {};function f(v:number){return new C();}function f(v:string){return new C();}return f;}const a=make(),b=make();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
+          "source": "function make(){const C=class {};function f(v:number){return new C();}function f(v:string){return new C();}return f;}function make2(){const C=class {};function f(v:number){return new C();}function f(v:string){return new C();}return f;}const a=make(),b=make2();const h={f:a};function change(o:any){o.f=b;}change(h);try{const f=h.f;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -872,7 +872,7 @@
       "name": "completed-family-remains-authoritative",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return get;}const a=make(),b=make();const h={get:a};function replace(o:any){o.get=b;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";",
+          "source": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return get;}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return get;}const a=make(),b=make2();const h={get:a};function replace(o:any){o.get=b;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

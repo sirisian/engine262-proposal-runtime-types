@@ -15,14 +15,15 @@ import { NumberValue, BigIntValue, isTypedNumber } from '../value.mts';
 import { InstallTypeLayoutProperties } from './layout-properties.mts';
 import { tieAliasKnot } from './resolving-aliases.mts';
 import type { PropertyTypeRecord, TypeRecord } from './records.mts';
-import { FunctionStorageDeclaration, mentionsTypeParameter, neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
+import { FunctionStorageDeclaration, anyType, mentionsTypeParameter, neverType, orderKey, propertiesInKeyOrder, displayType, CanonicalWidthArgument } from './records.mts';
 import { CountTypeConstructionRequest } from './budget.mts';
-import { AreDisjoint, IsSubtype, SameTypeStructural } from './relations.mts';
+import { AreDisjoint, IsSubtype, SameTypeObject, SameTypeStructural } from './relations.mts';
+import { WithExactClasses } from './repeated-classes.mts';
 import { keyAdmittedBy } from './literal-fit.mts';
 import { ConversionResult } from './result-dependencies.mts';
+import { appendOperations, type OperationSlots } from './records.mts';
 import { OrdinaryObjectCreate, surroundingAgent, ConvertValue, SameValue, Throw, Value, R, X } from '#self';
 import { RequireType } from '#self';
-import { appendOperations, type OperationSlots } from './records.mts';
 
 /**
  * proposal-runtime-types #sec-canonicalizetype and #sec-gettypeobject
@@ -167,6 +168,7 @@ function canonicalize(t: TypeRecord, copies: CanonicalCopies): TypeRecord {
 }
 
 function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord {
+  if (t.Kind === 'any') return anyType;
   if (t.Kind === 'union' || t.Kind === 'intersection') {
     // Canonicalize the members, but take the ordering keys from the
     // completed source graph, independent of the entry point into a cycle.
@@ -406,7 +408,7 @@ function canonicalizeFields(t: TypeRecord, copies: CanonicalCopies): TypeRecord 
     if (typeof t.Extent === 'number' && t.Extent > 0 && isNeverRecord(Element)) {
       return neverType;
     }
-    return { Kind: 'array', Element, Extent: t.Extent };
+    return { Kind: 'array', Element, Extent: t.Extent, ...(!copies.forInterning && t.declared !== undefined && { declared: t.declared }) };
   }
   if (t.Kind === 'reference') {
     // A `ref` is a borrow of a location (references.md), so a reference to a
@@ -573,6 +575,14 @@ export function RegisterStampedClass(declaration: object, constructor: ObjectVal
   }
 }
 
+/** The definition of a class failed after its constructor was tied to it, so its declaration has no class. */
+export function ForgetClassConstructor(identity: object): void {
+  stampedClasses.delete(identity);
+  for (const { TypeRecord: record } of internTables.get(surroundingAgent.heapIdentity) ?? []) {
+    if (record.Kind === 'nominal' && record.DeclarationIdentity === identity) (record as { Constructor?: Value }).Constructor = undefined;
+  }
+}
+
 // A meet belongs to the META TYPE whose `meet` hook computed it, and so to the
 // program that declared that meta type: meta types are per agent
 // (`claimsForAgent`). This was one module-level map keyed by the members' display
@@ -642,7 +652,7 @@ export function NominalRecordsOf(declaration: object): TypeRecord[] {
 }
 
 /** Complete a forward nominal record without replacing an already published type object. */
-function completeNominalRecord(known: TypeRecord, supplied: TypeRecord): void {
+export function completeNominalRecord(known: TypeRecord, supplied: TypeRecord): void {
   if (known.Kind !== 'nominal' || supplied.Kind !== 'nominal') return;
   // A forward class summary has symbolic interface declarations. Publication
   // supplies the actual bindings; a missing identity is never a wildcard.
@@ -663,7 +673,7 @@ export function GetTypeObject(t: TypeRecord, realm?: { readonly Intrinsics: { re
   // A shared type object must never retain one contributor's storage origin.
   const copies: CanonicalCopies = new Map();
   copies.forInterning = true;
-  const canonical = canonicalize(t, copies);
+  const canonical = canonicalize(WithExactClasses(t), copies);
   // A bare NON-GENERIC class type IS its constructor.
   //
   // Not an application: `G.<8>` and `G.<2>` share a constructor and are
@@ -709,7 +719,7 @@ export function GetTypeObject(t: TypeRecord, realm?: { readonly Intrinsics: { re
     // STRUCTURAL identity, not mutual assignability: two records that denote the
     // same values may still carry different metadata claims, and interning them
     // together loses one.
-    if (SameTypeStructural(existing.TypeRecord, canonical)) {
+    if (SameTypeObject(existing.TypeRecord, canonical)) {
       // proposal-runtime-types: a class's type may be interned BEFORE the class
       // is initialized. A hoisted `type Alias = A;` resolves `A` through the
       // declaration (which #sec-compile-time-evaluability requires, since type

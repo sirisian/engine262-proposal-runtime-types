@@ -88,6 +88,10 @@ test.each([
   [
     "immutable alias",
     "const B=(x:uint8)=>x;const Alias=B;class C extends (Alias){}"
+  ],
+  [
+    "a value parameter of a type without constructors",
+    "class C<B: uint8> extends B{}"
   ]
 ])('boundary control (early): %s', (_name, source) => {
   expectStaticTypeError(source);
@@ -103,8 +107,8 @@ test.each([
     "const B=(x:uint8)=>x;function f(B){class C extends B{}}f(function(){});"
   ],
   [
-    "generic value shadow",
-    "const B=(x:uint8)=>x;class C<B: uint8> extends B{}"
+    "generic type shadow",
+    "const B=(x:uint8)=>x;class C<B: type> extends B{}"
   ],
   [
     "generic base",

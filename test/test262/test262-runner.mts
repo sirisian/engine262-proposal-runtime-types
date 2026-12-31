@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { join, resolve, relative } from 'node:path';
-import { createWriteStream, mkdirSync, writeFileSync } from 'node:fs';
+import {
+  createWriteStream, existsSync, mkdirSync, writeFileSync,
+} from 'node:fs';
 import {
   mkdir, opendir, readFile, stat,
 } from 'node:fs/promises';
@@ -38,6 +40,8 @@ const inputs = {
     return files;
   },
   AssertToBeFailedList: resolve(import.meta.dirname, 'failed'),
+  /** The tests that an engine feature changes on purpose. */
+  FailedListOfFeature: (feature: string) => resolve(import.meta.dirname, `failed-${feature}`),
   SkipList: resolve(import.meta.dirname, 'skip'),
   SlowList: resolve(import.meta.dirname, 'slow'),
   SlowListCI: resolve(import.meta.dirname, 'slow-ci'),
@@ -92,21 +96,33 @@ const workers = Array.from({ length: workersToStart }, (_, index) => createWorke
  */
 const workerHasPendingTask: boolean[] = new Array(workersToStart).fill(false);
 
+const engineFeatures = [...args.values['engine-features'] || []];
+
+/** The listed files whose entry ends in `[sloppy]`. Their strict variant passes. */
+const failsInSloppyModeOnly = new Set<string>();
+
 const [
   slowList,
   slowListCI,
   skipList,
   assertToBeFailedList,
+  ...failedListsOfFeatures
 ] = await Promise.all([
   readListPaths(inputs.SlowList, false, abort.signal),
   readListPaths(inputs.SlowListCI, true, abort.signal),
   readListPaths(inputs.SkipList, false, abort.signal),
   readListPaths(inputs.AssertToBeFailedList, false, abort.signal),
+  ...engineFeatures.map(inputs.FailedListOfFeature).filter((file) => existsSync(file)).map((file) => readListPaths(file, false, abort.signal)),
 ]);
+for (const list of failedListsOfFeatures) for (const file of list) assertToBeFailedList.add(file);
 
 if (outputStreams.AssertToBeFailedList) {
   outputStreams.AssertToBeFailedList.write('\n# Failed tests appended by --update-failed-tests\n');
 }
+
+/** Whether a list says that a test fails, in the mode it ran in. */
+const isToBeFailed = ({ file, flags }: { file: string, flags: string }) => assertToBeFailedList.has(file)
+  && !(failsInSloppyModeOnly.has(file) && flags.split(',').includes('strict'));
 
 /** This is for skipping the report of a test if it's variant (strict version) has already failed.  */
 const currentRunFailedTestFiles = new Set<string>();
@@ -295,8 +311,6 @@ reporter.onExit.promise.then(() => {
   }
 });
 
-const engineFeatures = [...args.values['engine-features'] || []];
-
 const promises = [];
 for await (const file of parsePositionals(args.positionals, true, abort.signal)) {
   if (visited.has(file) || /_FIXTURE|README\.md|\.py|\.map|\.mts/.test(file)) {
@@ -357,8 +371,13 @@ distributeTest();
 async function readListPaths(file: string, defaults: boolean, signal: AbortSignal) {
   const list = readList(file);
   const files = new Set<string>();
-  for await (const file of parsePositionals(list, defaults, signal)) {
+  const sloppy = list.filter((line) => line.endsWith(' [sloppy]')).map((line) => line.slice(0, -' [sloppy]'.length));
+  for await (const file of parsePositionals(list.filter((line) => !line.endsWith(' [sloppy]')), defaults, signal)) {
     files.add(relative(inputs.Test262TestsPath, file));
+  }
+  for await (const file of parsePositionals(sloppy, false, signal)) {
+    files.add(relative(inputs.Test262TestsPath, file));
+    failsInSloppyModeOnly.add(relative(inputs.Test262TestsPath, file));
   }
   return files;
 }
@@ -438,7 +457,7 @@ function createWorker(workerId: number) {
         workerHasPendingTask[workerId] = false;
         reporter.updateWorker(workerId, null);
         distributeTest();
-        if (assertToBeFailedList.has(message.file)) {
+        if (isToBeFailed(message)) {
           if (currentRunFailedTestFiles.has(message.file)) {
             return reporter.testFailed(message.testId);
           } else {
@@ -459,7 +478,7 @@ function createWorker(workerId: number) {
         workerHasPendingTask[workerId] = false;
         reporter.updateWorker(workerId, null);
         distributeTest();
-        if (assertToBeFailedList.has(message.file)) {
+        if (isToBeFailed(message)) {
           return reporter.assertFailedTestFails(message.testId);
         }
         if (currentRunFailedTestFiles.has(message.file)) {

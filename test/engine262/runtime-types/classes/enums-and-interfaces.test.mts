@@ -329,7 +329,7 @@ test('the enum rule does not weaken the operand rule or the enum\'s own identity
   expect(evaluated(`${C}String(C.One is int32);`)).toBe('true');
   expect(evaluated(`${C}String(C.toString(C.One));`)).toBe('One');
   // A switch over an enum still dispatches on the enumerators.
-  expect(evaluated(`${C}let r = "x"; switch (C.One) { case C.Zero: r = "z"; break; case C.One: r = "o"; break; } r;`)).toBe('o');
+  expect(evaluated(`${C}let r = "x"; function pick(c: C) { switch (c) { case C.Zero: r = "z"; break; case C.One: r = "o"; break; } } pick(C.One); r;`)).toBe('o');
 });
 
 // -- The underlying type may be any type ---------------------------------------
@@ -514,7 +514,7 @@ test('carrying the enum leaves the value usable as its underlying type', () => {
   expect(evaluated('enum S: string { A = "x" } type T = { s: S }; '
     + 'let o = JSON.parse.<T>(\'{"s":"x"}\'); String(o.s === S.A);')).toBe('true');
   expect(evaluated('enum S: string { A = "x", B = "y" } let r = "no"; '
-    + 'switch (S.B) { case S.A: r = "a"; break; case S.B: r = "b"; break; } r;')).toBe('b');
+    + 'function pick(s: S) { switch (s) { case S.A: r = "a"; break; case S.B: r = "b"; break; } } pick(S.B); r;')).toBe('b');
 });
 
 // -- An underlying type whose values carry their own identity -------------------

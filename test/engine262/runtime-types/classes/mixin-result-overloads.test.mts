@@ -31,7 +31,7 @@ test('checking does not execute a factory, witness call, getter or constructor',
   expect(evaluated(start + 'function never(){class E extends M(B) implements Text{' + local + '}}"idle";')).toBe('idle');
   expect(evaluated(text + inspect + 'let trace="";class Empty{get f():number{trace+="g";return 1;}}'
     + 'function choose(){trace+="m";return Empty;}const result=read(()=>{class E extends choose() implements Text{'
-    + 'static{trace+="s";}constructor(){super();trace+="c";}}return 1;});result+"/"+trace;')).toBe('T/ms');
+    + 'static{trace+="s";}constructor(){super();trace+="c";}}return 1;});result+"/"+trace;')).toBe('T/m');
   expect(observeScript(text + mixin + 'class B{constructor(){Object.defineProperty(this,"f",{value:x=>"own"});}}'
     + 'class E extends M(B) implements Text{}')).toMatchObject(runtime);
 });

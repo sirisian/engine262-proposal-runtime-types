@@ -237,15 +237,15 @@ test('typed and ordinary mapped positions across the Array materialization limit
     const a:[].<uint8>=[7];
     let ys=view(a);
     for(let i=0;i<33;i++)xs=double(xs);
-    for(let i=0;i<63;i++)ys=double(ys);
+    for(let i=0;i<52;i++)ys=double(ys);
     for(const seq of [xs,ys]){
       const q=seq.map(x=>Number(x)+1);
       out.push(String(q.length),q[0],q.at(-1),q.take(1)[0]);
       try{q.snapshot()}catch(e){out.push(e.name)}
     }
-    out.push(ys.map(x=>x).window(uint64(9223372036854775807),1).snapshot());
+    out.push(ys.map(x=>x).window(uint64(4503599627370495),1).snapshot());
   `);
-  expect(h.sample()).toEqual(['8589934592', 8, 8, 8, 'RangeError', '9223372036854775808', 8, 8, 8, 'RangeError', [7]]);
+  expect(h.sample()).toEqual(['8589934592', 8, 8, 8, 'RangeError', '4503599627370496', 8, 8, 8, 'RangeError', [7]]);
 });
 
 test('bulk replacement retires changed inputs and keeps an equal interior placement', () => {

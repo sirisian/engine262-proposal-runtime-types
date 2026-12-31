@@ -808,18 +808,12 @@
       }
     },
     {
-      "name": "delegation through a mutable global cannot promise its original yield type",
-      "source": "function* inner():string{yield \"s\";} function* g(){yield* inner();} const q:Generator.<string,undefined,void>=g(); \"ok\";",
+      "name": "delegation through a mutable global is checked as its values arrive",
+      "source": "function* inner():string{yield \"s\";} function* g(){yield* inner();} const q:Generator.<uint8,undefined,void>=g();globalThis.inner=function*(){yield 42;};let r=\"\";for(const n of q)r+=Reflect.typeOf(n);const p:Generator.<uint8,undefined,void>=g();globalThis.inner=function*(){yield \"s\";};try{for(const n of p)r+=n;}catch(e){r+=\"/\"+e.name;}r;",
       "expected": {
-        "completion": "throw",
-        "bodyEntered": false,
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_RETURN_CONTRACT",
-          "rule": "rt-return-contract",
-          "phase": "static",
-          "errorClass": "StaticTypeError"
-        }
+        "completion": "normal",
+        "bodyEntered": true,
+        "value": "uint.<8>/TypeError"
       }
     },
     {

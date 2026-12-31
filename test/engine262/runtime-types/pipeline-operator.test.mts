@@ -110,8 +110,12 @@ test('a test on the topic narrows it', () => {
   // binding in the same ternary failed identically, and `typeof %` was refused
   // a fact while `% is string` got one.
   expect(ok(`
-    function f(x: string | uint8): number { return x |> (typeof % === 'string' ? %.length : %); }
+    function f(x: string | uint8): number | uint8 { return x |> (typeof % === 'string' ? %.length : %); }
   `)).toBe(true);
+  // Each arm has the type of what the test left, as it has for a binding.
+  expect(ok(`
+    function f(x: string | uint8): number { return x |> (typeof % === 'string' ? %.length : %); }
+  `)).toBe(false);
   expect(ok(`
     class Shape {}
     class Circle extends Shape { radius: uint8 = 1; }

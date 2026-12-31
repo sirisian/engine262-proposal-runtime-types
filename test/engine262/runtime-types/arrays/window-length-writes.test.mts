@@ -57,11 +57,11 @@ test.each([
   ],
   [
     "span length read good",
-    "function f(w:Span.<uint8,2>){let n:uint64=w.length;}"
+    "function f(w:Span.<uint8,2>){let n:number=w.length;}"
   ],
   [
     "read through const ref",
-    "function f(w:Span.<uint8,2>){const ref n=w.length;let x:uint64=n;}"
+    "function f(w:Span.<uint8,2>){const ref n=w.length;let x:number=n;}"
   ]
 ])('%s remains valid', (_name, source) => {
   expect(ok(source)).toBe(true);

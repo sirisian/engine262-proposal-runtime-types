@@ -37,13 +37,15 @@ for (const { name, steps, limits } of corpus.cases) {
   });
 }
 
-const factory = 'class P<T:type>{constructor(v:string){}}export function make(){const C=class {};return(v:any)=>{const p:P.<C>=v;return p;};}';
-const rejectReplacement = 'const a=make(),b=make();const h={p:a("x")};function write(o:any){o.p=b("x");}write(h);let rejected=false;try{const p=h.p;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error("identity");';
+// The classes of two factories, since an inferred type compares the classes of one by their declaration (#sec-dependent-result-instantiation).
+const make = (name: string) => `export function ${name}(){const C=class {};return(v:any)=>{const p:P.<C>=v;return p;};}`;
+const factory = `class P<T:type>{constructor(v:string){}}${make('make')}${make('make2')}`;
+const rejectReplacement = 'const a=make(),b=make2();const h={p:a("x")};function write(o:any){o.p=b("x");}write(h);let rejected=false;try{const p=h.p;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error("identity");';
 for (const prefix of ['', 'await 0;']) {
   test(`Module exported expression converter (${prefix || 'sync'})`, async () => {
     const { observeModuleGraph } = await import('../module-observer.mts');
     const result = await observeModuleGraph({ dep: factory,
-      main: prefix + 'import {make} from "dep";' + rejectReplacement });
+      main: prefix + 'import {make,make2} from "dep";' + rejectReplacement });
     expect(result).toMatchObject({ status: 'fulfilled', bodyEntries: ['dep', 'main'] });
     expect(result.diagnostic).toBeUndefined();
   });
@@ -52,9 +54,9 @@ for (const prefix of ['', 'await 0;']) {
 test('Module re-exported expression converter', async () => {
   const { observeModuleGraph } = await import('../module-observer.mts');
   const result = await observeModuleGraph({
-    dep: factory.replace('const C=class {};', 'const C=(class Named{});const Alias=C;').replace('P.<C>=', 'P.<Alias>='),
-    bridge: 'export {make} from "dep";',
-    main: 'import {make} from "bridge";' + rejectReplacement,
+    dep: factory.replaceAll('const C=class {};', 'const C=(class Named{});const Alias=C;').replaceAll('P.<C>=', 'P.<Alias>='),
+    bridge: 'export {make,make2} from "dep";',
+    main: 'import {make,make2} from "bridge";' + rejectReplacement,
   });
   expect(result).toMatchObject({ status: 'fulfilled', bodyEntries: ['dep', 'bridge', 'main'] });
   expect(result.diagnostic).toBeUndefined();

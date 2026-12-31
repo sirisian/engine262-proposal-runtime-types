@@ -19,7 +19,8 @@ export function ContainsArguments(node: ParseNode): ParseNode.IdentifierReferenc
     case 'AsyncFunctionExpression':
       return null;
     default:
-      for (const value of Object.values(node)) {
+      for (const [key, value] of Object.entries(node)) {
+        if (key === 'parent') continue;
         // TODO(ts): This function does not accept a ParseNode[], when isArray(value), ContainsArguments should never return a result?
         if ((value?.type || Array.isArray(value))) {
           const maybe = ContainsArguments(value);

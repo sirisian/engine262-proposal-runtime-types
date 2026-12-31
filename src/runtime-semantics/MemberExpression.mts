@@ -3,13 +3,17 @@ import { Q, X } from '../completion.mts';
 import { OutOfRange } from '../utils/language.mts';
 import { StringValue } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { ReadsTypeMember } from '../type-system/check.mts';
+import { TypeObjectOfDenotation } from '../type-system/intern.mts';
 import { DereferenceReferenceValue } from '../abstract-ops/reference-operations.mts';
 import {
   EvaluatePropertyAccessWithExpressionKey,
   EvaluatePropertyAccessWithIdentifierKey,
 } from './all.mts';
-import { EnsureCompletion, EvaluateResultValue, RetainPropertyReceiver, GetValue, MakePrivateReference } from '#self';
-import type { PlainEvaluator, ReferenceRecord } from '#self';
+import {
+  EnsureCompletion, EvaluateResultValue, RetainPropertyReceiver, GetValue, MakePrivateReference, ReferenceRecord, surroundingAgent,
+} from '#self';
+import type { PlainEvaluator } from '#self';
 
 /** https://tc39.es/ecma262/#sec-property-accessors-runtime-semantics-evaluation */
 //   MemberExpression : MemberExpression `[` Expression `]`
@@ -32,7 +36,8 @@ function* Evaluate_MemberExpression_Expression({ strict, MemberExpression, Expre
 /** https://tc39.es/ecma262/#sec-property-accessors-runtime-semantics-evaluation */
 //   MemberExpression : MemberExpression `.` IdentifierName
 //   CallExpression : CallExpression `.` IdentifierName
-function* Evaluate_MemberExpression_IdentifierName({ strict, MemberExpression, IdentifierName }: ParseNode.MemberExpression): PlainEvaluator<ReferenceRecord> {
+function* Evaluate_MemberExpression_IdentifierName(node: ParseNode.MemberExpression): PlainEvaluator<ReferenceRecord> {
+  const { strict, MemberExpression, IdentifierName } = node;
   // 1. Let baseReference be the result of evaluating |MemberExpression|.
   const baseResult = EnsureCompletion(yield* EvaluateResultValue(MemberExpression));
   if (baseResult.Type !== 'normal') return baseResult;
@@ -43,6 +48,11 @@ function* Evaluate_MemberExpression_IdentifierName({ strict, MemberExpression, I
   // 3. If the code matched by this |MemberExpression| is strict mode code, let strict be true; else let strict be false.
   // 4. Return ! EvaluatePropertyAccessWithIdentifierKey(baseValue, |IdentifierName|, strict).
   const reference = X(EvaluatePropertyAccessWithIdentifierKey(baseValue, IdentifierName!, strict));
+  // proposal-runtime-types #sec-layout-properties: a value typed `type` answers
+  // for its type, where a class can have a static member of the same name.
+  if (ReadsTypeMember(node) && TypeObjectOfDenotation(baseValue)) {
+    return new ReferenceRecord({ ...reference, Base: surroundingAgent.intrinsic('%Type.prototype%'), ThisValue: baseValue });
+  }
   return RetainPropertyReceiver(baseResult, reference);
 }
 

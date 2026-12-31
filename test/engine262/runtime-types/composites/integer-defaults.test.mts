@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, observeScript } from '../harness.mts';
+import { evaluated, expectStaticTypeError, observeScript } from '../harness.mts';
 
 const wide = '9007199254740993';
 const rounded = '9007199254740992';
@@ -92,14 +92,15 @@ test('Number-producing boundaries discard the digits, an inlinable constant reta
   `)).toBe(`${rounded},${wide},${rounded},${rounded},${wide}`);
 });
 
-test('explicit conversions and function type parameters retain their wrapping policy', () => {
+test('only an explicit conversion reduces a default to its type', () => {
   expect(evaluated(`
-    type F = (x: uint8 = ${wide}) => uint8;
+    type F = (x: uint8 = uint8(${wide})) => uint8;
     const f: F = (x: uint8): uint8 => x;
     type R = [uint8 = ${wide} := uint8, uint8 = uint8(${wide}), uint64 = uint64(${wide})];
     const r: R = [];
     [f(), r[0], r[1], r[2]].map(String).join(",");
   `)).toBe(`1,1,1,${wide}`);
+  expectStaticTypeError(`type F = (x: uint8 = ${wide}) => uint8;`);
 });
 
 test('union admission respects exact membership, integer rank and a Number arm', () => {
@@ -234,7 +235,7 @@ test('an expanded tuple uses its declaring constant even under a shadowing const
 
 test('reflection rebuilds a function type from its converted parameter defaults', () => {
   expect(evaluated(`
-    type F = (x: uint64 = ${wide}, y: uint8 = 300) => void;
+    type F = (x: uint64 = ${wide}, y: uint8 = uint8(300)) => void;
     const r = Reflect.getReflection(F);
     const p = r.signatures[0].parameters;
     [p[0].initial, p[1].initial, p[0].hasDefault, Reflect.makeType(r) === F].map(String).join(",");

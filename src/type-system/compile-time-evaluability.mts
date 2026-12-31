@@ -1,6 +1,7 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { IsThreadingGlobal } from './fragment-library.mts';
 import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
+import { DeclaredPatternBindings, PatternBindingNames, PatternScopeOf, type PatternBindingNode } from './pattern-scopes.mts';
 
 /**
  * proposal-runtime-types #sec-iscompiletimeevaluable, the BINDING half.
@@ -44,6 +45,7 @@ import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
 export type BindingDeclaration =
   | { readonly kind: 'const', readonly node: ParseNode, readonly initializer: ParseNode | null }
   | { readonly kind: 'function', readonly node: ParseNode }
+  | { readonly kind: 'pattern', readonly node: PatternBindingNode }
   | { readonly kind: 'let' | 'var' | 'parameter' | 'catch' | 'import' | 'class' | 'type' | 'type-parameter', readonly node: ParseNode };
 
 const FUNCTION_DECLARATIONS = new Set([
@@ -101,6 +103,15 @@ function unwrapExport(item: AnyNode): AnyNode {
   return item;
 }
 
+/** A name that the pattern of an `is` or of a `match` clause binds (#sec-is-pattern). */
+function patternBinding(sites: readonly { readonly Pattern?: ParseNode.MatchPattern | null }[], name: string): BindingDeclaration | undefined {
+  for (const site of sites) {
+    const found = PatternBindingNames(site.Pattern ?? null).find((binding) => binding.Name === name);
+    if (found) return { kind: 'pattern', node: found.Node };
+  }
+  return undefined;
+}
+
 /** A declaration of _name_ among the items of one statement list. */
 // Round 5 follow-up, Q19: the source tree does not change while it is checked,
 // so a statement list's answer for a name, and a resolution's static walk, are
@@ -124,14 +135,15 @@ function declarationInListUncached(items: readonly unknown[], name: string): Bin
     if (!isNode(raw)) continue;
     const item = unwrapExport(raw);
     switch (item.type) {
-      case 'LexicalDeclaration': {
+      case 'LexicalDeclaration': case 'UsingDeclaration': case 'AwaitUsingDeclaration': {
         for (const binding of (item.BindingList as readonly AnyNode[] | undefined) ?? []) {
           if (!boundNamesOf(binding.BindingIdentifier ?? binding.BindingPattern).includes(name)) continue;
           if (item.LetOrConst === 'const') {
             return {
               kind: 'const',
               node: binding,
-              initializer: binding.BindingIdentifier ? (binding.Initializer as ParseNode | null | undefined) ?? null : null,
+              initializer: binding.BindingIdentifier ? (binding.Initializer as ParseNode | null | undefined)
+                ?? (binding.TypedInitializer as ParseNode.TypedInitializer | null | undefined)?.AssignmentExpression ?? null : null,
             };
           }
           return { kind: 'let', node: binding };
@@ -157,6 +169,10 @@ function declarationInListUncached(items: readonly unknown[], name: string): Bin
         if (TYPE_DECLARATIONS.has(item.type) && !item.Partial && (item.BindingIdentifier as { name?: string } | null)?.name === name) {
           return { kind: 'type', node: item };
         }
+        {
+          const bound = patternBinding(DeclaredPatternBindings(item), name);
+          if (bound) return bound;
+        }
     }
   }
   return undefined;
@@ -174,13 +190,21 @@ function declarationInListUncached(items: readonly unknown[], name: string): Bin
  */
 const hoistedVarsByRoot = new WeakMap<object, Map<string, AnyNode>>();
 
+/** Code within a body that has `var` declarations of its own, though no parameters (#sec-do-expressions). */
+const ownsVars = (node: AnyNode): boolean => node.type === 'ConstantExpression' || node.type === 'ClassStaticBlock' || node.type === 'DoExpression' && node.star === true;
+
 function collectHoistedVars(root: unknown, into: Map<string, AnyNode>): void {
   if (Array.isArray(root)) {
     for (const r of root) collectHoistedVars(r, into);
     return;
   }
   if (!isNode(root)) return;
-  if (isFunctionLike(root)) return;
+  if (isFunctionLike(root) || ownsVars(root)) return;
+  // A field's initializer is code of its own, and its name is not.
+  if (root.type === 'FieldDefinition') {
+    collectHoistedVars(root.ClassElementName, into);
+    return;
+  }
   if (root.type === 'VariableStatement' || root.type === 'VariableDeclaration') {
     for (const name of boundNamesOf(root)) if (!into.has(name)) into.set(name, root);
   }
@@ -249,6 +273,9 @@ function resolveBindingDeclarationWalk(reference: ParseNode, name: string,
   additionalTypeParameter: (scope: ParseNode, name: string) => boolean): BindingDeclaration | undefined {
   let child: ParseNode = reference;
   for (let at = (reference as { parent?: ParseNode }).parent as AnyNode | undefined; at; child = at, at = at.parent as AnyNode | undefined) {
+    const matched = patternBinding(PatternScopeOf(child), name)
+      ?? (at.type === 'MatchClause' || at.type === 'IsExpression' && child === at.Pattern ? patternBinding([at], name) : undefined);
+    if (matched) return matched;
     for (const key of Object.keys(at)) {
       if (skipKey(key)) continue;
       const value = at[key];
@@ -308,12 +335,24 @@ function resolveBindingDeclarationWalk(reference: ParseNode, name: string,
     if ((at.type === 'ClassExpression') && (at.BindingIdentifier as { name?: string } | null)?.name === name) {
       return { kind: 'class', node: at };
     }
-    if (at.type === 'Script' || at.type === 'Module') {
-      const hoisted = hoistedVarIn(at, name);
+    const within = at.type === 'Script' || at.type === 'Module' ? at
+      : at.type === 'ConstantExpression' ? at.Block
+        : at.type === 'ClassStaticBlock' ? at.ClassStaticBlockBody
+          : at.type === 'DoExpression' && at.star ? at.GeneratorBody
+            : at.type === 'FieldDefinition' && child === at.Initializer ? child : undefined;
+    if (within) {
+      const hoisted = hoistedVarIn(within, name);
       if (hoisted) return { kind: 'var', node: hoisted };
     }
   }
   return undefined;
+}
+
+/** The declaration of a name at the top of a Script. */
+export function ScriptBindingDeclaration(script: ParseNode.Script, name: string): BindingDeclaration | undefined {
+  const declared = declarationInList(script.ScriptBody?.StatementList ?? [], name);
+  const hoisted = declared ? undefined : hoistedVarIn(script, name);
+  return declared ?? (hoisted && { kind: 'var', node: hoisted });
 }
 
 /** Resolve a linked module's local binding without reading its value. */

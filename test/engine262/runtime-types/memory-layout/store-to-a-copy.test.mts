@@ -471,8 +471,8 @@ test('an arithmetic exception in an unread copy remains catchable', () => {
     expect(evaluated(defs + 'function run(k:int8){const p=seed;try{' + call + ';}catch(e){return e.name;}}run(0);'), call).toBe('RangeError');
   }
   for (const operation of ['+=', '/=']) {
-    const mixed = 'value class V{n:number=8;m():void{this.n' + operation + '2n;}} const seed:V=new V(); ';
-    expect(evaluated(mixed + 'function run(){const p=seed;try{p.m();}catch(e){return e.name;}}run();')).toBe('TypeError');
+    const mixed = 'value class V{n:number=8;m(k:any):void{this.n' + operation + 'k;}} const seed:V=new V(); ';
+    expect(evaluated(mixed + 'function run(){const p=seed;try{p.m(2n);}catch(e){return e.name;}}run();')).toBe('TypeError');
   }
   lost(defs + 'function run(){const p=seed;p.half();}');
   lost('value class P{n:float32=8;m(k:float32):void{this.n/=k;}}const seed:P=new P();function run(){const p=seed;p.m(0);}');

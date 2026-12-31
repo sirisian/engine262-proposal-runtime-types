@@ -44,26 +44,6 @@ import {
   surroundingAgent,
 } from '#self';
 
-/**
- * proposal-runtime-types #index-type: the type EVERY count a CONTAINER reports
- * carries - an array's `length`, `capacity`, index and view length, and a `Map`'s
- * or `Set`'s `size`. Named once so the width is stated in one place.
- *
- * This is the RUNTIME's record, attached to the values the intrinsics answer
- * with; the CHECKER's is `indexTypeRecord()` in `type-system/index-type.mts`.
- * The two are structurally identical, and are kept honest by
- * `collections/size-and-counts.test.mts`, which asserts a count read at run
- * time has the type the checker gave it.
- *
- * They are separate because this one is FROZEN and allocated once, where the
- * checker builds a fresh record per call as it does for every other type it
- * compares. Merging them is possible - `index-type.mts` could re-export this,
- * the import direction being the safe one - but it would hand frozen records to
- * a walk that has not been audited for mutation, so the duplication is
- * deliberate rather than accidental.
- */
-export const INDEX_TYPE = Object.freeze({ Kind: 'primitive', Name: 'uint', Arguments: [64] }) as unknown as never;
-
 let createStringValue: (value: string) => JSStringValue; // set by static block in StringValue for privileged access to constructor
 // proposal-runtime-types (Capability B): privileged factory for a String value carrying an inferred Type Record, set by the StringValue static block.
 let createTypedStringValue: (value: string, typeRecord: unknown) => JSStringValue;
@@ -383,6 +363,7 @@ export function TypedSymbol(description: JSStringValue | UndefinedValue, typeRec
 
 /** https://tc39.es/ecma262/#sec-ecmascript-language-types-symbol-type */
 export const wellKnownSymbols = {
+  asyncDispose: new SymbolValue(Value('Symbol.asyncDispose')),
   asyncIterator: new SymbolValue(Value('Symbol.asyncIterator')),
   /**
    * proposal-runtime-types (pattern matching, `sec-composite-custommatcher`).
@@ -1261,11 +1242,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
       const spanBacking = ArraySpanBackingOf(this as unknown as object);
       if (spanBacking !== undefined) {
         if (P.stringValue() === 'length') {
-          // #index-type: a window's length is a count and reads at the index
-          // type, as an owned array's does. It read as a plain Number, so the
-          // one type that is supposed to describe EVERY count described two of
-          // the five places a count comes from.
-          return new TypedNumberValue(ArraySpanLength(spanBacking), INDEX_TYPE);
+          return Value(ArraySpanLength(spanBacking));
         }
         const index = Number(P.stringValue());
         if (String(index) === P.stringValue()) {
@@ -1280,7 +1257,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
       const viewBacking = ArrayViewBackingOf(this as unknown as object);
       if (viewBacking !== undefined) {
         if (P.stringValue() === 'length') {
-          return new TypedNumberValue(ArrayViewLength(viewBacking), INDEX_TYPE);
+          return Value(ArrayViewLength(viewBacking));
         }
         const index = Number(P.stringValue());
         if (String(index) === P.stringValue()) {
@@ -1291,19 +1268,6 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
     const completion = EnsureCompletion(yield* OrdinaryGet(this as unknown as OrdinaryObject, P, Receiver));
     if (completion.Type !== 'normal') return completion;
     const result = completion.Value;
-    // proposal-runtime-types (spec sec-array-defaults-and-stores): "`length` is
-    // the index type (`uint64`) for a typed array or tuple.
-    // The STORED length stays a plain Number, because the array exotic object's
-    // own [[DefineOwnProperty]] asserts that it is one and ArraySetLength
-    // computes with it; what the clause constrains is the value a read yields,
-    // so the typing is applied at the read.
-    if (surroundingAgent.feature('runtime-types')
-        && ((this as { TypedElement?: unknown }).TypedElement !== undefined
-          || (this as { TypedTuple?: unknown }).TypedTuple !== undefined)
-        && P instanceof JSStringValue && P.stringValue() === 'length'
-        && result instanceof NumberValue) {
-      return new TypedNumberValue(R(result) as number, INDEX_TYPE);
-    }
     // proposal-runtime-types errorhandling.md: "an ARRAY ACCESS OUT OF BOUNDS is
     // a `RangeError`, from the bounds checks the array sections describe", and
     // README's Bounds Checks: "indexed access into a typed array is
@@ -1322,20 +1286,19 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
       if (typed.TypedElement !== undefined || typed.TypedExtent !== undefined) {
         const text = P.stringValue();
         const index = Number(text);
-        if (String(index) === text && Number.isInteger(index)) {
+        // -1, 0.5 and NaN are positions of no array.
+        if (String(index) === text) {
           // An Array's own length is a data property. A scalar load observes
           // its bounds test, not every change in the number of other slots.
           const direct = collectArrayBounds(this);
           const lengthValue = direct
             ? this.properties.get(Value('length'))!.Value!
             : Q(yield* OrdinaryGet(this, Value('length'), this));
-          const len = lengthValue instanceof NumberValue
-            ? R(lengthValue)
-            : (isTypedNumber(lengthValue) ? Number(lengthValue.numberValue()) : undefined); // eslint-disable-line @engine262/mathematical-value -- R asserts instanceof NumberValue, which a typed number is not
-          if (typeof len === 'number' && (index < 0 || index >= len)) {
+          const len = R(lengthValue as NumberValue);
+          if (!Number.isInteger(index) || index < 0 || index >= len) {
             // A caught RangeError can recover on growth. In-range dense
             // elements are already covered by the position's removal.
-            if (direct && index >= 0) read(this, index, 'bounds');
+            if (direct && Number.isInteger(index) && index >= 0) read(this, index, 'bounds');
             return Throw.RangeError('$1 is out of range for $2', P, Value('the array'));
           }
         }

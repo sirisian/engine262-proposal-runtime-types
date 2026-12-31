@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, ok, expectStaticTypeError, expectThrownKind } from '../harness.mts';
+import { evaluated, ok, expectStaticTypeError } from '../harness.mts';
 
 /**
  * ITERATION AND THE REMAINING MEMBERS.
@@ -240,15 +240,16 @@ test('a range counter retains its numeric type alongside its bound', () => {
 
 test('a destructuring head uses the inner iterator, including replacements', () => {
   // #sec-static-iteration-contribution. Both a Map entry and a mutable
-  // tuple have replaceable iterators. Their storage cannot type the head.
+  // tuple have replaceable iterators. Unless this source replaces one, what
+  // they hold types the head.
   const entries = `${M} m.set("key", 5); `;
   const loop = 'for (const [k, v] of m) { let x: uint8 = k; String(x); }';
-  expect(ok(`${M}${loop}`)).toBe(true);
-  expectThrownKind(entries + loop, 'TypeError');
+  expectStaticTypeError(`${M}${loop}`);
+  expectStaticTypeError(entries + loop);
   expect(evaluated(entries + 'Array.prototype[Symbol.iterator] = function* () { yield 7; }; ' + loop)).toBe('7');
   const tuples = 'let a: [].<[uint8, string]> = [[7, "s"]]; ';
   const read = 'for (const [n, s2] of a) { let x: string = n; x; }';
-  expect(evaluated(tuples + read)).toBe('7');
+  expectStaticTypeError(tuples + read);
   expect(evaluated(tuples + 'a[0][Symbol.iterator] = function* () { yield "custom"; }; ' + read)).toBe('custom');
 });
 
@@ -260,11 +261,13 @@ test('destructuring an immutable tuple in a loop retains each position', () => {
 });
 
 test('a spread uses its iteration contract and checks unknown values at the boundary', () => {
-  // #sec-static-iteration-contribution: replaceable iteration cannot be
-  // inferred from indexed storage or a collection's element argument.
-  // The unknown values reach RequireType, including its numeric-to-text rule.
-  expect(evaluated('let a: [].<uint8> = [1,2,3]; let b: [].<string> = [...a]; String(typeof b[0]) + ":" + b.join(",");')).toBe('string:1,2,3');
-  expect(evaluated(`${S} s.add(1); let b: [].<string> = [...s]; String(typeof b[0]);`)).toBe('string');
+  // #sec-static-iteration-contribution: an array and a collection give what
+  // they hold, unless this source replaces an iterator.
+  expectStaticTypeError('let a: [].<uint8> = [1,2,3]; let b: [].<string> = [...a];');
+  expectStaticTypeError(`${S} let b: [].<string> = [...s];`);
+  expect(evaluated('let a: [].<uint8> = [1]; a[Symbol.iterator] = function* () { yield "x"; }; let b: [].<string> = [...a]; b.join();')).toBe('x');
+  // Unknown values reach RequireType, including its numeric-to-text rule.
+  expect(evaluated('let a: any = [1,2,3]; let b: [].<string> = [...a]; String(typeof b[0]) + ":" + b.join(",");')).toBe('string:1,2,3');
   expect(ok('let a: [].<string> = ["wrong"]; let b: [].<uint8> = [...a];')).toBe(false);
   // A declared iterator result supplies a static contribution.
   expectStaticTypeError('function f(a: Iterable.<uint8>) { let b: [].<string> = [...a]; }');

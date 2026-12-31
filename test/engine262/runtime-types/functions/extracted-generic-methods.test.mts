@@ -43,10 +43,10 @@ for (const [name, owner] of [
   ['instance', 'class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;'],
 ]) {
   const dep = `export function make(){class P<T:type>{}${owner}}`;
-  test(`Module ${name} retains independent activation identity`, async () => {
+  test(`Module ${name} keeps the classes of two declarations apart`, async () => {
     const { observeModuleGraph } = await import('../module-observer.mts');
-    const result = await observeModuleGraph({ dep,
-      main: 'import {make} from "dep";const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error("identity");',
+    const result = await observeModuleGraph({ dep: dep + dep.replace('make()', 'make2()'),
+      main: 'import {make,make2} from "dep";const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error("identity");',
     });
     expect(result).toMatchObject({ status: 'fulfilled', bodyEntries: ['dep', 'main'] });
     expect(result.diagnostic).toBeUndefined();

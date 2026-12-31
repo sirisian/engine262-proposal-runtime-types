@@ -2,6 +2,7 @@ import { ObjectValue, Value, type JSStringValue, type SymbolValue } from '../val
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { Realm } from '../execution-context/Realm.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
+import { IsLexicalDeclaration } from './resource-declarations.mts';
 
 /** Read engine-owned data without invoking an accessor or exotic operation. */
 export function intrinsicData(object: Value, key: JSStringValue | SymbolValue): Value | undefined {
@@ -37,28 +38,22 @@ function childNodes(node: ParseNode): ParseNode[] {
   return out;
 }
 
-/**
- * A deliberately bounded effect screen for intrinsic-origin proofs. Inspect
- * local function/class bodies, but never execute them. Unknown calls, property
- * reads, reflective writes, eval, imports, and dynamic lookup can replace a
- * dependency and therefore defeat this proof. This is not an IC guard: a
- * run-time guard could not justify an irrevocable Early Error.
- *
- * The screen is bounded in two further ways (Round 1 of the early-error
- * survey, Q4), each a consequence of what the proof is FOR. #sec-typed-promise-
- * executors: the proof defers "where user code ... may replace the constructor
- * BEFORE THE SELECTED CONSTRUCTION", so with _at_ given, only what can run
- * before it counts: the top-level statements up to and including its own, and
- * a hoisted function's body only where a counted region names the function.
- * And an operation whose every operand is a literal or a binding of one plain
- * primitive type runs no user code - #sec-primitive-operator-declarations
- * refuses a block for a type's own pair - so it does not count either; before
- * this, `q + q` at `uint8` anywhere in a file stood every proof in it down.
- */
-export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode: (node: ParseNode) => boolean = () => false, at?: ParseNode,
-  safeAnnotation?: (node: ParseNode.TypeAnnotation) => boolean, capturedName?: string): boolean {
-  const nodes: ParseNode[] = [];
+interface SourceScan {
+  readonly nodes: readonly ParseNode[];
   /** The top-level item a node lies in, and the hoisted function declarations it lies inside. */
+  readonly placement: ReadonlyMap<ParseNode, { readonly item: number, readonly declarations: readonly ParseNode[] }>;
+  readonly definitions: ReadonlyMap<string, ParseNode>;
+  readonly functionDeclarations: ReadonlyMap<string, readonly ParseNode[]>;
+  readonly ambiguous: ReadonlySet<string>;
+  readonly mutated: ReadonlySet<string>;
+}
+const scans = new WeakMap<ParseNode, SourceScan>();
+
+/** What a source text holds, which every proof about it starts from. */
+function scanOf(root: ParseNode): SourceScan {
+  const known = scans.get(root);
+  if (known) return known;
+  const nodes: ParseNode[] = [];
   const placement = new Map<ParseNode, { item: number, declarations: readonly ParseNode[] }>();
   const visit = (value: unknown, item: number, declarations: readonly ParseNode[]): void => {
     if (!value || typeof value !== 'object') return;
@@ -88,10 +83,6 @@ export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode:
   } else {
     visit(root, 0, []);
   }
-  const unwrap = (node: ParseNode): ParseNode => {
-    while (node.type === 'ParenthesizedExpression' || node.type === 'TypeArgumentsExpression') node = node.Expression;
-    return node;
-  };
   const definitions = new Map<string, ParseNode>();
   const functionDeclarations = new Map<string, ParseNode[]>();
   const ambiguous = new Set<string>();
@@ -112,6 +103,38 @@ export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode:
       if (target.type === 'IdentifierReference') mutated.add(target.name);
     }
   }
+  const scan = { nodes, placement, definitions, functionDeclarations, ambiguous, mutated };
+  scans.set(root, scan);
+  return scan;
+}
+const unwrap = (node: ParseNode): ParseNode => {
+  while (node.type === 'ParenthesizedExpression' || node.type === 'TypeArgumentsExpression') node = node.Expression;
+  return node;
+};
+
+/**
+ * A deliberately bounded effect screen for intrinsic-origin proofs. Inspect
+ * local function/class bodies, but never execute them. Unknown calls, property
+ * reads, reflective writes, eval, imports, and dynamic lookup can replace a
+ * dependency and therefore defeat this proof. This is not an IC guard: a
+ * run-time guard could not justify an irrevocable Early Error.
+ *
+ * The screen is bounded in two further ways (Round 1 of the early-error
+ * survey, Q4), each a consequence of what the proof is FOR. #sec-typed-promise-
+ * executors: the proof defers "where user code ... may replace the constructor
+ * BEFORE THE SELECTED CONSTRUCTION", so with _at_ given, only what can run
+ * before it counts: the top-level statements up to and including its own, and
+ * a hoisted function's body only where a counted region names the function.
+ * And an operation whose every operand is a literal or a binding of one plain
+ * primitive type runs no user code - #sec-primitive-operator-declarations
+ * refuses a block for a type's own pair - so it does not count either; before
+ * this, `q + q` at `uint8` anywhere in a file stood every proof in it down.
+ */
+export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode: (node: ParseNode) => boolean = () => false, at?: ParseNode,
+  safeAnnotation?: (node: ParseNode.TypeAnnotation) => boolean, capturedName?: string): boolean {
+  const {
+    nodes, placement, definitions, functionDeclarations, ambiguous, mutated,
+  } = scanOf(root);
 
   // ---- the evaluation prefix ----------------------------------------------
   // What can run before _at_: with no _at_, everything, as before. Otherwise
@@ -142,7 +165,7 @@ export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode:
         laterInCaptureLists.clear();
         break;
       }
-      const list: readonly ParseNode[] | undefined = node.parent.type === 'LexicalDeclaration' ? node.parent.BindingList
+      const list: readonly ParseNode[] | undefined = IsLexicalDeclaration(node.parent) ? node.parent.BindingList
         : node.parent.type === 'Block' ? node.parent.StatementList : undefined;
       const index = list?.indexOf(node) ?? -1;
       if (list && index >= 0) for (const later of list.slice(index + 1)) laterInCaptureLists.add(later);

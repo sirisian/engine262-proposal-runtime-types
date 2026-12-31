@@ -14,6 +14,7 @@ import {
   type PropertyKeyValue,
 } from '../value.mts';
 import { type GCMarker } from '../host-defined/engine.mts';
+import type { DisposableResourceRecord } from '../abstract-ops/disposable-operations.mts';
 import {
   NormalCompletion, Q, X,
   type ValueEvaluator,
@@ -316,6 +317,9 @@ interface ModuleEnvironmentBinding extends DeclarativeEnvironmentBinding {
 export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
   readonly bindings = new JSStringMap<DeclarativeEnvironmentBinding>();
 
+  /** https://tc39.es/ecma262/#table-additional-fields-of-declarative-environment-records */
+  readonly DisposableResourceStack: DisposableResourceRecord[] = [];
+
   /** https://tc39.es/ecma262/#sec-declarative-environment-records-hasbinding-n */
   * HasBinding(N: JSStringValue) {
     read(this, N);
@@ -523,6 +527,10 @@ export class DeclarativeEnvironmentRecord extends EnvironmentRecord {
   override mark(m: GCMarker) {
     super.mark(m);
     m(this.bindings);
+    for (const resource of this.DisposableResourceStack) {
+      m(resource.ResourceValue);
+      m(resource.DisposeMethod);
+    }
   }
 }
 

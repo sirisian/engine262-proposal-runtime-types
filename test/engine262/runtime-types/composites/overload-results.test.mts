@@ -90,7 +90,7 @@ for (const [suffix, code] of [
   ['const a:boolean=v;', 'RT_ASSIGNABILITY'],
   ['const b:string=v;', 'RT_ASSIGNABILITY'],
   ['const c:uint8=v;', 'RT_ASSIGNABILITY'],
-  ['String(v.length);', 'RT_UNDECLARED_MEMBER'],
+  ['const one:uint8=1;String(v.length);', 'RT_UNDECLARED_MEMBER'],
   ['function g(a:boolean):string{return "b";}function g(a:string):string{return "s";}g(v);', 'RT_CALL_ARGUMENT'],
 ]) {
   test(`an unguarded later use needs the whole result for ${suffix}`, () => {

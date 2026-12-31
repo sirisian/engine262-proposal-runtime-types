@@ -28,7 +28,7 @@ export function* Evaluate_SuperCall({ Arguments }: ParseNode.SuperCall) {
   const func = X(GetSuperConstructor());
   // 4. Let argList be ? ArgumentListEvaluation of Arguments.
   const numbers = ArgumentNumbers(Arguments);
-  const argList = Q(yield* ArgumentListEvaluation(Arguments, undefined, numbers.spread));
+  const argList = Q(yield* ArgumentListEvaluation(Arguments, undefined, numbers.spread, false, func));
   // 5. If IsConstructor(func) is false, throw a TypeError exception.
   if (!IsConstructor(func)) {
     return Throw.TypeError('super ($1) is not a constructor', func);

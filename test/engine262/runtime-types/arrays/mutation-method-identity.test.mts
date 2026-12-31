@@ -11,10 +11,11 @@ for (const name of ['push', 'unshift']) {
     expectStaticTypeError(`if (false) { let a:[].<uint8>=[]; a.${name}(1, "bad"); }`);
   });
 
-  test(`${name} leaves unresolved receivers to the runtime store boundary`, () => {
-    // A reassigned `let` is not an origin (#sec-function-types), so its receiver is unresolved.
-    expect(ok(`if (false) { let a:[].<uint8>=[]; a = []; a.${name}("bad"); }`)).toBe(true);
-    expectThrownKind(`let a:[].<uint8>=[]; a = []; a.${name}("bad");`, 'TypeError');
+  test(`${name} takes the signature of the array's type, and an erased receiver keeps the runtime store boundary`, () => {
+    // A reassigned `let` is no origin that proves the method (#sec-function-types). Its type still gives the signature.
+    expectStaticTypeError(`if (false) { let a:[].<uint8>=[]; a = []; a.${name}("bad"); }`);
+    expect(ok(`if (false) { let a:any=[]; a.${name}("bad"); }`)).toBe(true);
+    expectThrownKind(`let a:[].<uint8>=[]; const b:any=a; b.${name}("bad");`, 'TypeError');
   });
 
   test(`${name} does not impose an intrinsic signature on a replacement`, () => {

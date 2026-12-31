@@ -9,6 +9,28 @@ function pendingConstructionArgument(argument: TypeRecord | number): boolean {
 }
 
 /**
+ * #sec-incomplete-nominal-ancestry: whether an instance of one class type may
+ * be an instance of the other because a superclass on the way is not known.
+ */
+export function MayShareInstances(a: TypeRecord, b: TypeRecord): boolean {
+  const mayExtend = (source: TypeRecord, target: TypeRecord): boolean => {
+    const visited = new Set<TypeRecord>();
+    let pending = false;
+    for (let current: TypeRecord | undefined = source; current?.Kind === 'nominal' && !visited.has(current); current = current.Base) {
+      visited.add(current);
+      if (target.Kind === 'nominal' && current.Declaration === target.Declaration && current.DeclarationIdentity === target.DeclarationIdentity) {
+        // An application that is known has the arguments it has.
+        return pending && target.Arguments.length > 0 || current.Arguments.some(pendingConstructionArgument);
+      }
+      pending ||= !!current.PendingHeritageArguments;
+      if (current.UnresolvedHeritage && !current.Base) return true;
+    }
+    return false;
+  };
+  return mayExtend(a, b) || mayExtend(b, a);
+}
+
+/**
  * Evidence for a receiving judgment, not an extension of IsAssignable.
  * A missing superclass origin is not a known end of the superclass chain.
  * Unknown evidence must retain runtime admission and cannot license elision.

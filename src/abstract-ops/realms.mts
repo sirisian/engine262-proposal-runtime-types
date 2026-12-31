@@ -19,6 +19,7 @@ interface Intrinsics_Table6 {
   '%AggregateError%': FunctionObject;
   /** proposal-runtime-types #sec-type-errors: a DECIDABLE type violation. */
   '%StaticTypeError%': FunctionObject;
+  '%AsyncDisposableStack%': FunctionObject;
   '%Array%': FunctionObject;
   '%ArrayBuffer%': FunctionObject;
   '%ArrayIteratorPrototype%': ObjectValue;
@@ -42,6 +43,7 @@ interface Intrinsics_Table6 {
   '%Boolean%': FunctionObject;
   '%DataView%': FunctionObject;
   '%Date%': FunctionObject;
+  '%DisposableStack%': FunctionObject;
   '%decodeURI%': FunctionObject;
   '%decodeURIComponent%': FunctionObject;
   '%encodeURI%': FunctionObject;
@@ -85,6 +87,7 @@ interface Intrinsics_Table6 {
   '%String%': FunctionObject;
   '%StringIteratorPrototype%': ObjectValue;
   '%Symbol%': FunctionObject;
+  '%SuppressedError%': FunctionObject;
   '%SyntaxError%': FunctionObject;
   '%ThrowTypeError%': FunctionObject;
   '%TypedArray%': FunctionObject;
@@ -113,6 +116,7 @@ export interface Intrinsics extends Intrinsics_Table6 {
   '%Array.prototype.values%': FunctionObject;
   '%Array.prototype%': ObjectValue;
   '%ArrayBuffer.prototype%': ObjectValue;
+  '%AsyncDisposableStack.prototype%': ObjectValue;
   '%AsyncFunction.prototype%': ObjectValue;
   '%AsyncGeneratorFunction.prototype.prototype%': ObjectValue;
   '%AsyncGeneratorFunction.prototype%': ObjectValue;
@@ -127,6 +131,7 @@ export interface Intrinsics extends Intrinsics_Table6 {
   '%structuredClone%': FunctionObject; // proposal-runtime-types
   '%Type.prototype%': ObjectValue; // proposal-runtime-types
   '%Enum.prototype%': ObjectValue; // proposal-runtime-types
+  '%DisposableStack.prototype%': ObjectValue;
   '%Error.prototype%': ObjectValue;
   '%Error.prototype.toString%': BuiltinFunctionObject;
   '%EvalError.prototype%': ObjectValue;
@@ -195,6 +200,7 @@ export interface Intrinsics extends Intrinsics_Table6 {
   '%String.prototype%': ObjectValue;
   // Note: do not add any well known symbols here, use wellKnownSymbols.*
   '%Symbol.prototype%': ObjectValue;
+  '%SuppressedError.prototype%': ObjectValue;
   '%SyntaxError.prototype%': ObjectValue;
   '%SyntaxError%': FunctionObject;
   '%Temporal%': ObjectValue;

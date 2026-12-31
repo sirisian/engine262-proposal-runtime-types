@@ -24,7 +24,6 @@ describe('a consumer of a hook no class declares', () => {
     ['a nested pattern', `${V} function f(o: { v: V }): void { const { v: [a] } = o; }`],
     ['for await', `${V} async function f(v: V): Promise.<void> { for await (const e of v) {} }`],
     ['an asynchronous yield*', `${V} async function* f(v: V): AsyncGenerator.<any> { yield* v; }`],
-    ['a typed array', `${V} function f(v: V): any { return new [].<uint8>(v); }`],
     ['a union of two such classes', `${V} class W { x: uint8 = 1; } function f(v: V | W): any { return [...v]; }`],
     ['a class held by reference', 'class W { x: uint8 = 1; } function f(w: W): any { return [...w]; }'],
     ['a class whose base has none either', 'class W { x: uint8 = 1; } class X extends W { y: uint8 = 1; } function f(x: X): void { for (const e of x) {} }'],
@@ -41,6 +40,11 @@ describe('a consumer of a hook no class declares', () => {
     ['WeakSet', 'class C { x: uint8 = 1; } function f(c: C): any { return new WeakSet.<C>(c); }'],
     ['an annotated Set', `${V} function f(v: V): void { const s: Set.<uint8> = new Set(v); }`],
   ])('is refused as the source of a collection: %s', (_, source) => refused(source, 'rt-builtin-argument'));
+
+  test('is refused as the source of an array', () => {
+    refused(`${V} function f(v: V): any { return new [].<uint8>(v); }`, 'rt-call-argument');
+    refused(`${V} function f(v: V): any { return new [2].<uint8>(v); }`, 'rt-call-argument');
+  });
 
   test('is refused as a resource', () => {
     refused(`${V} function f(v: V): void { using r = v; }`, 'rt-disposal-contract');

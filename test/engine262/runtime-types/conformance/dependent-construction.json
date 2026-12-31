@@ -109,10 +109,12 @@
       "script": true,
       "expected": {
         "status": "rejected",
-        "bodyEntries": [
-          "main"
-        ],
-        "errorClass": "TypeError"
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static"
+        }
       }
     },
     {
@@ -136,10 +138,12 @@
       "script": true,
       "expected": {
         "status": "rejected",
-        "bodyEntries": [
-          "main"
-        ],
-        "errorClass": "TypeError"
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static"
+        }
       }
     },
     {
@@ -686,10 +690,12 @@
       "script": true,
       "expected": {
         "status": "rejected",
-        "bodyEntries": [
-          "main"
-        ],
-        "errorClass": "TypeError"
+        "bodyEntries": [],
+        "errorClass": "StaticTypeError",
+        "diagnostic": {
+          "code": "RT_RETURN_CONTRACT",
+          "phase": "static"
+        }
       }
     },
     {

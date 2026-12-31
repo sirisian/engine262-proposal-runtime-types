@@ -1,8 +1,10 @@
-import { InstallTypeLayoutProperties } from '../type-system/layout-properties.mts';
+import { InstallTypeLayoutProperties, IsLayoutProperty, TypeSurfaceNames } from '../type-system/layout-properties.mts';
+import { IsCheckedCode } from '../type-system/checked-code.mts';
+import type { ParseNode } from '../parser/ParseNode.mts';
 import { EnsureCompletion, Q } from '../completion.mts';
-import { Value, JSStringValue, NumberValue, TypedNumberValue, INDEX_TYPE, ObjectValue, Descriptor, type Arguments, type FunctionCallContext, type NativeSteps } from '../value.mts';
+import { Value, JSStringValue, NumberValue, TypedNumberValue, ObjectValue, Descriptor, type Arguments, type FunctionCallContext, type NativeSteps } from '../value.mts';
 import type { ValueEvaluator } from '../evaluator.mts';
-import { isTypeObject } from '../type-system/intern.mts';
+import { isTypeObject, TypeObjectOfDenotation } from '../type-system/intern.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { IsPlainData, ReportedLayoutOf, SoAColumnsOf } from '../type-system/layout.mts';
 import { IsOfType, fitsNumericType } from '../type-system/runtime.mts';
@@ -14,7 +16,7 @@ import { bootstrapPrototype } from './bootstrap.mts';
 import { ParseDecimalDigits, CreateDecimalValue, DecimalPartsInRange } from './Decimal.mts';
 import { Float128FromNumber, Binary128ToFloat128 } from './Float128.mts';
 import { fromDecimal as Float128FromDecimal } from './Float128Arithmetic.mts';
-import { Realm, Throw, R, wellKnownSymbols, CreateBuiltinFunction, X } from '#self';
+import { Realm, Throw, R, wellKnownSymbols, CreateBuiltinFunction, DefinePropertyOrThrow, X } from '#self';
 import { surroundingAgent } from '#self';
 
 /**
@@ -551,26 +553,17 @@ function* TypeProto_tryParse([S = Value.undefined, radix = Value.undefined]: Arg
  * would hide.
  */
 function layoutOfThis(thisValue: Value, which: 'bitLength' | 'byteLength' | 'alignment') {
-  if (!isTypeObject(thisValue)) {
+  const type = TypeObjectOfDenotation(thisValue);
+  if (!type) {
     return Throw.TypeError('$1 is not a type', thisValue);
   }
   // The REPORTED layout, not the storage one: a reference type has none to
   // report even though a field of it occupies a reference's width.
-  const layout = ReportedLayoutOf(thisValue.TypeRecord);
+  const layout = ReportedLayoutOf(type.TypeRecord);
   if (layout === null) {
     return Throw.TypeError('this type has no layout, so it has no $1', Value(which));
   }
-  // TYPED, as `a.length`, `a.byteOffset`, `a.byteLength` and a window's `length`
-  // already are. These were plain Numbers, so the two halves of the layout
-  // surface could not be combined: `a.length * V.byteLength` - the most ordinary
-  // layout computation the proposal has - was refused as "a value of the number
-  // type and a uint64 are disjoint".
-  //
-  // This does NOT make `count * V.byteLength` work for a `count` of some other
-  // width; the numeric-family rule wants an exact match, so a program counting
-  // in `uint8` writes the conversion, as it does everywhere else. What it fixes
-  // is one reflective quantity being combinable with another.
-  return new TypedNumberValue(layout[which], INDEX_TYPE);
+  return Value(layout[which]);
 }
 
 /**
@@ -640,10 +633,11 @@ function* TypeProto_alignmentGetter(_args: Arguments, { thisValue }: FunctionCal
  * stands in for it also swallows a typo in a type name.
  */
 function* TypeProto_hasLayoutGetter(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
-  if (!isTypeObject(thisValue)) {
+  const type = TypeObjectOfDenotation(thisValue);
+  if (!type) {
     return Throw.TypeError('$1 is not a type', thisValue);
   }
-  return Value(ReportedLayoutOf(thisValue.TypeRecord) !== null);
+  return Value(ReportedLayoutOf(type.TypeRecord) !== null);
 }
 
 /**
@@ -663,10 +657,11 @@ function* TypeProto_hasLayoutGetter(_args: Arguments, { thisValue }: FunctionCal
  * https://sirisian.github.io/proposal-runtime-types/#sec-layout-properties
  */
 function* TypeProto_isPlainDataGetter(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
-  if (!isTypeObject(thisValue)) {
+  const type = TypeObjectOfDenotation(thisValue);
+  if (!type) {
     return Throw.TypeError('$1 is not a type', thisValue);
   }
-  return Value(IsPlainData(thisValue.TypeRecord));
+  return Value(IsPlainData(type.TypeRecord));
 }
 
 /**
@@ -732,10 +727,11 @@ export function familyOfRecord(record: TypeRecord): string {
 }
 
 function familyOfThis(thisValue: Value) {
-  if (!isTypeObject(thisValue)) {
+  const type = TypeObjectOfDenotation(thisValue);
+  if (!type) {
     return Throw.TypeError('$1 is not a type', thisValue);
   }
-  return Value(familyOfRecord(thisValue.TypeRecord));
+  return Value(familyOfRecord(type.TypeRecord));
 }
 
 /** https://sirisian.github.io/proposal-runtime-types/#sec-layout-properties */
@@ -840,12 +836,26 @@ function TypeProto_toString(this: unknown, _args: Arguments, { thisValue }: Func
  * answer for a class; and `parse`/`tryParse` read a string into a value of the
  * type, which a class has no general answer for.
  *
- * Installed on EVERY class, including one declaring no fields. A subclass
+ * #sec-layout-properties: installed on a class that uses the proposal, or that
+ * extends one that does, including one declaring no fields. A subclass
  * constructor's prototype IS its base constructor and statics inherit, so a
- * subclass left unstamped would report the BASE's layout.
+ * subclass left unstamped would report the BASE's layout. A plain class keeps
+ * its shape, and a static member that the program declares keeps its name, one
+ * of the fields in _statics_, which the class has yet to define, included.
  */
-export function* InstallTypeObjectSurface(realmRec: Realm, target: ObjectValue): ValueEvaluator {
-  Q(yield* InstallTypeLayoutProperties(target, (target as ObjectValue & { TypeRecord: TypeRecord }).TypeRecord));
+export function* InstallTypeObjectSurface(realmRec: Realm, target: ObjectValue, record: TypeRecord, statics: ReadonlySet<string>): ValueEvaluator {
+  const usesProposal = (type: TypeRecord | undefined): boolean => type?.Kind === 'nominal'
+    && (!!type.Declaration && IsCheckedCode(type.Declaration as ParseNode) || usesProposal(type.Base));
+  if (!usesProposal(record)) return Value.undefined;
+  Q(yield* InstallTypeLayoutProperties(target, record, statics));
+  // A base's own answer is about the base, and not a member of the program's.
+  const declared = (name: string): boolean => {
+    for (let at: Value = target; at instanceof ObjectValue && at !== realmRec.Intrinsics['%Function.prototype%']; at = (at as unknown as { Prototype: Value }).Prototype) {
+      const own = (at.properties as typeof at.properties | undefined)?.get(Value(name));
+      if (own) return !IsLayoutProperty(at, name) && !(own.Getter instanceof ObjectValue && typeSurface.has(own.Getter));
+    }
+    return false;
+  };
   const members: [string, NativeSteps][] = [
     ['byteLength', TypeProto_byteLengthGetter],
     ['bitLength', TypeProto_bitLengthGetter],
@@ -855,14 +865,37 @@ export function* InstallTypeObjectSurface(realmRec: Realm, target: ObjectValue):
     ['family', TypeProto_familyGetter],
   ];
   for (const [name, steps] of members) {
-    if (['bitLength', 'byteLength', 'alignment'].includes(name) && target.properties.has(Value(name))) continue;
+    if (target.properties.has(Value(name)) || statics.has(name) || declared(name)) continue;
     const getter = CreateBuiltinFunction(steps, 0, Value(name), [], realmRec, undefined, Value('get'));
+    typeSurface.add(getter);
+    // A static block can store a member of this name, as one of any other class
+    // can, and the class has that member then.
+    const setter = CreateBuiltinFunction(function* storeStaticMember([value = Value.undefined], { thisValue }): ValueEvaluator {
+      if (thisValue !== target) return Throw.TypeError('Cannot set property $1 on $2', Value(name), thisValue);
+      Q(yield* DefinePropertyOrThrow(target, Value(name), Descriptor({
+        Value: value, Writable: Value.true, Enumerable: Value.true, Configurable: Value.true,
+      })));
+      return Value.undefined;
+    }, 1, Value(name), [], realmRec, undefined, Value('set'));
     X(target.DefineOwnProperty(Value(name), Descriptor({
-      Getter: getter, Setter: Value.undefined, Enumerable: Value.false, Configurable: Value.true,
+      Getter: getter, Setter: setter, Enumerable: Value.false, Configurable: Value.true,
     })));
   }
   return Value.undefined;
 }
+
+/** The static initializers of the class have run: from here on its type answers for the members that they left. */
+export function SettleTypeObjectSurface(target: ObjectValue): void {
+  for (const name of TypeSurfaceNames) {
+    const own = target.properties.get(Value(name));
+    if (own?.Getter instanceof ObjectValue && typeSurface.has(own.Getter)) {
+      X(target.DefineOwnProperty(Value(name), Descriptor({ Setter: Value.undefined })));
+    }
+  }
+}
+
+/** The accessors that answer for the type of a class, as %Type.prototype% does for every other type. */
+const typeSurface = new WeakSet<ObjectValue>();
 
 export function bootstrapTypePrototype(realmRec: Realm) {
   const proto = bootstrapPrototype(realmRec, [

@@ -1,7 +1,7 @@
 import type { ExecutionContextHostDefined, GCMarker } from '../host-defined/engine.mts';
 import { ResumeEvaluator } from '../evaluator-trampoline.mts';
 import { __ts_cast__ } from '../utils/language.mts';
-import { pushTypeParameterFrame, popTypeParameterFrame } from '../type-system/runtime.mts';
+import { pushTypeParameterFrame, popTypeParameterFrame, StartTypeFrames } from '../type-system/runtime.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { DeclarativeEnvironmentRecord } from './Environment.mts';
@@ -56,6 +56,11 @@ export class ExecutionContext {
   // proposal-runtime-types #sec-generics: the specialization bindings a
   // suspended body resumes under, where this context runs one.
   TypeParameterFrame?: Map<string, TypeRecord>;
+  // #sec-computed-constraints: how many type parameter frames were there when
+  // the code of this context began. Later ones were pushed for what it does.
+  TypeFramesAtStart = 0;
+  // The first of these frames that its own call brought with it.
+  TypeFramesOfCall = 0;
   PatternEnvironments?: Map<ParseNode.IsExpression, DeclarativeEnvironmentRecord>;
 
   // Only a caller retaining checks across potentially effectful calls opts in.
@@ -216,6 +221,7 @@ export function* RunSuspendedContext(context: ExecutionContext, completionRecord
   if (captured !== undefined) {
     pushTypeParameterFrame(captured);
   }
+  StartTypeFrames(context);
   try {
   // Suspend callerContext.
   // Push context onto the execution context stack; context is now the running execution context.

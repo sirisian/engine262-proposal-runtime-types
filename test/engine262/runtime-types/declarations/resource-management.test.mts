@@ -2,18 +2,14 @@ import { test, expect } from 'vitest';
 import { evaluated, expectThrown, runFlagOff } from '../harness.mts';
 
 /**
- * Extension coverage - explicit resource management, the base-language feature.
+ * Explicit resource management, the feature of the base language, in a block.
  *
  * A `using` declaration binds a resource immutably and disposes it when the block
  * is left, in reverse order of acquisition, whether the block completed normally
- * or abruptly. This is the base feature the typed-resource capability was blocked
- * on, and it is deliberately partial: the synchronous form, `Symbol.dispose`, and
- * block scope are here, together with the type-system slice: a resource binding
- * takes the same annotations a `const` does, and a declared type whose values could
- * never carry a disposal method is a compile-time error. Not yet: `await using` and
- * `Symbol.asyncDispose`, DisposableStack and AsyncDisposableStack, SuppressedError
- * aggregation when several dispose calls throw, `using` in a for-of head, and
- * disposal at the scope of a function body or module rather than a block.
+ * or abruptly. The type-system slice: a resource binding takes the same
+ * annotations a `const` does, and a declared type whose values could never carry
+ * a disposal method is a compile-time error. Loops, `await using`, modules and
+ * the stacks are in `awaited-resources.test.mts`.
  */
 
 test('resources: a using declaration disposes its resource when the block is left', () => {
@@ -56,8 +52,9 @@ test('resources: using remains an ordinary identifier where no declaration follo
 });
 
 test('resources: with the feature off the engine is the base engine', () => {
-  // a using declaration is a Syntax Error, and `using` is just a name
-  expect((runFlagOff('{ using r = { [Symbol.dispose]() { } }; } "ok";') as { Type: string }).Type).toBe('throw');
+  // `using` is a feature of the base language, and an annotation on it is not
+  expect((runFlagOff('{ using r = { [Symbol.dispose]() { } }; } "ok";') as { Type: string }).Type).toBe('normal');
+  expect((runFlagOff('{ using r: object = { [Symbol.dispose]() { } }; } "ok";') as { Type: string }).Type).toBe('throw');
   expect((runFlagOff('let using = 5; String(using);') as { Type: string }).Type).toBe('normal');
 });
 

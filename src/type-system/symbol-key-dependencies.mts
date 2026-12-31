@@ -1,3 +1,4 @@
+import { declarationModuleEnvironment } from './resolving-aliases.mts';
 import { SymbolValue, JSStringValue, EnvironmentRecord, RefBindingHolder, surroundingAgent,
   type ReferenceRecord, type ParseNode, type Value } from '#self';
 
@@ -46,15 +47,15 @@ export function RetainSymbolBinding(reference: ReferenceRecord, declaration: Par
 export function InitializedSymbolKey(key: SymbolValue, context = surroundingAgent.runningExecutionContext?.LexicalEnvironment): SymbolValue | undefined {
   const declaration = declarations.get(key);
   if (!declaration) return undefined;
-  let environment: EnvironmentRecord | null | undefined = context;
-  while (environment) {
+  for (let environment: EnvironmentRecord | null | undefined = context; environment; environment = environment.OuterEnv) {
     const value = initialized.get(environment)?.get(declaration);
     if (value) return value;
     // A global lexical binding belongs to its declarative record.
     const global = (environment as EnvironmentRecord & { DeclarativeRecord?: EnvironmentRecord }).DeclarativeRecord;
     const globalValue = global && initialized.get(global)?.get(declaration);
     if (globalValue) return globalValue;
-    environment = environment.OuterEnv;
   }
-  return undefined;
+  // What a module exports can name a key by a binding that is not imported beside it.
+  const source = context && declarationModuleEnvironment(context, declaration);
+  return source && initialized.get(source)?.get(declaration);
 }

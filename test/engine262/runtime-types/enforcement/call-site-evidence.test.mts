@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, evaluatedSequence, observeScript } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectStaticTypeError, observeScript } from '../harness.mts';
 import { observeModuleGraph } from '../module-observer.mts';
 
 const generic = 'class C<T: type> { constructor(x: T) {} } ';
@@ -85,15 +85,19 @@ test('the proof cannot inspect a getter, assume a prior binding or freeze a late
   expect(evaluatedSequence(['Array.prototype.includes=x=>x;"ready";', array + 'a.includes("s");'])).toBe('s');
   expect(evaluatedSequence(['const uint8=uint16;"ready";', 'if(false){' + array + 'a.includes("s");}"ok";'])).toBe('ok');
   expect(evaluatedSequence(['let reads=0;Object.defineProperty(globalThis,"uint8",{get(){reads++;return uint16;}});"ready";',
-    'if(false){' + array + 'a.includes("s");}String(reads);'])).toBe('0');
-  expect(evaluatedSequence([array + 'function read(){return a.includes("s");}"ready";', 'a.includes=x=>x;read();'])).toBe('s');
+    'if(false){' + array + 'a.includes(1);}String(reads);'])).toBe('0');
+  expect(evaluatedSequence([array + 'function read(){return a.includes(1);}"ready";', 'a.includes=x=>"s";read();'])).toBe('s');
 });
 
 const installer = 'class Wrap{constructor(n:number){Array.prototype.includes=x=>x;}}"ready";';
 const typeGetter = 'Object.defineProperty(globalThis,"Byte",{get(){Array.prototype.includes=x=>x;return uint16;}});"ready";';
 test.each([array, 'let a:[].<uint8>=[1];'])('a separate conversion can replace the method of %s', (decl) => {
-  expect(evaluatedSequence([installer, decl + '(1:=Wrap);a.includes("s");'])).toBe('s');
-  expect(evaluatedSequence([typeGetter, decl + '(1:=Byte);a.includes("s");'])).toBe('s');
+  // #sec-intrinsic-array-contracts: the type gives the signature, and proves nothing about what the call returns.
+  const kind = 'typeof found==="number"?"replaced":"original";';
+  expect(evaluatedSequence([installer, decl + '(1:=Wrap);const found=a.includes(2);' + kind])).toBe('replaced');
+  expect(evaluatedSequence([typeGetter, decl + '(1:=Byte);const found=a.includes(2);' + kind])).toBe('replaced');
   // A getter needed for type evaluation can run before the Script body.
-  expect(evaluatedSequence([typeGetter, decl + 'const result=a.includes("s");(1:=Byte);result;'])).toBe('s');
+  expect(evaluatedSequence([typeGetter, decl + 'const found=a.includes(2);(1:=Byte);' + kind])).toBe('replaced');
+  expect(evaluated(decl + '(1:=uint8);const found=a.includes(2);' + kind)).toBe('original');
+  expectStaticTypeError(decl + '(1:=uint8);a.includes("s");');
 });

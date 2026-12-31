@@ -21,6 +21,11 @@ export function RegisterOrdinaryConstructors(owner: Value, prototype: ObjectValu
   classOwners.set(prototype, owner);
 }
 
+/** The class that a prototype object was made for. */
+export function ClassOfPrototype(prototype: ObjectValue): Value | undefined {
+  return classOwners.get(prototype);
+}
+
 export function OrdinaryConstructors(owner: Value): readonly OrdinaryConstructorDeclaration[] | undefined {
   return constructors.get(owner);
 }

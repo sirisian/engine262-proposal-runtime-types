@@ -19,7 +19,7 @@ test('hard 270 - Typed Get', () => {
     function field(T, name) { const p = Reflect.getReflection(T).properties.find(x => x.name === name); return p ? p.type : never; }
     function get(T, path) {
       const dot = path.indexOf('.');
-      if (dot === -1) { return field(T, path); }
+      if (dot === undefined) { return field(T, path); }
       const head = field(T, path.slice(0, dot));
       return head === never ? never : get(head, path.slice(dot + 1));
     }`;
@@ -114,7 +114,7 @@ test('hard 28143 - OptionalUndefined', () => {
     function optionalUndefined(T, keyNames) {
       const names = keyNames || Reflect.getReflection(T).properties.map(p => p.name);
       return objectOf(Reflect.getReflection(T).properties.map(p => {
-        if (names.indexOf(p.name) === -1 || !arms(p.type).some(a => a === UndefT)) { return p; }
+        if (names.indexOf(p.name) === undefined || !arms(p.type).some(a => a === UndefT)) { return p; }
         const rest = arms(p.type).filter(arm => arm !== UndefT);
         return { ...p, optional: true, type: rest.length > 0 ? union(rest) : UndefT };
       }));

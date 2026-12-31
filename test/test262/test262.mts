@@ -88,6 +88,9 @@ async function main() {
           Includes patterns of test files to skip in the absence of ${styleText('green', '--run-slow-tests')}.
         ${link(styleText('yellow', 'failed'), new URL('./failed', import.meta.url))}
           Includes patterns of test files that are expected to fail.
+        ${link(styleText('yellow', 'failed-runtime-types'), new URL('./failed-runtime-types', import.meta.url))}
+          The same for the tests that ${styleText('green', '--engine-features runtime-types')} changes on purpose.
+          The list for another engine feature is named after it.
         ${styleText('yellow', LAST_FAILED_LIST)} ${LOCAL_FILE}
           The list of test files that failed in the last run.
         ${link(styleText('yellow', 'last-failed.log'), new URL('./last-failed.log', import.meta.url))} ${LOCAL_FILE}

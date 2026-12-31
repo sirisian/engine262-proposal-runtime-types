@@ -5,6 +5,7 @@ import { currentStoreType } from '../type-system/runtime.mts';
 import { IsDeferredMemberOperand, DeferredConversionLiteral, BigIntContextLiteralValue, FloatContextLiteralWidth, DecimalContextLiteralWidth, WideIntegerContextLiteral, RationalContextLiteralDigits, ComplexContextRealLiteralComponent, ComplexContextLiteralComponent, type DeferredLiteral } from '../type-system/check.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { integerFromDigits } from '../type-system/exact-real.mts';
+import { HasOpenWidth, IntegerConstantValue } from '../type-system/open-widths.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
 import type { ThrowCompletion } from '../completion.mts';
 import { CreateDecimalValue, DecimalPartsInRange, ParseDecimalDigits, decimalDivide } from '../intrinsics/Decimal.mts';
@@ -66,7 +67,7 @@ export function NumericValue(node: ParseNode.NumericLiteral) {
   // elide, which would leave the BigInt as the binding's value.
   const wide = WideIntegerContextLiteral(node);
   if (wide !== undefined) {
-    return new TypedNumberValue(wide.value, wide.type);
+    return HasOpenWidth(wide.type) ? IntegerConstantValue({ value: BigInt(wide.value), type: wide.type }) : new TypedNumberValue(wide.value, wide.type);
   }
   // A literal the checker read at a RATIONAL type becomes that rational from its
   // DIGITS, on the same terms as the decimal mark below: `0.1` in a rational

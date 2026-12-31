@@ -4,7 +4,7 @@
       "name": "const C=class {};",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<C>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -18,7 +18,7 @@
       "name": "const C=class Named{};",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class Named{};return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class Named{};return(v:any)=>{const p:P.<C>=v;return p;};}function make2(){const C=class Named{};return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -32,7 +32,7 @@
       "name": "const C=(class Named{});",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=(class Named{});return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=(class Named{});return(v:any)=>{const p:P.<C>=v;return p;};}function make2(){const C=(class Named{});return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"accepted\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -88,7 +88,7 @@
       "name": "alias const C=class {};const Alias=C; b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const Alias=C;return(v:any)=>{const p:P.<Alias>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const Alias=C;return(v:any)=>{const p:P.<Alias>=v;return p;};}function make2(){const C=class {};const Alias=C;return(v:any)=>{const p:P.<Alias>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -116,7 +116,7 @@
       "name": "alias const C=class {};const Alias=(C); b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const Alias=(C);return(v:any)=>{const p:P.<Alias>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const Alias=(C);return(v:any)=>{const p:P.<Alias>=v;return p;};}function make2(){const C=class {};const Alias=(C);return(v:any)=>{const p:P.<Alias>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -144,7 +144,7 @@
       "name": "alias const C=class {};const D=C;const Alias=D; b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const D=C;const Alias=D;return(v:any)=>{const p:P.<Alias>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const D=C;const Alias=D;return(v:any)=>{const p:P.<Alias>=v;return p;};}function make2(){const C=class {};const D=C;const Alias=D;return(v:any)=>{const p:P.<Alias>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -172,7 +172,7 @@
       "name": "alias const C=class {};type Alias=C; b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};type Alias=C;return(v:any)=>{const p:P.<Alias>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};type Alias=C;return(v:any)=>{const p:P.<Alias>=v;return p;};}function make2(){const C=class {};type Alias=C;return(v:any)=>{const p:P.<Alias>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -200,7 +200,7 @@
       "name": "nested P.<C> b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<P.<C>>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<P.<C>>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<P.<C>>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -228,7 +228,7 @@
       "name": "nested [].<C> b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<[].<C>>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<[].<C>>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<[].<C>>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -256,7 +256,7 @@
       "name": "nested [C] b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<[C]>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<[C]>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<[C]>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -284,7 +284,7 @@
       "name": "nested {c:C} b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<{c:C}>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<{c:C}>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<{c:C}>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -312,7 +312,7 @@
       "name": "nested C|null b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<C|null>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<C|null>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<C|null>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -340,7 +340,7 @@
       "name": "nested Map.<C,string> b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<Map.<C,string>>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<Map.<C,string>>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<Map.<C,string>>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -368,7 +368,7 @@
       "name": "nested (x:C)=>void b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<(x:C)=>void>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<(x:C)=>void>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<(x:C)=>void>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -396,7 +396,7 @@
       "name": "nested {[key:string]:C} b",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<{[key:string]:C}>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<{[key:string]:C}>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<{[key:string]:C}>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -424,7 +424,7 @@
       "name": "shadowed spelling retains original declaration",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const Alias=C;return function(v:any){const C=class Shadow{};const p:P.<Alias>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const Alias=C;return function(v:any){const C=class Shadow{};const p:P.<Alias>=v;return p;};}function make2(){const C=class {};const Alias=C;return function(v:any){const C=class Shadow{};const p:P.<Alias>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -438,7 +438,7 @@
       "name": "recursive factory retains own activation",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){const C=class {};if(n)make(0);return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(1),b=make(1);const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(n:uint8){const C=class {};if(n)make(0);return(v:any)=>{const p:P.<C>=v;return p;};}function make2(n:uint8){const C=class {};if(n)make(0);return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(1),b=make2(1);const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -452,7 +452,7 @@
       "name": "generic expression destination const P=class<T:type>{constructor(v:string){}}; b",
       "steps": [
         {
-          "source": "function make(){const P=class<T:type>{constructor(v:string){}};return(v:any)=>{const p:P.<uint8>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "function make(){const P=class<T:type>{constructor(v:string){}};return(v:any)=>{const p:P.<uint8>=v;return p;};}function make2(){const P=class<T:type>{constructor(v:string){}};return(v:any)=>{const p:P.<uint8>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -480,7 +480,7 @@
       "name": "generic expression destination const P=(class Named<T:type>{constructor(v:string){}}); b",
       "steps": [
         {
-          "source": "function make(){const P=(class Named<T:type>{constructor(v:string){}});return(v:any)=>{const p:P.<uint8>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "function make(){const P=(class Named<T:type>{constructor(v:string){}});return(v:any)=>{const p:P.<uint8>=v;return p;};}function make2(){const P=(class Named<T:type>{constructor(v:string){}});return(v:any)=>{const p:P.<uint8>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -508,7 +508,7 @@
       "name": "captured generic class expression argument",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make<T:type>(saved:T){const C=class {x:T=saved;};return(v:any)=>{const p:P.<C>=v;return p;};}const a=make.<string>(\"a\"),b=make.<string>(\"b\");const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make<T:type>(saved:T){const C=class {x:T=saved;};return(v:any)=>{const p:P.<C>=v;return p;};}function make2<T:type>(saved:T){const C=class {x:T=saved;};return(v:any)=>{const p:P.<C>=v;return p;};}const a=make.<string>(\"a\"),b=make2.<string>(\"b\");const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -578,7 +578,7 @@
       "name": "fresh converter wrapper retains expression argument",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const f=(v:any)=>{const p:P.<C>=v;return p;};return(v:any)=>f(v);}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};const f=(v:any)=>{const p:P.<C>=v;return p;};return(v:any)=>f(v);}function make2(){const C=class {};const f=(v:any)=>{const p:P.<C>=v;return p;};return(v:any)=>f(v);}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -592,7 +592,7 @@
       "name": "generic callable captures class expression",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return function<T:type>(v:any){const p:P.<C>=v;return p;};}const a=make(),b=make();const h={p:a.<uint8>(\"x\")};function write(o:any){o.p=b.<uint8>(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return function<T:type>(v:any){const p:P.<C>=v;return p;};}function make2(){const C=class {};return function<T:type>(v:any){const p:P.<C>=v;return p;};}const a=make(),b=make2();const h={p:a.<uint8>(\"x\")};function write(o:any){o.p=b.<uint8>(\"x\");}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -680,7 +680,7 @@
       "name": "class constructor public property cannot choose identity",
       "steps": [
         {
-          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(),b=make();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");Object.defineProperty(o.p,\"constructor\",{get(){throw new Error(\"read\");}});}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
+          "source": "class P<T:type>{constructor(v:string){}}function make(){const C=class {};return(v:any)=>{const p:P.<C>=v;return p;};}function make2(){const C=class {};return(v:any)=>{const p:P.<C>=v;return p;};}const a=make(),b=make2();const h={p:a(\"x\")};function write(o:any){o.p=b(\"x\");Object.defineProperty(o.p,\"constructor\",{get(){throw new Error(\"read\");}});}write(h);try{const p=h.p;\"ok\";}catch(e){e.name;}",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

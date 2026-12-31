@@ -9,6 +9,7 @@ import { GlobalEffectValues, type MethodLookup, type PropertyLookup, Transparent
 import { OrdinaryPrototypeLacks } from './literal-prototype.mts';
 import { ProvenResumedDelegations } from './generator-intrinsics.mts';
 import { ForPatternPositions } from './pattern-scopes.mts';
+import { IsLexicalDeclaration } from './resource-declarations.mts';
 
 /** Classify a direct child by whether loop control can revisit it. */
 function loopPosition(loop: ParseNode, child: ParseNode): 'entry' | 'repeat' | undefined {
@@ -82,6 +83,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   capturedErrorName: (node: ParseNode) => string | undefined,
   mayRelinkConstructor: (declaration: ParseNode, site?: ParseNode) => boolean,
   inertIntrinsicOperation: (site: ParseNode.MemberExpression | ParseNode.NewExpression | ParseNode.TypeArgumentsExpression) => boolean,
+  emptyCollectionType: (annotation: ParseNode.TypeAnnotation) => boolean,
   inertErrorConstruction: (site: ParseNode.NewExpression, selected: ParseNode,
     sourceOf: (node: ParseNode) => ParseNode | undefined) => boolean,
   intrinsicAdmission: (type: ParseNode.Type) => string | undefined,
@@ -122,7 +124,9 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     // operation site; synthetic textual projections misorder default reads.
     if (!['BindingIdentifier', 'IdentifierReference'].includes(at.type)) return;
     const binding = bindingAt(at, at.name as string);
-    inputs.set(binding, [...inputs.get(binding) ?? [], source]);
+    const known = inputs.get(binding);
+    if (known) known.push(source);
+    else inputs.set(binding, [source]);
   };
   const collect = (node: Node): void => {
     // A call runs the clauses of the function that it calls. That of a type
@@ -181,23 +185,27 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
 
   // Aliases are may-origins: a later rebinding cannot make a possibly global
   // write disappear. This finite source inventory is not a value interpreter.
-  const scalarOrigins = (value: unknown, seen = new Set<Binding>(), budget = { remaining: 4096 }): Set<Origin> => {
+  const seeds = new Map<Binding, readonly Origin[]>();
+  const seedOf = (node: ParseNode.IdentifierReference, binding: Binding): readonly Origin[] => {
+    const known = seeds.get(binding);
+    if (known) return known;
+    const declaration = ResolveBindingDeclaration(node, node.name);
+    const external = !declaration || declaration.kind === 'import' ? nativeOrigins(externalValue(node.name)) : [];
+    const seed: readonly Origin[] = external.length ? external : declaration?.kind === 'import'
+      ? [...allOrigins]
+      : !declaration && !ResolveInitializedBinding(environment, node.name) ? node.name === 'globalThis' ? ['global']
+        : ['eval', 'Function', 'Object', 'Reflect'].includes(node.name) ? [node.name as Origin] : [] : [];
+    seeds.set(binding, seed);
+    return seed;
+  };
+  const storedOrigins = new Map<Binding, Set<Origin>>();
+  const from = (value: unknown): Set<Origin> => {
     const node = unwrap(value);
     if (!node) return new Set();
-    if (--budget.remaining < 0 || seen.size >= 256) return new Set(allOrigins);
-    const from = (source: unknown, next = seen): Set<Origin> => scalarOrigins(source, next, budget);
     if (node.type === 'OptionalExpression') return from(optionalView(node));
     if (node.type === 'IdentifierReference') {
-      const declaration = ResolveBindingDeclaration(node, node.name);
       const binding = bindingAt(node, node.name);
-      const external = !declaration || declaration.kind === 'import' ? nativeOrigins(externalValue(node.name)) : [];
-      const seed: Origin[] = external.length ? external : declaration?.kind === 'import'
-        ? [...allOrigins]
-        : !declaration && !ResolveInitializedBinding(environment, node.name) ? node.name === 'globalThis' ? ['global']
-          : ['eval', 'Function', 'Object', 'Reflect'].includes(node.name) ? [node.name as Origin] : [] : [];
-      if (seen.has(binding)) return new Set(seed);
-      const next = new Set(seen); next.add(binding);
-      return new Set([...seed, ...(inputs.get(binding) ?? []).flatMap((source) => [...from(source, next)])]);
+      return new Set([...seedOf(node, binding), ...storedOrigins.get(binding) ?? []]);
     }
     if (node.type === 'ThisExpression') {
       for (let at = node.parent; at; at = at.parent) {
@@ -226,6 +234,22 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
         ? new Set(['dynamic-function']) : new Set();
     }
     return new Set();
+  };
+  let settled = false;
+  const scalarOrigins = (value: unknown): Set<Origin> => {
+    // First give each variable what its stores hold, until no store adds an origin.
+    for (let grew = !settled; grew;) {
+      grew = false;
+      for (const [binding, sources] of inputs) {
+        const known = storedOrigins.get(binding) ?? new Set<Origin>();
+        storedOrigins.set(binding, known);
+        const before = known.size;
+        for (const source of sources) for (const origin of from(source)) known.add(origin);
+        if (known.size > before) grew = true;
+      }
+    }
+    settled = true;
+    return from(value);
   };
   const globalName = (node: ParseNode.IdentifierReference, objectOnly: boolean, binding = ResolveBindingDeclaration(node, node.name)): boolean => {
     if (!binding) {
@@ -682,10 +706,20 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       return deferred(site) || deferred(effect.node) || beforeInActivation(effect.node, site);
     });
   };
-  const affected = (node: ParseNode.IdentifierReference, observation: ParseNode = node, deferred?: ParseNode.ClassTail): boolean =>
-    !provenDelegationCallees.has(node) && (values.exhausted() && globalName(node, false) || effects.some((effect) =>
-      effect.node !== deferred && globalName(node, !effect.lexical) && (!effect.names || effect.names.has(node.name))
+  // The effects are all known here, so the answer for a read stands.
+  const affectedReads = new WeakMap<ParseNode.IdentifierReference, boolean>();
+  const affected = (node: ParseNode.IdentifierReference, observation: ParseNode = node, deferred?: ParseNode.ClassTail): boolean => {
+    const atItself = observation === node && !deferred;
+    const known = atItself ? affectedReads.get(node) : undefined;
+    if (known !== undefined) return known;
+    const global = globalName(node, false);
+    const property = globalName(node, true);
+    const answer = !provenDelegationCallees.has(node) && (values.exhausted() && global || (global || property) && effects.some((effect) =>
+      effect.node !== deferred && (effect.lexical ? global : property) && (!effect.names || effect.names.has(node.name))
       && effectMayPrecede(effect, observation)));
+    if (atItself) affectedReads.set(node, answer);
+    return answer;
+  };
   // Only the fresh-family analysis can discharge the deferred heritage
   // lookup at an argument read. Other effects keep their normal ordering.
   const affectsTypeArgument = (id: ParseNode.IdentifierReference, deferred?: ParseNode.ClassTail) => affected(id, id, deferred);
@@ -717,7 +751,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
       if (binding?.kind === 'const') {
         // A counted loop resolves to the whole declaration. Follow only
         // this name's own plain declarator, never an iteration binding.
-        const head = binding.node.type === 'LexicalDeclaration'
+        const head = IsLexicalDeclaration(binding.node)
           ? binding.node.BindingList.find((part) => part.BindingIdentifier?.name === node.name) : undefined;
         const declaration = (head ?? binding.node) as Node;
         const initializer = head?.Initializer ?? binding.initializer;
@@ -769,14 +803,41 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
   // class-wide transparency predicate above also serves check elision and
   // cannot express Error's argument-dependent message and cause operations.
   const inertNews = new WeakSet<ParseNode>();
-  type WeakFamily = 'WeakMap' | 'WeakSet' | 'FinalizationRegistry';
-  const weakApplications = new WeakMap<ParseNode, WeakFamily>();
-  const weakInstances = new WeakMap<ParseNode, WeakFamily>();
+  // Construction of these without an iterable, or with a plain callback, runs no code of the program.
+  type CollectionFamily = 'Map' | 'Set' | 'WeakMap' | 'WeakSet' | 'FinalizationRegistry';
+  const collectionFamily = (name: string): name is CollectionFamily => ['Map', 'Set', 'WeakMap', 'WeakSet', 'FinalizationRegistry'].includes(name);
+  const collectionApplications = new WeakMap<ParseNode, CollectionFamily>();
+  const collectionInstances = new WeakMap<ParseNode, CollectionFamily>();
   const ordinaryHeritage = new WeakSet<ParseNode>();
   const capturedErrors = new WeakMap<ParseNode, string | undefined>();
   const globalDataIs = (id: ParseNode.IdentifierReference, name: string, value: Value | undefined): boolean => {
     return !!value && !ResolveBindingDeclaration(id, id.name) && reachesGlobalObject(id.name)
       && intrinsicData(realm.GlobalObject, Value(name)) === value;
+  };
+  // An intrinsic type, or an ordinary class by its name: reading it runs no code.
+  const inertTypeArgument = (arg: ParseNode.Type): boolean => {
+    if ('IsSpread' in arg && arg.IsSpread) return false;
+    if (intrinsicType(arg, true)) return arg.type !== 'TypeReference' || !affects(arg.TypeName.IdentifierReference);
+    if (arg.type !== 'TypeReference' || arg.TypeArguments || arg.TypeName.MemberNames.length) return false;
+    const id = arg.TypeName.IdentifierReference;
+    const binding = ResolveBindingDeclaration(id, id.name);
+    return binding?.kind === 'class' && binding.node.type === 'ClassDeclaration' && !binding.node.TypeParameters && !writtenNames.has(id.name) && !directEval;
+  };
+  // The type of a binding that starts with a fresh, empty collection of this
+  // type. Forming it names classes and intrinsic types, and there is no entry
+  // to convert.
+  const emptyCollectionType = (annotation: ParseNode.TypeAnnotation): boolean => {
+    const type = annotation.Type;
+    if (type.type !== 'TypeReference' || type.TypeName.MemberNames.length || !type.TypeArguments) return false;
+    const id = type.TypeName.IdentifierReference;
+    if (!collectionFamily(id.name) || !globalDataIs(id, id.name, realm.Intrinsics[`%${id.name}%`]) || affects(id)) return false;
+    const initial = unwrap((annotation.parent as Node | undefined)?.Initializer);
+    if (initial?.type !== 'NewExpression' || initial.Arguments?.length || initial.PlacementArguments) return false;
+    const callee = unwrap(initial.MemberExpression);
+    const constructor = callee?.type === 'TypeArgumentsExpression' ? unwrap(callee.Expression) : callee;
+    if (constructor?.type !== 'IdentifierReference' || constructor.name !== id.name
+      || ResolveBindingDeclaration(constructor, constructor.name)) return false;
+    return type.TypeArguments.TypeArgumentList.every(inertTypeArgument);
   };
   const literal = (node: ParseNode | undefined): boolean => !!node
     && ['NumericLiteral', 'BigIntLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral'].includes(node.type);
@@ -789,8 +850,10 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     }
     if (root.type !== 'Script' && (root.type !== 'Module' || root.ModuleBody?.ModuleItemList.some((item) =>
       item.type === 'ImportDeclaration' || item.type === 'ExportDeclaration' && item.FromClause))) return false;
-    const inert = (op: ParseNode): boolean => op === site || inertNews.has(op) || weakApplications.has(op) || ordinaryHeritage.has(op);
-    if (mayInvokeExternalCode(site, inert) || !admissionsAreTransparent(site, () => false)) return false;
+    const inert = (op: ParseNode): boolean => op === site || inertNews.has(op) || collectionApplications.has(op) || ordinaryHeritage.has(op)
+      || op.type === 'LexicalBinding' && !!op.TypeAnnotation && emptyCollectionType(op.TypeAnnotation);
+    if (mayInvokeExternalCode(site, inert) || !admissionsAreTransparent(site, (_source, type) => type.parent?.type === 'TypeAnnotation'
+      && emptyCollectionType(type.parent))) return false;
     // The new operand is captured before evaluating arguments. Its default
     // constructor obtains its super constructor afterwards. A child operation
     // can therefore relink a class before invocation even though its source
@@ -802,6 +865,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     }
     return intrinsicSourceIsStable(root, realm, (op) => inert(op) || !contains(site, op) && !mayPrecede(op, site), site,
       (annotation) => {
+        if (emptyCollectionType(annotation)) return true;
         const target = intrinsicAdmission(annotation.Type);
         const initial = unwrap((annotation.parent as Node | undefined)?.Initializer);
         return !!target && (target === 'any' || !initial || literal(initial));
@@ -868,11 +932,10 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     if (site.type === 'TypeArgumentsExpression') {
       if (id?.type !== 'IdentifierReference') return false;
       const name = id.name;
-      if (name !== 'WeakMap' && name !== 'WeakSet' && name !== 'FinalizationRegistry') return false;
+      if (!collectionFamily(name)) return false;
       if (!globalDataIs(id, name, realm.Intrinsics[`%${name}%`]) || !stablePrefix(site, name)
-          || !site.TypeArguments.TypeArgumentList.every((arg) => arg.type === 'TypeReference'
-            && !('IsSpread' in arg && arg.IsSpread) && !!intrinsicType(arg, true) && !affects(arg.TypeName.IdentifierReference))) return false;
-      weakApplications.set(site, name);
+          || !site.TypeArguments.TypeArgumentList.every(inertTypeArgument)) return false;
+      collectionApplications.set(site, name);
       return true;
     }
     if (site.type === 'MemberExpression') {
@@ -884,15 +947,18 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
           && stablePrefix(site, 'Proxy');
       }
       const binding = ResolveBindingDeclaration(id, id.name);
-      if (binding?.kind !== 'const' || (binding.node as Node).Ref || (binding.node as Node).TypeAnnotation) return false;
-      const initial = unwrap(binding.initializer);
-      const family = initial && weakInstances.get(initial);
+      const typed = (binding?.node as Node | undefined)?.TypeAnnotation as ParseNode.TypeAnnotation | undefined;
+      if (!binding || !(binding.kind === 'const' || binding.kind === 'let' && !writtenNames.has(id.name) && !directEval)
+        || (binding.node as Node).Ref || typed && !emptyCollectionType(typed)) return false;
+      const initial = unwrap(binding.kind === 'const' ? binding.initializer : (binding.node as Node).Initializer);
+      const family = initial && collectionInstances.get(initial);
       return !!family && intrinsicData(realm.Intrinsics[`%${family}.prototype%`], Value(key)) !== undefined
         && stablePrefix(site, family);
     }
     if (!id || site.PlacementArguments) return false;
     const args = site.Arguments ?? [];
-    const family = weakApplications.get(id);
+    const family = collectionApplications.get(id) ?? (id.type === 'IdentifierReference' && collectionFamily(id.name)
+      && globalDataIs(id, id.name, realm.Intrinsics[`%${id.name}%`]) && stablePrefix(site, id.name) ? id.name : undefined);
     if (family) {
       // No iterable, named binding or spread. Registration stores a simple
       // callback without invoking it. Seeded construction can run user code.
@@ -901,7 +967,7 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
           || !args[0].ArrowParameters.every((p) => p.type === 'SingleNameBinding' && !p.TypeAnnotation && !p.Initializer
             && !(p as { Decorators?: readonly ParseNode[] }).Decorators?.length)
         : args.length !== 0) return false;
-      weakInstances.set(site, family);
+      collectionInstances.set(site, family);
     } else if (id.type !== 'IdentifierReference' || id.name !== 'ArrayBuffer'
         || !globalDataIs(id, 'ArrayBuffer', realm.Intrinsics['%ArrayBuffer%'])
         || args.some((arg) => !primitiveArgument(arg)) || !stablePrefix(site, 'ArrayBuffer')) return false;
@@ -958,5 +1024,5 @@ export function GlobalBindingMutations(root: ParseNode, environment: Environment
     values.mayReplaceMethod(lookup, beforeLookup(read, inertNew));
   const mayReplaceProperty = (lookup: PropertyLookup, read: ParseNode | undefined, inertNew: (site: ParseNode.NewExpression) => boolean): boolean =>
     values.mayReplaceProperty(lookup, beforeLookup(read, inertNew));
-  return { dynamicSourceCalls, mayReplaceMethod, mayReplaceProperty, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, affectsTypeArgument, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
+  return { dynamicSourceCalls, mayReplaceMethod, mayReplaceProperty, mayRelinkConstructor, capturedErrorName, inertIntrinsicOperation, emptyCollectionType, inertErrorConstruction, intrinsicAdmission, primitiveConversion, affects, affectsTypeArgument, mayReplaceInitializedLet, mayReplaceFunction, globalDataIs, mayPrecede, mayInvokeExternalCode, admissionsAreTransparent, bindingIsStableAtKnownInvocations, transparentlyConstructed };
 }

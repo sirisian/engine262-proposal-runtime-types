@@ -200,7 +200,7 @@
       "name": "union source named view",
       "steps": [
         {
-          "source": "function id<T:type>(x:T):T{return x;}const f:((renamed:string)=>string)|undefined=id;if(f===undefined)throw new Error(\"missing\");f(renamed:\"a\");",
+          "source": "function id<T:type>(x:T):T{return x;}const f:((renamed:string)=>string)|undefined=id;f(renamed:\"a\");",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -214,7 +214,7 @@
       "name": "union source target default",
       "steps": [
         {
-          "source": "function id<T:type>(x:T):T{return x;}const f:((renamed:string=\"b\")=>string)|undefined=id;if(f===undefined)throw new Error(\"missing\");f();",
+          "source": "function id<T:type>(x:T):T{return x;}const f:((renamed:string=\"b\")=>string)|undefined=id;f();",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -270,7 +270,7 @@
       "name": "union source no body at boundary",
       "steps": [
         {
-          "source": "let calls=0;function id<T:type>(x:T):T{calls++;return x;}const f:((x:string)=>string)|undefined=id;if(f===undefined)throw new Error(\"missing\");String(calls)+\"/\"+f(\"a\")+\"/\"+calls;",
+          "source": "let calls=0;function id<T:type>(x:T):T{calls++;return x;}const f:((x:string)=>string)|undefined=id;String(calls)+\"/\"+f(\"a\")+\"/\"+calls;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -470,7 +470,7 @@
       "name": "union source ref parameter use",
       "steps": [
         {
-          "source": "function id<T:type>(ref x:T):T{return x;}const f:((ref x:string)=>string)|undefined=id;let x:string=\"a\";if(f===undefined)throw new Error(\"missing\");f(ref x);",
+          "source": "function id<T:type>(ref x:T):T{return x;}const f:((ref x:string)=>string)|undefined=id;let x:string=\"a\";f(ref x);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -614,7 +614,7 @@
       "name": "union range concrete identity",
       "steps": [
         {
-          "source": "const r:any=1..<3;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(f===r.map.<string>);",
+          "source": "const r:any=1..<3;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(f===r.map.<string>);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -628,7 +628,7 @@
       "name": "union range erased output",
       "steps": [
         {
-          "source": "const r:any=1..<3;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const callback:any=v=>v;const it:any=f.call(r,callback);typeof it.next().value;",
+          "source": "const r:any=1..<3;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const callback:any=v=>v;const it:any=f.call(r,callback);typeof it.next().value;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -642,7 +642,7 @@
       "name": "union range lazy output failure",
       "steps": [
         {
-          "source": "const r:any=1..<3;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;let calls=0;const callback:any=()=>{calls++;return {};};const it:any=f.call(r,callback);let caught=false;const before=calls;try{it.next();}catch(e){caught=e instanceof TypeError;}String(before)+\"/\"+calls+\"/\"+caught+\"/\"+it.next().done;",
+          "source": "const r:any=1..<3;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;let calls=0;const callback:any=()=>{calls++;return {};};const it:any=f.call(r,callback);let caught=false;const before=calls;try{it.next();}catch(e){caught=e instanceof TypeError;}String(before)+\"/\"+calls+\"/\"+caught+\"/\"+it.next().done;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -656,7 +656,7 @@
       "name": "union range borrowed receiver",
       "steps": [
         {
-          "source": "const r:any=1..<3;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const other:any=1..<3;const callback:any=v=>v;const it:any=f.call(other,callback);typeof it.next().value;",
+          "source": "const r:any=1..<3;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const other:any=1..<3;const callback:any=v=>v;const it:any=f.call(other,callback);typeof it.next().value;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -670,7 +670,7 @@
       "name": "union range direct erased callee",
       "steps": [
         {
-          "source": "const r:any=1..<3;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const g:any=f;let caught=false;try{g(v=>v);}catch(e){caught=e instanceof TypeError;}String(caught);",
+          "source": "const r:any=1..<3;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const g:any=f;let caught=false;try{g(v=>v);}catch(e){caught=e instanceof TypeError;}String(caught);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -684,7 +684,7 @@
       "name": "union range concrete application distinct",
       "steps": [
         {
-          "source": "const r:any=1..<3;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(f!==r.map);",
+          "source": "const r:any=1..<3;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(f!==r.map);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -698,7 +698,7 @@
       "name": "union range selected before mutation",
       "steps": [
         {
-          "source": "const r:any=1..<3;const selected:any=r.map;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=selected;r.map=()=>\"replacement\";const callback:any=v=>v;const it:any=f.call(r,callback);typeof it.next().value;",
+          "source": "const r:any=1..<3;const selected:any=r.map;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=selected;r.map=()=>\"replacement\";const callback:any=v=>v;const it:any=f.call(r,callback);typeof it.next().value;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -712,7 +712,7 @@
       "name": "union range native reflection completed",
       "steps": [
         {
-          "source": "const r:any=1..<3;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(Reflect.typeOf(f)).startsWith(\"(callback:\")?\"concrete\":\"generic\";",
+          "source": "const r:any=1..<3;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(Reflect.typeOf(f)).startsWith(\"(callback:\")?\"concrete\":\"generic\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -726,7 +726,7 @@
       "name": "union range assignment to concrete field",
       "steps": [
         {
-          "source": "const r:any=1..<3;class Box{f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;}String(new Box().f===r.map.<string>);",
+          "source": "const r:any=1..<3;class Box{f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;}String(new Box().f===r.map.<string>);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -740,7 +740,7 @@
       "name": "union range return receiving boundary",
       "steps": [
         {
-          "source": "const r:any=1..<3;function get():((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined{return r.map;}String(get()===r.map.<string>);",
+          "source": "const r:any=1..<3;function get():((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined{return r.map;}String(get()===r.map.<string>);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -754,7 +754,7 @@
       "name": "union iterator concrete identity",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(f===r.map.<string>);",
+          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(f===r.map.<string>);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -768,7 +768,7 @@
       "name": "union iterator erased output",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const callback:any=v=>v;const it:any=f.call(r,callback);typeof it.next().value;",
+          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const callback:any=v=>v;const it:any=f.call(r,callback);typeof it.next().value;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -782,7 +782,7 @@
       "name": "union iterator lazy output failure",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;let calls=0;const callback:any=()=>{calls++;return {};};const it:any=f.call(r,callback);let caught=false;const before=calls;try{it.next();}catch(e){caught=e instanceof TypeError;}String(before)+\"/\"+calls+\"/\"+caught+\"/\"+it.next().done;",
+          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;let calls=0;const callback:any=()=>{calls++;return {};};const it:any=f.call(r,callback);let caught=false;const before=calls;try{it.next();}catch(e){caught=e instanceof TypeError;}String(before)+\"/\"+calls+\"/\"+caught+\"/\"+it.next().done;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -796,7 +796,7 @@
       "name": "union iterator borrowed receiver",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const other:any=Iterator.from([1,2]);const callback:any=v=>v;const it:any=f.call(other,callback);typeof it.next().value;",
+          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const other:any=Iterator.from([1,2]);const callback:any=v=>v;const it:any=f.call(other,callback);typeof it.next().value;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -810,7 +810,7 @@
       "name": "union iterator direct erased callee",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const g:any=f;let caught=false;try{g(v=>v);}catch(e){caught=e instanceof TypeError;}String(caught);",
+          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;const g:any=f;let caught=false;try{g(v=>v);}catch(e){caught=e instanceof TypeError;}String(caught);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -824,7 +824,7 @@
       "name": "union iterator concrete application distinct",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(f!==r.map);",
+          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(f!==r.map);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -838,7 +838,7 @@
       "name": "union iterator selected before mutation",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);const selected:any=r.map;const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=selected;r.map=()=>\"replacement\";const callback:any=v=>v;const it:any=f.call(r,callback);typeof it.next().value;",
+          "source": "const r:any=Iterator.from([1,2]);const selected:any=r.map;const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=selected;r.map=()=>\"replacement\";const callback:any=v=>v;const it:any=f.call(r,callback);typeof it.next().value;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -852,7 +852,7 @@
       "name": "union iterator native reflection completed",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(Reflect.typeOf(f)).startsWith(\"(callback:\")?\"concrete\":\"generic\";",
+          "source": "const r:any=Iterator.from([1,2]);const f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;String(Reflect.typeOf(f)).startsWith(\"(callback:\")?\"concrete\":\"generic\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -866,7 +866,7 @@
       "name": "union iterator assignment to concrete field",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);class Box{f:((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;}String(new Box().f===r.map.<string>);",
+          "source": "const r:any=Iterator.from([1,2]);class Box{f:((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined=r.map;}String(new Box().f===r.map.<string>);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -880,7 +880,7 @@
       "name": "union iterator return receiving boundary",
       "steps": [
         {
-          "source": "const r:any=Iterator.from([1,2]);function get():((callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>)|undefined{return r.map;}String(get()===r.map.<string>);",
+          "source": "const r:any=Iterator.from([1,2]);function get():((callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>)|undefined{return r.map;}String(get()===r.map.<string>);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

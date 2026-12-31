@@ -858,7 +858,7 @@
       "name": "WeakRef library signature",
       "steps": [
         {
-          "source": "const target={};const args={target};const w=new WeakRef(...args);String(w.deref()===target);",
+          "source": "const target:any={};const args={target};const w=new WeakRef(...args);String(w.deref()===target);",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

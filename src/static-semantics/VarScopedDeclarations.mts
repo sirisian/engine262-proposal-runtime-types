@@ -1,5 +1,6 @@
 import { isArray } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { ExpressionVarDeclarations } from './ExpressionVarDeclarations.mts';
 import { TopLevelVarScopedDeclarations, type VarScopedDeclaration } from './all.mts';
 
 export function VarScopedDeclarations(node: ParseNode | readonly ParseNode[]): VarScopedDeclaration[] {
@@ -99,21 +100,28 @@ export function VarScopedDeclarations(node: ParseNode | readonly ParseNode[]): V
       }
       return [];
     case 'ScriptBody':
-      return TopLevelVarScopedDeclarations(node.StatementList);
+      return [...TopLevelVarScopedDeclarations(node.StatementList), ...ExpressionVarDeclarations(node)];
     case 'Module':
       if (node.ModuleBody) {
         return VarScopedDeclarations(node.ModuleBody);
       }
       return [];
     case 'ModuleBody':
-      return VarScopedDeclarations(node.ModuleItemList);
+      return [...VarScopedDeclarations(node.ModuleItemList), ...ExpressionVarDeclarations(node)];
     case 'FunctionBody':
     case 'GeneratorBody':
     case 'AsyncBody':
     case 'AsyncGeneratorBody':
-      return TopLevelVarScopedDeclarations(node.FunctionStatementList);
+      return [...TopLevelVarScopedDeclarations(node.FunctionStatementList), ...ExpressionVarDeclarations(node)];
     case 'ClassStaticBlockBody':
-      return TopLevelVarScopedDeclarations(node.ClassStaticBlockStatementList);
+      return [...TopLevelVarScopedDeclarations(node.ClassStaticBlockStatementList), ...ExpressionVarDeclarations(node)];
+    // #sec-do-expressions: code that is one expression has the `var`s of the blocks in it.
+    case 'ConciseBody':
+    case 'AsyncConciseBody':
+      return [...ExpressionVarDeclarations(node)];
+    // A `constant` block has a scope of its own.
+    case 'ConstantExpression':
+      return [...VarScopedDeclarations(node.Block), ...ExpressionVarDeclarations(node.Block)];
     default:
       return [];
   }

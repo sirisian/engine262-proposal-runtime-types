@@ -647,10 +647,10 @@
       ]
     },
     {
-      "name": "+ on type-object calls of different numeric types is refused everywhere",
+      "name": "+ on type-object calls of different numeric types is refused in checked code",
       "steps": [
         {
-          "source": "String(uint8(1)+uint16(1));",
+          "source": "let z:uint8=0;String(uint8(1)+uint16(1));",
           "expected": {
             "completion": "throw",
             "bodyEntered": false,
@@ -660,6 +660,20 @@
               "rule": "rt-numeric-operator",
               "phase": "static"
             }
+          }
+        }
+      ]
+    },
+    {
+      "name": "+ on type-object calls of different numeric types throws outside checked code",
+      "steps": [
+        {
+          "source": "String(uint8(1)+uint16(1));",
+          "expected": {
+            "completion": "throw",
+            "bodyEntered": true,
+            "scriptBodies": 1,
+            "errorClass": "TypeError"
           }
         }
       ]

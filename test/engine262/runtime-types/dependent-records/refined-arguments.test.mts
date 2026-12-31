@@ -81,7 +81,7 @@ test('a store judges the constant at the type of the place', () => {
     'an element': (x) => `const a: [].<Small> = [5]; a[0] = ${x}; 'ran';`,
     'a position of a tuple': (x) => `const a: [Small, uint8] = [5, 100]; a[0] = ${x}; 'ran';`,
     'a binding': (x) => `let a: Small = 5; a = ${x}; 'ran';`,
-    'a binding, where it is nullish': (x) => `let a: Small | null = null; a ??= ${x}; 'ran';`,
+    'a binding, where it is nullish': (x) => `let a: Small | null; a ??= ${x}; 'ran';`,
     'a referenced binding': (x) => `let a: Small = 5; let ref r = a; r = ${x}; 'ran';`,
     'an array pattern': (x) => `let a: Small = 5; [a] = [${x}]; 'ran';`,
     'an object pattern': (x) => `let a: Small = 5; ({ p: a } = { p: ${x} }); 'ran';`,

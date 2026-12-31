@@ -23,11 +23,11 @@ import { ToIndex, GetV, Call, ToLength, R } from '../abstract-ops/all.mts';
 import { ToString } from '../abstract-ops/all.mts';
 import { TypeNodeToTypeRecord, SubstituteTypeArguments } from '../type-system/runtime.mts';
 import { InCallableDeclarationContext } from '../abstract-ops/callable-selection.mts';
-import { RequireType } from '../abstract-ops/runtime-types.mts';
+import { RequireType, ToIndexType } from '../abstract-ops/runtime-types.mts';
 import { NewPromiseCapability } from '../abstract-ops/promise-operations.mts';
 import type { PromiseObject } from '../intrinsics/Promise.mts';
-import { anyType, builtinTypeRecord, compositeShapeOf, type TypeRecord } from '../type-system/records.mts';
-import { setPendingCheckerBindings, pushTypeParameterFrame, popTypeParameterFrame, bindTypeParameter } from '../type-system/runtime.mts';
+import { anyType, builtinTypeRecord, compositeShapeOf, mentionsTypeParameter, type TypeRecord } from '../type-system/records.mts';
+import { pushTypeParameterFrame, popTypeParameterFrame, bindTypeParameter, MarkCallFrame, MarkFoundFrame } from '../type-system/runtime.mts';
 import { TypedJSONParse } from '../intrinsics/JSON.mts';
 import { TypedRandom, TypedRandomInRange } from '../intrinsics/Math.mts';
 import { isRangeObject } from '../intrinsics/Range.mts';
@@ -180,6 +180,19 @@ export function* PrepareExplicitCall(func: Value, typeArgs: readonly ParseNode.T
     }
   }
   return { fn: func, frame, invoke: ordinaryGroup ? CallOverloadBody : undefined };
+}
+
+/** The type arguments that the checker found for a call. One that names a parameter of the function around it is closed here. */
+function CheckedTypeArguments(call: ParseNode.CallExpression): ReadonlyMap<string, TypeRecord> | undefined {
+  const { CheckedBindings: closed, OpenBindings: open } = call as { CheckedBindings?: ReadonlyMap<string, TypeRecord>, OpenBindings?: ReadonlyMap<string, TypeRecord> };
+  const around = open && currentTypeParameterFrame();
+  if (!around) return closed;
+  const all = new Map(closed);
+  for (const [name, type] of open) {
+    const bound = instantiateTypeInFrame(type, around);
+    if (!mentionsTypeParameter(bound)) all.set(name, bound);
+  }
+  return all;
 }
 
 export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpression): ValueEvaluator {
@@ -385,7 +398,7 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
         && inner.IdentifierName?.name === 'withCapacity') {
       const element = Q(yield* TypeNodeToTypeRecord(memberExpr.TypeArguments.TypeArgumentList[0]));
       const argList = Q(yield* PositionalArgumentListEvaluation(args));
-      const n = argList.length > 0 ? Number(Q(yield* ToIndex(argList[0]!))) : 0;
+      const n = argList.length > 0 ? Q(yield* ToIndexType(argList[0]!)) : 0;
       return Q(yield* SoAWithCapacity(element, n));
     }
   }
@@ -1238,6 +1251,7 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
       () => classTypeParameterFrame(ref), () => ArgumentListEvaluationItems(args), contextualTypeFor(CallExpression)));
     func = choice.fn;
     explicitFrame = choice.frame;
+    if (explicitFrame) MarkCallFrame(explicitFrame, CallExpression);
     if (choice.invoke && explicitFrame) {
       pushTypeParameterFrame(explicitFrame);
       try {
@@ -1267,7 +1281,7 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
   // Explicit arguments win where both exist; value inference remains the rule
   // for a call no checker reached.
   if (explicitFrame === undefined && surroundingAgent.feature('runtime-types')) {
-    const stamped = (CallExpression as unknown as { CheckedBindings?: ReadonlyMap<string, TypeRecord> }).CheckedBindings;
+    const stamped = CheckedTypeArguments(CallExpression);
     if (stamped && stamped.size > 0) {
       explicitFrame = InstantiateCheckedBindings(stamped, surroundingAgent.runningExecutionContext.LexicalEnvironment);
       // Hoisted function declarations capture this frame during declaration
@@ -1278,19 +1292,19 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
         const bound = explicitFrame.get(name);
         if (bound) bindTypeParameter(explicitFrame, name, bound, parameter);
       }
-      setPendingCheckerBindings(true);
+      MarkFoundFrame(explicitFrame, 'checker');
     }
   }
   // 7. Let thisCall be this CallExpression.
   // 8. Let tailCall be IsInTailPosition(thisCall).
   // 9. Return ? EvaluateCall(func, ref, arguments, tailCall).
   if (explicitFrame !== undefined) {
+    MarkCallFrame(explicitFrame, CallExpression);
     pushTypeParameterFrame(explicitFrame);
     try {
       return yield* EvaluateCall(func, ref, args, tailCall, CallExpression);
     } finally {
       popTypeParameterFrame();
-      setPendingCheckerBindings(false);
     }
   }
   return yield* EvaluateCall(func, ref, args, tailCall, CallExpression);

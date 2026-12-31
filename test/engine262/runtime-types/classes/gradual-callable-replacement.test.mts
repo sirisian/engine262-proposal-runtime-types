@@ -48,12 +48,15 @@ for (const kind of ['field', 'getter']) {
   });
 
   test(kind + ' compares nominal types from the actual evaluation of the base class', () => {
-    const start = 'function make(){class Tag{}return {Tag,base:class{m(x:Tag):string{return "base";}}};}'
-      + 'const a=make(),b=make();function apply<U:type>(base:any){const value:any=(x)=>"child";return class extends base{'
+    const factory = (name: string) => `function ${name}(){class Tag{}return {Tag,base:class{m(x:Tag):string{return "base";}}};}`;
+    const start = factory('make') + factory('other')
+      + 'const a=make(),b=make(),c=other();function apply<U:type>(base:any){const value:any=(x)=>"child";return class extends base{'
       + member('(x:U)=>string') + '};}';
     const use = 'const d=apply.<Tag>(a.base);"ready";';
     expect(evaluated(start + 'const Tag=a.Tag;' + use)).toBe('ready');
-    expect(observeScript(start + 'const Tag=b.Tag;' + use)).toMatchObject(runtimeConflict);
+    // A type parameter names a class that can be made again by its declaration (#sec-dependent-result-instantiation).
+    expect(evaluated(start + 'const Tag=b.Tag;' + use)).toBe('ready');
+    expect(observeScript(start + 'const Tag=c.Tag;' + use)).toMatchObject(runtimeConflict);
   });
 
   test(kind + ' supplies the actual receiver to a function with an explicit this requirement', () => {

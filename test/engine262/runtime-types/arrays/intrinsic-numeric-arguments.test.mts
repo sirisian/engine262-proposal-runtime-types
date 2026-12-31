@@ -47,7 +47,9 @@ for (const method of ['push', 'unshift', 'splice', 'fill']) {
   });
 
   test(`${method} in a generic function uses the closed element type`, () => {
-    expect(evaluated(start + 'function put<T:type>(b:[].<T>){' + call('x', `b.${method}`) + '}put.<uint64>(a);' + read)).toBe(exact);
+    expect(evaluated(start + 'function put<T:type>(b:[].<T>){const c:any=b;' + call('x', `c.${method}`) + '}put.<uint64>(a);' + read)).toBe(exact);
+    // The element type is not known where the function is written, so it takes no number, as `b[0] = x` takes none.
+    expectStaticTypeError(start + 'function put<T:type>(b:[].<T>){' + call('x', `b.${method}`) + '}put.<uint64>(a);');
   });
 
   test(`${method} with an own replacement uses ordinary arguments`, () => {
@@ -74,7 +76,7 @@ for (const method of ['push', 'unshift', 'splice', 'fill']) {
 }
 
 for (const [label, setup, argument] of [
-  ['let', 'let v=x;', 'v'], ['any', 'const v:any=x;', 'v'], ['number', 'const v:number=x;', 'v'],
+  ['let', 'let v=x;', 'v'], ['any', 'const v:any=x;', 'v'],
   ['return', 'function f(){return x;}', 'f()'], ['getter', 'const b={get n(){return x;}};', 'b.n'],
   ['stored spread', 'const v=[x];', '...v'],
 ]) {
@@ -82,6 +84,13 @@ for (const [label, setup, argument] of [
     expect(evaluated(empty + setup + `a.push(${argument});` + read)).toBe(rounded);
   });
 }
+
+test('a declared number is refused, as an indexed store refuses it, and keeps its rounded value through any', () => {
+  const start = empty + 'const v:number=x;';
+  expectStaticTypeError(start + 'a.push(v);');
+  expectStaticTypeError(start + 'a[0]=v;');
+  expect(evaluated(start + 'const b:any=a;b.push(v);' + read)).toBe(rounded);
+});
 
 test('an alias of another intrinsic takes its own input positions', () => {
   expect(evaluated(single + 'a.push=a.fill;a.push(x);' + read)).toBe(exact);
@@ -144,13 +153,16 @@ test('a resumed intrinsic iterator supplies its actual key', () => {
 });
 
 test('a custom iterator yielding the same Number supplies an ordinary value', () => {
-  expect(evaluated(empty + 'Array.prototype[Symbol.iterator]=function*(){yield this[0];};a.push(...[x]);' + read)).toBe(rounded);
+  const setup = empty + 'Array.prototype[Symbol.iterator]=function*(){yield this[0];};const b:any=a;';
+  expect(evaluated(setup + 'b.push(...[x]);' + read)).toBe(rounded);
+  // The signature gives the literal its type where it is written, and the iterator yields that value.
+  expect(evaluated(setup + 'a.push(...[x]);' + read)).toBe(exact);
 });
 
 for (const [edit, wanted] of [['this[0]=this[0]', rounded], ['Object.freeze(this)', exact]]) {
   test(`the descriptor decides which contribution survives ${edit}`, () => {
     expect(evaluated(empty + `const iter=Array.prototype.values;Array.prototype[Symbol.iterator]=function(){${edit};return iter.call(this);};`
-      + 'a.push(...[x]);' + read)).toBe(wanted);
+      + 'const b:any=a;b.push(...[x]);' + read)).toBe(wanted);
   });
 }
 
@@ -179,16 +191,19 @@ test('the extent check precedes conversion at an unresolved insertion', () => {
 test('the method proof controls early errors and numeric index calls stay checked', () => {
   expectStaticTypeError('if(false){const a:[].<uint8>=[];a["push"]("bad");}');
   expectStaticTypeError('if(false){const a:[].<uint8>=[1];a["0"](1);}');
-  expect(ok('function f(a:[].<uint8>){if(false)a.fill("bad");}')).toBe(true);
-  expectThrownKind('function f(a:[].<uint8>){a.push(1e-900);}f([]);', 'RangeError');
+  expectStaticTypeError('function f(a:[].<uint8>){if(false)a.fill("bad");}');
+  expectStaticTypeError('function f(a:[].<uint8>){a.push(1e-900);}');
+  expect(ok('function f(a:any){if(false)a.fill("bad");}')).toBe(true);
+  expectThrownKind('function f(a:any){a.push(1e-900);}const b:[].<uint8>=[];f(b);', 'RangeError');
 });
 
 test('unsupported names do not acquire positional rights', () => {
-  expectThrownKind(empty + 'a.push(value:x);', 'TypeError');
+  expectStaticTypeError(empty + 'a.push(value:x);');
+  expectThrownKind(empty + 'const b:any=a;b.push(value:x);', 'TypeError');
 });
 
 test('argument effects finish before insertion checks and a failed item prevents all appends', () => {
-  expect(evaluated('const a:[].<uint8>=[];let log="";try{a.push(1,1e-900,(log+="b",2));}catch(e){log+=e.name;}log+"/"+a.join("/");')).toBe('bRangeError/');
+  expect(evaluated('const a:[].<uint8>=[];const c:any=a;let log="";try{c.push(1,1e-900,(log+="b",2));}catch(e){log+=e.name;}log+"/"+a.join("/");')).toBe('bRangeError/');
 });
 
 test('ordinary reads, reference decay and growth retain their checks', () => {
@@ -277,7 +292,7 @@ test('a failed integral scalar rest candidate still permits a later string candi
 
 for (const call of ['a.unshift(x,1e-900);', 'a.splice(0,0,x,1e-900);']) {
   test(`${call} makes no writes on a later item range failure`, () => {
-    expect(evaluated(single + `let error="";try{${call}}catch(e){error=e.name;}error+"/"+a.join("/");`)).toBe('RangeError/0');
+    expect(evaluated(single + `const b:any=a;let error="";try{${call.replace('a.', 'b.')}}catch(e){error=e.name;}error+"/"+a.join("/");`)).toBe('RangeError/0');
   });
 }
 

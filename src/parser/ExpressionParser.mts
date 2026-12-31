@@ -7,6 +7,7 @@ import {
 } from '../static-semantics/all.mts';
 import type { Mutable } from '../utils/language.mts';
 import { FirstFreeReference, FirstEvaluabilityViolation } from '../static-semantics/PreprocessorEvaluability.mts';
+import { PatternBindingsWhen, PatternNamesOf, type PatternBindingNode } from '../type-system/pattern-scopes.mts';
 import { ScanBalancedRun } from './ScanBalancedRun.mts';
 import {
   Token,
@@ -41,6 +42,8 @@ function endsInIterationOrDeclaration(list: readonly ParseNode[] | undefined): s
   const last = list[list.length - 1] as { type: string, StatementList?: readonly ParseNode[], Statement_a?: ParseNode, Statement_b?: ParseNode | null, LabelledItem?: ParseNode, Block?: { StatementList?: readonly ParseNode[] } };
   switch (last.type) {
     case 'LexicalDeclaration':
+    case 'UsingDeclaration':
+    case 'AwaitUsingDeclaration':
     case 'VariableStatement':
     case 'FunctionDeclaration':
     case 'GeneratorDeclaration':
@@ -109,11 +112,6 @@ function containsOwnTopic(node: unknown): boolean {
     }
   }
   return false;
-}
-
-/** Whether `node` contains a |VariableStatement|, not crossing a function. */
-function containsVarStatement(node: unknown): boolean {
-  return containsMatching(node, (t) => t === 'VariableStatement');
 }
 
 /** Whether `node` contains an unlabelled `break` or `continue`. */
@@ -736,7 +734,7 @@ export abstract class ExpressionParser extends FunctionParser {
     if (left.type === 'CallExpression' && left.arrowInfo) {
       const last = left.Arguments[left.Arguments.length - 1];
       if (!left.arrowInfo.hasTrailingComma || (last && last.type !== 'AssignmentRestElement')) {
-        const asyncCoverAnnotation = this.test(Token.ARROW) ? null : this.tryParseArrowReturnTypeAnnotation();
+        const asyncCoverAnnotation = this.test(Token.ARROW) ? left.arrowInfo.TypeAnnotation : this.tryParseArrowReturnTypeAnnotation();
         if (this.test(Token.ARROW) && !this.peek().hadLineTerminatorBefore) {
           assignmentInfo.clear();
           const node = this.startNode<ParseNode.AsyncArrowFunction>(left);
@@ -959,6 +957,22 @@ export abstract class ExpressionParser extends FunctionParser {
     return left;
   }
 
+  /**
+   * #sec-is-pattern: parse what an outcome of a test governs. The names that
+   * have matched there are lexical names of it, so no `var` in it can reuse one.
+   */
+  withPatternNames<T>(test: ParseNode | null | undefined, truth: boolean, parse: () => T): T {
+    return this.withLexicalNames(test ? PatternNamesOf(PatternBindingsWhen(test, truth)) : [], parse);
+  }
+
+  private withLexicalNames<T>(names: readonly PatternBindingNode[], parse: () => T): T {
+    if (names.length === 0) return parse();
+    return this.scope.with({ lexical: true, pattern: true }, () => {
+      names.forEach((name) => this.scope.declare(name, 'lexical'));
+      return parse();
+    });
+  }
+
   parseConditionalExpression(): ParseNode.ConditionalExpressionOrHigher {
     const ShortCircuitExpression = this.parsePipelineExpression() as ParseNode.ShortCircuitExpressionOrHigher;
     if (this.eat(Token.CONDITIONAL)) {
@@ -967,13 +981,13 @@ export abstract class ExpressionParser extends FunctionParser {
       this.scope.with({ in: true }, () => {
         this.conditionalConsequentDepth += 1;
         try {
-          node.AssignmentExpression_a = this.parseAssignmentExpression();
+          node.AssignmentExpression_a = this.withPatternNames(ShortCircuitExpression, true, () => this.parseAssignmentExpression());
         } finally {
           this.conditionalConsequentDepth -= 1;
         }
       });
       this.expect(Token.COLON);
-      node.AssignmentExpression_b = this.parseAssignmentExpression();
+      node.AssignmentExpression_b = this.withPatternNames(ShortCircuitExpression, false, () => this.parseAssignmentExpression());
       return this.finishNode(node, 'ConditionalExpression');
     }
     return ShortCircuitExpression;
@@ -1105,7 +1119,7 @@ export abstract class ExpressionParser extends FunctionParser {
     while (this.eat(Token.OR)) {
       const node: ParseNode.Unfinished<ParseNode.LogicalORExpression> = this.startNode(result);
       node.LogicalORExpression = result;
-      node.LogicalANDExpression = this.parseLogicalANDExpression();
+      node.LogicalANDExpression = this.withPatternNames(result, false, () => this.parseLogicalANDExpression());
       result = this.finishNode(node, 'LogicalORExpression');
     }
     return result;
@@ -1116,7 +1130,7 @@ export abstract class ExpressionParser extends FunctionParser {
     while (this.eat(Token.AND)) {
       const node: ParseNode.Unfinished<ParseNode.LogicalANDExpression> = this.startNode(result);
       node.LogicalANDExpression = result;
-      node.BitwiseORExpression = this.parseBitwiseORExpression();
+      node.BitwiseORExpression = this.withPatternNames(result, true, () => this.parseBitwiseORExpression());
       result = this.finishNode(node, 'LogicalANDExpression');
     }
     return result;
@@ -1589,13 +1603,17 @@ export abstract class ExpressionParser extends FunctionParser {
             this.scope.pushArrowInfo(true);
             this.scope.enterArrowParameterCandidate();
           }
-          const { Arguments, trailingComma } = this.parseArguments();
+          const { Arguments, trailingComma, arrowOnly } = this.parseArguments(couldBeArrow);
           node.CallExpression = result;
           node.Arguments = Arguments;
           if (couldBeArrow) {
             this.scope.exitArrowParameterCandidate();
             node.arrowInfo = this.scope.popArrowInfo();
             node.arrowInfo.hasTrailingComma = trailingComma;
+            if (arrowOnly) {
+              node.arrowInfo.TypeAnnotation = this.test(Token.ARROW) ? null : this.tryParseArrowReturnTypeAnnotation();
+              if (!this.test(Token.ARROW) || this.peek().hadLineTerminatorBefore) this.unexpected();
+            }
           }
           finished = this.finishNode(node, 'CallExpression');
           break;
@@ -1868,17 +1886,10 @@ export abstract class ExpressionParser extends FunctionParser {
       if (tail) {
         this.addEarlyError(() => Throw.SyntaxError('a do expression may not end in $1', Value(tail)), node.Block);
       }
-      // The two context-sensitive errors, which need to know WHERE the `do`
-      // sits rather than what it ends with.
-      //
-      // A `var` inside a `do` in a parameter expression has no function body to
-      // hoist into yet - the one it would reach is the one being declared.
-      if (this.scope.inParameters() && containsVarStatement(node.Block)) {
-        this.addEarlyError(() => Throw.SyntaxError('a var declaration may not appear in a do expression in a parameter'), node.Block);
-      }
-      // An unlabelled `break` or `continue` in a loop head targets a loop that
-      // is not yet entered, so which one it means is a puzzle rather than a
-      // rule.
+      // The context-sensitive error, which needs to know WHERE the `do` sits
+      // rather than what it ends with: an unlabelled `break` or `continue` in a
+      // loop head targets a loop that is not yet entered, so which one it means
+      // is a puzzle rather than a rule.
       if (this.inIterationHead && containsUnlabelledBreakOrContinue(node.Block)) {
         this.addEarlyError(() => Throw.SyntaxError('an unlabelled break or continue may not appear in a do expression in a loop head'), node.Block);
       }
@@ -2284,7 +2295,7 @@ export abstract class ExpressionParser extends FunctionParser {
     return this.parseFunction(true, kind) as ParseNode.FunctionExpressionLike;
   }
 
-  parseArguments(): { Arguments: ParseNode.Arguments, trailingComma: boolean } {
+  parseArguments(couldBeArrow = false): { Arguments: ParseNode.Arguments, trailingComma: boolean, arrowOnly?: boolean } {
     const location = this.getLocation();
     this.expect(Token.LPAREN);
     if (this.eat(Token.RPAREN)) {
@@ -2292,10 +2303,21 @@ export abstract class ExpressionParser extends FunctionParser {
     }
     const Arguments: ParseNode.ArgumentListElement[] = [];
     let trailingComma = false;
+    // Whether the text so far can only be the parameters of an async arrow function.
+    let arrowOnly = false;
+    const typedArrow = couldBeArrow && surroundingAgent.feature('runtime-types');
     while (true) {
       const node = this.startNode<ParseNode.AssignmentRestElement>();
-      if (this.eat(Token.ELLIPSIS)) {
+      const parameter = typedArrow ? this.tryParseAsyncArrowParameter() : null;
+      if (parameter) {
+        arrowOnly = true;
+        Arguments.push(parameter as unknown as ParseNode.ArgumentListElement);
+      } else if (this.eat(Token.ELLIPSIS)) {
         node.AssignmentExpression = this.withConditionalAnnotationsAllowed(() => this.parseAssignmentExpression());
+        if (typedArrow && this.test(Token.COLON)) {
+          arrowOnly = true;
+          (node as { TypeAnnotation?: ParseNode.TypeAnnotation }).TypeAnnotation = this.parseTypeAnnotation();
+        }
         Arguments.push(this.finishNode(node, 'AssignmentRestElement'));
       } else if (surroundingAgent.feature('runtime-types')
           && this.test('ref')
@@ -2360,7 +2382,7 @@ export abstract class ExpressionParser extends FunctionParser {
           const cp = this.getLexerCheckpoint();
           try {
             const asType = this.parseType();
-            if (this.test(Token.COMMA) || this.test(Token.RPAREN)) {
+            if (this.test(Token.COMMA) || this.test(Token.RPAREN) || (couldBeArrow && this.test(Token.ASSIGN))) {
               (named as { TypeCandidate?: ParseNode.Type }).TypeCandidate = asType;
             }
           } catch {
@@ -2371,7 +2393,10 @@ export abstract class ExpressionParser extends FunctionParser {
         named.AssignmentExpression = this.withConditionalAnnotationsAllowed(() => this.parseAssignmentExpression());
         Arguments.push(this.finishNode(named, 'NamedArgument'));
       } else {
-        Arguments.push(this.withConditionalAnnotationsAllowed(() => this.parseAssignmentExpression()));
+        const argument = this.withConditionalAnnotationsAllowed(() => this.parseAssignmentExpression());
+        const pattern = typedArrow ? this.parseAnnotationOfPattern(argument) : null;
+        if (pattern) arrowOnly = true;
+        Arguments.push(pattern ?? argument);
       }
       if (this.eat(Token.RPAREN)) {
         break;
@@ -2382,7 +2407,7 @@ export abstract class ExpressionParser extends FunctionParser {
         break;
       }
     }
-    return { Arguments: Object.assign(Arguments, this.markLocationEnd({ location })), trailingComma };
+    return { Arguments: Object.assign(Arguments, this.markLocationEnd({ location })), trailingComma, arrowOnly };
   }
 
   /** https://tc39.es/ecma262/#sec-class-definitions */
@@ -3224,67 +3249,70 @@ export abstract class ExpressionParser extends FunctionParser {
         this.earlyErrors = savedEarlyErrors;
         return null;
       }
-      // A GUARD runs after the pattern matches, "with the pattern's bindings in
-      // scope and the subject narrowed; a falsy guard fails the arm and matching
-      // continues".
-      clause.Guard = null;
-      if (clause.Pattern && this.test(Token.IF)) {
-        this.next();
-        this.expect(Token.LPAREN);
-        clause.Guard = this.parseExpression();
-        this.expect(Token.RPAREN);
-      }
-      this.expect(Token.COLON);
-      // An arm body is an expression, a `throw` expression, or a block. `throw`
-      // is admitted "because an arm that reports an impossible case is the
-      // commonest arm a total `match` has".
-      clause.IsThrow = this.test(Token.THROW);
-      if (clause.IsThrow) {
-        this.next();
-      }
-      // A BLOCK arm is a BLOCK, not a function body: "`return`, `break`,
-      // `continue`, `await` and `yield` mean in it what they mean in the
-      // enclosing function". Parsing it as a block is what makes that true - a
-      // function body would rebind all five at once.
-      // proposal-runtime-types #sec-reflection-shape-block: a match arm's block
-      // takes decorators, as every other block position does. The test was for
-      // `{` alone, so a leading `@` was an unexpected token and the
-      // MatchArmBlock context could not be reached at all.
-      const armDecorators = surroundingAgent.feature('runtime-types') && !clause.IsThrow && this.test(Token.AT)
-        ? this.parseDecorators()
-        : null;
-      clause.IsBlock = !clause.IsThrow && this.test(Token.LBRACE);
-      if (armDecorators?.length && !clause.IsBlock) {
-        // Decorators reached, and what followed was not a block. Nothing else in
-        // an arm takes them, so say which rule was broken rather than reporting
-        // whatever token turned up.
-        this.addEarlyError(() => Throw.SyntaxError('a decorator in a match arm must be followed by a block'), clause as never);
-      }
-      if (clause.IsBlock) {
-        const armBlock = (this as unknown as { parseBlock(): ParseNode.Block }).parseBlock();
-        clause.Body = armBlock;
-        if (armDecorators?.length) {
-          (armBlock as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators = armDecorators;
-          (this as unknown as { markBlockKind(b: unknown, k: string, p?: ParseNode.BlockParts): unknown }).markBlockKind(armBlock, 'MatchArmBlock', {
-            subject: node.Expression as never,
-            pattern: (clause.Pattern ?? undefined) as never,
-            guard: (clause.Guard ?? undefined) as never,
-            index: Clauses.length,
-          });
+      // The names of the pattern are lexical names of the clause.
+      this.withLexicalNames(clause.Pattern ? PatternNamesOf([clause as { Pattern: ParseNode.MatchPattern }]) : [], () => {
+        // A GUARD runs after the pattern matches, "with the pattern's bindings in
+        // scope and the subject narrowed; a falsy guard fails the arm and matching
+        // continues".
+        clause.Guard = null;
+        if (clause.Pattern && this.test(Token.IF)) {
+          this.next();
+          this.expect(Token.LPAREN);
+          clause.Guard = this.parseExpression();
+          this.expect(Token.RPAREN);
         }
-        // proposal-runtime-types #sec-do-expression-modifications: a match
-        // arm's Block IS a `do` expression's Block, so it carries that form's
-        // Early Errors. An arm ending in a declaration was a silent ~void~
-        // under the narrow rule this replaces, and a complaint at whatever read
-        // the match's value; it names the declaration now.
-        const armTail = endsInIterationOrDeclaration(armBlock.StatementList);
-        if (armTail) {
-          this.addEarlyError(() => Throw.SyntaxError('a match arm may not end in $1', Value(armTail)), armBlock);
+        this.expect(Token.COLON);
+        // An arm body is an expression, a `throw` expression, or a block. `throw`
+        // is admitted "because an arm that reports an impossible case is the
+        // commonest arm a total `match` has".
+        clause.IsThrow = this.test(Token.THROW);
+        if (clause.IsThrow) {
+          this.next();
         }
-      } else {
-        clause.Body = this.parseAssignmentExpression();
-        this.eat(Token.SEMICOLON);
-      }
+        // A BLOCK arm is a BLOCK, not a function body: "`return`, `break`,
+        // `continue`, `await` and `yield` mean in it what they mean in the
+        // enclosing function". Parsing it as a block is what makes that true - a
+        // function body would rebind all five at once.
+        // proposal-runtime-types #sec-reflection-shape-block: a match arm's block
+        // takes decorators, as every other block position does. The test was for
+        // `{` alone, so a leading `@` was an unexpected token and the
+        // MatchArmBlock context could not be reached at all.
+        const armDecorators = surroundingAgent.feature('runtime-types') && !clause.IsThrow && this.test(Token.AT)
+          ? this.parseDecorators()
+          : null;
+        clause.IsBlock = !clause.IsThrow && this.test(Token.LBRACE);
+        if (armDecorators?.length && !clause.IsBlock) {
+          // Decorators reached, and what followed was not a block. Nothing else in
+          // an arm takes them, so say which rule was broken rather than reporting
+          // whatever token turned up.
+          this.addEarlyError(() => Throw.SyntaxError('a decorator in a match arm must be followed by a block'), clause as never);
+        }
+        if (clause.IsBlock) {
+          const armBlock = (this as unknown as { parseBlock(): ParseNode.Block }).parseBlock();
+          clause.Body = armBlock;
+          if (armDecorators?.length) {
+            (armBlock as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators = armDecorators;
+            (this as unknown as { markBlockKind(b: unknown, k: string, p?: ParseNode.BlockParts): unknown }).markBlockKind(armBlock, 'MatchArmBlock', {
+              subject: node.Expression as never,
+              pattern: (clause.Pattern ?? undefined) as never,
+              guard: (clause.Guard ?? undefined) as never,
+              index: Clauses.length,
+            });
+          }
+          // proposal-runtime-types #sec-do-expression-modifications: a match
+          // arm's Block IS a `do` expression's Block, so it carries that form's
+          // Early Errors. An arm ending in a declaration was a silent ~void~
+          // under the narrow rule this replaces, and a complaint at whatever read
+          // the match's value; it names the declaration now.
+          const armTail = endsInIterationOrDeclaration(armBlock.StatementList);
+          if (armTail) {
+            this.addEarlyError(() => Throw.SyntaxError('a match arm may not end in $1', Value(armTail)), armBlock);
+          }
+        } else {
+          clause.Body = this.parseAssignmentExpression();
+          this.eat(Token.SEMICOLON);
+        }
+      });
       Clauses.push(this.finishNode(clause, 'MatchClause'));
     }
     if (!this.eat(Token.RBRACE) || Clauses.length === 0) {
@@ -3666,6 +3694,8 @@ export abstract class ExpressionParser extends FunctionParser {
       ClassStaticBlockBody.ClassStaticBlockStatementList = this.scope.with(
         {
           lexical: true,
+          variable: true,
+          variableFunctions: true,
           yield: false,
           await: true,
           return: false,
@@ -3989,7 +4019,7 @@ export abstract class ExpressionParser extends FunctionParser {
     const BindingIdentifier = this.parseBindingIdentifier();
     let Optional = false;
     if (this.eat(Token.CONDITIONAL)) {
-      if (!this.test(Token.COLON)) {
+      if (!this.test(Token.COLON) && !this.test(Token.COMMA) && !this.test(Token.RPAREN)) {
         this.restoreLexerCheckpoint(checkpoint);
         this.earlyErrors = savedEarlyErrors;
         return null;
@@ -4002,9 +4032,62 @@ export abstract class ExpressionParser extends FunctionParser {
     }
     node.BindingIdentifier = BindingIdentifier;
     node.Optional = Optional;
-    node.TypeAnnotation = this.parseTypeAnnotation();
+    if (this.test(Token.COLON)) node.TypeAnnotation = this.parseTypeAnnotation();
     node.Initializer = this.eat(Token.ASSIGN) ? this.parseAssignmentExpression() : null;
     return this.finishNode(node, 'SingleNameBinding');
+  }
+
+  /**
+   * #sec-type-annotations: BindingElement : BindingPattern TypeAnnotation? Initializer?
+   * Among the parameters of an arrow function a literal covers the pattern, and
+   * only a pattern can be followed by a type. Answers *null* where none follows.
+   */
+  private parseAnnotationOfPattern(cover: ParseNode.AssignmentExpressionOrHigher): ParseNode.AssignmentExpressionOrHigher | null {
+    if (!surroundingAgent.feature('runtime-types') || !this.test(Token.COLON) || (cover.type !== 'ObjectLiteral' && cover.type !== 'ArrayLiteral')) return null;
+    (cover as Mutable<typeof cover>).TypeAnnotation = this.parseTypeAnnotation();
+    if (!this.eat(Token.ASSIGN)) return cover;
+    const node = this.startNode<ParseNode.AssignmentExpression>(cover);
+    node.LeftHandSideExpression = cover;
+    node.AssignmentOperator = '=';
+    node.AssignmentExpression = this.parseAssignmentExpression();
+    return this.finishNode(node, 'AssignmentExpression');
+  }
+
+  /**
+   * A parameter of an async arrow function that no argument of a call can cover,
+   * or *null* where the text ahead can be an argument.
+   */
+  private tryParseAsyncArrowParameter(): ParseNode.SingleNameBinding | null {
+    if (!this.test(Token.IDENTIFIER)) return null;
+    if (this.testAhead(Token.CONDITIONAL)) return this.tryParseAnnotatedArrowParameter();
+    if (!this.testAhead(Token.COLON)) return null;
+    const savedEarlyErrors = new Set(this.earlyErrors);
+    const checkpoint = this.getLexerCheckpoint();
+    const scopeDepth = this.scope.depth;
+    let onlyType = false;
+    try {
+      this.next();
+      this.next();
+      const type = this.parseType();
+      const end = this.currentToken.endIndex;
+      if (this.test(Token.ASSIGN)) onlyType = type.type !== 'TypeReference' || !!type.TypeArguments;
+      else if (this.test(Token.COMMA) || this.test(Token.RPAREN)) {
+        onlyType = containsMatching(type, (inner) => inner === 'FunctionType' || inner === 'MethodSignature');
+        if (!onlyType) {
+          this.restoreLexerCheckpoint(checkpoint);
+          this.next();
+          this.next();
+          onlyType = true;
+          this.withConditionalAnnotationsAllowed(() => this.parseAssignmentExpression());
+          onlyType = this.currentToken.endIndex !== end;
+        }
+      }
+    } catch (error) {
+      if (this.scope.depth !== scopeDepth) throw error;
+    }
+    this.restoreLexerCheckpoint(checkpoint);
+    this.earlyErrors = savedEarlyErrors;
+    return onlyType ? this.tryParseAnnotatedArrowParameter() : null;
   }
 
   parseCoverParenthesizedExpressionAndArrowParameterList(): ParseNode.CoverParenthesizedExpressionAndArrowParameterList | ParseNode.ParenthesizedExpression {
@@ -4115,7 +4198,10 @@ export abstract class ExpressionParser extends FunctionParser {
         arrowOnly = true;
         expressions.push(annotatedParameter);
       } else {
-        expressions.push(this.withConditionalAnnotationsAllowed(() => this.parseAssignmentExpression()));
+        const covered = this.withConditionalAnnotationsAllowed(() => this.parseAssignmentExpression());
+        const pattern = this.parseAnnotationOfPattern(covered);
+        if (pattern) arrowOnly = true;
+        expressions.push(pattern ?? covered);
       }
       if (this.eat(Token.COMMA)) {
         if (this.eat(Token.RPAREN)) {

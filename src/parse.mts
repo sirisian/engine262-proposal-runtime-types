@@ -1,6 +1,6 @@
 import { Parser, type ParserOptions } from './parser/Parser.mts';
 import { TypedStrictRanges } from './parser/TypedStrictness.mts';
-import { MarkInheritedChecked } from './type-system/checked-code.mts';
+import { ClassifyUnits, IsCheckedCode, MarkInheritedChecked } from './type-system/checked-code.mts';
 import type { ExecutionContext } from './execution-context/ExecutionContext.mts';
 import {
   CheckModule, CheckScript, PublishedReturnTypeOf, TakeNarrowingRequests,
@@ -313,6 +313,16 @@ function ReportOrphanClassCases(root: unknown, p: Parser): void {
   visit(root);
 }
 
+/** #sec-checked-code: functions of one name in a block that are all outside checked code are no overloads, and the name is declared twice. */
+function ReportRepeatedFunctions(root: unknown, p: Parser): void {
+  const { repeatedFunctions } = p.scope;
+  if (!repeatedFunctions.length) return;
+  ClassifyUnits(root as ParseNode);
+  for (const { node, all, name } of repeatedFunctions) {
+    if (!all.some(IsCheckedCode)) p.addEarlyError(() => Throw.SyntaxError('Function $1 already declared', name), node);
+  }
+}
+
 export function wrappedParse<T>(init: ParserOptions, f: (parser: Parser) => T): T | ObjectValue[] {
   const options = {
     ...init,
@@ -332,6 +342,7 @@ export function wrappedParse<T>(init: ParserOptions, f: (parser: Parser) => T): 
     }
     if (surroundingAgent.feature('runtime-types')) {
       ReportOrphanClassCases(r, p);
+      ReportRepeatedFunctions(r, p);
     }
     const errors = [];
     for (const pending of p.earlyErrors) {

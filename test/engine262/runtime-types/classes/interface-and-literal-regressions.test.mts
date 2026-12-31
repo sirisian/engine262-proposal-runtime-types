@@ -696,10 +696,11 @@ test('concat preserves its joined element contract', () => {
   expect(accepts(`${A}let b: [].<uint8|string> = a.concat(["s"]);`)).toBe(true);
   expect(accepts(`${A}const b: [].<uint8> = [2]; let c: [].<uint8> = a.concat(b);`)).toBe(true);
 
-  // An unresolved receiver origin keeps its runtime conversion boundary; a
-  // reassigned `let` is unresolved (#sec-function-types).
-  expect(accepts('let a: [].<uint8> = []; a = []; let b: [].<uint8> = a.concat(["s"]);')).toBe(true);
-  expect(rejects('let a: [].<uint8> = []; a = []; let b: [].<uint8> = a.concat(["s"]);')).toBe(true);
+  // The type of a reassigned `let` gives the signature too, and an erased
+  // receiver keeps its runtime conversion boundary.
+  expect(accepts('let a: [].<uint8> = []; a = []; let b: [].<uint8> = a.concat(["s"]);')).toBe(false);
+  expect(accepts('let a: [].<uint8> = []; const c: any = a; let b: [].<uint8> = c.concat(["s"]);')).toBe(true);
+  expect(rejects('let a: [].<uint8> = []; const c: any = a; let b: [].<uint8> = c.concat(["s"]);')).toBe(true);
 
   expect(accepts(`${A}let b: [].<string> = a.slice();`)).toBe(false);
   expect(accepts(`${A}let b: [].<uint8> = a.slice();`)).toBe(true);
@@ -709,14 +710,15 @@ test('concat preserves its joined element contract', () => {
 });
 
 test('push, unshift and splice check their element', () => {
-  // #sec-intrinsic-array-contracts: a fresh, stable origin establishes the
-  // intrinsic. A mutable receiver retains its runtime store checks.
+  // #sec-intrinsic-array-contracts: the type of the array gives the signature,
+  // of a mutable receiver too. An erased one retains its runtime store checks.
   const A = 'const a: [].<uint8> = []; ';
   for (const call of ['a.push("s");', 'a.unshift("s");', 'a.splice(0, 0, "s");',
     'a.push(1, "s");', 'a.unshift(1, "s");', 'a.splice(0, 0, 1, "s");']) {
     expect(accepts(`${A}${call}`)).toBe(false);
-    expect(accepts(`let a: [].<uint8> = []; a = []; ${call}`)).toBe(true);
-    expect(rejects(`let a: [].<uint8> = []; a = []; ${call}`)).toBe(true);
+    expect(accepts(`let a: [].<uint8> = []; a = []; ${call}`)).toBe(false);
+    expect(accepts(`const c: [].<uint8> = []; const a: any = c; ${call}`)).toBe(true);
+    expect(rejects(`const c: [].<uint8> = []; const a: any = c; ${call}`)).toBe(true);
   }
 
   // Each inserted value receives the element context; empty rests are valid.
@@ -1359,20 +1361,17 @@ test('concat accepts an element or an array of them', () => {
   expect(accepts(`${A}a.includes((1 := uint8));`)).toBe(true);
 });
 
-test('an array method takes the index type, not `number`', () => {
-  // sec-array-and-tuple-types defines the index type as `uint64` and says `length` is of
-  // it, and the callback a method passes an index to receives that type.
-  //
-  // An entry taking `number` instead refuses an array's own length, and refuses
-  // the index its own callback hands out - so a value produced by one method
-  // could not be passed to another.
+test('an array method takes the index that another method gives, and any other integer', () => {
+  // sec-array-and-tuple-types defines the index type as `number` and says `length` is of
+  // it, and the callback a method passes an index to receives that type. A
+  // position that a method takes can be written in any numeric type.
   const A = 'let a: [].<uint8> = [(1 := uint8)]; ';
   expect(accepts(`${A}a.at((0 := uint64));`)).toBe(true);
   expect(accepts(`${A}a.indexOf((1 := uint8), (0 := uint64));`)).toBe(true);
   expect(accepts(`${A}a.includes((1 := uint8), (0 := uint64));`)).toBe(true);
   expect(accepts(`${A}a.fill((1 := uint8), (0 := uint64));`)).toBe(true);
   expect(accepts(`${A}a.at(a.length);`)).toBe(true);
-  expect(accepts(`${A}a.map((x: uint8, i: uint64) => a.at(i));`)).toBe(true);
+  expect(accepts(`${A}a.map((x: uint8, i: number) => a.at(i));`)).toBe(true);
 
   // An untyped literal index still reaches every one of them.
   expect(accepts(`${A}a.at(0);`)).toBe(true);
@@ -1387,9 +1386,10 @@ test('an array method takes the index type, not `number`', () => {
   expect(accepts(`${A}a.fill((1 := uint8), "s");`)).toBe(true);
   expect(accepts(`${A}a.at(-1);`)).toBe(true);
 
-  // The entries that already took the index type keep their answers.
   expect(accepts(`${A}a.slice((0 := uint64));`)).toBe(true);
-  expect(accepts(`${A}a.map((x: uint8, i: uint64) => x);`)).toBe(true);
+  // The index that the callback receives is a Number.
+  expect(accepts(`${A}a.map((x: uint8, i: number) => x);`)).toBe(true);
+  expect(accepts(`${A}a.map((x: uint8, i: uint64) => x);`)).toBe(false);
 });
 
 test('a class implements a GENERIC interface at its arguments', () => {

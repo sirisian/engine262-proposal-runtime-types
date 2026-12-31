@@ -46,7 +46,9 @@ test.each(['"bad"', '-1', '1.5'])(
 
 test('typed length checks fixed extents, count types, and runtime dynamic values', () => {
   expectStaticTypeError('function unused(a: [2].<uint8>) { a.length = 3; }');
-  expectStaticTypeError('function unused(a: [].<uint8>, n: number) { a.length = n; }');
+  expectStaticTypeError('function unused(a: [].<uint8>, n: string) { a.length = n; }');
+  expectStaticTypeError('function unused(a: [].<uint8>, n: number | undefined) { a.length = n; }');
+  expect(evaluated('function resize(a: [].<uint8>, n: number) { a.length = n; } let a: [].<uint8> = [1, 2]; resize(a, 1); String(a.length);')).toBe('1');
   expect(evaluated('let a: [].<uint8> = [1, 2]; a.length = 1; String(a.length);')).toBe('1');
   expect(evaluated('let a: [2].<uint8> = [1, 2]; a.length = 2; String(a.length);')).toBe('2');
   expectThrownKind('let a: [].<uint8> = [1, 2]; let n: any = "bad"; a.length = n;', 'TypeError');

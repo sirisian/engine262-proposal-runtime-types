@@ -27,7 +27,10 @@ const accepted = (source: string): void => {
 
 const operators = ['<', '<=', '>', '>=', '===', '!==', '==', '!='];
 const forms = operators.flatMap((operator) => [`x ${operator} y`, `y ${operator} x`]);
-const primitive = 'number | bigint | string | boolean | null | undefined';
+const present = 'number | bigint | string | boolean';
+const primitive = `${present} | null | undefined`;
+/** An ordered comparison is refused on a value that may be missing (#sec-missing-operands), so it is asked of values that are there. */
+const operandsOf = (...tests: readonly string[]): string => (tests.some((one) => /[<>]/.test(one)) ? present : primitive);
 
 test.each(operators)('x %s y settles another comparison where any two primitive values answer it alike, and only there', (operator) => {
   const answers = String(evaluated(`function answers(x: any, y: any) { return [${forms.join(', ')}].map((answer) => (answer ? '1' : '0')).join(''); }
@@ -37,7 +40,7 @@ test.each(operators)('x %s y settles another comparison where any two primitive 
   const open: string[] = [];
   forms.forEach((second, at) => {
     const left = new Set(answers.filter((row) => row[forms.indexOf(first)] === '1').map((row) => row[at]));
-    const clauses = `(x: ${primitive}, y: ${primitive}) where ${first} where ${second} {}`;
+    const clauses = `(x: ${operandsOf(first, second)}, y: ${operandsOf(first, second)}) where ${first} where ${second} {}`;
     if (left.size === 2) open.push(clauses);
     else (left.has('1') ? neverFails : neverSucceeds)(`function f${clauses}`);
   });
@@ -45,7 +48,7 @@ test.each(operators)('x %s y settles another comparison where any two primitive 
 });
 
 test('the branch on which a comparison fails settles the stronger ones', () => {
-  const f = (clauses: string): string => `function f(x: ${primitive}, y: ${primitive}) ${clauses} {}`;
+  const f = (clauses: string): string => `function f(x: ${operandsOf(clauses)}, y: ${operandsOf(clauses)}) ${clauses} {}`;
   neverSucceeds(f('where !(x <= y) where x < y'));
   neverSucceeds(f('where !(x == y) where y === x'));
   neverFails(f('where x != y where x !== y'));
@@ -86,7 +89,7 @@ test('a member of a value without a known type may answer each read anew', () =>
 });
 
 test('outside a clause sequence a comparison settles only itself', () => {
-  accepted(`function f(x: ${primitive}, y: ${primitive}) { if (x < y) { if (y < x) { return 1; } } return 0; }`);
+  accepted(`function f(x: ${present}, y: ${present}) { if (x < y) { if (y < x) { return 1; } } return 0; }`);
   accepted(`function f(x: ${primitive}, y: ${primitive}) { if (x === y) { return 1; } else if (y !== x) { return 2; } return 0; }`);
-  neverFails(`function f(x: ${primitive}, y: ${primitive}) { if (x < y) { if (x < y) { return 1; } } return 0; }`);
+  neverFails(`function f(x: ${present}, y: ${present}) { if (x < y) { if (x < y) { return 1; } } return 0; }`);
 });

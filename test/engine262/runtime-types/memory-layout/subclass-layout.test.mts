@@ -187,9 +187,10 @@ test('an array or tuple built element by element refuses each element that adds 
   // A literal, a spread among its elements, and an untyped array each store
   // their elements, and each store is the one `arr[0] = c` makes.
   const CS = `${BC}${TRY}const cs: [].<C> = [new C()]; `;
-  expect(evaluated(`${CS}attempt(() => { const bs: [].<B> = [...cs]; return 'bound'; });`)).toBe('TypeError');
-  expect(evaluated(`${CS}attempt(() => { const bs: [1].<B> = [...cs]; return 'bound'; });`)).toBe('TypeError');
-  expect(evaluated(`${CS}attempt(() => { const bs: [B] = [...cs]; return 'bound'; });`)).toBe('TypeError');
+  for (const to of ['[].<B>', '[1].<B>', '[B]']) {
+    expectStaticTypeError(`${CS}const bs: ${to} = [...cs];`);
+    expect(evaluated(`${CS}const u: any = cs; attempt(() => { const bs: ${to} = [...u]; return 'bound'; });`)).toBe('TypeError');
+  }
   expect(evaluated(`${CS}const u: any = new C(); attempt(() => { const bs: [].<B> = [u]; return 'bound'; });`)).toBe('TypeError');
   expect(evaluated(`${CS}const u: any = [new C()]; attempt(() => { const bs: [].<B> = u; return 'bound'; });`)).toBe('TypeError');
   expect(evaluated(`${CS}const b0: [].<B> = [new B()]; const r = b0.concat(cs); attempt(() => { const typed: [].<B> = r; return 'bound'; });`)).toBe('TypeError');

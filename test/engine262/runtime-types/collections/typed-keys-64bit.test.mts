@@ -95,10 +95,10 @@ test('a numeric key converts where the target represents it EXACTLY, and not oth
   expect(ok('const m = new Map.<uint8, string>(); const bad = ((300n := int64) := any); m.set(bad, "x");')).toBe(false);
 });
 
-test('size counts wide keys at the index type', () => {
+test('size counts wide keys as a Number', () => {
   // The two halves meet here: a collection holding keys a Number cannot
-  // distinguish reports a count that is itself of the index type.
+  // distinguish reports how many there are, which a Number always can.
   const setup = `const m = new Map.<uint64, string>(); m.set(${TWO53} := uint64, "a"); m.set(${TWO53_PLUS_1} := uint64, "b"); `;
-  expect(evaluated(`${setup} String(Reflect.typeOf(m.size) === (type uint64));`)).toBe('true');
-  expect(evaluated(`${setup} const n: uint64 = (2 := uint64); String(m.size === n);`)).toBe('true');
+  expect(evaluated(`${setup} String(Reflect.typeOf(m.size) === (type number));`)).toBe('true');
+  expect(evaluated(`${setup} const n: uint64 = (2 := uint64); String(m.size === Number(n) && m.size === 2);`)).toBe('true');
 });

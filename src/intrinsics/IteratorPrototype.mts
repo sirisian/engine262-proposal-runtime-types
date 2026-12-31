@@ -29,6 +29,7 @@ import {
   CreateIteratorFromClosure,
   GetIteratorDirect,
   GetIteratorFlattenable,
+  GetMethod,
   IsCallable,
   IteratorClose,
   IteratorStep,
@@ -44,6 +45,16 @@ import {
   type IteratorRecord,
   type Realm,
 } from '#self';
+
+/** https://tc39.es/ecma262/#sec-iterator.prototype-%symbol.dispose% */
+function* IteratorProto_dispose(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
+  const obj = thisValue;
+  const returnMethod = Q(yield* GetMethod(obj, Value('return')));
+  if (!(returnMethod instanceof UndefinedValue)) {
+    Q(yield* Call(returnMethod, obj));
+  }
+  return Value.undefined;
+}
 
 /** https://tc39.es/ecma262/multipage/control-abstraction-objects.html#sec-get-iterator.prototype.constructor */
 function IteratorProto_constructor_getter() {
@@ -743,6 +754,7 @@ export function bootstrapIteratorPrototype(realmRec: Realm) {
   const proto = bootstrapPrototype(realmRec, [
     ['constructor', [IteratorProto_constructor_getter, IteratorProto_constructor_setter]],
     ['drop', IteratorProto_drop, { length: 1, parameters: [{ Name: 'count' }] }],
+    [wellKnownSymbols.dispose, IteratorProto_dispose, 0],
     ['every', IteratorProto_every, { length: 1, parameters: [{ Name: 'callback' }] }],
     ['filter', IteratorProto_filter, { length: 1, parameters: [{ Name: 'callback' }] }],
     ['find', IteratorProto_find, { length: 1, parameters: [{ Name: 'callback' }] }],

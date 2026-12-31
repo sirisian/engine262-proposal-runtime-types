@@ -529,7 +529,8 @@ for (const kind of ['let', 'var']) {
 }
 
 test('a stored untyped signature retains its independently inferred result on replacement', () => {
-  expectOk(`class Dog{}let f:=b=>new Dog();const bad:any=(b:boolean):string=>"s";let caught=0;
+  // In a block, where no other Script can replace the class (#sec-class-value-origin-order).
+  expectOk(`{class Dog{}let f:=b=>new Dog();const bad:any=(b:boolean):string=>"s";let caught=0;
     try{f=bad;}catch(e){if(!(e instanceof TypeError))throw e;caught++;}
-    if(caught!==1)throw Error();`);
+    if(caught!==1)throw Error();}`);
 });

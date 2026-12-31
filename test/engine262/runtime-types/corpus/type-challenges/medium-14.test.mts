@@ -96,7 +96,7 @@ test('medium 26401 - JSON Schema to TypeScript', { timeout: 120_000 }, () => {
         const requiredList = field(schema, 'required');
         const required = requiredList === undefined ? [] : elementTypes(requiredList).map(litval);
         return objectOf(Reflect.getReflection(properties).properties.map(p => ({
-          name: p.name, type: jsonSchema2TS(p.type), optional: required.indexOf(p.name) === -1, readonly: false,
+          name: p.name, type: jsonSchema2TS(p.type), optional: required.indexOf(p.name) === undefined, readonly: false,
         })));
       }
       if (kind === 'array') { const items = field(schema, 'items'); return Reflect.makeType({ kind: 'array', element: items === undefined ? any : jsonSchema2TS(items) }); }

@@ -4,7 +4,7 @@ import { CheckWhereDependencies } from '../type-system/where-predicates.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { SetPendingCalleeContext } from '../type-system/runtime.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { SoAGather, SoAScatter, SoAElementBackingOf, RequireSoAReferenceLive } from '../intrinsics/SoA.mts';
+import { SoAGather, SoAScatter, SoAElementBackingOf, SoAStorageOf, RequireSoAReferenceLive } from '../intrinsics/SoA.mts';
 import {
   ReferenceRecord,
   Value,
@@ -14,8 +14,6 @@ import {
   ReferenceValue,
   ReferenceRunValue,
   NumberValue,
-  TypedNumberValue,
-  INDEX_TYPE,
 } from '../value.mts';
 import { VectorValue, type PropertyKeyValue } from '../value.mts';
 import { vectorGet, vectorSet } from '../type-system/vector-ops.mts';
@@ -30,6 +28,7 @@ import { ResolvePrivateIdentifier } from '../execution-context/PrivateEnvironmen
 import { ArrayElementIsLive } from '../type-system/array-borrow.mts';
 import { RunningSourceTextAdmitsTypeNames } from '../execution-context/TypeNames.mts';
 import { intrinsicParameters, missingIntrinsicArgument } from '../type-system/intrinsic-generics.mts';
+import { ArraySpanBackingOf, ArrayViewBackingOf } from './array-view.mts';
 import {
   Assert,
   ToObject,
@@ -42,6 +41,7 @@ import {
 } from './all.mts';
 import {
   EnsureCompletion, ReadPropertyResult, WithArrayDefinitionCheck,
+  HasTypedArrayBacking,
   DynamicParsedCodeRecord, surroundingAgent, EnvironmentRecord, GetGlobalObject, Throw, Call,
 } from '#self';
 
@@ -109,6 +109,15 @@ function* referenceRunElement(run: ReferenceRunValue, key: Value): PlainEvaluato
   return Throw.TypeError('$1', Value('a ref rest binds no array: index it with a constant in range, read its length, or forward it with `...`'));
 }
 
+/** #sec-array-defaults-and-stores: a missing index, as a search or a lookup leaves, names no element and no other property of a typed sequence. */
+function RequirePresentIndex(base: ObjectValue, key: Value) {
+  if ((key === Value.undefined || key === Value.null) && surroundingAgent.feature('runtime-types')
+      && (HasTypedArrayBacking(base) || ArraySpanBackingOf(base) !== undefined || ArrayViewBackingOf(base) !== undefined || SoAStorageOf(base) !== undefined)) {
+    return Throw.TypeError('$1 is not an index', key);
+  }
+  return undefined;
+}
+
 export function* GetValue(V: ReferenceRecord | Value): PlainEvaluator<Value> {
   const invalidPredicate = CheckWhereDependencies();
   if (invalidPredicate) return invalidPredicate;
@@ -116,7 +125,7 @@ export function* GetValue(V: ReferenceRecord | Value): PlainEvaluator<Value> {
   if (V instanceof ReferenceRecord && V.Base instanceof ReferenceRunValue) {
     const element = Q(yield* referenceRunElement(V.Base, V.ReferencedName as Value));
     if (element === 'length') {
-      return new TypedNumberValue(V.Base.Locations.length, INDEX_TYPE);
+      return Value(V.Base.Locations.length);
     }
     return Q(yield* GetValue(element));
   }
@@ -194,6 +203,7 @@ export function* GetValue(V: ReferenceRecord | Value): PlainEvaluator<Value> {
       return Q(yield* PrivateGet(baseObj, V.ReferencedName));
     }
     if (!IsPropertyKey(V.ReferencedName)) {
+      Q(RequirePresentIndex(baseObj, V.ReferencedName as Value));
       V.ReferencedName = Q(yield* ToPropertyKey(V.ReferencedName as Value));
     }
     // c. Return ? baseObj.[[Get]](V.[[ReferencedName]], GetThisValue(V)).
@@ -351,6 +361,7 @@ export function* PutValue(V: ReferenceRecord | Value, W: Value, choices?: Constr
       return Q(yield* PrivateSet(baseObj, V.ReferencedName, W, choices));
     }
     if (!IsPropertyKey(V.ReferencedName)) {
+      Q(RequirePresentIndex(baseObj, V.ReferencedName as Value));
       V.ReferencedName = Q(yield* ToPropertyKey(V.ReferencedName as Value));
     }
     // c. Let succeeded be ? baseObj.[[Set]](V.[[ReferencedName]], W, GetThisValue(V)).

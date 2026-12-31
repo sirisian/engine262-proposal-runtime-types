@@ -34,5 +34,6 @@ test('what the literal rule does not reach is unchanged', () => {
   // A typed VALUE needs static assignability, for every numeric type alike.
   expectEarlyError('const b: bigint = 5n; const i: int64 = b;', 'StaticTypeError');
   // Operators never convert between numeric types.
-  expectThrown('(1 := int64) + 1n;', 'Cannot mix BigInt and other types');
+  expectEarlyError('(1 := int64) + 1n;', 'StaticTypeError');
+  expectThrown('const n: any = 1n; (1 := int64) + n;', 'Cannot mix BigInt and other types');
 });

@@ -1,5 +1,4 @@
 import { currentTypeParameterFrame } from '../type-system/runtime.mts';
-import { RunPreEvaluationTypeCheck } from '../type-system/check-pass.mts';
 import { EnforceResumableReturn, VerifyContracts } from './runtime-types.mts';
 import {
   EnsureCompletion, Completion, X, ExecutionContext, surroundingAgent, Evaluate, Value, type ParseNode, Assert, Call, PromiseCapabilityRecord, RunSuspendedContext,
@@ -10,7 +9,7 @@ import {
 /** https://tc39.es/ecma262/#sec-async-function-objects */
 
 /** https://tc39.es/ecma262/#sec-asyncblockstart */
-export function* AsyncBlockStart(promiseCapability: PromiseCapabilityRecord, asyncBody: ParseNode.AsyncBody | ParseNode.ExpressionBody | ParseNode.Module | AsyncBuiltinSteps, asyncContext: ExecutionContext, stashLastValueOn?: object) {
+export function* AsyncBlockStart(promiseCapability: PromiseCapabilityRecord, asyncBody: ParseNode.AsyncBody | ParseNode.ExpressionBody | AsyncBuiltinSteps, asyncContext: ExecutionContext, stashLastValueOn?: object) {
   asyncContext.promiseCapability = promiseCapability;
   // proposal-runtime-types #sec-generics: an async body suspends at each `await`
   // and resumes on a job, by which time the frame that bound its enclosing
@@ -31,10 +30,7 @@ export function* AsyncBlockStart(promiseCapability: PromiseCapabilityRecord, asy
     if (typeof asyncBody === 'function') {
       result = EnsureCompletion(yield* asyncBody());
     } else {
-      if (asyncBody.type === 'Module' && surroundingAgent.feature('runtime-types')) {
-        result = EnsureCompletion(yield* RunPreEvaluationTypeCheck(asyncBody));
-      }
-      if (!result || result.Type === 'normal') result = EnsureCompletion(yield* Evaluate(asyncBody));
+      result = EnsureCompletion(yield* Evaluate(asyncBody));
     }
     if (surroundingAgent.feature('runtime-types') && (result.Type === 'normal' || result.Type === 'return')
         && acAsyncContext.Function !== Value.null) {

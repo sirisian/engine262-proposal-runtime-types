@@ -98,7 +98,6 @@ test.each([
 test.each([
   ['known added value storage before later eval', 'value class V{x:uint8=1;}value class W extends V{y:uint8=2;}const v:V=new W();eval("1");'],
   ['unrelated classes', 'class V{}class X{}const v:V=new X();eval("1");'],
-  ['known null heritage', 'class V{}class W extends (null){constructor(){return Object.create(new.target.prototype);}}const v:V=new W();eval("1");'],
   ['known primitive mismatch', 'class V{}class W extends V{}const v:number=new W();eval("1");'],
   ['same family arguments', 'class V{}class W<T:type> extends V{}const v:W.<string> = new W.<number>();eval("1");'],
   ['own field contract', 'class V{}class W extends V{field:uint8=1;}const v:string=new W().field;eval("1");'],
@@ -109,4 +108,9 @@ test.each([
   const result = observeScript(source!);
   expect(result).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', completion: { Type: 'throw' } });
   expect(result.diagnostic?.rule).toBe(_name === 'bad annotation' ? 'rt-type-evaluation' : 'rt-assignability');
+});
+
+test('an object that a constructor returns is judged where it arrives', () => {
+  const result = observeScript('class V{}class W extends (null){constructor(){return Object.create(new.target.prototype);}}const v:V=new W();eval("1");');
+  expect(result).toMatchObject({ bodyEntered: true, errorClass: 'TypeError', completion: { Type: 'throw' } });
 });

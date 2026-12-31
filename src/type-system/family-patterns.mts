@@ -201,7 +201,7 @@ export function matchesFamilyPattern(candidate: TypeRecord, pattern: FamilyPatte
         && (wanted.Kind === 'primitive' || wanted.Kind === 'nominal') && wanted.Kind === subject.Kind) {
       const correctHead = wanted.Kind === 'primitive' ? subject.Kind === 'primitive' && wanted.Name === subject.Name
         : subject.Kind === 'nominal' && (wanted.LibraryName ? wanted.LibraryName === subject.LibraryName
-          : !subject.LibraryName && wanted.Declaration === subject.Declaration && wanted.DeclarationIdentity === subject.DeclarationIdentity);
+          : !subject.LibraryName && same({ ...wanted, Arguments: [] }, { ...subject, Arguments: [] }));
       if (!correctHead || wanted.Arguments.length !== subject.Arguments.length) return false;
       return wanted.Arguments.every((argument, i) => match(subject.Arguments[i], argument));
     }

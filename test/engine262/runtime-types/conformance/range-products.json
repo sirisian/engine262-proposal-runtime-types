@@ -7050,7 +7050,7 @@
       "name": "liveness unchanged",
       "steps": [
         {
-          "source": "let a:[].<uint8>=[1];let ref x=a[0];const r:ClosedRange.<uint64>=0..=a.length;const s=r*r;a.length=0;let ok=false;try{x;}catch(e){ok=e instanceof TypeError;}`${ok};${s.end}`;",
+          "source": "let a:[].<uint8>=[1];let ref x=a[0];const r:ClosedRange.<uint64>=0..=uint64(a.length);const s=r*r;a.length=0;let ok=false;try{x;}catch(e){ok=e instanceof TypeError;}`${ok};${s.end}`;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

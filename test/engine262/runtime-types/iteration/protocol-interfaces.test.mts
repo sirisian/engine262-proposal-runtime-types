@@ -119,7 +119,8 @@ test('an argument of any asks nothing of its position', () => {
   // What is not iterable is still refused, and a stated element is still exact.
   refused('function f(x: Iterable.<any>) { return 1; } f(5);', 'rt-assignability');
   refused('function f(x: Iterable.<uint8>) { return 1; } const a: [].<uint16> = [1]; f(a);', 'rt-assignability');
-  expect(evaluated('String(Reflect.isAssignable(Iterable.<uint8>, Iterable.<any>)) + String(Reflect.isAssignable(Iterable.<any>, Iterable.<uint8>));')).toBe('truefalse');
+  // An argument of any fits both ways, as any does by itself, and is another type than a stated one.
+  expect(evaluated('String(Reflect.isAssignable(Iterable.<uint8>, Iterable.<any>)) + String(Reflect.isAssignable(Iterable.<any>, Iterable.<uint8>)) + String(Iterable.<any> === Iterable.<uint8>);')).toBe('truetruefalse');
 });
 
 test('an instance of a class that declares an interface is of it by that declaration', () => {

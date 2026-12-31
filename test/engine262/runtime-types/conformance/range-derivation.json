@@ -618,8 +618,12 @@
           "source": "(0..<3).intersect({start:1,end:2});",
           "expected": {
             "completion": "throw",
-            "bodyEntered": true,
-            "errorClass": "TypeError"
+            "bodyEntered": false,
+            "errorClass": "StaticTypeError",
+            "diagnostic": {
+              "code": "RT_ASSIGNABILITY",
+              "phase": "static"
+            }
           }
         }
       ]

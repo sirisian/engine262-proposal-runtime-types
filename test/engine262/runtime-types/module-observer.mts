@@ -8,6 +8,8 @@ interface ModuleObservationOptions {
   timeoutMs?: number;
   typeEvaluationBudget?: { steps?: number; records?: number; depth?: number };
   hostSpecifier?: (request: string) => string | undefined;
+  /** A Script that the realm runs before it loads a module. */
+  script?: string;
 }
 
 export interface ModuleObservation {
@@ -36,6 +38,10 @@ export async function observeModuleSequence(
   const agent = new Agent({ features: options.runtimeTypes === false ? [] : ['runtime-types'] });
   setSurroundingAgent(agent);
   const realm = new ManagedRealm({ typeEvaluationBudget: options.typeEvaluationBudget } as never);
+  if (options.script !== undefined) {
+    const completion = EnsureCompletion(realm.evaluateScriptSkipDebugger(options.script));
+    if (completion.Type === 'throw') throw new Error('The Script before the modules threw');
+  }
   const modules = new Map<string, ReturnType<ManagedRealm['compileModule']>>();
   const bodies = new Map<object, string>();
   const loaded: string[] = [];

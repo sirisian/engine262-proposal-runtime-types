@@ -67,12 +67,12 @@ test('a read that nothing guards is refused', () => {
   for (const [name, position] of positions) {
     for (const read of reads.slice(1)) {
       const source = P + position('P | null', read);
-      expect(observeScript(source), `${name}: ${source.slice(P.length)}`).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-undeclared-member' } });
+      expect(observeScript(source), `${name}: ${source.slice(P.length)}`).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-undeclared-member-use' } });
     }
   }
   // A guard reaches its own operand alone, and one that is ruled out guards nothing.
-  refused(`${P}function f(x: P | null) where x === null || x.q.r.n > 3 where x.t[0] > 3 {}`, 'rt-undeclared-member');
-  refused(`${P}function f(x: P | null) where (x !== null && x.n > 3) || x.t[0] > 3 {}`, 'rt-undeclared-member');
+  refused(`${P}function f(x: P | null) where x === null || x.q.r.n > 3 where x.t[0] > 3 {}`, 'rt-undeclared-member-use');
+  refused(`${P}function f(x: P | null) where (x !== null && x.n > 3) || x.t[0] > 3 {}`, 'rt-undeclared-member-use');
   refused(`${P}function f(x: P | null) where x === null && x.q.r.n > 3 {}`, 'rt-property-receiver');
 });
 

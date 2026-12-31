@@ -39,6 +39,8 @@ import {
   IsPropertyKey,
   SameValue,
   MakeBasicObject,
+  ReadUninitializedField,
+  UninitializedFieldsOf,
   isArrayIndex,
   type FunctionObject,
   type Intrinsics,
@@ -512,14 +514,16 @@ export function* OrdinaryGet(O: ObjectValue, P: PropertyKeyValue, Receiver: Valu
   // until its constructor stores to it. It is not yet a property, and a read of it must not
   // answer *undefined*, which is not of the field's type: it throws, as a `let` binding read
   // before its declaration does.
-  const pending = (O as { UninitializedFields?: Map<unknown, unknown> }).UninitializedFields;
-  if (pending !== undefined && pending.has(P instanceof JSStringValue ? P.stringValue() : P)) {
-    return Throw.TypeError('$1 is read before its constructor has assigned it, and its type has no default', P);
-  }
+  const pending = UninitializedFieldsOf(O)?.get(P instanceof JSStringValue ? P.stringValue() : P);
+  if (pending !== undefined && !pending.ofInstance) return yield* ReadUninitializedField(pending, P);
 
   const desc = Q(yield* O.GetOwnProperty(P, 'value'));
   if (desc instanceof UndefinedValue) {
     const parent = Q(yield* O.GetPrototypeOf());
+    if (pending !== undefined) {
+      const inherited = parent instanceof NullValue ? Value.false : Q(yield* parent.HasProperty(P));
+      if (inherited === Value.false) return yield* ReadUninitializedField(pending, P);
+    }
     if (parent instanceof NullValue) {
       return Value.undefined;
     }

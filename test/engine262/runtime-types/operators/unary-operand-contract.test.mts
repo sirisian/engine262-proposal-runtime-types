@@ -36,7 +36,7 @@ test('an operand that is a BigInt or Symbol by contract is refused before the pr
   for (const src of [
     'function f(b: bigint) { return +b; }',
     'let b: bigint = 5n; +b;',
-    'function g(): bigint { return 5n; } +g();',
+    'function g(): bigint { return 5n; } const r: any = +g();',
     'const o: { x: bigint } = { x: 5n }; +o.x;',
     'let b: bigint = 5n; const c = b; +c;', // a constant carries the contract
     'function f(s: symbol) { return +s; }',
@@ -64,6 +64,8 @@ test('untyped code keeps its run-time timing', () => {
     expect(evaluated(`function f() { ${body} } 'loaded';`)).toBe('loaded');
     expectThrownKind(`(function () { ${body} })();`, 'TypeError');
   }
+  // So does a result that a typed function declares, where the operator is in plain code.
+  expect(evaluated("function g(): bigint { return 5n; } try { +g(); } catch (e) { e.name; }")).toBe('TypeError');
   // A union with an allowed alternative keeps the run-time check.
   expectThrownKind('function f(x: bigint | number) { return +x; } f(5n);', 'TypeError');
 });

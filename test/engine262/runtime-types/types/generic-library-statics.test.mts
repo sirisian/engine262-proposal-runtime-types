@@ -32,7 +32,7 @@ test('the result carries the type argument', () => {
 
 test('the run time honours the type argument where the checker cannot see', () => {
   expect(evaluated('let v: any = ["s"]; try { Array.from.<uint8>(v); } catch (e) { String(e instanceof TypeError); }')).toBe('true');
-  expect(evaluated('const a = Array.of.<uint8>(1); try { a.push("s"); } catch (e) { String(e instanceof TypeError); }')).toBe('true');
+  expect(evaluated('const a = Array.of.<uint8>(1); const v: any = "s"; try { a.push(v); } catch (e) { String(e instanceof TypeError); }')).toBe('true');
   expect(settledAfterJobs('let v: any = "s"; Promise.resolve.<uint8>(v).then(() => { globalThis.settled = "fulfilled"; }, (e) => { globalThis.settled = String(e instanceof TypeError); });')).toBe('true');
   expect(settledAfterJobs('let v: any = 7; Promise.resolve.<uint8>(v).then((x) => { globalThis.settled = String(x); });')).toBe('7');
 });

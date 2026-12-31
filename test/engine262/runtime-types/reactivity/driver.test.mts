@@ -108,18 +108,14 @@ test('stale frames, out-of-order replies, revocation and one-shot reentry', () =
   compare(host.events, ['B', 'reply']);
 });
 
-// Characterize the current checker separately from the consumer-free control.
-// A later direct assignment and a call to switchToRight have different
-// checking outcomes at this revision. Revisit before delayed memo checking.
-test('direct-assignment variant currently rejects the captured condition before entry', () => {
+// A direct assignment between two calls and a call of switchToRight have the
+// same outcome: each call reads what the variable holds then.
+test('direct-assignment variant reads the captured condition in each call', () => {
   const result = observeScript(`let useLeft: boolean = true;
     function pull() { return useLeft ? 7 : 9; }
-    pull(); useLeft = false; pull();`);
-  expect(result).toMatchObject({
-    bodyEntered: false,
-    errorClass: 'StaticTypeError',
-    diagnostic: { code: 'RT_CONSTANT_CONDITION', phase: 'static', rule: 'rt-constant-condition' },
-  });
+    const first = pull(); useLeft = false; String([first, pull()]);`);
+  expect(result).toMatchObject({ bodyEntered: true, errorClass: undefined, diagnostic: undefined });
+  expect((result.completion.Value as unknown as { stringValue(): string }).stringValue()).toBe('7,9');
 });
 
 test('a bounded host page extracts only its range and retires a staged frame on close', () => {

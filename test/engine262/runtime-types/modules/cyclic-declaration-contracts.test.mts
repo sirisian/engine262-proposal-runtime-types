@@ -112,8 +112,8 @@ test('a failed component restores exact-source publications and a prior host ali
 
 test('a resource failure at linking can be retried with an adequate allowance', async () => {
   const { realm, evaluate } = preparedGraph({
-    animals, left: 'import {g} from "right";export function f(){return g();}',
-    right: 'import {Dog} from "animals";import {f} from "left";export function g(){return new Dog();}export function later(){return f();}',
+    animals, left: 'import {g} from "right";export function f(n?:uint8){return g(n);}',
+    right: 'import {Dog} from "animals";import {f} from "left";export function g(n?:uint8){return new Dog();}export function later(n?:uint8){return f(n);}',
     main: 'import "right";import {f} from "left";f();',
   });
   const limits = realm.HostDefined as { returnInferenceBudget?: { evaluations: number } };

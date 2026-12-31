@@ -1,6 +1,5 @@
 import { GetTypeObject, NoDefaultValueError } from '../type-system/intern.mts';
-import { InferredConstTypeOf } from '../type-system/check.mts';
-import { EnforceInferredBinding } from '../type-system/inferred-binding.mts';
+import { CounterTypeOf, EnforceInferredBinding } from '../type-system/inferred-binding.mts';
 import { TypeNodeToTypeRecord, DefaultValueOf, pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import {
   NormalCompletion, EnsureCompletion, Q,
@@ -89,8 +88,8 @@ function* Evaluate_VariableDeclaration(node: ParseNode.VariableDeclaration): Pla
     // #sec-static-type-of-an-expression: a literal-initialized counter the
     // checker typed by its tests builds its literal at that type, and the
     // binding keeps it, as an annotation would.
-    const counter = !TypeAnnotation && surroundingAgent.feature('runtime-types') ? InferredConstTypeOf(node) : undefined;
-    if (counter?.Kind === 'primitive') context = counter;
+    const counter = !TypeAnnotation && surroundingAgent.feature('runtime-types') ? CounterTypeOf(node) : null;
+    if (counter) context = counter;
     pushContextualType(context, Initializer);
     let valueResult;
     try {

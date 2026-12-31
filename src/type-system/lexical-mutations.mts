@@ -1,12 +1,14 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ContainsExpression } from '../static-semantics/ContainsExpression.mts';
 import { IsSimpleParameterList } from '../static-semantics/IsSimpleParameterList.mts';
+import { IsLexicalDeclaration } from './resource-declarations.mts';
 
 type Node = ParseNode & Record<string, unknown>;
 interface Scope {
   readonly outer?: Scope;
   readonly names: Set<string>;
   readonly firstWrites: Map<string, number>;
+  readonly lastWrites: Map<string, number>;
   readonly capturedWrites: Set<string>;
   variable: Scope;
   callable: Scope;
@@ -48,6 +50,7 @@ export function LexicalMutationAnalysis(root: ParseNode): {
   hasLocalWrite: (node: ParseNode, name: string) => boolean,
   mayHaveWritten: (node: ParseNode, name: string) => boolean,
   capturedWrite: (node: ParseNode, name: string) => boolean | undefined,
+  mayChangeAfter: (made: ParseNode, name: string) => boolean,
   exposedParameters: ReadonlySet<string>,
 } {
   const scopes = new WeakMap<ParseNode, Scope>();
@@ -58,7 +61,7 @@ export function LexicalMutationAnalysis(root: ParseNode): {
   let references = false;
   const argumentsExposed = new Set<Scope>();
   const makeScope = (outer?: Scope, variable = false): Scope => {
-    const scope = { outer, names: new Set<string>(), firstWrites: new Map<string, number>(), capturedWrites: new Set<string>() } as Scope;
+    const scope = { outer, names: new Set<string>(), firstWrites: new Map<string, number>(), lastWrites: new Map<string, number>(), capturedWrites: new Set<string>() } as Scope;
     scope.variable = variable || !outer ? scope : outer.variable;
     scope.callable = outer?.callable ?? scope;
     scope.argumentsOwner = outer?.argumentsOwner;
@@ -162,7 +165,7 @@ export function LexicalMutationAnalysis(root: ParseNode): {
     if (node.type === 'DoExpression' && node.star) scope.callable = scope;
     scopes.set(node, scope);
     if (node.type === 'Catch') declare(node.CatchParameter, scope);
-    if (node.type === 'LexicalDeclaration' || node.type === 'ForDeclaration') declare(node, scope);
+    if (IsLexicalDeclaration(node) || node.type === 'ForDeclaration') declare(node, scope);
     if (node.type === 'ImportDeclaration') declare(node, scope);
     if (node.type === 'VariableDeclaration') {
       declare(node, scope.variable);
@@ -202,6 +205,7 @@ export function LexicalMutationAnalysis(root: ParseNode): {
     if (!owner) continue;
     const first = owner.firstWrites.get(write.name) ?? Infinity;
     owner.firstWrites.set(write.name, Math.min(first, write.node.location.startIndex));
+    owner.lastWrites.set(write.name, Math.max(owner.lastWrites.get(write.name) ?? -1, write.node.location.startIndex));
     if (scopes.get(write.node)?.callable !== owner.callable) owner.capturedWrites.add(write.name);
   }
   const knownBinding = (node: ParseNode, name: string, allowReferences = false): Scope | undefined => {
@@ -235,6 +239,19 @@ export function LexicalMutationAnalysis(root: ParseNode): {
         || first <= node.location.startIndex) return true;
       // An earlier iteration can already have performed a later source write.
       for (let at = node.parent; at && scopes.get(at)?.callable === owner.callable; at = at.parent) {
+        if (loops.has(at.type) || at.type === 'WhileStatement' || at.type === 'DoWhileStatement') return true;
+      }
+      return false;
+    },
+    // Whether a write can come between the point where a function is made and
+    // the runs of its body.
+    mayChangeAfter: (made, name) => {
+      const owner = knownBinding(made, name);
+      if (!owner) return true;
+      const last = owner.lastWrites.get(name);
+      if (last === undefined) return !!owner.mappedParameters?.has(name) && argumentsExposed.has(owner);
+      if (functions.has(made.type) || owner.capturedWrites.has(name) || last >= made.location.startIndex) return true;
+      for (let at = made.parent; at && scopes.get(at) !== owner; at = at.parent) {
         if (loops.has(at.type) || at.type === 'WhileStatement' || at.type === 'DoWhileStatement') return true;
       }
       return false;

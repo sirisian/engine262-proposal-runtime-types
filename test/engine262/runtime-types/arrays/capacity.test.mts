@@ -1,5 +1,7 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown } from '../harness.mts';
+import {
+  evaluated, expectStaticTypeError, expectThrown, expectThrownKind,
+} from '../harness.mts';
 
 // `capacity` is a READ and not a call (#sec-capacity-operations: "An accessor and not a method"):
 // `out.capacity;` reads the count and `reserve(n)` grows it - a property beside a verb. Registered as
@@ -120,4 +122,20 @@ test('a count is checked as a count, not coerced', () => {
   expect(evaluated(`${arr} a.reserve(8); String(a.capacity);`)).toBe('8');
   expect(evaluated('String([].<uint8>.withCapacity(4).capacity);')).toBe('4');
   expect(evaluated('String(Span.<uint8>(new ArrayBuffer(4), 0, 4, 1).length);')).toBe('4');
+});
+
+test('a capacity is a count and is not rounded', () => {
+  // #sec-toindextype: `reserve` and both forms of `withCapacity` check it alike.
+  for (const [count, error] of [['1.5', 'RangeError'], ['-1', 'RangeError'], ['NaN', 'RangeError'], ['Infinity', 'RangeError'], ['"4"', 'TypeError'], ['true', 'TypeError'], ['undefined', 'TypeError']] as const) {
+    expectThrownKind(`const n: any = ${count}; [].<uint32>.withCapacity(n);`, error);
+    expectThrownKind(`const n: any = ${count}; const a: [].<uint32> = []; a.reserve(n);`, error);
+    expectThrownKind(`value class P { x: uint8 = 0; } const n: any = ${count}; SoA.withCapacity.<P>(n);`, error);
+  }
+  expect(evaluated('const n: any = 8; String([].<uint32>.withCapacity(n).capacity);')).toBe('8');
+  expect(evaluated('value class P { x: uint8 = 0; } const n: any = 8; String(SoA.withCapacity.<P>(n).capacity);')).toBe('8');
+  // A count is a Number, and an integer of a sized type is converted to it.
+  expectStaticTypeError('const n: uint8 = 8; [].<uint32>.withCapacity(n);');
+  expect(evaluated('const n: uint8 = 8; String([].<uint32>.withCapacity(Number(n)).capacity);')).toBe('8');
+  expectStaticTypeError('[].<uint32>.withCapacity(1.5);');
+  expectStaticTypeError('[].<uint32>.withCapacity(-1);');
 });

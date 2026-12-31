@@ -195,7 +195,7 @@ for (const [source, result] of [
   test(`the inferred yield follows when f is read in ${source}`, () => {
     const observation = observeScript(`${globalFunction} ${source} const bad: number = g(1);`);
     expect(observation).toMatchObject({ bodyEntered: false, diagnostic: { code: 'RT_RETURN_CONTRACT' } });
-    expect(observation.diagnostic?.arguments[0]).toBe(`"Generator.<${result}, undefined, void>"`);
+    expect(observation.diagnostic?.arguments[0]).toBe(`"Generator.<${result}, undefined, any>"`);
   });
 }
 

@@ -5,7 +5,7 @@ import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { BeginTypeEvaluation, EndTypeEvaluation, InTypeComputation, IsBudgetExhausted, CurrentTypeComputationSubject } from '../type-system/budget.mts';
 import { FragmentExclusionError, InFragmentEvaluation, IsExcludedFromFragment } from '../type-system/fragment-library.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
-import { directReferenceBindings, RetainFunctionTypeParameterEnvironment, FunctionTypeParameterDeclarations } from '../type-system/runtime.mts';
+import { directReferenceBindings, RetainFunctionTypeParameterEnvironment, FunctionTypeParameterDeclarations, LeaveCallee, StartTypeFrames, TakeFramesOfCall } from '../type-system/runtime.mts';
 import { AdoptedReceiverTypeOf, SelfThisTypeRecord } from '../type-system/check.mts';
 import { SameType } from '../type-system/relations.mts';
 import { NoDefaultValueError } from '../type-system/intern.mts';
@@ -50,7 +50,7 @@ import {
   pushContextualType, popContextualType, contextualTypeFor, SubstituteTypeArguments, TakePendingCalleeContext, SetPendingCalleeContext, SetBodyContext, TakeBodyContext,
 } from '../type-system/runtime.mts';
 import { resolveOverloadChecked } from '../type-system/overloads.mts';
-import { AdoptTypeParameters, AdoptedTypeParametersOf, functionTypeParameters, InferGenericCallBindings, SignaturesOf } from './runtime-types.mts';
+import { AdoptTypeParameters, AdoptedTypeParametersOf, BindTypeParameters, functionTypeParameters, InferGenericCallBindings, SignaturesOf } from './runtime-types.mts';
 import { DecayReferenceValue } from './reference-operations.mts';
 import { LookupTypeDefault, RequireType } from './runtime-types.mts';
 import { PlacementBackingOf, TakePendingPlacement, WritePlacedField } from './placement.mts';
@@ -73,6 +73,7 @@ import {
   PrivateMethodOrAccessorAdd,
   PrivateFieldAdd,
   type UninitializedField,
+  UninitializedFieldsOf,
   IsPropertyKey,
   isNonNegativeInteger,
   isStrictModeCode,
@@ -271,6 +272,8 @@ export function* OrdinaryCallEvaluateBody(F: ECMAScriptFunctionObject, arguments
 }
 
 function* ordinaryCallEvaluateBody(F: ECMAScriptFunctionObject, argumentsList: Arguments) {
+  const context = surroundingAgent.runningExecutionContext;
+  context.TypeFramesOfCall = TakeFramesOfCall();
   // proposal-runtime-types #sec-generics: a body declared inside a
   // specialization sees that specialization's bindings. The frame captured when
   // the function was created is pushed HERE, at the single point every body
@@ -310,34 +313,118 @@ function* ordinaryCallEvaluateBody(F: ECMAScriptFunctionObject, argumentsList: A
   if (toPush !== undefined) {
     pushTypeParameterFrame(toPush);
   }
-  let earlyBindings = false;
+  let earlyBindings = 0;
   try {
+    StartTypeFrames(context);
     if (AdoptedTypeParametersOf(F)?.length) {
       // Collected/destructured inputs enforce their retained contracts during
       // declaration instantiation, before EvaluateBody's later entry checks.
       // An erased invocation must therefore infer the adopted binders first.
       const callContext = TakeBodyContext();
-      const bindings = Q(yield* InferGenericCallBindings(F, argumentsList, currentTypeParameterFrame(), callContext));
+      const bindings = Q(yield* InferGenericCallBindings(F, argumentsList, currentTypeParameterFrame(context.TypeFramesOfCall), callContext));
       SetBodyContext(callContext);
       if (bindings) {
         pushTypeParameterFrame(bindings);
-        earlyBindings = true;
+        earlyBindings += 1;
       }
-    } else if (surroundingAgent.feature('runtime-types') && F.FormalParameters?.some((p) => p.type === 'SingleNameBinding' && p.Ref)) {
-      const parameters = functionTypeParameters(F);
-      const bindings = parameters && directReferenceBindings(parameters, F.FormalParameters, argumentsList);
+    } else {
+      const parameters = surroundingAgent.feature('runtime-types') ? functionTypeParameters(F) : null;
+      const byReference = F.FormalParameters?.some((p) => p.type === 'SingleNameBinding' && p.Ref);
+      const bindings = parameters && byReference && directReferenceBindings(parameters, F.FormalParameters, argumentsList);
       if (bindings) {
         pushTypeParameterFrame(bindings);
-        earlyBindings = true;
+        earlyBindings += 1;
+      }
+      // An async function binds the others itself, since a failure rejects its
+      // promise, and one with a `ref` parameter after it has bound that.
+      const { type } = F.ECMAScriptCode!;
+      const later = type === 'AsyncBody' || type === 'AsyncConciseBody' || (byReference && (type === 'FunctionBody' || type === 'ConciseBody'));
+      if (parameters && !later) {
+        const callContext = TakeBodyContext();
+        if (Q(yield* BindTypeParameters(F, argumentsList, callContext))) earlyBindings += 1;
+        SetBodyContext(callContext);
       }
     }
     RetainFunctionTypeParameterEnvironment(F);
+    StartTypeFrames(context);
     // 1. Return the result of EvaluateBody of the parsed code that is F.[[ECMAScriptCode]] passing F and argumentsList as the arguments.
     return EnsureCompletion(yield* (EvaluateBody(F.ECMAScriptCode!, F, argumentsList)));
   } finally {
-    if (earlyBindings) popTypeParameterFrame();
+    for (; earlyBindings; earlyBindings -= 1) popTypeParameterFrame();
     if (toPush !== undefined) {
       popTypeParameterFrame();
+    }
+  }
+}
+
+/** A public field that a class declares with a type, as a read before its definition needs it. */
+type AwaitedField = {
+  readonly key: unknown,
+  readonly type: { TypeRecord: TypeRecord },
+  readonly initialized: boolean,
+  /** Whether an initializer of the same class runs before the definition. */
+  readonly followsInitializer: boolean,
+};
+const awaitedFields = new WeakMap<readonly ClassFieldDefinitionRecord[], readonly AwaitedField[]>();
+
+function awaitedFieldsOf(fields: readonly ClassFieldDefinitionRecord[]): readonly AwaitedField[] {
+  let awaited = awaitedFields.get(fields);
+  if (awaited === undefined) {
+    const first = fields.findIndex((field) => field.Initializer !== undefined);
+    awaited = fields.flatMap((field, index) => {
+      const type = ((field as { StorageType?: object }).StorageType ?? (field as { TypeObject?: object }).TypeObject) as { TypeRecord: TypeRecord } | undefined;
+      const name = field.Name;
+      return !type || name instanceof PrivateName ? [] : [{ key: name instanceof JSStringValue ? name.stringValue() : name, type,
+        initialized: field.Initializer !== undefined, followsInitializer: first >= 0 && first < index }];
+    });
+    awaitedFields.set(fields, awaited);
+  }
+  return awaited;
+}
+
+/**
+ * #sec-typed-classes: until a class defines a field that it declares with a
+ * type, a read of the field gives the default of the type, and a store to it is
+ * checked against the type.
+ */
+function awaitField(O: ObjectValue, owner: ObjectValue, { key, type, initialized }: AwaitedField): void {
+  const awaited = ((O as { UninitializedFields?: Map<unknown, UninitializedField> }).UninitializedFields ??= new Map());
+  awaited.set(key, { owner, display: typeof key === 'string' ? key : 'a symbol-keyed field', type, initialized, ofInstance: O !== owner });
+  const types = ((O as { TypedProperties?: Map<unknown, object> }).TypedProperties ??= new Map());
+  types.set(key, type);
+}
+
+/** The static fields of a class, before its static initializers and blocks run. */
+export function AwaitStaticFields(F: ObjectValue, fields: readonly ClassFieldDefinitionRecord[]): void {
+  for (const field of awaitedFieldsOf(fields)) awaitField(F, F, field);
+}
+
+/** The fields of an instance that its base _F_ is about to initialize, of the classes that define theirs after _F_ has returned. */
+export function AwaitDerivedFields(O: ObjectValue, F: ObjectValue, newTarget: Value): void {
+  if (newTarget === F || !surroundingAgent.feature('runtime-types') || PlacementBackingOf(O as unknown as object) !== undefined) return;
+  for (let at = newTarget as { Fields?: readonly ClassFieldDefinitionRecord[], Prototype?: Value }; at !== F && at?.Fields; at = at.Prototype as typeof at) {
+    for (const field of awaitedFieldsOf(at.Fields)) {
+      if (!UninitializedFieldsOf(O)?.has(field.key)) awaitField(O, at as unknown as ObjectValue, field);
+    }
+  }
+}
+
+/** The fields that a class defines after one of its own initializers. */
+function awaitLaterFields(O: ObjectValue, constructor: ECMAScriptFunctionObject | DefaultConstructorBuiltinFunction): void {
+  if (!surroundingAgent.feature('runtime-types') || !O.properties || PlacementBackingOf(O as unknown as object) !== undefined) return;
+  for (const field of awaitedFieldsOf(constructor.Fields)) {
+    const key = typeof field.key === 'string' ? Value(field.key) : field.key as PropertyKeyValue;
+    if (field.followsInitializer && !UninitializedFieldsOf(O)?.has(field.key) && !O.properties.has(key)) awaitField(O, constructor, field);
+  }
+}
+
+/** Where the classes of _newTarget_ did not run, no definition of their fields follows. */
+export function ForgetAwaitedFields(O: ObjectValue): void {
+  const awaited = UninitializedFieldsOf(O);
+  for (const [key, field] of awaited ?? []) {
+    if (field.type !== undefined) {
+      awaited!.delete(key);
+      (O as { TypedProperties?: Map<unknown, object> }).TypedProperties?.delete(key);
     }
   }
 }
@@ -356,6 +443,7 @@ export function* DefineField(receiver: ObjectValue, fieldRecord: ClassFieldDefin
   // [[Set]] already performs the check for anything it finds.
   const fieldAnnotation = (fieldRecord as { TypeAnnotation?: ParseNode.TypeAnnotation | null }).TypeAnnotation;
   const fieldTypeObject = (fieldRecord as { TypeObject?: object }).TypeObject;
+  const storageType = (fieldRecord as { StorageType?: { TypeRecord: TypeRecord } }).StorageType ?? fieldTypeObject as { TypeRecord: TypeRecord } | undefined;
   // 2. Let initializer be fieldRecord.[[Initializer]].
   const initializer = fieldRecord.Initializer;
   // 3. If initializer is not empty, then
@@ -374,13 +462,13 @@ export function* DefineField(receiver: ObjectValue, fieldRecord: ClassFieldDefin
   // initializes them.
   const supplied = surroundingAgent.feature('runtime-types') ? SuppliedFieldOf(receiver, fieldName) : undefined;
   if (supplied !== undefined) {
-    initValue = Q(yield* ConvertSuppliedField(supplied, (fieldTypeObject as { TypeRecord?: TypeRecord } | undefined)?.TypeRecord));
+    initValue = Q(yield* ConvertSuppliedField(supplied, storageType?.TypeRecord));
   } else if (replaced !== undefined) {
     // Still checked against the field's declared type: "the return type must be
     // compatible with the original", and a replacement is a store like any
     // other.
     if (fieldTypeObject) {
-      initValue = Q(yield* RequireType(replaced, (fieldTypeObject as { TypeRecord: TypeRecord }).TypeRecord));
+      initValue = Q(yield* RequireType(replaced, storageType!.TypeRecord));
     } else {
       initValue = replaced;
     }
@@ -417,7 +505,7 @@ export function* DefineField(receiver: ObjectValue, fieldRecord: ClassFieldDefin
     // Resolved at class definition time, not here: this runs inside the
     // constructor, which for a default constructor is a builtin with no
     // lexical environment to resolve a named type against.
-    const record = (fieldTypeObject as { TypeRecord: TypeRecord }).TypeRecord;
+    const record = storageType!.TypeRecord;
     let dflt = LookupTypeDefault(fieldTypeObject!);
     if (dflt === undefined) {
       dflt = Q(yield* DefaultValueOf(record));
@@ -435,12 +523,12 @@ export function* DefineField(receiver: ObjectValue, fieldRecord: ClassFieldDefin
         const pending = ((receiver as { UninitializedFields?: Map<unknown, UninitializedField> }).UninitializedFields ??= new Map());
         if (fieldName instanceof PrivateName) {
           pending.set(fieldName, { owner, display: `#${String((fieldName as { Description?: { stringValue?(): string } }).Description?.stringValue?.() ?? '')}`.replace(/^##/, '#') });
-          (fieldName as { TypeObject?: object }).TypeObject = fieldTypeObject;
+          (fieldName as { TypeObject?: object }).TypeObject = storageType;
         } else {
           const key = fieldName instanceof JSStringValue ? fieldName.stringValue() : fieldName;
           pending.set(key, { owner, display: fieldName instanceof JSStringValue ? fieldName.stringValue() : 'a symbol-keyed field' });
           const map = ((receiver as { TypedProperties?: Map<unknown, object> }).TypedProperties ??= new Map());
-          map.set(key, fieldTypeObject!);
+          map.set(key, storageType!);
         }
         return;
       }
@@ -471,7 +559,7 @@ export function* DefineField(receiver: ObjectValue, fieldRecord: ClassFieldDefin
     || (initializer !== undefined && replaced === undefined);
   let stored = initValue;
   if (surroundingAgent.feature('runtime-types') && fieldTypeObject && needsAdmission) {
-    stored = Q(yield* RequireType(initValue, (fieldTypeObject as { TypeRecord: TypeRecord }).TypeRecord, undefined, choices));
+    stored = Q(yield* RequireType(initValue, storageType!.TypeRecord, undefined, choices));
   }
   // 5. If fieldName is a Private Name, then
   if (fieldName instanceof PrivateName) {
@@ -481,7 +569,7 @@ export function* DefineField(receiver: ObjectValue, fieldRecord: ClassFieldDefin
     // #table-check-sites, stored elsewhere. PrivateSet reads the type from the
     // Private Name, which is per-class and so shared by every instance.
     if (surroundingAgent.feature('runtime-types') && fieldTypeObject) {
-      (fieldName as { TypeObject?: object }).TypeObject = fieldTypeObject;
+      (fieldName as { TypeObject?: object }).TypeObject = storageType;
     }
   } else { // 6. Else,
     // a. Assert: ! IsPropertyKey(fieldName) is true.
@@ -496,16 +584,24 @@ export function* DefineField(receiver: ObjectValue, fieldRecord: ClassFieldDefin
       ? PlacementBackingOf(receiver as unknown as object)
       : undefined;
     if (placedBacking !== undefined && fieldName instanceof JSStringValue) {
-      Q(yield* WritePlacedField(placedBacking, fieldName.stringValue(), (fieldTypeObject as { TypeRecord: TypeRecord }).TypeRecord, stored));
+      Q(yield* WritePlacedField(placedBacking, fieldName.stringValue(), storageType!.TypeRecord, stored));
       const map = ((receiver as { TypedProperties?: Map<unknown, object> }).TypedProperties ??= new Map());
-      map.set(fieldName.stringValue(), fieldTypeObject);
+      map.set(fieldName.stringValue(), storageType!);
       return;
+    }
+    // The value is admitted, with the choices that its construction made. The
+    // type that the field was waiting with doesn't admit it again.
+    const key = fieldName instanceof JSStringValue ? fieldName.stringValue() : fieldName;
+    const awaited = UninitializedFieldsOf(receiver);
+    if (awaited?.get(key)?.type !== undefined) {
+      (receiver as { TypedProperties?: Map<unknown, object> }).TypedProperties?.delete(key);
+      awaited.delete(key);
     }
     // b. Perform ? CreateDataPropertyOrThrow(receiver, fieldName, initValue).
     Q(yield* CreateDataPropertyOrThrow(receiver, fieldName, stored));
     if (surroundingAgent.feature('runtime-types') && fieldTypeObject) {
       const map = ((receiver as { TypedProperties?: Map<unknown, object> }).TypedProperties ??= new Map());
-      map.set(fieldName instanceof JSStringValue ? fieldName.stringValue() : fieldName, fieldTypeObject);
+      map.set(fieldName instanceof JSStringValue ? fieldName.stringValue() : fieldName, storageType!);
     }
   }
 }
@@ -534,6 +630,7 @@ export function* InitializeInstanceElements(O: ObjectValue, constructor: ECMAScr
     }
     // 3. Let fields be the value of constructor.[[Fields]].
     const fields = constructor.Fields;
+    awaitLaterFields(O, constructor);
     // 4. For each element fieldRecord of fields, do
     for (const fieldRecord of fields) {
       // a. Perform ? DefineField(O, fieldRecord).
@@ -746,6 +843,7 @@ function* FunctionConstructSlot(this: FunctionObject, argumentsList: Arguments, 
     // the buffer. See the pending placement in placement.mts.
     if (surroundingAgent.feature('runtime-types')) {
       TakePendingPlacement(thisArgument);
+      AwaitDerivedFields(thisArgument, F, newTarget);
     }
   }
   // 6. Let calleeContext be PrepareForOrdinaryCall(F, newTarget).
@@ -1144,6 +1242,9 @@ function* BuiltinCallOrConstruct(F: BuiltinFunctionObject, thisArgument: Value |
   const calleeRealm = F.Realm;
   calleeContext.Realm = calleeRealm;
   calleeContext.ScriptOrModule = Value.null;
+  // The dispatcher of an overload set enters the function that it chooses for the same call.
+  if (!(F as { OverloadFunctions?: unknown }).OverloadFunctions) LeaveCallee();
+  StartTypeFrames(calleeContext);
   surroundingAgent.executionContextStack.push(calleeContext);
 
   // proposal-runtime-types #annex-evaluable-fragment, the library half: "A

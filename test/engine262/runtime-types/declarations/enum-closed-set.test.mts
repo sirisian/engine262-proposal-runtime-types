@@ -142,7 +142,7 @@ describe('an update or a deletion', () => {
     ['a parameter', `${color} function f(c: Color): void { c++; }`],
     ['a prefix decrement', `${color} function f(c: Color): void { --c; }`],
     ['a field', `${color} class C { c: Color = Color.Red; m() { this.c++; } }`],
-    ['an optional value', `${color} function f(c: Color | null): void { c++; }`],
+    ['an optional value after a test', `${color} function f(c: Color | null): void { if (c !== null) c++; }`],
     ['a string enum', "enum S: string { A = 'a' } function f(s: S): void { s++; }"],
   ])('stores a value of the underlying type: %s', (_, source) => refused(source, 'rt-conversion-protocol'));
 

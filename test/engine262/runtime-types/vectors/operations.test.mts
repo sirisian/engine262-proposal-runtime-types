@@ -287,7 +287,8 @@ test('a BigInt crosses into a lane by value, and never mixes in an operator', ()
   // the lane type cannot hold is refused before evaluation, as `g(2147483648n)`
   // is for a parameter `x: int32`.
   expectStaticTypeError('int32x4(2147483648n, 2n, 3n, 4n);');
-  expectThrown('(1 := int64) + 1n;', 'Cannot mix BigInt and other types');
+  expectStaticTypeError('(1 := int64) + 1n;');
+  expectThrown('const n: any = 1n; (1 := int64) + n;', 'Cannot mix BigInt and other types');
 });
 
 // -- Lane-type conversion --------------------------------------------------------

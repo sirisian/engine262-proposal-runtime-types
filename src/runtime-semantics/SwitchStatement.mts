@@ -14,7 +14,7 @@ import { AdoptLiteralOperand, DecayEnumOperands } from '../type-system/arithmeti
 import { OutOfRange } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { isRangeObject } from '../intrinsics/Range.mts';
-import { IsSealedSwitchClause } from '../type-system/check.mts';
+import { IsCoveringSwitch, IsSealedSwitchClause } from '../type-system/check.mts';
 import { RangeMatchedWith } from './RangeExpression.mts';
 import { ReadLiteralOperand } from './EvaluateStringOrNumericBinaryExpression.mts';
 import {
@@ -25,7 +25,7 @@ import { InstanceofOperator } from './all.mts';
 import {
   surroundingAgent,
   Assert, GetValue, IsStrictlyEqual, DeclarativeEnvironmentRecord,
-  Get, Call, IsCallable,
+  Get, Call, IsCallable, Throw,
 } from '#self';
 
 /** https://tc39.es/ecma262/#sec-runtime-semantics-caseclauseisselected */
@@ -128,6 +128,10 @@ function* CaseBlockEvaluation(node: ParseNode.CaseBlock, input: Value): Statemen
             return Completion(UpdateEmpty(completion, resultValue));
           }
         }
+      }
+      // #sec-match-exhaustiveness: the source text has a case for each class it shows, and this value is of another.
+      if (!found && node.parent && IsCoveringSwitch(node.parent)) {
+        return Throw.TypeError('no case of this switch is for the value $1, whose class extends the sealed class where the source text does not show it', input);
       }
       // 5. Return NormalCompletion(V).
       return NormalCompletion(resultValue);
@@ -242,24 +246,16 @@ function* CaseBlockEvaluation(node: ParseNode.CaseBlock, input: Value): Statemen
 //   SwitchStatement :
 //     `switch` `(` Expression `)` CaseBlock
 export function* Evaluate_SwitchStatement({ Expression, CaseBlock }: ParseNode.SwitchStatement): StatementEvaluator {
-  // 1. Let exprRef be the result of evaluating Expression.
   const exprRef = Q(yield* Evaluate(Expression));
-  // 2. Let switchValue be ? GetValue(exprRef).
   const switchValue = Q(yield* GetValue(exprRef));
-  // 3. Let oldEnv be the running execution context's LexicalEnvironment.
   const oldEnv = surroundingAgent.runningExecutionContext.LexicalEnvironment;
-  // 4. Let blockEnv be NewDeclarativeEnvironment(oldEnv).
   const blockEnv = new DeclarativeEnvironmentRecord(oldEnv);
-  // 5. Perform BlockDeclarationInstantiation(CaseBlock, blockEnv).
   yield* BlockDeclarationInstantiation(CaseBlock, blockEnv);
-  // 6. Set the running execution context's LexicalEnvironment to blockEnv.
   surroundingAgent.runningExecutionContext.LexicalEnvironment = blockEnv;
-  // 7. Let R be CaseBlockEvaluation of CaseBlock with argument switchValue.
-  const result = yield* CaseBlockEvaluation(CaseBlock, switchValue);
-  // 8. Set the running execution context's LexicalEnvironment to oldEnv.
+  const blockResult = yield* CaseBlockEvaluation(CaseBlock, switchValue);
+  Assert(blockEnv.DisposableResourceStack.length === 0);
   surroundingAgent.runningExecutionContext.LexicalEnvironment = oldEnv;
-  // 9. return R.
-  return result;
+  return blockResult;
 }
 
 /** https://tc39.es/ecma262/#sec-switch-statement-runtime-semantics-evaluation */
@@ -271,9 +267,7 @@ export function* Evaluate_SwitchStatement({ Expression, CaseBlock }: ParseNode.S
 //     `case` `default` `:` StatementList
 export function* Evaluate_CaseClause({ StatementList }: ParseNode.CaseClause | ParseNode.DefaultClause) {
   if (!StatementList) {
-    // 1. Return NormalCompletion(empty).
     return NormalCompletion(undefined);
   }
-  // 1. Return the result of evaluating StatementList.
   return yield* Evaluate_StatementList(StatementList);
 }

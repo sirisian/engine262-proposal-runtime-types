@@ -13,7 +13,9 @@ const replacement = 'function(v){return typeof v+"/"+String(v);}';
 
 for (const name of ['includes', 'indexOf', 'lastIndexOf']) {
   const hit = name === 'includes' ? 'true' : '0';
-  const miss = name === 'includes' ? 'false' : '-1';
+  // #sec-searches: a search that finds nothing gives *undefined* to checked code.
+  const miss = name === 'includes' ? 'false' : 'undefined';
+  const plainMiss = name === 'includes' ? 'false' : '-1';
   const search = (arg: string, target = `a.${name}`) => `String(${target}(${arg}));`;
 
   for (const input of [exact, 'x', '(0,x)', '2**53+1', 'true?x:1', '...[x]', '...[],...(true?[x]:[1])', 'uint64(x)']) {
@@ -66,7 +68,7 @@ for (const name of ['includes', 'indexOf', 'lastIndexOf']) {
   test(`${name} respects forwarding and ordinary receivers`, () => {
     expect(evaluated(owned + `String(a.${name}.call(a,x))+"/"+String(a.${name}.bind(a)(x))+"/"+String(Reflect.apply(a.${name},a,[x]));`))
       .toBe(`${miss}/${miss}/${miss}`);
-    expect(evaluated(local + `const a={length:1,0:uint64(x),m:Array.prototype.${name}};` + search('x', 'a.m'))).toBe(miss);
+    expect(evaluated(local + `const a={length:1,0:uint64(x),m:Array.prototype.${name}};` + search('x', 'a.m'))).toBe(plainMiss);
     expect(evaluated(local + 'const a:any=[uint64(x)];' + search('x'))).toBe(miss);
   });
 
@@ -99,21 +101,23 @@ for (const name of ['includes', 'indexOf', 'lastIndexOf']) {
     expect(evaluated(start + 'const a=[v];' + search('x'))).toBe(hit);
     expect(evaluated(start + `Array.prototype.${name}=${replacement};[v].${name}(x);`)).toBe(`number/${rounded}`);
     expect(evaluated('let checked:number=0;' + search('1', `[1n].${name}`))).toBe(hit);
-    expect(evaluated(search('1', `[1n].${name}`))).toBe(miss);
+    expect(evaluated(search('1', `[1n].${name}`))).toBe(plainMiss);
   });
 
-  test(`${name} requires a proved selection for static argument checks`, () => {
+  test(`${name} takes its argument checks from the type of the receiver`, () => {
     expectStaticTypeError(`if(false){${owned}a.${name}(1e-900);}`);
     expectStaticTypeError(`if(false){${owned}a["${name}"]("bad");}`);
     expectStaticTypeError(`if(false){const a:[uint64,string]=[1,""];a["${name}"](true);}`);
     expectStaticTypeError(`if(false){${owned}const w:ReadonlySpan.<uint64>=a;w["${name}"]("bad");}`);
-    expect(ok(`function f(a:[].<uint64>){if(false)a.${name}("bad");}`)).toBe(true);
-    expectThrownKind(`function f(a:[].<uint64>){return a.${name}(1e-900);}f([1]);`, 'RangeError');
+    expectStaticTypeError(`function f(a:[].<uint64>){if(false)a.${name}("bad");}`);
+    expectStaticTypeError(`function f(a:[].<uint64>){return a.${name}(1e-900);}`);
+    expect(ok(`function f(a:any){if(false)a.${name}("bad");}`)).toBe(true);
+    expectThrownKind(`function f(a:any){return a.${name}(1e-900);}const b:[].<uint64>=[1];f(b);`, 'RangeError');
   });
 
   test(`${name} takes the needle after all arguments and before length and fromIndex coercion`, () => {
     const early = 'let n=0;function fail(){n++;throw "argument";}';
-    expect(evaluated(owned + early + `try{a.${name}(1e-900,fail());}catch(e){n+"/"+e;}`)).toBe('1/argument');
+    expect(evaluated(hidden + early + `try{b.${name}(1e-900,fail());}catch(e){n+"/"+e;}`)).toBe('1/argument');
     expect(evaluated(hidden + `let n=0;try{b.${name}(1e-900,(n++,{valueOf(){n++;return 0;}}));}catch(e){n+"/"+e.name;}`)).toBe('1/RangeError');
     expect(evaluated(hidden + `let n=0;String(b.${name}(x,{valueOf(){n++;return 0;}}))+"/"+n;`)).toBe(`${hit}/1`);
     const empty = 'const a:[].<uint64>=[];const b:any=a;';
@@ -133,10 +137,13 @@ for (const name of ['includes', 'indexOf', 'lastIndexOf']) {
   test(`${name} keeps the actual iterator contribution and outer argument across reentry`, () => {
     expect(evaluated(owned + 'const iter=Array.prototype.values;Array.prototype[Symbol.iterator]=function(){const cur=iter.call(this);cur.next();return cur;};'
       + search('...[2,x]'))).toBe(hit);
-    expect(evaluated(owned + 'Array.prototype[Symbol.iterator]=function*(){yield this[0];};' + search('...[x]'))).toBe(miss);
+    const yielding = hidden + 'Array.prototype[Symbol.iterator]=function*(){yield this[0];};';
+    expect(evaluated(yielding + search('...[x]', `b.${name}`))).toBe(miss);
+    // The signature gives the literal its type where it is written, and the iterator yields that value.
+    expect(evaluated(yielding + search('...[x]'))).toBe(hit);
     for (const [edit, result] of [['Object.freeze(this)', hit], ['this[0]=this[0]', miss]]) {
-      expect(evaluated(owned + `const iter=Array.prototype.values;Array.prototype[Symbol.iterator]=function(){${edit};return iter.call(this);};`
-        + search('...[x]'))).toBe(result);
+      expect(evaluated(hidden + `const iter=Array.prototype.values;Array.prototype[Symbol.iterator]=function(){${edit};return iter.call(this);};`
+        + search('...[x]', `b.${name}`))).toBe(result);
     }
     expect(evaluated(owned + `let n=0;function f(c){return a.${name}(c?x:1,c?(n++,f(false),0):0);}String(f(true))+"/"+n;`)).toBe(`${hit}/1`);
   });
@@ -146,7 +153,7 @@ for (const name of ['includes', 'indexOf', 'lastIndexOf']) {
     expectThrownKind(owned + `let ref r=a[0];a.${name}(x,(a.reserve(24),r));`, 'TypeError');
     const moved = owned + 'const w:Span.<uint64>=a;a.reserve(24);';
     expectThrownKind(moved + `w.${name}(x);`, 'TypeError');
-    expectThrownKind(moved + `w.${name}(1e-900);`, 'RangeError');
+    expectThrownKind(moved + `const v:any=w;v.${name}(1e-900);`, 'RangeError');
     expectThrownKind(`const a:[].<uint64>=[1];a.${name}(x);${local}`, 'ReferenceError');
   });
 
@@ -159,7 +166,7 @@ for (const name of ['includes', 'indexOf', 'lastIndexOf']) {
   });
 
   test(`native TypedArray ${name} retains its validation and value semantics`, () => {
-    expect(evaluated('const a=new BigInt64Array([1n]);' + search('1'))).toBe(miss);
+    expect(evaluated('const a=new BigInt64Array([1n]);' + search('1'))).toBe(plainMiss);
     expect(evaluated('const a=new Uint8Array([0]);' + search('1e-900'))).toBe(hit);
     expectThrownKind(`const a=new Uint8Array([0]);a.buffer.transfer();a.${name}(1e-900);`, 'TypeError');
   });
@@ -182,7 +189,7 @@ test('index methods distinguish a missing start, undefined, negative starts and 
 
 test('includes reads holes and finds NaN while index methods skip holes and use strict equality', () => {
   expect(evaluated('const a:any=[,NaN];String(a.includes())+"/"+a.indexOf()+"/"+a.lastIndexOf()+"/"'
-    + '+a.includes(NaN)+"/"+a.indexOf(NaN)+"/"+a.lastIndexOf(NaN);')).toBe('true/-1/-1/true/-1/-1');
+    + '+a.includes(NaN)+"/"+a.indexOf(NaN)+"/"+a.lastIndexOf(NaN);')).toBe('true/undefined/undefined/true/undefined/undefined');
 });
 
 test('a foreign original and foreign window retain the selected input', async () => {

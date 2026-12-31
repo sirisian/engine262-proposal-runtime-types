@@ -10,6 +10,7 @@ import {
   VarScopedDeclarations,
   LexicallyDeclaredNames,
   LexicallyScopedDeclarations,
+  type VarScopedDeclaration,
 } from '../static-semantics/all.mts';
 import { Q, X, NormalCompletion } from '../completion.mts';
 import { JSStringSet } from '../utils/container.mts';
@@ -30,6 +31,14 @@ import {
   CreateUnmappedArgumentsObject,
   type ECMAScriptFunctionObject,
 } from '#self';
+
+/** Create a binding that holds *undefined* for each name that `var` declarations bind, in code that is instantiated by no other operation. */
+export function DeclareVariables(declarations: readonly VarScopedDeclaration[], environment: DeclarativeEnvironmentRecord): void {
+  for (const name of new Set(BoundNames(declarations).map((bound) => bound.stringValue()))) {
+    X(environment.CreateMutableBinding(Value(name), Value.false));
+    X(environment.InitializeBinding(Value(name), Value.undefined));
+  }
+}
 
 /** https://tc39.es/ecma262/#sec-functiondeclarationinstantiation */
 export function* FunctionDeclarationInstantiation(func: ECMAScriptFunctionObject, argumentsList: Arguments): PlainEvaluator<void> {

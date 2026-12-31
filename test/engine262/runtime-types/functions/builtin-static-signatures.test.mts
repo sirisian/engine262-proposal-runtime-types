@@ -8,7 +8,7 @@ import { evaluated, ok, expectStaticTypeError, evaluatedSequence } from '../harn
  * callbacks and engines can specialize the loops.
  *
  *   function Map.groupBy<K, T>(
- *     items: Iterable.<T>, callback: (value: T, index: uint64) => K
+ *     items: Iterable.<T>, callback: (value: T, index: number) => K
  *   ): Map.<K, [].<T>>;
  *
  * An instance method is found through its RECEIVER's type; a static has no typed receiver, since
@@ -82,7 +82,7 @@ test('the run time is unchanged in every case', () => {
 
 test('Object.groupBy publishes an index-signature result', () => {
   // #sec-typed-standard-library-statics: `Object.groupBy(items: Iterable.<T>, callback: (value: T,
-  // index: uint64) => K): { [key: K]: [].<T> }`, where K is a property key type.
+  // index: number) => K): { [key: K]: [].<T> }`, where K is a property key type.
   expect(ok(`${A} let o: { [key: string]: [].<uint32> } = Object.groupBy(a, (n) => "k");`)).toBe(true);
   expectStaticTypeError(`${A} let o: uint8 = Object.groupBy(a, (n) => "k");`);
   // The callback's parameter is typed from the source, as `Map.groupBy`'s is.
@@ -161,9 +161,9 @@ test('the items may be any ITERABLE, not only an array', () => {
 
 test('the callback\'s INDEX parameter is the index type', () => {
   // #index-type: one type describes every count a container reports or accepts, "an index used to read
-  // or write an element" among them. A callback's index is such a count, so it is `uint64`
+  // or write an element" among them. A callback's index is such a count, so it is a `number`
   // (#sec-typed-standard-library-statics).
-  expect(ok(`${A} Map.groupBy(a, (n, i) => { let x: uint64 = i; return "k"; });`)).toBe(true);
+  expect(ok(`${A} Map.groupBy(a, (n, i) => { let x: number = i; return "k"; });`)).toBe(true);
   expectStaticTypeError(`${A} Map.groupBy(a, (n, i) => { let x: string = i; return "k"; });`);
 });
 
@@ -184,7 +184,7 @@ test('an ANNOTATED result is stamped, the elision no longer skipping adoption', 
   // The elision is right for a CHECK, which cannot fail where the type is
   // proven, and wrong for ADOPTION, which is not a no-op. `conversionHasEffect`
   // now says so, as it already did for `Span`.
-  expect(evaluated(`${A} let g: Map.<string, [].<uint32>> = Map.groupBy(a, (n) => "k"); String(Reflect.typeOf(g.size) === (type uint64));`)).toBe('true');
+  expect(evaluated(`${A} let g: Map.<string, [].<uint32>> = Map.groupBy(a, (n) => "k"); String(Reflect.typeOf(g) === (type Map.<string, [].<uint32>>));`)).toBe('true');
   expect(evaluated(`${A} let g: Map.<string, [].<uint32>> = Map.groupBy(a, (n) => "k"); String(g is Map.<string, [].<uint32>>);`)).toBe('true');
   // The adoption still CHECKS: a collection whose contents deny the type is
   // refused rather than re-labelled.
@@ -197,8 +197,7 @@ test('a BARE call is not stamped, and that is correct', () => {
   // value carrying no arguments - the static and run-time halves describing the
   // same collection differently.
   //
-  // Not unsound: `g.size` is a Number, and a Number reaching a `uint64` position
-  // converts. Whether a static-only claim should exist at all is still open, and
+  // Not unsound: `g.size` is a Number either way. Whether a static-only claim should exist at all is still open, and
   // it is a question about the SIGNATURE rather than about the elision that this
   // fixed.
   expect(evaluated(`${A} const g = Map.groupBy(a, (n) => "k"); String(typeof g.size);`)).toBe('number');
@@ -378,7 +377,7 @@ test('Family A leaves the arithmetic and the methods alone', () => {
   expect(ok('const x: float32 = 4; let n: float32 = Math.sqrt(x);')).toBe(true);
   // An array's own members still resolve, which is what says the new branch
   // returns early only for the names it knows.
-  expect(ok('const a: [].<uint8> = [1]; let n: uint64 = a.length;')).toBe(true);
+  expect(ok('const a: [].<uint8> = [1]; let n: number = a.length;')).toBe(true);
   // A shadowed base gets nothing.
   expect(ok('if (false) { class M2 { } const Math = M2; let n: string = Math.PI; } 1;')).toBe(true);
 });
@@ -742,7 +741,7 @@ test('the COLLECTION constructors are deliberately left untyped', () => {
   // and that still fires.
   expect(ok('if (false) { let n: uint8 = new Array(3); } 1;')).toBe(true);
   expect(ok('if (false) { let n: uint8 = new Map(); } 1;')).toBe(true);
-  expect(evaluated('let m: Map.<string, uint8> = new Map(); String(Reflect.typeOf(m.size) === (type uint64));')).toBe('true');
+  expect(evaluated('let m: Map.<string, uint8> = new Map(); String(Reflect.typeOf(m) === (type Map.<string, uint8>));')).toBe('true');
   // A SHADOWED name and a user SUBCLASS both go to the declared class, not here.
   expectStaticTypeError('if (false) { class E2 { } const Error = E2; let n: uint8 = new Error("x"); } 1;');
   expectStaticTypeError('class MyErr extends Error { } let n: uint8 = new MyErr();');
@@ -1066,20 +1065,20 @@ test('ordinary fixed-string producers preserve Number length and accept ordinary
       for (var i = 0; i < a.length; i++) count++;
       a.push(7); [count, typeof a[1], Reflect.typeOf(a.length) === number].join(",");`)).toBe('1,number,true');
     expect(evaluated(`const a = ${expression}; const typed: [].<string> = a;
-      [a === typed, Reflect.typeOf(a.length) === uint64].join(",");`)).toBe('true,true');
+      [a === typed, Reflect.typeOf(a) === (type [].<string>)].join(",");`)).toBe('true,true');
   }
 });
 
 test('borrowed keys retain normal behavior and a custom splitter controls its result', () => {
   expect(evaluated('const f = Object.keys; const a = Reflect.apply(f, null, [{x:1}]); a.push(9); typeof a[1];')).toBe('number');
   expect(evaluated('const x = {}; const sep = { [Symbol.split]() { return x; } }; String("a".split(sep) === x);')).toBe('true');
-  expect(evaluated('const a: [].<uint8> = Object.keys({}); String(Reflect.typeOf(a.length) === uint64);')).toBe('true');
+  expect(evaluated('const a: [].<uint8> = Object.keys({}); String(Reflect.typeOf(a) === (type [].<uint8>));')).toBe('true');
 });
 
 test('Array.from carries its SOURCE element type', () => {
   // `#sec-overloading-of-the-standard-library`: `Array.from(items:
   // Iterable.<T>): [].<T>` - the result's element type IS the source's.
-  expect(evaluated('let a: [].<uint8> = [1,2]; String(Reflect.typeOf(Array.from(a).length));')).toBe('uint.<64>');
+  expect(evaluated('let a: [].<uint8> = [1,2]; String(Reflect.typeOf(Array.from(a)));')).toBe('[].<uint.<8>>');
   // THE ROW THAT DISTINGUISHES "from the source" FROM "inferred from contents":
   // an EMPTY typed source still yields a typed result, where inference would
   // have nothing to look at and answer `[].<any>`.
@@ -1095,9 +1094,9 @@ test('Array.fromAsync carries its source element type, AWAITED', () => {
   // Read through `evaluatedSequence`: the result arrives through a promise, and
   // the job queue drains between scripts so a later reader observes it.
   expect(evaluatedSequence([
-    'globalThis.out = "pending"; let a: [].<uint8> = [1,2]; Array.fromAsync(a).then((v) => { globalThis.out = String(Reflect.typeOf(v.length)); });',
+    'globalThis.out = "pending"; let a: [].<uint8> = [1,2]; Array.fromAsync(a).then((v) => { globalThis.out = String(Reflect.typeOf(v)); });',
     'String(globalThis.out);',
-  ])).toBe('uint.<64>');
+  ])).toBe('[].<uint.<8>>');
   // THE UNWRAP: a source of promises yields an array of what they resolve with.
   expect(evaluatedSequence([
     'globalThis.o2 = "pending"; let p: [].<Promise.<uint8, any>> = [Promise.resolve((1 := uint8))]; Array.fromAsync(p).then((v) => { globalThis.o2 = String(Reflect.typeOf(v)); });',

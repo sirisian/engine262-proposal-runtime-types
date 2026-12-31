@@ -324,7 +324,7 @@
       "name": "map contextual runtime carriers",
       "steps": [
         {
-          "source": "const r:ClosedRange.<uint8>=1..=1;let result=\"\";const it=r.map((v,i)=>{result=String(Reflect.typeOf(v)===(type uint8))+\":\"+String(Reflect.typeOf(i)===(type uint64));return v;});it.next();result;",
+          "source": "const r:ClosedRange.<uint8>=1..=1;let result=\"\";const it=r.map((v,i)=>{result=String(Reflect.typeOf(v)===(type uint8))+\":\"+String(Reflect.typeOf(i)===(type number));return v;});it.next();result;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -899,7 +899,7 @@
       "name": "filter contextual runtime carriers",
       "steps": [
         {
-          "source": "const r:ClosedRange.<uint8>=1..=1;let result=\"\";const it=r.filter((v,i)=>{result=String(Reflect.typeOf(v)===(type uint8))+\":\"+String(Reflect.typeOf(i)===(type uint64));return true;});it.next();result;",
+          "source": "const r:ClosedRange.<uint8>=1..=1;let result=\"\";const it=r.filter((v,i)=>{result=String(Reflect.typeOf(v)===(type uint8))+\":\"+String(Reflect.typeOf(i)===(type number));return true;});it.next();result;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

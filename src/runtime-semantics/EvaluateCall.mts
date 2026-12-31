@@ -4,6 +4,7 @@ import { CheckWhereCall } from '../type-system/where-predicates.mts';
 import { OriginalFragmentFunction, ReplacedFragmentReach } from '../type-system/fragment-library.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { SameType } from '../type-system/relations.mts';
+import { EnterCall, IsSearch, IsTestedForMinusOne, LeaveCall } from '../type-system/searches.mts';
 import {
   JSStringValue, SymbolValue, NumberValue, ObjectValue, ReferenceRecord, ReferenceValue, TypedNumberValue, Value, isTypedNumber,
 } from '../value.mts';
@@ -19,7 +20,7 @@ import { DeclaredReferenceLocationType } from '../abstract-ops/argument-distribu
 import type { CallNumericInputs } from '../type-system/check.mts';
 import { CallArgumentItems, NamedCallArguments, CasePlacementOf, SetCasePlacement, NamedCallItemsOf, SetCheckedNumberView, SetAbstractMethodCall } from '../abstract-ops/named-call.mts';
 import { DecayReferenceValue } from '../abstract-ops/reference-operations.mts';
-import { contextualTypeFor, SetPendingCalleeContext, currentTypeParameterFrame, instantiateTypeInFrame, IsOfType } from '../type-system/runtime.mts';
+import { contextualTypeFor, ConversionTargetContext, SetPendingCalleeContext, currentTypeParameterFrame, instantiateTypeInFrame, IsOfType, EnterCallee, LeaveCallee, WithoutCallFrame } from '../type-system/runtime.mts';
 import { soleSignatureParameterTypes, LookupClassType, ClassRecordConstructor } from '../abstract-ops/runtime-types.mts';
 import { CopyArgumentResults } from '../type-system/result-dependencies.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
@@ -182,6 +183,7 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     : undefined;
   const numbers = ArgumentNumbers(args);
   let numberView = numbers.view;
+  const callee = signature ? 'declared' : func;
   let argList;
   if (evaluatedArguments) {
     const items = NamedCallItemsOf(evaluatedArguments);
@@ -194,8 +196,8 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     // argument list that holds it.
     const only = (args as readonly ParseNode[])[0];
     const contexts = compositeShapeOf(conversionContext) ? CompositeArgumentContexts(args as ParseNode.Arguments, conversionContext)
-      : new Map([[only, conversionContext]]);
-    argList = Q(yield* ArgumentListEvaluation(args as ParseNode.Arguments, contexts));
+      : new Map([[only, ConversionTargetContext(conversionContext)]]);
+    argList = Q(yield* WithoutCallFrame(callExpression, () => ArgumentListEvaluation(args as ParseNode.Arguments, contexts, undefined, false, callee)));
     // `T(9007199254740993)` for a type parameter `T` converts the literal's
     // exact value, as `9007199254740993 := T` does (Evaluate_TypedConversionExpression).
     const deferred = only !== undefined && argList.length === 1 ? DeferredConversionLiteral(only) : undefined;
@@ -219,14 +221,14 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
       }
     }
     if (checked?.deferred && Array.isArray(args)) {
-      const items = Q(yield* ArgumentListEvaluationItems(args as ParseNode.Arguments, contexts, checked.numericInputs, numbers.spread));
+      const items = Q(yield* WithoutCallFrame(callExpression, () => ArgumentListEvaluationItems(args as ParseNode.Arguments, contexts, checked.numericInputs, numbers.spread, false, callee)));
       argList = NamedCallArguments(items);
     } else {
       // Lookup fixes the callable. A later argument or index coercion can
       // still give an ordinary array its first backing contract. Only the
       // receiving operation can decide whether to use the closed source.
       const arrayInput = !signature && surroundingAgent.feature('runtime-types') && IsArrayInputIntrinsic(func);
-      argList = Q(yield* ArgumentListEvaluation(args, contexts, numbers.spread, arrayInput));
+      argList = Q(yield* WithoutCallFrame(callExpression, () => ArgumentListEvaluation(args, contexts, numbers.spread, arrayInput, callee)));
     }
     // proposal-runtime-types #sec-overload-resolution: the checking side
     // resolved this call to a numeric value family from its CONTEXT
@@ -296,6 +298,11 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
   }
   const invalidWhereCall = CheckWhereCall(callExpression, func);
   if (invalidWhereCall) return invalidWhereCall;
+  // #sec-searches: a miss is *undefined* here, so that the test finds none.
+  if (IsTestedForMinusOne(callExpression) && IsSearch(func)) {
+    return Throw.TypeError('$1 gives undefined when it finds nothing, so a test for -1 never finds a miss; test for undefined', func);
+  }
+  if (surroundingAgent.feature('runtime-types')) EnterCallee(callExpression);
   // 6. If tailPosition is true, perform PrepareForTailCall().
   if (tailPosition) {
     PrepareForTailCall();
@@ -316,10 +323,13 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
       SetAbstractMethodCall(argList, { target: func, key, signature: methodView });
     }
     SetPendingCalleeContext(callContext);
+    const outerCall = EnterCall((callExpression ?? args) as ParseNode);
     try {
       result = yield* invoke(func, thisValue, argList);
     } finally {
+      LeaveCall(outerCall);
       SetPendingCalleeContext(undefined);
+      LeaveCallee();
     }
   } else {
     result = yield* invoke(func, thisValue, argList);

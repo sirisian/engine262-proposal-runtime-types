@@ -482,7 +482,7 @@ test('with std:types - 270  Typed Get', () => {
   const exact = at(path);
   if (exact !== undefined) return exact;      // a literal key beats the dotted reading
   const dot = path.indexOf('.');
-  if (dot === -1) return never;
+  if (dot === undefined) return never;
   const head = at(path.slice(0, dot));
   return head === undefined ? never : get(head, path.slice(dot + 1));
 }
@@ -497,7 +497,7 @@ type Data = {
   const exact = at(path);
   if (exact !== undefined) return exact;      // a literal key beats the dotted reading
   const dot = path.indexOf('.');
-  if (dot === -1) return never;
+  if (dot === undefined) return never;
   const head = at(path.slice(0, dot));
   return head === undefined ? never : get(head, path.slice(dot + 1));
 }

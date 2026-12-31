@@ -47,7 +47,7 @@ test('a function nested in a class member is judged under the class clauses', ()
 test('a name a nearer declaration rebinds is another binding', () => {
   expect(evaluated("function outer<N: uint8>(): void where N > 100 { function inner<N: uint8>(): void where N < 50 {} } 'ok';")).toBe('ok');
   expect(evaluated("function outer<N: uint8>(): void where N > 100 { function inner(N: uint8): void where N < 50 {} } 'ok';")).toBe('ok');
-  expect(evaluated("function outer<N: uint8>(): void where N > 100 { { const N = 3; function inner(): void where N < 50 {} } } 'ok';")).toBe('ok');
+  expect(evaluated("function outer<N: uint8>(): void where N > 100 { { const N: uint8 = 3; function inner(): void where N < 50 {} } } 'ok';")).toBe('ok');
 });
 
 test('an enclosing contract over a formal carries nothing to a nested declaration', () => {

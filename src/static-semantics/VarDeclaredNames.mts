@@ -1,6 +1,7 @@
 import { isArray } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { JSStringValue } from '../value.mts';
+import { ExpressionVarDeclarations } from './ExpressionVarDeclarations.mts';
 import { BoundNames, TopLevelVarDeclaredNames } from './all.mts';
 
 export function VarDeclaredNames(node: ParseNode | readonly ParseNode[]): JSStringValue[] {
@@ -95,14 +96,21 @@ export function VarDeclaredNames(node: ParseNode | readonly ParseNode[]): JSStri
       }
       return [];
     case 'ScriptBody':
-      return TopLevelVarDeclaredNames(node.StatementList);
+      return [...TopLevelVarDeclaredNames(node.StatementList), ...BoundNames(ExpressionVarDeclarations(node))];
     case 'FunctionBody':
     case 'GeneratorBody':
     case 'AsyncBody':
     case 'AsyncGeneratorBody':
-      return TopLevelVarDeclaredNames(node.FunctionStatementList);
+      return [...TopLevelVarDeclaredNames(node.FunctionStatementList), ...BoundNames(ExpressionVarDeclarations(node))];
     case 'ClassStaticBlockBody':
-      return TopLevelVarDeclaredNames(node.ClassStaticBlockStatementList);
+      return [...TopLevelVarDeclaredNames(node.ClassStaticBlockStatementList), ...BoundNames(ExpressionVarDeclarations(node))];
+    // #sec-do-expressions: code that is one expression has the `var`s of the blocks in it.
+    case 'ConciseBody':
+    case 'AsyncConciseBody':
+      return BoundNames(ExpressionVarDeclarations(node));
+    // A `constant` block has a scope of its own.
+    case 'ConstantExpression':
+      return [...VarDeclaredNames(node.Block), ...BoundNames(ExpressionVarDeclarations(node.Block))];
     case 'ExportDeclaration':
       if (node.VariableStatement) {
         return BoundNames(node);

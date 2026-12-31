@@ -1,6 +1,7 @@
 import { test, expect } from 'vitest';
-import { Diverges } from '../../../src/type-system/divergence.mts';
-import { Agent, ManagedRealm, setSurroundingAgent } from '#self';
+import {
+  Agent, ManagedRealm, canCompleteNormally, setSurroundingAgent,
+} from '#self';
 
 /**
  * Spec: #sec-divergence (Divergence). A statement DIVERGES when no path of control through it completes
@@ -35,7 +36,8 @@ function stmt(source: string) {
   return fn.FunctionBody.FunctionStatementList[0];
 }
 
-const diverges = (source: string, ctx = {}) => Diverges(stmt(source) as never, ctx);
+/** Whether no path through the statement completes normally, `covers` telling what the checker knows of a `switch` without a `default`. */
+const diverges = (source: string, covers?: () => boolean) => !canCompleteNormally(stmt(source) as never, covers);
 
 /**
  * The same, for a statement whose break targets a label declared OUTSIDE it.
@@ -45,9 +47,9 @@ const diverges = (source: string, ctx = {}) => Diverges(stmt(source) as never, c
  * asked about. That is exactly the shape the rule is about: a break whose
  * target lies outside the node being analysed.
  */
-function divergesNested(source: string, ctx = {}) {
+function divergesNested(source: string) {
   const outer = stmt(`other: { ${source} }`) as { LabelledItem: { StatementList: readonly unknown[] } };
-  return Diverges(outer.LabelledItem.StatementList[0] as Parameters<typeof Diverges>[0], ctx);
+  return !canCompleteNormally(outer.LabelledItem.StatementList[0] as never);
 }
 
 test('a return and a throw diverge', () => {
@@ -102,32 +104,34 @@ test('a switch diverges when it is exhaustive and every clause does', () => {
   // Without a default it is not exhaustive as far as this module can see, and
   // the checker's knowledge is what the hook supplies.
   expect(diverges('switch (x) { case 1: return 1; case 2: return 2; }')).toBe(false);
-  expect(diverges('switch (x) { case 1: return 1; case 2: return 2; }', {
-    switchCoversDiscriminant: () => true,
-  })).toBe(true);
+  expect(diverges('switch (x) { case 1: return 1; case 2: return 2; }', () => true)).toBe(true);
 
   // The hook does not override the clauses: covering the discriminant is only
   // half of the rule.
-  expect(diverges('switch (x) { case 1: return 1; case 2: f(); }', {
-    switchCoversDiscriminant: () => true,
-  })).toBe(false);
+  expect(diverges('switch (x) { case 1: return 1; case 2: f(); }', () => true)).toBe(false);
+
+  // A clause that completes normally goes on in the next one.
+  expect(diverges('switch (x) { case 1: f(); case 2: return 2; default: return 3; }')).toBe(true);
 
   // An empty switch covers nothing.
-  expect(diverges('switch (x) { }', { switchCoversDiscriminant: () => true })).toBe(false);
+  expect(diverges('switch (x) { }')).toBe(false);
 });
 
 test('while (true) and for (;;) diverge, as FORMS', () => {
   expect(diverges('while (true) { f(); }')).toBe(true);
   expect(diverges('for (;;) { f(); }')).toBe(true);
+  expect(diverges('for (; true; ) { f(); }')).toBe(true);
+  expect(diverges('do { f(); } while (true);')).toBe(true);
 
   // Syntactic: a condition the reader can evaluate is still a condition.
   expect(diverges('while (1) { f(); }')).toBe(false);
   expect(diverges('while (c) { f(); }')).toBe(false);
-  expect(diverges('for (; true; ) { f(); }')).toBe(false);
+  expect(diverges('for (; 1; ) { f(); }')).toBe(false);
   expect(diverges('for (let i = 0; i < 10; i += 1) { f(); }')).toBe(false);
   // A head that declares a binding has its test in another field.
   expect(diverges('for (let i = 0; i < 10; ) { f(); }')).toBe(false);
   expect(diverges('for (let i = 0; ; i += 1) { f(); }')).toBe(true);
+  expect(diverges('for (let i = 0; true; i += 1) { f(); }')).toBe(true);
 });
 
 test('a break targeting the infinite loop stops it diverging', () => {
@@ -180,7 +184,7 @@ test('a do statement diverges with its body', () => {
   // whatever its condition, since the body runs before the condition is read."
   // This is what separates it from `while`, whose body may never run at all.
   expect(diverges('do { return 1; } while (false);')).toBe(true);
-  expect(diverges('do { 1; } while (true);')).toBe(false);
+  expect(diverges('do { 1; } while (c);')).toBe(false);
   // A `break` targeting the loop is a path out of it.
   expect(diverges('do { break; } while (true);')).toBe(false);
 });

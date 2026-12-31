@@ -1,6 +1,8 @@
 import { ObjectValue, NullValue, Value } from '../value.mts';
 import type { ThrowCompletion } from '../completion.mts';
 import type { TypeRecord } from './records.mts';
+import { IsSubtype } from './relations.mts';
+import { ClassTypeOfPrototype } from './repeated-classes.mts';
 import { Throw } from '#self';
 
 type Inspect = (owner: ObjectValue, changed: ObjectValue, replacement: ObjectValue | NullValue) => ObjectValue[] | false;
@@ -54,9 +56,10 @@ export function OrdinaryNominalPath(owner: ObjectValue, target: ObjectValue, cha
 }
 
 /** Only resolved, non-generic source classes with a permanent own prototype
- * identity enter this specialization. This is not a new nominal brand. */
+ * identity enter this specialization. This is not a new nominal brand. A type
+ * that names a class by its declaration alone has no prototype of its own. */
 export function OrdinaryNominalPrototype(type: TypeRecord): ObjectValue | undefined {
-  if (type.Kind !== 'nominal' || type.Arguments.length) return undefined;
+  if (type.Kind !== 'nominal' || type.Arguments.length || type.ByDeclaration) return undefined;
   const declaration = (type.Declaration as { type?: string } | undefined)?.type;
   if (declaration !== 'ClassDeclaration' && declaration !== 'ClassExpression') return undefined;
   return OrdinaryClassPrototype(type.Constructor);
@@ -70,8 +73,17 @@ export function OrdinaryClassPrototype(constructor: Value | undefined): ObjectVa
   return prototype.Value;
 }
 
+/** The prototype by which a value is an instance of a type that names its class by the declaration. */
+function prototypeByDeclaration(value: Value, type: TypeRecord): ObjectValue | undefined {
+  for (let at = (value as { Prototype?: Value }).Prototype; at instanceof ObjectValue; at = (at as { Prototype?: Value }).Prototype) {
+    const own = ClassTypeOfPrototype(at);
+    if (own && IsSubtype(own, type, [])) return at;
+  }
+  return undefined;
+}
+
 export function AcquireNominalPrototype(value: Value, type: TypeRecord): ThrowCompletion | undefined {
-  const target = OrdinaryNominalPrototype(type);
+  const target = type.Kind === 'nominal' && type.ByDeclaration ? prototypeByDeclaration(value, type) : OrdinaryNominalPrototype(type);
   if (!target) return undefined;
   if (!(value instanceof ObjectValue)) return Throw.TypeError('a class boundary returned a non-Object value');
   const links = OrdinaryNominalPath(value, target);

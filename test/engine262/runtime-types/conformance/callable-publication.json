@@ -531,18 +531,11 @@
       }
     },
     {
-      "name": "generator method yielding callable: invariant declared callable identity",
+      "name": "generator method yielding callable: covariant in the callable",
       "source": "interface I{m():Generator.<((x:string)=>string),void,void>;}class C implements I{*m(){function f(x:string){return x;}yield f;}}",
       "expected": {
-        "completion": "throw",
-        "bodyEntered": false,
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_IMPLEMENTS_CONTRACT",
-          "rule": "rt-implements-contract",
-          "phase": "static",
-          "errorClass": "StaticTypeError"
-        }
+        "completion": "normal",
+        "bodyEntered": true
       }
     },
     {
@@ -561,18 +554,11 @@
       }
     },
     {
-      "name": "generator method returning callable: invariant declared callable identity",
+      "name": "generator method returning callable: covariant in the callable",
       "source": "interface I{m():Generator.<never,((x:string)=>string),void>;}class C implements I{*m(){function f(x:string){return x;}return f;}}",
       "expected": {
-        "completion": "throw",
-        "bodyEntered": false,
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_IMPLEMENTS_CONTRACT",
-          "rule": "rt-implements-contract",
-          "phase": "static",
-          "errorClass": "StaticTypeError"
-        }
+        "completion": "normal",
+        "bodyEntered": true
       }
     },
     {
@@ -591,18 +577,11 @@
       }
     },
     {
-      "name": "async generator method yielding callable: invariant declared callable identity",
+      "name": "async generator method yielding callable: covariant in the callable",
       "source": "interface I{m():AsyncGenerator.<((x:string)=>string),void,void>;}class C implements I{async *m(){function f(x:string){return x;}yield f;}}",
       "expected": {
-        "completion": "throw",
-        "bodyEntered": false,
-        "errorClass": "StaticTypeError",
-        "diagnostic": {
-          "code": "RT_IMPLEMENTS_CONTRACT",
-          "rule": "rt-implements-contract",
-          "phase": "static",
-          "errorClass": "StaticTypeError"
-        }
+        "completion": "normal",
+        "bodyEntered": true
       }
     },
     {

@@ -10,7 +10,6 @@ import {
   BindingClassDeclarationEvaluation,
   DecoratorListEvaluation,
 } from './all.mts';
-import { Evaluate_FunctionDeclaration } from './FunctionDeclaration.mts';
 import { Evaluate_ClassDeclaration } from './ClassDeclaration.mts';
 import { surroundingAgent } from '#self';
 import {
@@ -48,21 +47,7 @@ export function* Evaluate_ExportDeclaration(ExportDeclaration: ParseNode.ExportD
   }
   if (Declaration) {
     if (Decorators) {
-      // A decorated exported FUNCTION declaration. The decorators sit on this
-      // node rather than on the declaration, so they are handed to the function
-      // evaluator, which owns the application - decorators.md's rule that a
-      // decorated declaration does not hoist, the sub-target pass, and the
-      // replacement written back through the binding are all its.
-      //
-      // This reached an assertion that a decorated export is always a class, so
-      // `@dec export function f() {}` was refused outright for every decorator
-      // and every author. Found while trying to decorate a builder in the
-      // standard kit, where each one is an exported function, so none of them
-      // could carry a decorator at all.
-      if (Declaration.type === 'FunctionDeclaration') {
-        Assert(!Declaration.Decorators);
-        return yield* Evaluate_FunctionDeclaration(Declaration, Decorators);
-      }
+      // Every other declaration has the decorators of its export itself.
       Assert(Declaration.type === 'ClassDeclaration' && !Declaration.Decorators);
       if (surroundingAgent.feature('runtime-types')) {
         return yield* Evaluate_ClassDeclaration(Declaration, Decorators);

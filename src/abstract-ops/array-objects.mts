@@ -63,7 +63,7 @@ import {
   Throw,
 } from '#self';
 import {
-  ScalarRestOwner, ScalarRestLengthAllowed, ScalarRestGuardsAccept, ScalarRestValues, PrepareScalarRestValues, isTypedArrayObject, RequireType, INDEX_TYPE } from '#self';
+  ScalarRestOwner, ScalarRestLengthAllowed, ScalarRestGuardsAccept, ScalarRestValues, PrepareScalarRestValues, isTypedArrayObject, RequireType, ToIndexType } from '#self';
 
 /** A pin guards physical length. Check even ordinary Arrays and aliases
  * without another observable Get of length or a Proxy trap. */
@@ -147,6 +147,13 @@ const InternalMethods = {
       } else if (typed.TypedElement !== undefined && Desc.Value !== undefined) {
         admission = Q(yield* AdmitStoreValue(array, P, Desc.Value, typed.TypedElement, admission, choices));
         Desc = Descriptor({ ...Desc, Value: admission.value });
+      }
+    }
+    if (surroundingAgent.feature('runtime-types') && HasTypedArrayBacking(array) && P instanceof JSStringValue && !isArrayIndex(P)) {
+      // #sec-array-defaults-and-stores: a Number that is a position of no array.
+      const index = Number(P.stringValue());
+      if (String(index) === P.stringValue()) {
+        return Number.isInteger(index) && index >= 0 ? Throw.RangeError('Array length too big.') : Throw.RangeError('$1 is out of range for $2', P, Value('the array'));
       }
     }
     // Conversion can reenter before this definition reaches its ordinary write.
@@ -318,8 +325,7 @@ export function* ArraySetLength(array: OrdinaryObject, Desc: Descriptor): ValueE
   if (surroundingAgent.feature('runtime-types') && (typed.TypedElement !== undefined || typed.TypedTuple !== undefined)) {
     // A dynamic value crosses the same count boundary as a statically typed
     // length assignment. Preserve the array representation's current limit.
-    const count = Q(yield* RequireType(Desc.Value, INDEX_TYPE));
-    newLen = R(Q(yield* ToNumber(count)));
+    newLen = Q(yield* ToIndexType(Desc.Value));
     if (newLen > 2 ** 32 - 1) return Throw.RangeError('Array length too big.');
   } else {
     newLen = R(Q(yield* ToUint32(Desc.Value)));

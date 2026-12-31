@@ -14,9 +14,11 @@ test('a Map or Set without type arguments has a number size', () => {
   expect(evaluated('function f(m: Map) { return String(m.size); } f(new Map([[1, 2]]));')).toBe('1');
 });
 
-test('a Map or Set with type arguments keeps the index type for its size', () => {
-  expect(ok('function f(m: Map.<string, uint8>) { const x: uint64 = m.size; }')).toBe(true);
+test('a Map or Set with type arguments has a number size too', () => {
+  expect(ok('function f(m: Map.<string, uint8>) { const x: number = m.size; }')).toBe(true);
+  expect(ok('function f(s: Set.<string>) { const x: number = s.size; }')).toBe(true);
   expectStaticTypeError('function f(m: Map.<string, uint8>) { const t: string = m.size; }');
+  expectStaticTypeError('function f(m: Map.<string, uint8>) { const x: uint64 = m.size; }');
 });
 
 test('an ArrayBuffer\'s byte lengths are numbers', () => {

@@ -17,6 +17,7 @@ export { observeArrayPublications } from './reactivity/publication.mts';
 // Test hook for the bounds proof (sec-check-elision), which is otherwise
 // unreachable: the elision is unobservable and the set is keyed on a root.
 export { BoundsProvenCountForLastCheck } from './type-system/check.mts';
+export { canCompleteNormally } from './type-system/control-flow.mts';
 export { TypeDiagnosticOf, type TypeDiagnosticRecord, type TypeDiagnosticPhase } from './type-system/diagnostics.mts';
 export { TypeDiagnosticCatalog, TypeDiagnosticCatalogHash, type TypeDiagnosticCode, type TypeDiagnosticRule } from './type-system/diagnostic-catalog.mts';
 // The inspector renders a Type
@@ -139,7 +140,7 @@ export { ClassFamilyOf, ClassFamilyIdentityOf, ClassFamilyConstructorOf, ClassDe
 export { ConversionResultTypeNode } from './abstract-ops/runtime-types.mts';
 export { ConstructSelectedOrdinaryConstructor } from './abstract-ops/function-operations.mts';
 export * from './type-system/result-dependencies.mts';
-export { InstantiateCheckedBindings } from './type-system/checked-bindings.mts';
+export { InstantiateCheckedBindings, InstantiateInferredType } from './type-system/checked-bindings.mts';
 export { LexicalClassFamily, SpecializedClassConstructor } from './runtime-semantics/RuntimeTypesDeclarations.mts';
 
 export * from './type-system/symbol-key-dependencies.mts';

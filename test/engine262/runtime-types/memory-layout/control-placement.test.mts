@@ -74,7 +74,7 @@ test('an object places a field by holding it in a value class', () => {
       return true;
     }
   } `;
-  expect(evaluated(`${Queue}const q = new Queue.<uint8, 2>(); const log = [q.push(5), q.push(6), q.push(7)]; let out: uint8 = 0; while (q.pop(ref out)) log.push(out); log.join(",");`))
+  expect(evaluated(`${Queue}const q = new Queue.<uint8, 2>(); const log: [].<any> = [q.push(5), q.push(6), q.push(7)]; let out: uint8 = 0; while (q.pop(ref out)) log.push(out); log.join(",");`))
     .toBe('true,true,false,5,6');
   // The control written on the object's own field is refused, and the message names both remedies.
   expectThrown('class Queue { @align(64) #head: shared uint32 = 0; @align(64) #tail: shared uint32 = 0; }',

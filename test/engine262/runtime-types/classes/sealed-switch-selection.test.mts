@@ -10,7 +10,7 @@ test("selects by instanceof: AAAB", () => {
 });
 
 test("selects by instanceof: UT", () => {
-  expect(evaluated("sealed class T {} class U extends T {} function f(t: T) { switch (t) { case U: return 'U'; } return 'T'; } f(new U()) + f(new T());")).toBe("UT");
+  expect(evaluated("sealed class T {} class U extends T {} function f(t: T) { switch (t) { case U: return 'U'; case T: return 'T'; } } f(new U()) + f(new T());")).toBe("UT");
 });
 
 test("selects by instanceof: ne", () => {

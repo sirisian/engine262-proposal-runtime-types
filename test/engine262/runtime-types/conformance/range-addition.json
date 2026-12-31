@@ -3007,7 +3007,7 @@
       "name": "range addition does not revive reference",
       "steps": [
         {
-          "source": "let a:[].<uint8>=[1];let ref x=a[0];const r:Range.<uint64>=0..<a.length;const s=r+r;a.length=0;let ok=false;try{x;}catch(e){ok=e instanceof TypeError;}`${ok};${s.end}`;",
+          "source": "let a:[].<uint8>=[1];let ref x=a[0];const r:Range.<uint64>=0..<uint64(a.length);const s=r+r;a.length=0;let ok=false;try{x;}catch(e){ok=e instanceof TypeError;}`${ok};${s.end}`;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

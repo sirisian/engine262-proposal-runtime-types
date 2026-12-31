@@ -43,8 +43,9 @@ test("keeps fresh array numeric literal context", () => {
   expect(ok("let [n:uint8]=[1];")).toBe(true);
 });
 
-test("defers replaceable array iteration", () => {
-  expect(ok("function f(xs:[].<string>){let [n:uint8]=xs;}")).toBe(true);
+test("an array gives its elements unless its iterator is replaced", () => {
+  expectStaticTypeError("function f(xs:[].<string>){let [n:uint8]=xs;}");
+  expect(ok("function f(xs:[].<string>){xs[Symbol.iterator]=function*(){yield 1;};let [n:uint8]=xs;}")).toBe(true);
 });
 
 test("retains readonly reference permissions", () => {

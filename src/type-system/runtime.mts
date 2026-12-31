@@ -27,7 +27,7 @@ import { isRangeObject } from '../intrinsics/Range.mts';
 import { CreateFloat128Value, isFloat128Object } from '../intrinsics/Float128.mts';
 import { CreateRationalValue } from '../intrinsics/Rational.mts';
 import { Q, X , ThrowCompletion } from '../completion.mts';
-import { Evaluate, type PlainEvaluator, type ValueEvaluator } from '../evaluator.mts';
+import { Evaluate, type Evaluator, type PlainEvaluator, type ValueEvaluator } from '../evaluator.mts';
 import { CallEvaluator } from '../evaluator-trampoline.mts';
 import { ArrayCreate, CreateDataPropertyOrThrow, OrdinaryObjectCreate, OrdinaryGetPrototypeOf, CreateArrayFromList, SetIntegrityLevel, PrivateFieldAdd, IsArray, LengthOfArrayLike } from '../abstract-ops/all.mts';
 import { EnsureCompletion } from '../completion.mts';
@@ -39,6 +39,7 @@ import { SelectClassCase, SelectionOfValue, WithSelectedInvocation } from '../ab
 import { metadataAsObjectRecord } from '../runtime-semantics/ApplyStringOrNumericBinaryOperator.mts';
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
+import type { Intrinsics } from '../abstract-ops/realms.mts';
 import { FreeReferences } from '../static-semantics/PreprocessorEvaluability.mts';
 import { ApplyValidateHook, HasMetaHooks, MetaTypeClaiming, CheckedConvertValue, CrossBareValueIntoParameterization, GoverningMetaTypes, LookupClassType, MetaTypeGoverns, MetadataPortion, RefinedType, RegisteredEnumOf } from '../abstract-ops/runtime-types.mts';
 import { CompositeTypeRecordOf } from '../intrinsics/Composite.mts';
@@ -52,17 +53,17 @@ import {
 import { CompositeMembership } from './composite-membership.mts';
 import { BuilderOperand, WithBuilderCalls } from './recursive-builders.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
-import type { OverloadSignature } from './overloads.mts';
+import { evaluatedNumberFits, type OverloadSignature } from './overloads.mts';
 import { DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
 import { EvaluateGenericSource } from './check-pass.mts';
 import type { GenericTypeCapture, TypeParameterRecord } from './records.mts';
-import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
+import { FirstNonEvaluableValue } from './evaluable-fragment.mts';
 import { BuilderEvaluabilityViolation } from './builder-evaluability.mts';
 import { DecidingClauses, ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-library.mts';
 import type { ParameterRecord, SignatureRecord, TupleElementRecord, TypeRecord } from './records.mts';
 import { joinTypes } from './logical-types.mts';
-import { literalFitsNumericType, scalarContribution, scalarDomain, keyAdmittedBy } from './literal-fit.mts';
+import { literalFitsNumericType, scalarContribution, scalarDomain, keyAdmittedBy, isNumericValueType } from './literal-fit.mts';
 import { InjectedClassOf, instantiateClassBodySelf, CanonicalWidthArgument, numericArgumentValue, orderKey, typeParameterRecordsOf, setCompositeInterfaceForm, compositeTreeShape, ArgumentWeight, GROWING_APPLICATION_LIMIT, setDeferredOperatorImpl, isOpenType, mentionsTypeParameter, substituteFreeTypeParameters } from './records.mts';
 import {
   ConsumeEvaluationSteps, IsBudgetExhausted, BeginTypeEvaluation, EndTypeEvaluation, EnterTypeComputation, ExitTypeComputation, EvaluateWithTypeBudget,
@@ -79,7 +80,7 @@ import {
   anyType, builtinTypeRecord, badKindedArgument, libraryTypeRecord, makePrimitive, voidType, displayType, validateVectorType, namedNumericLiteralRecord, propertyKeyValue, parameter } from './records.mts';
 import { CanonicalizeType, FlattenUnionMembers, GetTypeObject, isTypeObject, isClassTypeObject, TypeObjectOfDenotation } from './intern.mts';
 import { invalidTupleRest } from './tuple-rests.mts';
-import { CompletionGroup, HasCompletedSequence, PreferredConstructionAlternative, type ConstructionSelections } from './result-dependencies.mts';
+import { CompletionGroup, HasCompletedSequence, IsWrittenNumberArgument, PreferredConstructionAlternative, type ConstructionSelections } from './result-dependencies.mts';
 import { RegisterSourceWherePredicate, BeginWhereDefaultObservation, EndWhereDefaultObservation, IsAdmittedWherePredicate, AdmitWherePredicate } from './where-predicates.mts';
 import { TupleStorageShapeOf, TupleFixedPositions, TupleSequenceLengthRange, TupleLengthRange, TupleStorageTypeAt, TuplePrefixLength, TupleSuffixLength, TuplePrefixElement, TupleDefaultPlacementError, type TupleStorageShape } from './tuple-storage.mts';
 import { MetadataStorageKey, MetadataKey, MetadataEntries } from './metadata-keys.mts';
@@ -90,8 +91,10 @@ import { bindLibraryTypeArguments, libraryTypeParameters } from './library-type-
 import { ClassBodySelfOwner, MergePartialStructures, RuntimePartialContributions, IsPartialDeclaration } from './partial-types.mts';
 import { wrapToType } from './arithmetic.mts';
 import { isFloatTypeName } from './numeric-signatures.mts';
-import { unifyTypeParameters, mentionsParameterNamed, substituteParametersNamed } from './unify.mts';
-import { InstantiateLexicalSymbolKeys } from './checked-bindings.mts';
+import { bindFromWithin, IsMissing, receivedAt, unifyTypeParameters, mentionsParameterNamed, KeepsLiteral, ElementFormalOf, ShapeOf, unsupplied, type ArgumentValues } from './unify.mts';
+import { CalledFromPlainSource } from './searches.mts';
+import { InstantiateCheckedBindings, InstantiateLexicalSymbolKeys } from './checked-bindings.mts';
+import { ClassTypeOfPrototype, WithClassesByDeclaration, WithClassesOf } from './repeated-classes.mts';
 import { beginResolvingAlias, endResolvingAlias, resolvingAlias, tieAliasKnot, resolvedAliasContext, resolvedNamespaceAliasContext, resolvedDeclaration, declarationModuleEnvironment } from './resolving-aliases.mts';
 import { PublishedClassDenotation, NamespaceClassDenotation } from './class-denotation.mts';
 import { TypeResultContextOf } from './type-result-context.mts';
@@ -155,6 +158,21 @@ const contextualTypes: { type: TypeRecord | null, node: object | undefined, stor
  */
 export function pushContextualType(t: TypeRecord | null, node?: object, storeType?: () => TypeRecord | null): void {
   contextualTypes.push({ type: t, node, storeType });
+}
+
+/**
+ * #sec-contextual-types: the type that a conversion converts to, as its operand
+ * has it. The operand is evaluated on its own, and only a call that has a
+ * signature for each of several results takes the one of that type.
+ */
+const conversionTargets = new WeakSet<TypeRecord>();
+export function ConversionTargetContext(t: TypeRecord): TypeRecord {
+  const target = { ...t };
+  conversionTargets.add(target);
+  return target;
+}
+export function IsConversionTargetContext(t: TypeRecord | undefined): boolean {
+  return t !== undefined && conversionTargets.has(t);
 }
 
 /** A reference can be rebound before a selected constant is evaluated. */
@@ -313,7 +331,7 @@ export function typeParameterFrameDepth(): number {
  * host's stack. Nested specialized calls each push a frame, so the frame depth
  * is the specialization depth; beyond this limit the application is refused.
  */
-const SPECIALIZATION_DEPTH_LIMIT = 200;
+const SPECIALIZATION_DEPTH_LIMIT = 100;
 export function specializationDepthExhausted(): ThrowCompletion | null {
   if (typeParameterFrames.length > SPECIALIZATION_DEPTH_LIMIT) {
     return Throw.TypeError('$1', Value('the evaluation budget is exhausted: a declaration specializes itself without end'));
@@ -348,6 +366,60 @@ export function pushTypeParameterFrame(frame: Map<string, TypeRecord>): void {
 
 export function popTypeParameterFrame(): void {
   typeParameterFrames.pop();
+}
+
+// #sec-computed-constraints: a call binds the type parameters of its callee from
+// what belongs to this call, and a caller can have a parameter of the same name.
+// So each call says which frames are its own.
+const framesOfCalls = new WeakMap<object, object>();
+let entered: { readonly call: object | undefined, readonly frames: number } | undefined;
+/** Record that a frame holds the type arguments of one call, written there or established by the checker. */
+export function MarkCallFrame(frame: object, call: object): void {
+  framesOfCalls.set(frame, call);
+}
+/** The arguments of a call have run and its callee comes next. The caller still runs here, which a tail call leaves. */
+export function EnterCallee(call: object | undefined): void {
+  entered = { call, frames: surroundingAgent.runningExecutionContext.TypeFramesAtStart };
+}
+/** No function is being entered for a call any more: it has returned, or a built-in runs that calls others itself. */
+export function LeaveCallee(): void {
+  entered = undefined;
+}
+/** Evaluate the arguments of a call. They belong to the caller, and don't see the type arguments of the callee. */
+export function* WithoutCallFrame<T>(call: object | undefined, work: () => Evaluator<T>): Evaluator<T> {
+  const top = typeParameterFrames[typeParameterFrames.length - 1];
+  if (!top || !call || framesOfCalls.get(top) !== call) return yield* work();
+  typeParameterFrames.pop();
+  try {
+    return yield* work();
+  } finally {
+    typeParameterFrames.push(top);
+  }
+}
+/** The code of a context begins with the frames that are there now. */
+export function StartTypeFrames(context: ExecutionContext): void {
+  context.TypeFramesAtStart = typeParameterFrames.length;
+}
+/** The first frame that belongs to the function being entered. Those below it are its callers'. */
+export function TakeFramesOfCall(): number {
+  const from = entered;
+  entered = undefined;
+  const { length } = typeParameterFrames;
+  const top = typeParameterFrames[length - 1];
+  const call = top && framesOfCalls.get(top);
+  if (call) return call === from?.call ? length - 1 : length;
+  // A built-in calls without an expression. What came after the start of the
+  // code that calls was pushed for the callee, as the frame of its class is.
+  return Math.min(from ? from.frames : surroundingAgent.executionContextStack.at(-2)?.TypeFramesAtStart ?? 0, length);
+}
+/** Take a binding back, by name and by declaration. */
+export function UnbindTypeParameter(frame: Map<string, TypeRecord>, parameter: ParseNode.TypeParameter): void {
+  frame.delete(parameter.BindingIdentifier.name);
+  declarationBindings.get(frame)?.delete(parameter);
+}
+/** Whether a frame binds this very declaration of a type parameter. */
+export function FrameBindsDeclaration(frame: ReadonlyMap<string, TypeRecord>, parameter: ParseNode.TypeParameter): boolean {
+  return !!declarationBindings.get(frame)?.has(parameter);
 }
 
 /**
@@ -386,14 +458,16 @@ export function* AllDefaultsFrame(declaration: unknown): PlainEvaluator<Map<stri
   return frame;
 }
 
-let pendingCheckerBindings = false;
-export function setPendingCheckerBindings(v: boolean): void {
-  pendingCheckerBindings = v;
+// Frames whose bindings no program wrote: what the checker found for a call, and
+// what the location of a reference declares. The call judges them against the
+// bounds when it binds its parameters, and they leave this map then.
+const foundFrames = new WeakMap<ReadonlyMap<string, TypeRecord>, 'checker' | 'reference'>();
+export function MarkFoundFrame(frame: ReadonlyMap<string, TypeRecord>, by: 'checker' | 'reference'): void {
+  foundFrames.set(frame, by);
 }
-export function takePendingCheckerBindings(): boolean {
-  const v = pendingCheckerBindings;
-  pendingCheckerBindings = false;
-  return v;
+/** The frames from an index on that hold bindings still to be judged. */
+export function UnjudgedFrames(from: number): readonly ReadonlyMap<string, TypeRecord>[] {
+  return typeParameterFrames.slice(from).filter((frame) => foundFrames.has(frame));
 }
 
 // Name lookup and capture identity are distinct: an inner T shadows reads of
@@ -596,15 +670,15 @@ function instantiatePublishedReturn(value: unknown, application?: ReadonlyMap<st
   return substituteFreeTypeParameters(closed, bindings, own)!;
 }
 
-export function currentTypeParameterFrame(): Map<string, TypeRecord> | undefined {
-  if (typeParameterFrames.length === 0) {
+export function currentTypeParameterFrame(from = 0): Map<string, TypeRecord> | undefined {
+  if (typeParameterFrames.length <= from) {
     return undefined;
   }
   // Flattened innermost-last, so a nested specialization shadows an outer one.
   const merged = new Map<string, TypeRecord>();
   const declarations = new Map<ParseNode.TypeParameter | ParseNode.CaptureBinding, TypeRecord>();
   const scopes = new Map<ParseNode, readonly ParseNode.TypeParameter[]>();
-  for (const frame of typeParameterFrames) {
+  for (const frame of from ? typeParameterFrames.slice(from) : typeParameterFrames) {
     for (const [name, record] of frame) {
       merged.set(name, record);
     }
@@ -666,6 +740,8 @@ export function* InCapturedTypeContext<T>(captured: CapturedTypeContext, action:
   const realm = context.Realm;
   const scriptOrModule = context.ScriptOrModule;
   const frames = typeParameterFrames.splice(0);
+  const framesAtStart = context.TypeFramesAtStart;
+  context.TypeFramesAtStart = 0;
   context.LexicalEnvironment = bindings && captured.TypeParameterList
     ? NewTypeParameterEnvironment(captured.Environment, captured.TypeParameterList, bindings)
     : captured.Environment;
@@ -681,6 +757,7 @@ export function* InCapturedTypeContext<T>(captured: CapturedTypeContext, action:
   } finally {
     endCollection();
     typeParameterFrames.splice(0, typeParameterFrames.length, ...frames);
+    context.TypeFramesAtStart = framesAtStart;
     context.LexicalEnvironment = environment;
     context.VariableEnvironment = variableEnvironment;
     context.PrivateEnvironment = privateEnvironment;
@@ -845,6 +922,9 @@ export function bindTypeParameter(
 ): void {
   if ((param as { IsValueParameter?: boolean } | undefined)?.IsValueParameter) {
     valueParameterBindings.add(record as unknown as object);
+  } else {
+    // A parameter stands for a type, so a class is compared there as the type says.
+    record = WithClassesByDeclaration(record);
   }
   frame.set(name, record);
   if (param && typeof param === 'object') {
@@ -2186,6 +2266,10 @@ export interface InferenceArguments {
   locationType?(i: number): TypeRecord | undefined;
   /** Whether argument _i_ is of type _t_ - membership on a value, assignability on a Static Type. */
   satisfies(i: number, t: TypeRecord): PlainEvaluator<boolean>;
+  /** The value of argument _i_, where there is one. */
+  valueAt?(i: number): Value | undefined;
+  /** Whether argument _i_ is a number that the call writes, without a type of its own. */
+  isWrittenNumber?(i: number): boolean;
 }
 
 /** The runtime's oracle: values, read through references. */
@@ -2199,6 +2283,8 @@ export function valueArguments(args: readonly Value[]): InferenceArguments {
   };
   return {
     length: args.length,
+    valueAt: (i) => (args[i] instanceof ReferenceValue ? undefined : args[i]),
+    isWrittenNumber: (i) => IsWrittenNumberArgument(args, i),
     * typeOf(i) {
       // A callable argument's type is its signature, as RuntimeTypeOf now
       // answers at any depth (#sec-function-types); the case this once carried by
@@ -2407,8 +2493,9 @@ export function* InferGenericBindings(
   parameterRecords?: readonly TypeParameterRecord[],
   effectiveInputs?: readonly ParameterRecord[],
   defaulted?: Set<ParseNode.TypeParameter>,
+  plain = CalledFromPlainSource(),
 ): PlainEvaluator<Map<string, TypeRecord>> {
-  return yield* InferGenericBindingsFrom(typeParameters, formals, valueArguments(args), preBound, parameterRecords, effectiveInputs, defaulted);
+  return yield* InferGenericBindingsFrom(typeParameters, formals, valueArguments(args), preBound, parameterRecords, effectiveInputs, defaulted, plain);
 }
 
 /**
@@ -2465,14 +2552,19 @@ export function* InferGenericBindingsFrom(
   parameterRecords?: readonly TypeParameterRecord[],
   effectiveInputs?: readonly ParameterRecord[],
   defaulted?: Set<ParseNode.TypeParameter>,
+  // A source text without types can't write a type argument.
+  plain = false,
 ): PlainEvaluator<Map<string, TypeRecord>> {
   const frame = new Map<string, TypeRecord>();
   let structural: Map<string, TypeRecord> | null = null;
+  let inputs: InferenceInputs | null | undefined;
   // Index the formal parameters: the ordinary ones by position, and the rest
   // element (if any) by the index at which trailing arguments begin.
   const ordinary: { name: string, annotationName: string | null }[] = [];
   let restName: string | null = null;
   let restAnnotationName: string | null = null;
+  // The parameter that names the element type of a final rest. Each argument that the rest collects is received at it.
+  let restElementName: string | null = null;
   const adoptedName = (index: number): string | null => {
     const type = effectiveInputs?.[index]?.Type;
     return type?.Kind === 'parameter' && typeParameters.some((p) =>
@@ -2484,15 +2576,24 @@ export function* InferGenericBindingsFrom(
       const rest = node as { BindingIdentifier?: { name: string }, TypeAnnotation?: ParseNode.TypeAnnotation | null };
       restName = rest.BindingIdentifier?.name ?? null;
       restAnnotationName = rest.TypeAnnotation ? annotationTypeName(rest.TypeAnnotation) : adoptedName(index);
+      const collected = rest.TypeAnnotation?.Type;
+      const element = collected?.type === 'ArrayType' && !collected.ArrayExtent ? collected.TypeArguments?.TypeArgumentList[0] : undefined;
+      if (index === formals.length - 1 && element) restElementName = annotationTypeName({ Type: element } as ParseNode.TypeAnnotation);
     } else {
       ordinary.push({ name: node.BindingIdentifier?.name ?? '', annotationName: node.TypeAnnotation ? annotationTypeName(node.TypeAnnotation) : adoptedName(index) });
     }
   }
 
+  const byReference = (i: number): boolean => {
+    const at = Math.min(i, formals.length - 1);
+    return !!(formals[at] as { Ref?: boolean }).Ref || !!effectiveInputs?.[at]?.Ref;
+  };
+
   const context = surroundingAgent.runningExecutionContext;
   const outer = context.LexicalEnvironment;
   context.LexicalEnvironment = NewTypeParameterEnvironment(outer, typeParameters, frame);
-  const checkerSupplied = takePendingCheckerBindings();
+  const unjudged = preBound ? [...UnjudgedFrames(context.TypeFramesOfCall), ...(foundFrames.has(preBound) ? [preBound] : [])] : [];
+  const checkerSupplied = unjudged.some((entry) => foundFrames.get(entry) === 'checker');
   pushTypeParameterFrame(frame);
   try {
     for (const tp of typeParameters) {
@@ -2507,13 +2608,19 @@ export function* InferGenericBindingsFrom(
       // A flattened ambient frame can also contain an unrelated caller's U.
       // Its spelling is not a pre-binding of this declaration's own U.
       const identities = preBound && declarationBindings.get(preBound);
-      const pre = identities && !checkerSupplied ? identities.get(tp) : preBound?.get(paramName);
+      let pre = identities && !checkerSupplied ? identities.get(tp) : preBound?.get(paramName);
+      if (pre && checkerSupplied && args.valueAt) {
+        // #sec-dependent-result-instantiation: the class itself is that of an argument which the parameter was worked out from.
+        pre = WithClassesByDeclaration(pre);
+        for (const [i, formal] of formals.entries()) {
+          if (i < args.length && FreeReferences(formal).some((reference) => reference.name === paramName)) pre = WithClassesOf(pre, args.valueAt(i));
+        }
+      }
       if (pre) {
         // Checker/contextual seeds bind this declaration just as the inferred
         // argument rung does. Captured contracts retain declaration identity.
         bindTypeParameter(frame, paramName, pre, tp);
-        if (tp.TypeParameterConstraint && (checkerSupplied || typeParameterFrames.some((entry) =>
-          borrowedBindings.has(entry) && declarationBindings.get(entry)?.get(tp) === pre))) {
+        if (tp.TypeParameterConstraint && (checkerSupplied || unjudged.some((entry) => declarationBindings.get(entry)?.get(tp) === pre))) {
           const preConstraint = Q(yield* TypeParameterSourceRecord(tp, tp.TypeParameterConstraint, frame, parameterRecords));
           if (tp.IsVariadic && tp.IsValueParameter) {
             bindTypeParameter(frame, paramName, Q(yield* AdmitValuePack(pre, preConstraint, paramName)), tp);
@@ -2557,8 +2664,15 @@ export function* InferGenericBindingsFrom(
           ordIndices.push(i);
         }
       });
+      if (restElementName === paramName) {
+        for (let i = ordinary.length; i < args.length; i += 1) ordIndices.push(i);
+      }
       if (ordIndices.length > 0) {
-        for (const i of ordIndices) {
+        // A number that the call writes has the type of the values beside it, where that type can hold it
+        // (#sec-numbers-beside-values).
+        const isWritten = (i: number): boolean => !tp.IsValueParameter && !byReference(i) && args.isWrittenNumber?.(i) === true;
+        for (const i of [...ordIndices.filter((at) => !isWritten(at)), ...ordIndices.filter(isWritten)]) {
+          if (bound !== null && bound.Kind !== 'any' && isWritten(i) && !ordIndices.every(isWritten) && holdsWrittenNumber(bound, args.valueAt!(i)!)) continue;
           // `Q` is a macro and may not appear in a conditional expression; the
           // ternary this replaced compiled under the test pipeline and broke the
           // rollup build, leaving a stale bundle that every later probe read.
@@ -2577,7 +2691,7 @@ export function* InferGenericBindingsFrom(
           // widening `constraintWantsLiteral` to "any constraint" is what
           // #sec-computed-constraints requires, and it is right for every
           // argument that is a literal. What it cannot do is make an Object one.
-          const ref = (formals[i] as { Ref?: boolean }).Ref || effectiveInputs?.[i]?.Ref;
+          const ref = byReference(i);
           const location = ref && args.locationType?.(i);
           if (location && location.Kind !== 'any') {
             contributed = location;
@@ -2608,8 +2722,24 @@ export function* InferGenericBindingsFrom(
           // join. An out-of-range Number cannot wrap to satisfy a type bound.
           if (!ref && !tp.IsValueParameter && constraint && scalarDomain(constraint) && contributed.Kind === 'literal') {
             contributed = scalarContribution(contributed, constraint);
+          } else if (!ref && !tp.IsValueParameter && constraint?.Kind === 'union' && contributed.Kind === 'literal'
+              && contributed.Value instanceof NumberValue && !isTypedNumber(contributed.Value)) {
+            // A Number is of the alternative that takes it, as it is at a place of the constraint's type.
+            const taken = EnsureCompletion(yield* RequireType(contributed.Value, constraint));
+            const type = taken.Type === 'normal' ? literalTypeOf(taken.Value) : null;
+            if (type?.Kind === 'literal' && isNumericValueType(type.Base)) contributed = type;
           }
           bound = bound === null ? contributed : joinTypes(bound, contributed);
+        }
+        // What has the parameter within its type binds it where the values don't fit that and it fits all of them.
+        const borrowed = ordIndices.some(byReference);
+        if (bound && !borrowed && ((tp as { Arity?: number }).Arity ?? 0) === 0 && !tp.IsValueParameter
+          && formals.some((formal, i) => i < args.length && !ordIndices.includes(i) && annotationMentions([formal], paramName))) {
+          if (inputs === undefined) inputs = Q(yield* inferenceInputsOf(typeParameters, formals, args, frame, effectiveInputs, true));
+          const into = new Map([[paramName, bound]]);
+          if (inputs && bindFromWithin(receivedAt(inputs.shapes, args.length).map(({ Type, Rest }) => (Rest ? null : Type)), inputs.argumentTypes, inputs.names, [paramName], into, inputs.values).size > 0) {
+            bound = into.get(paramName)!;
+          }
         }
       } else if (restName !== null && restAnnotationName === paramName) {
         // `...parts: S` binds S to the tuple of the trailing arguments' types.
@@ -2644,6 +2774,9 @@ export function* InferGenericBindingsFrom(
           bound = found;
         }
       }
+      // A value that is missing says nothing of the ones that aren't.
+      const open = !tp.IsValueParameter && !tp.IsVariadic && !tp.Arity ? constraint ?? anyType : null;
+      if (bound !== null && open && IsMissing(bound)) bound = open;
 
       if (bound === null && tp.TypeParameterDefault) {
         bound = Q(yield* TypeParameterSourceRecord(tp, tp.TypeParameterDefault, frame, parameterRecords));
@@ -2722,7 +2855,14 @@ export function* InferGenericBindingsFrom(
         // remedy.
         if (bound === null) {
           const kinded = ((tp as { Arity?: number }).Arity ?? 0) > 0;
-          if (!kinded && (annotationMentions(formals, paramName)
+          // A value parameter has a value or none, and the body would read
+          // `any` as one.
+          const single = tp.IsValueParameter && !tp.IsVariadic;
+          const typed = single ? formals.findIndex((formal, i) => i < args.length && isTypedArray(args.valueAt?.(i)) && extentName(formal) === paramName) : -1;
+          if (typed >= 0) {
+            return Throw.TypeError('$1 is not assignable to $2; use a spread to copy it', args.valueAt!(typed)!, Value(sourceTextOf((formals[typed] as { TypeAnnotation: ParseNode.TypeAnnotation }).TypeAnnotation.Type)));
+          }
+          if (!kinded && !single && (annotationMentions(formals, paramName)
               || effectiveInputs?.some((input, index) => !(formals[index] as { TypeAnnotation?: unknown }).TypeAnnotation
                 && mentionsParameterNamed(input.Type, new Set([paramName]))))) {
             // REACHED but UNTYPED: a formal mentions the parameter and an
@@ -2740,6 +2880,8 @@ export function* InferGenericBindingsFrom(
             // `f<...I: [].<uint32>>()` called as `f()` binds I to `[]`. A pack a
             // tuple pattern mentions, `p: [T, ...Rest]`, is the case above.
             bound = { Kind: 'tuple', Elements: [] } as TypeRecord;
+          } else if (plain && open) {
+            bound = open;
           } else {
             const owner = ownerNameOfTypeParameters(typeParameters);
             return Throw.TypeError('the type parameter $1 of $2 is not determined by the arguments and has no default; supply it explicitly with $2.<...>', Value(paramName), Value(owner ?? 'the declaration'));
@@ -2787,6 +2929,7 @@ export function* InferGenericBindingsFrom(
       // reads the value-parameter mark off that very record.
       bindTypeParameter(frame, paramName, CanonicalizeType(bound), tp);
     }
+    for (const entry of unjudged) foundFrames.delete(entry);
   } finally {
     popTypeParameterFrame();
     context.LexicalEnvironment = outer;
@@ -2795,21 +2938,107 @@ export function* InferGenericBindingsFrom(
 }
 
 /**
- * The structural rung's bindings: each ordinary formal's annotation resolved
- * with the still-unbound parameters as ~parameter~ records, matched by the
- * shared walk against the arguments' types. A formal whose annotation does not
- * resolve under placeholders (a value parameter read as an extent, say)
- * contributes nothing; the walk binds only names in the placeholder set, so a
- * parameter the frame already binds is never overruled.
+ * Whether the parts of a value say more of a formal than the value's type does:
+ * each position of a tuple, a value for a value parameter, and an extent.
  */
-function* structuralBindingsOf(
+function readsParts(formal: TypeRecord | null | undefined, seen: Set<object> = new Set()): boolean {
+  if (!formal || seen.has(formal)) return false;
+  seen.add(formal);
+  switch (formal.Kind) {
+    case 'parameter': return KeepsLiteral(formal);
+    case 'tuple': return true;
+    case 'array': return typeof formal.Extent === 'object' || readsParts(formal.Element, seen);
+    case 'union': return formal.Members.some((member) => readsParts(member, seen));
+    case 'object': return formal.Properties.some((property) => readsParts(property.type, seen));
+    case 'nominal': {
+      const element = ElementFormalOf(formal);
+      if (element) return readsParts(element, seen);
+      if (formal.Declaration?.type !== 'InterfaceDeclaration' || seen.has(formal.Declaration)) return false;
+      seen.add(formal.Declaration);
+      return readsParts(ShapeOf(formal), seen);
+    }
+    default: return false;
+  }
+}
+
+/**
+ * #sec-computed-constraints: what a value supplies to the type parameters of a
+ * formal, where its own type doesn't say it. An array without a type of its own
+ * is converted where a formal gives it one, as the literal that made it is, so
+ * it has a type for each position of a tuple, and an extent that the formal
+ * leaves open is its number of elements.
+ */
+function suppliedType(type: TypeRecord, value: Value | undefined, formal: TypeRecord | null | undefined, within: readonly Value[] = []): TypeRecord {
+  if (!value || !readsParts(formal) || within.includes(value)) return type;
+  if (!(value instanceof ObjectValue)) return formal!.Kind === 'parameter' ? literalTypeOf(value) : type;
+  const properties = (value as { properties?: ReadonlyMap<PropertyKeyValue, Descriptor> }).properties;
+  const formals = formal!.Kind === 'union' ? formal!.Members : [formal!];
+  const typeOfPart = (key: PropertyKeyValue, wanted: TypeRecord | null | undefined): TypeRecord | undefined => {
+    const part = properties?.get(key)?.Value;
+    return part && suppliedType(RuntimeTypeOf(part), part, wanted, [...within, value]);
+  };
+  if (isArrayExoticObject(value)) {
+    const tuple = formals.find((member) => member.Kind === 'tuple');
+    const wanted = formals.map(ElementFormalOf).find((element) => element !== null);
+    if (type.Kind !== 'array' || isTypedArray(value) || !(tuple || wanted)) return type;
+    const length = Number((properties!.get(Value('length'))!.Value as NumberValue).numberValue()); // eslint-disable-line @engine262/mathematical-value -- an Array length
+    if (tuple?.Kind === 'tuple') {
+      const rest = tuple.Elements.findIndex((element) => element.Rest);
+      return { Kind: 'tuple', Elements: Array.from({ length }, (_, i) => ({
+        Type: typeOfPart(Value(String(i)), rest < 0 || i < rest ? tuple.Elements[i]?.Type : null) ?? unsupplied, Rest: false, Initial: 'none' as const })) };
+    }
+    const Extent = formals.some((member) => member.Kind === 'array' && typeof member.Extent === 'object') ? length : type.Extent;
+    if (length === 0 || !readsParts(wanted)) return { ...type, Extent };
+    const parts: TypeRecord[] = [];
+    for (let i = 0; i < length; i += 1) {
+      const part = typeOfPart(Value(String(i)), wanted);
+      if (!part || part.Kind === 'any') return { ...type, Extent };
+      if (!parts.some((other) => SameType(other, part))) parts.push(part);
+    }
+    return { ...type, Element: parts.length === 1 ? parts[0]! : CanonicalizeType({ Kind: 'union', Members: parts }), Extent };
+  }
+  if (type.Kind !== 'object') return type;
+  const shapes = formals.map(ShapeOf);
+  return { ...type, Properties: type.Properties.map((property) => {
+    for (const shape of shapes) {
+      const wanted = shape?.Kind === 'object' ? shape.Properties.find((other) => other.key === property.key)?.type : undefined;
+      const part = wanted && typeOfPart(typeof property.key === 'string' ? Value(property.key) : property.key, wanted);
+      if (part) return { ...property, type: part };
+    }
+    return property;
+  }) };
+}
+
+/** Whether a Number without a type of its own can be a value of a type, or of one of its alternatives. */
+const numberFits = (value: Value, type: TypeRecord): boolean => value instanceof NumberValue && !isTypedNumber(value)
+  && (type.Kind === 'union' ? type.Members : [type]).some((member) => member.Kind === 'primitive' && isNumericValueType(member) && evaluatedNumberFits(value, member as TypeRecord & { Kind: 'primitive' }));
+/** Whether a type can hold a number that is written. Past the integers that a Number tells apart, its digits are not known. */
+const holdsWrittenNumber = (type: TypeRecord, value: Value): boolean => numberFits(value, type)
+  && (!Number.isInteger(R(value as NumberValue)) || Number.isSafeInteger(R(value as NumberValue)));
+
+/** What the shared walk matches: the formals with the parameters in _names_ still open, and the types of the arguments. */
+interface InferenceInputs {
+  readonly shapes: readonly { Type?: TypeRecord | null, Rest?: boolean }[];
+  readonly argumentTypes: readonly (TypeRecord | null)[];
+  readonly names: ReadonlySet<string>;
+  readonly values: ArgumentValues;
+}
+
+/**
+ * Each ordinary formal's annotation resolved with the still-unbound parameters
+ * as ~parameter~ records, beside the arguments' types. A formal whose
+ * annotation does not resolve under placeholders (a value parameter read as an
+ * extent, say) contributes nothing. A borrowed location is read only where
+ * _ownValues_ is *false*.
+ */
+function* inferenceInputsOf(
   typeParameters: readonly ParseNode.TypeParameter[],
   formals: readonly ParseNode[],
   args: InferenceArguments,
   frame: ReadonlyMap<string, TypeRecord>,
   effectiveInputs?: readonly ParameterRecord[],
-): PlainEvaluator<Map<string, TypeRecord>> {
-  const into = new Map<string, TypeRecord>();
+  ownValues = false,
+): PlainEvaluator<InferenceInputs | null> {
   const placeholders = new Map<string, TypeRecord>();
   for (const tp of typeParameters) {
     const name = tp.BindingIdentifier?.name;
@@ -2818,12 +3047,22 @@ function* structuralBindingsOf(
     }
   }
   if (placeholders.size === 0) {
-    return into;
+    return null;
   }
   const names = new Set(placeholders.keys());
   const shapes: { Type?: TypeRecord | null, Rest?: boolean }[] = [];
   pushTypeParameterFrame(placeholders);
   try {
+    // What names values keeps the literal types of what is passed (KeepsLiteral).
+    for (const tp of typeParameters) {
+      const name = tp.BindingIdentifier.name;
+      const constraint = tp.TypeParameterConstraint;
+      if (!placeholders.has(name) || !constraint || tp.IsValueParameter || !/^(Literal|Union|KeyOf|Parenthesized)Type$|^TypeReference$/.test(constraint.type)
+        || containsComputedType(constraint)) continue;
+      const domain = EnsureCompletion(yield* TypeNodeToTypeRecord(constraint));
+      const constrained = domain.Type === 'normal' && { ...placeholders.get(name), Constraint: domain.Value } as TypeRecord;
+      if (constrained && constrained.Kind === 'parameter' && KeepsLiteral(constrained)) placeholders.set(name, constrained);
+    }
     for (const [index, f] of formals.entries()) {
       const node = f as { type?: string, TypeAnnotation?: { Type?: ParseNode.Type } | null };
       const annotation = node.TypeAnnotation?.Type;
@@ -2849,20 +3088,49 @@ function* structuralBindingsOf(
     popTypeParameterFrame();
   }
   if (!shapes.some((sh) => sh.Type && mentionsParameterNamed(sh.Type, names))) {
-    return into;
+    return null;
   }
   const argumentTypes: (TypeRecord | null)[] = [];
+  const received = receivedAt(shapes, args.length);
   for (let i = 0; i < args.length; i += 1) {
+    if (ownValues && args.valueAt && !args.valueAt(i)) {
+      argumentTypes.push(null);
+      continue;
+    }
     const t = EnsureCompletion(yield* args.typeOf(i));
-    argumentTypes.push(t.Type === 'normal' ? t.Value as TypeRecord : null);
+    const formal = received[i]?.Rest ? null : received[i]?.Type;
+    argumentTypes.push(t.Type === 'normal' ? suppliedType(t.Value as TypeRecord, args.valueAt?.(i), formal) : null);
   }
-  unifyTypeParameters(shapes, argumentTypes, names, into, {
-    mentionsTypeParameter: (t) => mentionsParameterNamed(t, names),
-    substituteTypeParameters: substituteParametersNamed,
-  });
+  return { shapes, argumentTypes, names, values: { evaluated: true, fits: (i, type) => {
+    // A value without a type of its own is converted where it is passed.
+    const value = args.valueAt?.(i);
+    const kinds = (type.Kind === 'union' ? type.Members : [type]).map((member) => (ShapeOf(member) ?? member).Kind);
+    return !!value && (value instanceof ObjectValue
+      ? isArrayExoticObject(value) ? !isTypedArray(value) && kinds.some((kind) => kind === 'array' || kind === 'tuple')
+        : argumentTypes[i]?.Kind === 'object' && kinds.includes('object')
+      : numberFits(value, type) || literalFitsNumericType(literalTypeOf(value), type));
+  } } };
+}
+
+/**
+ * The structural rung's bindings, matched by the shared walk. It binds only
+ * names in the placeholder set, so a parameter the frame already binds is never
+ * overruled.
+ */
+function* structuralBindingsOf(
+  typeParameters: readonly ParseNode.TypeParameter[],
+  formals: readonly ParseNode[],
+  args: InferenceArguments,
+  frame: ReadonlyMap<string, TypeRecord>,
+  effectiveInputs?: readonly ParameterRecord[],
+): PlainEvaluator<Map<string, TypeRecord>> {
+  const into = new Map<string, TypeRecord>();
+  const inputs = Q(yield* inferenceInputsOf(typeParameters, formals, args, frame, effectiveInputs));
+  if (!inputs) return into;
+  unifyTypeParameters(inputs.shapes, inputs.argumentTypes, inputs.names, into, [], inputs.values);
   // A binding that is itself still a placeholder is no binding.
   for (const [name, record] of [...into]) {
-    if (record.Kind === 'parameter' && names.has((record as { Name: string }).Name)) {
+    if (record.Kind === 'parameter' && inputs.names.has((record as { Name: string }).Name)) {
       into.delete(name);
     }
   }
@@ -2949,8 +3217,6 @@ function ownerNameOfTypeParameters(typeParameters: readonly ParseNode.TypeParame
   return owner?.BindingIdentifier?.name ?? null;
 }
 
-const borrowedBindings = new WeakSet<ReadonlyMap<string, TypeRecord>>();
-
 // Declaration instantiation binds a ref before the ordinary body inference
 // pass. Prepare only the declared storage evidence for direct ref formals.
 // Neither a getter nor a value argument may run early to supply a binding.
@@ -2969,11 +3235,20 @@ export function directReferenceBindings(parameters: readonly ParseNode.TypeParam
     if (location && location.Kind !== 'any') bindTypeParameter(frame, name, location, tp);
   }
   if (!frame.size) return undefined;
-  borrowedBindings.add(frame);
+  MarkFoundFrame(frame, 'reference');
   return frame;
 }
 
 /** The type-parameter name a `: T` annotation names, or null if it is not a bare reference. */
+/** The name that a formal's array type is written with for its extent: `N` in `[N].<T>`. */
+function extentName(formal: ParseNode): string | null {
+  const type = (formal as { TypeAnnotation?: ParseNode.TypeAnnotation | null }).TypeAnnotation?.Type;
+  return type?.type === 'ArrayType' && type.ArrayExtent?.type === 'IdentifierReference' ? type.ArrayExtent.name : null;
+}
+
+const isTypedArray = (value: Value | undefined): boolean => !!value && isArrayExoticObject(value)
+  && (value as { TypedElement?: TypeRecord }).TypedElement !== undefined;
+
 function annotationTypeName(annotation: ParseNode.TypeAnnotation | null | undefined): string | null {
   if (!annotation) {
     return null;
@@ -3844,6 +4119,15 @@ function deriveSignatureType(value: ObjectValue, application?: Map<string, TypeR
  * Object property's type is computed with the outer objects on the path recorded.
  * Non-Object values ignore the set and go through the ordinary RuntimeTypeOf.
  */
+/** The prototypes of the built-in types that have no global constructor. What `values()` of a collection and the iterator helpers return is an `IteratorHelper`. */
+const intrinsicPrototypes: Readonly<Record<string, keyof Intrinsics | undefined>> = {
+  __proto__: null as never,
+  Generator: '%GeneratorFunction.prototype.prototype%',
+  AsyncGenerator: '%AsyncGeneratorFunction.prototype.prototype%',
+  IteratorHelper: '%Iterator.prototype%',
+  AsyncIteratorHelper: '%AsyncIteratorPrototype%',
+};
+
 function RuntimeTypeOf2(value: Value, seen: Set<ObjectValue>): TypeRecord {
   if (value instanceof ObjectValue) {
     return directObjectType(value) ?? structuralTypeOf(value, seen);
@@ -4771,6 +5055,8 @@ export function SubstituteTypeArguments(
       Object.assign(out, builtinTypeRecord(r.Name, r.Arguments.map((a) => typeof a === 'number' ? a : walk(a))));
       return out;
     }
+    // The width of `uint.<N>` and the lanes of `vector.<T, N>`.
+    if (r.Kind === 'primitive' && mentionsTypeParameter(r)) return substituteFreeTypeParameters(r, byName, params as readonly ParseNode.TypeParameter[])!;
     if (r.Kind === 'reference' || r.Kind === 'shared') {
       if (!mentionsTypeParameter(r)) return r;
       const out = { ...r };
@@ -4848,8 +5134,9 @@ export function SubstituteTypeArguments(
         (out as unknown as { Element: unknown }).Element = walk(withArray.Element);
       }
       if (withArray.Extent && typeof withArray.Extent === 'object') {
-        (out as unknown as { Extent: unknown }).Extent = walk(withArray.Extent as TypeRecord);
+        (out as unknown as { Extent: unknown }).Extent = CanonicalWidthArgument(walk(withArray.Extent as TypeRecord));
       }
+      if (r.declared) (out as unknown as { declared: unknown }).declared = walk(r.declared);
       return out;
     }
     // A nested NOMINAL's arguments. `Outer<T>` carrying `Inner.<T>` is
@@ -5395,6 +5682,8 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
     if (valueRecord?.Kind === 'nominal' && valueRecord.EnumMembers !== undefined
         && valueRecord.Underlying !== undefined
         && !(t.Kind === 'nominal' && t.EnumMembers !== undefined)
+        // Each of these asks the types that it is made of, which an enum can be.
+        && t.Kind !== 'union' && t.Kind !== 'intersection'
         // #sec-where-clauses: a refinement of an enum admits the enum's own
         // values where its predicate holds of them. Read at the underlying
         // type, an enumerator is no value of the enum the refinement is over,
@@ -5954,22 +6243,22 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
         if (!(value instanceof ObjectValue)) {
           return false;
         }
-        let ctor: Value | null = (t.Constructor as Value | undefined)
+        let ctor: Value | null = t.ByDeclaration ? null : (t.Constructor as Value | undefined)
           ?? (t.DeclarationIdentity && ClassFamilyConstructorOf(t.DeclarationIdentity)) ?? null;
-        // An expression template may use only its own lexical activation.
-        // A later evaluation of the same source is never a fallback identity.
-        if (!ctor && t.Declaration.type === 'ClassExpression') {
-          ctor = LexicalClassFamily(t.Declaration, surroundingAgent.runningExecutionContext.LexicalEnvironment) ?? null;
-          if (!ctor) return false;
-        }
+        // The scope tells which class is meant, by its declaration and never by its name.
+        if (!ctor && !t.ByDeclaration) ctor = LexicalClassFamily(t.Declaration, surroundingAgent.runningExecutionContext.LexicalEnvironment) ?? null;
         if (!ctor) {
-          // Fall back to a name lookup for records built without a constructor.
-          const bi = (t.Declaration as { BindingIdentifier?: { name?: string } }).BindingIdentifier;
-          if (!bi || !bi.name) {
-            return false;
+          // A written name whose class is not initialized yet has no instances.
+          const { BindingIdentifier: name } = t.Declaration as ParseNode.ClassDeclaration;
+          if (t.DeclarationIdentity && !t.ByDeclaration && name) Q(yield* GetValue(Q(yield* ResolveTypeName(Value(name.name)))));
+          // #sec-dependent-result-instantiation: every class that the declaration makes with these arguments.
+          let prototype = Q(yield* value.GetPrototypeOf());
+          while (prototype instanceof ObjectValue) {
+            const own = ClassTypeOfPrototype(prototype);
+            if (own && IsSubtype(own, t.ByDeclaration ? t : { ...t, ByDeclaration: true }, [])) return true;
+            prototype = Q(yield* prototype.GetPrototypeOf());
           }
-          const ref = Q(yield* ResolveTypeName(Value(bi.name)));
-          ctor = Q(yield* GetValue(ref));
+          return false;
         }
         if (!(ctor instanceof ObjectValue)) {
           return false;
@@ -6127,10 +6416,9 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
           return element.Kind === 'any' || SameType(spanBacking.Element, element);
         }
         let protoValue: Value;
-        if (t.LibraryName === 'Generator' || t.LibraryName === 'AsyncGenerator') {
-          // These type names have intrinsic prototypes but no global constructor.
-          protoValue = surroundingAgent.currentRealmRecord.Intrinsics[t.LibraryName === 'Generator'
-            ? '%GeneratorFunction.prototype.prototype%' : '%AsyncGeneratorFunction.prototype.prototype%'];
+        const intrinsic = intrinsicPrototypes[t.LibraryName];
+        if (intrinsic) {
+          protoValue = surroundingAgent.currentRealmRecord.Intrinsics[intrinsic];
         } else {
           const ref = Q(yield* ResolveTypeName(Value(t.LibraryName)));
           const ctor = Q(yield* GetValue(ref));
@@ -6323,6 +6611,11 @@ function* IsOfTypeWithStorage(value: Value, t: TypeRecord, storage?: StructuralS
       }
       if (IsAssignable(declared, target)) {
         return true;
+      }
+      // The function's own scope says which class its signature means.
+      if (environment) {
+        declared = InstantiateCheckedBindings(new Map([['result', declared]]), environment).get('result')!;
+        if (IsAssignable(declared, target)) return true;
       }
       // #sec-this-adoption at the boundary: a NON-ARROW function whose signature
       // declares no `this` adopts the target's [[ThisType]] - an interface's
@@ -8005,7 +8298,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           // was enforced for a member and not here, so a tuple default could
           // call `eval` or read the clock, and the shared value the note above
           // relies on being unobservable was neither.
-          const outsideElement = FirstNonEvaluableForm(e.Initializer as never);
+          const outsideElement = FirstNonEvaluableValue(e.Initializer as never);
           if (outsideElement !== undefined) {
             return Throw.TypeError('a tuple element default must be compile-time evaluable, and $1 is not', Value(outsideElement));
           }
@@ -8185,7 +8478,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
           // The syntactic half of that, checked before evaluating: a form outside
           // #annex-evaluable-fragment is refused by name rather than by whatever
           // its evaluation happens to do.
-          const outsideMember = FirstNonEvaluableForm(memberInitializer as never);
+          const outsideMember = FirstNonEvaluableValue(memberInitializer as never);
           if (outsideMember !== undefined) {
             return Throw.TypeError('a member default must be compile-time evaluable, and $1 is not', Value(outsideMember));
           }
@@ -8275,7 +8568,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       // composes: a helper written over `keyof T` works for a T that happens to
       // have nothing to map, where a throw made every caller special-case it.
       const operand = Q(yield* TypeNodeToTypeRecord(node.Type));
-      return KeyTypesOf(operand);
+      return KeyTypesOf(CanonicalizeType(operand));
     }
     case 'ParameterizedType': {
       // A parameterization whose operand
@@ -8349,7 +8642,7 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       // each arm _t_ of `T` and each literal key _k_ of `K`, of the type of _t_'s
       // property named _k_; an optional property's access admits `undefined`
       // (whose type is `void`). This is the operator form of the kit's `indexed`.
-      const objectType = Q(yield* TypeNodeToTypeRecord(node.ObjectType));
+      const objectType = CanonicalizeType(Q(yield* TypeNodeToTypeRecord(node.ObjectType)));
       const indexType = Q(yield* TypeNodeToTypeRecord(node.IndexType));
       // Where a type PARAMETER is involved
       // the access is deferred rather than refused, and the two resolvers have to
@@ -8363,9 +8656,9 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       // there. The deferred case now comes from the one implementation; the walk
       // below still runs for everything else, because it raises three DISTINCT
       // errors where the shared helper answers a single null.
-      const deferred = IndexedAccessTypeRecord(objectType, indexType);
-      if (deferred && deferred.Kind === 'deferred') {
-        return deferred;
+      const access = IndexedAccessTypeRecord(objectType, indexType);
+      if (access && (access.Kind === 'deferred' || access.Kind === 'any')) {
+        return access;
       }
       const arms = objectType.Kind === 'union' ? objectType.Members : [objectType];
       const keys = indexType.Kind === 'union' ? indexType.Members : [indexType];
@@ -8509,6 +8802,7 @@ export function IndexedAccessTypeRecord(objectType: TypeRecord, indexType: TypeR
     while ((arm.Kind === 'nominal' && arm.Structure) || arm.Kind === 'parameterized') {
       arm = arm.Kind === 'parameterized' ? arm.Base : arm.Structure!;
     }
+    if (arm.Kind === 'any') return arm;
     if (arm.Kind !== 'object') {
       return null;
     }
@@ -8541,6 +8835,10 @@ export function KeyTypesOf(t: TypeRecord): TypeRecord {
   // "anything else has no keys" step below and answered `never`.
   if (mentionsTypeParameter(t)) {
     return { Kind: 'deferred', Operator: 'keyof', Operands: [t] } as TypeRecord;
+  }
+  // A value of ~any~ may have any key.
+  if (t.Kind === 'any') {
+    return CanonicalizeType({ Kind: 'union', Members: [makePrimitive('string'), makePrimitive('symbol'), makePrimitive('uint', [32])] });
   }
   if (t.Kind === 'object') {
     const keys: TypeRecord[] = [];
@@ -8617,17 +8915,17 @@ export function KeyTypesOf(t: TypeRecord): TypeRecord {
     if (t.Members.length === 0) {
       return t;
     }
-    const first = KeyTypesOf(t.Members[0]);
-    // A union's keys are the keys common to every member: start from the first
-    // member's keys and keep only those assignable to each subsequent member's.
-    // A member with no keys needs no special case - nothing is assignable to the
-    // empty type, so the intersection empties, which is the right answer.
-    let kept: TypeRecord[] = first.Kind === 'union'
-      ? [...(first as { Members: readonly TypeRecord[] }).Members]
-      : [first];
-    for (let i = 1; i < t.Members.length; i += 1) {
-      kept = kept.filter((e) => IsAssignable(e, KeyTypesOf(t.Members[i])));
-    }
+    // A union's keys are the keys common to every member. Of two members each
+    // gives those of its keys that the other one's admit, so that `'a'` is a key
+    // of `{ [key: string]: T } | { a: T }` in either order. A member with no keys
+    // needs no special case: nothing is assignable to the empty type.
+    const keysOf = (member: TypeRecord): readonly TypeRecord[] => {
+      const keys = KeyTypesOf(member);
+      return keys.Kind === 'union' ? keys.Members : [keys];
+    };
+    const [first, ...others] = t.Members.map(keysOf);
+    const admitted = (keys: readonly TypeRecord[], by: readonly TypeRecord[]) => keys.filter((key) => by.some((other) => IsAssignable(key, other)));
+    const kept = others.reduce((common, keys) => [...admitted(common, keys), ...admitted(keys, common)], first!);
     return CanonicalizeType({ Kind: 'union', Members: kept });
   }
   if (t.Kind === 'parameterized') {
@@ -8653,7 +8951,10 @@ export function fitsNumericType(v: number | bigint, name: string, args: readonly
   // Some callers pass a record's absent Arguments (a float's); they read none.
   args = (args ?? []).map(CanonicalWidthArgument);
   if (name === 'uint' || name === 'int') {
-    const bits = typeof args[0] === 'number' ? args[0] : 0;
+    const bits = args[0];
+    // The width of `uint.<N>` is open where `N` is declared. What only some
+    // widths hold is judged when it is built, at the width that `N` has then.
+    if (typeof bits !== 'number') return (typeof v === 'bigint' || Number.isInteger(v)) && (name === 'int' || v >= 0);
     // #sec-integer-types: the values are "the integers from -2**(N-1) through
     // 2**(N-1) - 1" and from "0 through 2**N - 1", and both bounds are exact
     // integers. Comparing them as doubles is why a type could not admit its own
@@ -8878,14 +9179,7 @@ export function* functionRecordFromSignature(params: readonly ParseNode.Function
     // with a default may be omitted.
     let Initial: Value | undefined;
     const initializer = (p as { Initializer?: ParseNode.Expression | null }).Initializer;
-    if (initializer) {
-      const raw = Q(yield* GetValue(Q(yield* Evaluate(DefaultInitializerFor(initializer, paramType)))));
-      if (paramType.Kind === 'any') {
-        Initial = raw;
-      } else {
-        Initial = Q(yield* ConvertValue(EvaluatedDefaultValue(initializer, paramType, false) ?? raw, paramType));
-      }
-    }
+    if (initializer) Initial = Q(yield* evaluateTypeInitializer(initializer, paramType, 'a parameter default'));
     // A signature's parameters are records.
     Parameters.push(parameter(paramType, {
       Name: (p as { BindingIdentifier?: { name?: string } }).BindingIdentifier?.name ?? '',

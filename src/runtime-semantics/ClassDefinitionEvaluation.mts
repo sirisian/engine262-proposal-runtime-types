@@ -11,7 +11,7 @@ import { ClassParticipatesInTypes } from '../type-system/class-participation.mts
 import { MethodContractDeclaration, AbstractMethodDeclaration, displayType, typeParameterRecordsOf, parameterFromDeclaration, mentionsTypeParameter } from '../type-system/records.mts';
 import { CallDecorator, OpenDecorationContext, CloseDecorationContext, MergeInheritedOverloads, MergesInheritedArms } from '../abstract-ops/runtime-types.mts';
 import { StampReflectionContext } from '../type-system/reflection-contexts.mts';
-import { GetTypeObject, isTypeObject } from '../type-system/intern.mts';
+import { GetTypeObject } from '../type-system/intern.mts';
 import { TakePendingPlacement } from '../abstract-ops/placement.mts';
 import { TakePendingLiteralFill } from '../abstract-ops/literal-fill.mts';
 import { ComputeClassLayout, IsValueType, type ClassControls, type ClassLayout, type FieldControls } from '../type-system/layout.mts';
@@ -50,8 +50,10 @@ import { sameParameterTypes } from '../type-system/inherited-method-contracts.mt
 import { CreateTokenStream } from '../intrinsics/TokenStream.mts';
 import { TokensOf } from '../parser/TokensOf.mts';
 import { PublishedReturnTypeOf, PublishedClassTypeOf, SpecializedAccessorReadViolation } from '../type-system/check.mts';
+import { IsInTypedSource } from '../type-system/checked-code.mts';
 import { memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, instanceMemberParts, replacementRead, fieldAccessorMismatch, memberCallReceiver, callableOnReceiver, replacementMethodMismatch, type MemberContract, sameFieldContract, type FieldContract } from '../type-system/member-contracts.mts';
 import { TakePendingCalleeContext } from '../type-system/runtime.mts';
+import { WithSuperclassOf } from '../type-system/repeated-classes.mts';
 import {
   DefineMethod,
   MethodDefinitionEvaluation,
@@ -63,7 +65,7 @@ import {
   ClassFieldDefinitionEvaluation_decorator,
 } from './all.mts';
 import { ArgumentListEvaluation } from './ArgumentListEvaluation.mts';
-import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment, LexicalClassFamily, ResolveConstructorOperand } from './RuntimeTypesDeclarations.mts';
+import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment, LexicalClassFamily, ResolveConstructorOperand, RuntimeClassBaseOf } from './RuntimeTypesDeclarations.mts';
 import { Evaluate_PropertyName } from './PropertyName.mts';
 import { TakeEvaluatedMethodKey, StagePartialMethod } from './MethodDefinitionEvaluation.mts';
 import {
@@ -95,6 +97,8 @@ import {
   PrivateMethodOrAccessorAdd,
   InitializeInstanceElements,
   RequireFieldsInitialized,
+  AwaitDerivedFields,
+  AwaitStaticFields,
   DefineField,
   type ECMAScriptFunctionObject,
   type BuiltinFunctionObject,
@@ -613,8 +617,10 @@ const REPLACEABLE_CONTEXTS: readonly string[] = [
 /** The constructor each class node last evaluated to (#sec-typed-classes). */
 export const classConstructorOfNode = new WeakMap<object, ObjectValue>();
 
-// This belongs to the direct constructor, independently of instance sealing.
-const sealedClassModules = new WeakMap<Value, ModuleEnvironmentRecord>();
+// #sec-sealed-classes: what a sealed class can be extended in, the module or
+// the source text of the Script that declares it. This belongs to the direct
+// constructor, independently of instance sealing.
+const sealedClassSources = new WeakMap<Value, ModuleEnvironmentRecord | ParseNode>();
 
 /**
  * What a `static` `readonly` field is recorded with in its class's
@@ -623,16 +629,36 @@ const sealedClassModules = new WeakMap<Value, ModuleEnvironmentRecord>();
  */
 const STATIC_READONLY_FIELD = { staticReadonlyField: true };
 
-export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, classBinding: JSStringValue | UndefinedValue, className: PropertyKeyValue | PrivateName, sourceText: string, decorators: readonly DecoratorDefinitionRecord[], specialization = false, family?: Value, applicationKey?: string): ValueEvaluator<FunctionObject> {
+/** Makes a class value a type. _statics_ names the static fields that the class has yet to define. */
+export type ClassAssociation = (F: ObjectValue, statics: ReadonlySet<string>) => PlainEvaluator<void>;
+
+/**
+ * #sec-typed-classes: the members of the class and its layout are known here, so
+ * it is a type for the static initializers that follow. The types of its
+ * declaration belong to the code around the class, and so do their private names.
+ */
+function* AssociateBeforeStatics(F: ObjectValue, associate: ClassAssociation, names: readonly unknown[], outer: PrivateEnvironmentRecord | null): PlainEvaluator<void> {
+  const context = surroundingAgent.runningExecutionContext;
+  const own = context.PrivateEnvironment;
+  const statics = new globalThis.Set<string>();
+  for (const name of names) if (name instanceof JSStringValue) statics.add(name.stringValue());
+  context.PrivateEnvironment = outer;
+  Q(yield* associate(F, statics));
+  context.PrivateEnvironment = own;
+  return undefined;
+}
+
+export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, classBinding: JSStringValue | UndefinedValue, className: PropertyKeyValue | PrivateName, sourceText: string, decorators: readonly DecoratorDefinitionRecord[], specialization = false, family?: Value, applicationKey?: string,
+  associate?: ClassAssociation): ValueEvaluator<FunctionObject> {
   const { ClassHeritage, ClassBody } = ClassTail;
   // 1. Let env be the LexicalEnvironment of the running execution context.
   const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
-  const declaringModule = (): ModuleEnvironmentRecord | undefined => {
+  const declaringSource = (): ModuleEnvironmentRecord | ParseNode | undefined => {
     // A specialization may be demanded in an importer. Its family owns the
     // lexical environment. A Script parsed by eval has its own source.
     let source: ParseNode = ClassTail;
     while (source.parent) source = source.parent;
-    if (source.type !== 'Module') return undefined;
+    if (source.type !== 'Module') return source;
     let scope = family ? ClassTypeEnvironmentOf(family) : env;
     while (scope && !(scope instanceof ModuleEnvironmentRecord)) scope = scope.OuterEnv ?? undefined;
     return scope;
@@ -734,14 +760,15 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       // built from a `uint8`. `extends Box.<U>` in `class S<U>` is unaffected:
       // that heritage already evaluates to a specialization.
       if (surroundingAgent.feature('runtime-types')) {
-        const owner = sealedClassModules.get(superclass as Value);
-        if (owner && declaringModule() !== owner) {
+        const owner = sealedClassSources.get(superclass as Value);
+        if (owner && declaringSource() !== owner) {
           SetCurrentClassName(outerClassName);
-          return Throw.TypeError('cannot extend a sealed class outside its declaring module');
+          return owner instanceof ModuleEnvironmentRecord ? Throw.TypeError('cannot extend a sealed class outside its declaring module')
+            : Throw.TypeError('cannot extend a sealed class of a Script outside that Script');
         }
         const genericHeritage = GenericClassDeclarationOf(superclass as Value);
         if (genericHeritage !== undefined) {
-          const defaulted = Q(yield* DefaultSpecializationOf(genericHeritage, superclass as Value));
+          const defaulted = Q(yield* DefaultSpecializationOf(genericHeritage, superclass as Value, !IsInTypedSource(ClassTail)));
           if (defaulted !== undefined) {
             superclass = defaulted as ObjectValue;
           }
@@ -848,6 +875,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
           // (`FillClassFromObjectLiteral`). Only a class with no constructor in
           // its chain is filled, so this is the one creation path it takes.
           TakePendingLiteralFill(result);
+          AwaitDerivedFields(result, F, NewTarget);
         }
       }
       Q(yield* InitializeInstanceElements(result, F));
@@ -901,11 +929,11 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   if (surroundingAgent.feature('runtime-types')) {
     const declaration = ClassTail.parent as ParseNode.ClassDeclaration | ParseNode.ClassExpression;
     RegisterClassTypeEnvironment(F, classScope, outerPrivateEnvironment, { family, key: applicationKey, declaration, definitionParent: constructorParent });
-    const owner = family && sealedClassModules.get(family);
-    if (owner) sealedClassModules.set(F, owner);
+    const owner = family && sealedClassSources.get(family);
+    if (owner) sealedClassSources.set(F, owner);
     else if (declaration?.ClassModifiers?.includes('sealed')) {
-      const module = declaringModule();
-      if (module) sealedClassModules.set(F, module);
+      const source = declaringSource();
+      if (source) sealedClassSources.set(F, source);
     }
   }
   __ts_cast__<Mutable<DefaultConstructorBuiltinFunction>>(F);
@@ -1146,6 +1174,10 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
     if (!(classBinding instanceof UndefinedValue)) {
       // a. Perform classScope.InitializeBinding(classBinding, F).
       yield* classScope.InitializeBinding(classBinding, F);
+    }
+    if (associate) {
+      const fields = staticElements.filter((element) => element instanceof ClassElementDefinitionRecord && element.Kind === 'field');
+      Q(yield* AssociateBeforeStatics(F, associate, fields.map((element) => (element as ClassElementDefinitionRecord).Key), outerPrivateEnvironment));
     }
     for (const initializer of staticMethodExtraInitializers) {
       const result = yield* Call(initializer, F);
@@ -1618,7 +1650,8 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
           const name = field.LayoutName ?? field.Name;
           if (!(name instanceof JSStringValue) && !(name instanceof SymbolValue)) continue;
           const key = name instanceof JSStringValue ? name.stringValue() : name;
-          const type = (field.TypeObject as { TypeRecord?: TypeRecord } | undefined)?.TypeRecord;
+          // What a store to the field is checked against, which can name a class by its declaration.
+          const type = field.StorageType?.TypeRecord;
           addMemberContract(own, { key, static: isStatic, kind: 'field', abstract: false,
             type: type ?? null, readonly: !!field.Readonly });
           const prior = slots.get(key);
@@ -1643,7 +1676,9 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       const masked = unspecializedGeneric ? null : evaluatedMethodMask(owners, chain, receiver);
       if (masked !== null) return Throw.TypeError('member $1 does not preserve its inherited member contract',
         typeof masked === 'string' ? Value(masked) : masked);
-      const violation = abstractMemberViolation(chain, modifiers.includes('abstract'));
+      const superclass = RuntimeClassBaseOf(F);
+      const promised = superclass ? own.map((member) => ({ ...member, type: member.type && WithSuperclassOf(member.type, classNode!, superclass) })) : own;
+      const violation = abstractMemberViolation([promised, ...chain.slice(1)], modifiers.includes('abstract'));
       if (violation) return Throw.TypeError(violation.kind === 'signature'
         ? '$1 implements an inherited $2 with a signature the declaration does not accept'
         : '$1 inherits $2 with no body and does not implement it; declare it, or declare the class abstract',
@@ -1654,55 +1689,6 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
     for (const method of staticPrivateMethods) {
       // a. Perform ! PrivateMethodOrAccessorAdd(F, method).
       Q(yield* PrivateMethodOrAccessorAdd(F, method));
-    }
-    // 31. For each element elementRecord of staticElements, do
-    for (const elementRecord of staticElements) {
-      let result;
-      // proposal-runtime-types #sec-generics: see the note on the decorated
-      // path above - an unspecialized generic class leaves a static field
-      // uninitialized, and the specialization initializes it over its bindings.
-      if (unspecializedGeneric
-          && (elementRecord instanceof ClassFieldDefinitionRecord
-            || elementRecord instanceof ClassStaticBlockDefinitionRecord)) {
-        continue;
-      }
-      // a. If elementRecord is a ClassFieldDefinition Record, then
-      if (elementRecord instanceof ClassFieldDefinitionRecord) {
-        // a. Let result be DefineField(F, elementRecord).
-        if (elementRecord === zeroField) BeginFragmentEvaluation();
-        try {
-          result = yield* DefineField(F, elementRecord);
-        } finally {
-          if (elementRecord === zeroField) EndFragmentEvaluation();
-        }
-        // #sec-typed-classes: "A `readonly` field may be assigned only in its
-        // own initializer and in a body of a constructor of the declaring
-        // class... Every other assignment is a type error: at compile time
-        // where the type is known, and at run time otherwise." A `static`
-        // field is no instance's, so no constructor assigns it: its
-        // initializer, which has just run, is the one assignment it has. It is
-        // recorded on the class as an instance's is recorded on the instance,
-        // with a marker that is no function, so every later store is refused -
-        // one through a name the checking pass did not see included.
-        if (!(result instanceof AbruptCompletion) && surroundingAgent.feature('runtime-types')
-            && (elementRecord as { Readonly?: boolean }).Readonly && !(elementRecord.Name instanceof PrivateName)) {
-          const key = elementRecord.Name as PropertyKeyValue;
-          const recorded = ((F as { ReadonlyFields?: Map<unknown, unknown> }).ReadonlyFields ??= new Map());
-          recorded.set(key instanceof JSStringValue ? key.stringValue() : key, STATIC_READONLY_FIELD);
-        }
-      } else { // b. Else,
-        // i. Assert: elementRecord is a ClassStaticBlockDefinition Record.
-        Assert(elementRecord instanceof ClassStaticBlockDefinitionRecord);
-        // ii. Let result be Completion(Call(elementRecord.[[BodyFunction]], F)).
-        result = yield* Call(elementRecord.BodyFunction, F);
-      }
-      // c. If result is an abrupt completion, then
-      if (result instanceof AbruptCompletion) {
-        // i. Set the running execution context's PrivateEnvironment to outerPrivateEnvironment.
-        surroundingAgent.runningExecutionContext.PrivateEnvironment = outerPrivateEnvironment;
-        // ii. Return result.
-        return result;
-      }
     }
     // #sec-typed-storage's prototype freeze, on this branch too. The evaluation
     // has two exits and only one of them was taken by an ordinary declaration,
@@ -1898,6 +1884,60 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       (F as { LayoutInputs?: unknown }).LayoutInputs = {
         baseLayout, baseUnlaid, baseFields: wholeFields, fields: laidOutUnbound, controls: classControls, parent: (ClassTail as { parent?: unknown }).parent,
       };
+    }
+    if (associate) {
+      const fields = staticElements.filter((element) => element instanceof ClassFieldDefinitionRecord);
+      Q(yield* AssociateBeforeStatics(F, associate, fields.map((field) => field.Name), outerPrivateEnvironment));
+      if (!unspecializedGeneric) AwaitStaticFields(F, fields);
+    }
+    // 31. For each element elementRecord of staticElements, do
+    for (const elementRecord of staticElements) {
+      let result;
+      // proposal-runtime-types #sec-generics: see the note on the decorated
+      // path above - an unspecialized generic class leaves a static field
+      // uninitialized, and the specialization initializes it over its bindings.
+      if (unspecializedGeneric
+          && (elementRecord instanceof ClassFieldDefinitionRecord
+            || elementRecord instanceof ClassStaticBlockDefinitionRecord)) {
+        continue;
+      }
+      // a. If elementRecord is a ClassFieldDefinition Record, then
+      if (elementRecord instanceof ClassFieldDefinitionRecord) {
+        // a. Let result be DefineField(F, elementRecord).
+        if (elementRecord === zeroField) BeginFragmentEvaluation();
+        try {
+          result = yield* DefineField(F, elementRecord);
+        } finally {
+          if (elementRecord === zeroField) EndFragmentEvaluation();
+        }
+        // #sec-typed-classes: "A `readonly` field may be assigned only in its
+        // own initializer and in a body of a constructor of the declaring
+        // class... Every other assignment is a type error: at compile time
+        // where the type is known, and at run time otherwise." A `static`
+        // field is no instance's, so no constructor assigns it: its
+        // initializer, which has just run, is the one assignment it has. It is
+        // recorded on the class as an instance's is recorded on the instance,
+        // with a marker that is no function, so every later store is refused -
+        // one through a name the checking pass did not see included.
+        if (!(result instanceof AbruptCompletion) && surroundingAgent.feature('runtime-types')
+            && (elementRecord as { Readonly?: boolean }).Readonly && !(elementRecord.Name instanceof PrivateName)) {
+          const key = elementRecord.Name as PropertyKeyValue;
+          const recorded = ((F as { ReadonlyFields?: Map<unknown, unknown> }).ReadonlyFields ??= new Map());
+          recorded.set(key instanceof JSStringValue ? key.stringValue() : key, STATIC_READONLY_FIELD);
+        }
+      } else { // b. Else,
+        // i. Assert: elementRecord is a ClassStaticBlockDefinition Record.
+        Assert(elementRecord instanceof ClassStaticBlockDefinitionRecord);
+        // ii. Let result be Completion(Call(elementRecord.[[BodyFunction]], F)).
+        result = yield* Call(elementRecord.BodyFunction, F);
+      }
+      // c. If result is an abrupt completion, then
+      if (result instanceof AbruptCompletion) {
+        // i. Set the running execution context's PrivateEnvironment to outerPrivateEnvironment.
+        surroundingAgent.runningExecutionContext.PrivateEnvironment = outerPrivateEnvironment;
+        // ii. Return result.
+        return result;
+      }
     }
     if ((F as { SealInstances?: boolean }).SealInstances === true) {
       Q(yield* SetIntegrityLevel(proto, 'frozen'));
@@ -3072,10 +3112,9 @@ function* RecordMemberDeclarationFor(node: ParseNode, kind: string, key: Value |
   }
   if (evaluated && signature && declaredType?.Kind === 'function') declaredType = { ...declaredType, Signatures: [{ ...signature, Parameters: evaluated }] };
   const contractKind = memberKind(node);
-  const fieldType = field?.TypeObject;
   const contract: MemberContract | undefined = contractKind ? { key: key instanceof JSStringValue ? key.stringValue() : key,
     Declaration: node, static: n.static === true, kind: contractKind, abstract: node.type === 'AbstractMethodDefinition',
-    type: isTypeObject(fieldType) ? fieldType.TypeRecord : declaredType ?? null, ...(field ? { readonly: !!field.Readonly } : {}) } : undefined;
+    type: field?.StorageType?.TypeRecord ?? declaredType ?? null, ...(field ? { readonly: !!field.Readonly } : {}) } : undefined;
   const declaration: MemberDeclaration = { parameters, type: declaredType, kind, static: n.static === true,
     private: n.ClassElementName?.type === 'PrivateIdentifier', protected: n.protected === true, abstract: node.type === 'AbstractMethodDefinition' };
   if (pending && contract) addMemberContract(pending.contracts, contract);

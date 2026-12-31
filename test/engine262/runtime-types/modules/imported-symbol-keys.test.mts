@@ -182,7 +182,7 @@ test('a matching partial must satisfy the actual target contract', async () => {
 });
 
 test('a union arm can receive a matching specialized contribution', async () => {
-  const main = imports + part.replace('Box', 'Box<uint8>') + receive.replace(':Alt', ':Alt|null').replace('if(b', 'if(b===null)throw 0;if(b');
+  const main = imports + part.replace('Box', 'Box<uint8>') + receive.replace(':Alt', ':Alt|null');
   expect(await observeModuleGraph({ dep: producer, main })).toMatchObject(ok('dep', 'main'));
 });
 

@@ -19,7 +19,7 @@ test('length updates use exact uint64 arithmetic, including underflow', () => {
 });
 
 test('fixed length permits no-op writes and retains its count type', () => {
-  expect(evaluated('let a: [2].<uint8> = [1, 2]; a.length = 2; a.length += 0; a.length -= 0; let n: uint64 = a.length; String(n);')).toBe('2');
+  expect(evaluated('let a: [2].<uint8> = [1, 2]; a.length = 2; a.length += 0; a.length -= 0; let n: number = a.length; String(n);')).toBe('2');
   expect(evaluated('let a: [uint8, string] = [1, "s"]; a.length += 0; String(a.length);')).toBe('2');
 });
 
@@ -27,12 +27,12 @@ test('unknown lengths and counts are not guessed', () => {
   expect(ok('function unused(a: [].<uint8>) { a.length++; }')).toBe(true);
   expect(ok('function unused(a: [uint8, ...[].<uint8>]) { a.length--; }')).toBe(true);
   expect(ok('function unused(a: [uint8, uint8 = 0]) { a.length--; }')).toBe(true);
-  expect(ok('function unused(a: [2].<uint8>, n: uint64) { a.length += n; }')).toBe(true);
+  expect(ok('function unused(a: [2].<uint8>, n: number) { a.length += n; }')).toBe(true);
   expect(evaluated('let a = [1, 2]; a.length++; String(a.length);')).toBe('3');
 });
 
 test('a dynamic length mutation still enforces storage and reference liveness', () => {
-  expectThrownKind('function run(a: [2].<uint8>, n: uint64) { a.length += n; } run([1, 2], 1);', 'TypeError');
+  expectThrownKind('function run(a: [2].<uint8>, n: number) { a.length += n; } run([1, 2], 1);', 'TypeError');
   expectThrownKind('let a: [].<uint8> = [1, 2]; let ref p = a[1]; a.length -= 1; String(p);', 'TypeError');
   expectThrownKind('let a: [].<uint8> = [1, 2]; for (const ref p of a) { --a.length; }', 'TypeError');
 });

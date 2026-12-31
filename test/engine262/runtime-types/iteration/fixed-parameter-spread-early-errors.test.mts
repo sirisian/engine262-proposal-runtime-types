@@ -131,8 +131,9 @@ test("unknown generic contribution", () => {
   expect(ok("function take(n:uint8):void{}function f<T: type>(xs:{[Symbol.iterator]:()=>Generator.<T,void,void>}){take(...xs);}")).toBe(true);
 });
 
-test("mutable array iterator unknown", () => {
-  expect(ok("function take(n:uint8):void{}function f(xs:[].<string>){take(...xs);}")).toBe(true);
+test("mutable array iterator", () => {
+  expectStaticTypeError("function take(n:uint8):void{}function f(xs:[].<string>){take(...xs);}");
+  expect(ok("function take(n:uint8):void{}function f(xs:[].<string>){xs[Symbol.iterator]=function*(){yield 1;};take(...xs);}")).toBe(true);
 });
 
 test("super fixed parameter", () => {

@@ -14,6 +14,7 @@ import {
   NullValue, NumberValue, ObjectValue, UndefinedValue, Value, type Arguments, type FunctionCallContext,
 } from '../value.mts';
 import { sort } from '../host-defined/sort.mts';
+import { SearchMiss } from '../type-system/searches.mts';
 import { CanonicalizeType } from '../type-system/intern.mts';
 import type { NumericStoreInput, StoreAdmission } from '../type-system/store-admission.mts';
 import { ArgumentResultOf, ConstructionSelectionsOf, ArrayInputOf, EvaluateResultValue, type ConstructionSelections } from '../type-system/result-dependencies.mts';
@@ -263,7 +264,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       k += 1;
     }
     if (direct) read(O, k, 'bounds');
-    return F(-1);
+    return SearchMiss();
   }
 
   /** https://tc39.es/ecma262/#sec-array.prototype.findlast */
@@ -330,7 +331,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       k -= 1;
     }
     // 6. Return Return -1𝔽.
-    return F(-1);
+    return SearchMiss();
   }
 
   /** https://tc39.es/ecma262/#sec-array.prototype.foreach */
@@ -440,7 +441,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
     const len = direct ? TupleBackingLength(O) : Q(yield* ToLength(O));
     if (direct) read(O, 0, 'bounds');
     if (len === 0) {
-      return F(-1);
+      return SearchMiss();
     }
     const n = Q(yield* ToIntegerOrInfinity(fromIndex));
     if (direct && n < 0 && Number.isFinite(n)) read(O, 'length');
@@ -449,7 +450,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
     }
     if (n >= len) {
       if (direct) read(O, n, 'bounds');
-      return F(-1);
+      return SearchMiss();
     }
     let k;
     if (n >= 0) {
@@ -474,7 +475,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       k += 1;
     }
     if (direct) read(O, k, 'bounds');
-    return F(-1);
+    return SearchMiss();
   }
 
   /** https://tc39.es/ecma262/#sec-array.prototype.join */
@@ -518,7 +519,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
     const [, fromIndex] = args;
     const len = Q(yield* ToLength(O));
     if (len === 0) {
-      return F(-1);
+      return SearchMiss();
     }
     let n;
     if (fromIndex !== undefined) {
@@ -544,7 +545,7 @@ export function bootstrapArrayPrototypeShared(realmRec: Realm, proto: ObjectValu
       }
       k -= 1;
     }
-    return F(-1);
+    return SearchMiss();
   }
 
   /** https://tc39.es/ecma262/#sec-array.prototype.reduce */

@@ -4,8 +4,10 @@ import {
   EnsureCompletion, type Completion, type ValueCompletion, type ValueEvaluator,
 } from '../completion.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { VarScopedDeclarations } from '../static-semantics/all.mts';
 import { Evaluate_Block } from './all.mts';
-import { surroundingAgent } from '#self';
+import { DeclareVariables } from './FunctionDeclarationInstantiation.mts';
+import { DeclarativeEnvironmentRecord, surroundingAgent } from '#self';
 
 /**
  * proposal-runtime-types: Runtime Semantics: Evaluation of a ConstantExpression.
@@ -36,6 +38,14 @@ export function* Evaluate_ConstantExpression(node: ParseNode.ConstantExpression)
       return entry.Value;
     }
   }
+  // Its `var` declarations are its own, as those of a class static block are:
+  // the block runs once, and nothing it declares is seen outside.
+  const context = surroundingAgent.runningExecutionContext;
+  const { LexicalEnvironment, VariableEnvironment } = context;
+  const environment = new DeclarativeEnvironmentRecord(LexicalEnvironment);
+  DeclareVariables(VarScopedDeclarations(node), environment);
+  context.LexicalEnvironment = environment;
+  context.VariableEnvironment = environment;
   // A closed block can still reach a built-in through a local function's
   // prototype. Check only the evaluation, leaving a cache hit untouched.
   let completion: Completion<Value | void>;
@@ -44,6 +54,8 @@ export function* Evaluate_ConstantExpression(node: ParseNode.ConstantExpression)
     completion = EnsureCompletion(yield* Evaluate_Block(node.Block));
   } finally {
     EndFragmentEvaluation();
+    context.LexicalEnvironment = LexicalEnvironment;
+    context.VariableEnvironment = VariableEnvironment;
   }
   if (completion.Type !== 'normal') {
     // An abrupt completion is NOT recorded: nothing was produced, so a later

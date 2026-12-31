@@ -1,8 +1,9 @@
 import { isArray } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { PatternNamesAfter, type PatternBindingNode } from '../type-system/pattern-scopes.mts';
 import { TopLevelLexicallyScopedDeclarations, DeclarationPart } from './all.mts';
 
-export function LexicallyScopedDeclarations(node: ParseNode | readonly ParseNode[]): (ParseNode.Declaration | ParseNode.ExportDeclaration)[] {
+export function LexicallyScopedDeclarations(node: ParseNode | readonly ParseNode[]): (ParseNode.Declaration | ParseNode.ExportDeclaration | PatternBindingNode)[] {
   if (isArray(node)) {
     const declarations = [];
     for (const item of node) {
@@ -12,7 +13,13 @@ export function LexicallyScopedDeclarations(node: ParseNode | readonly ParseNode
   }
   switch (node.type) {
     case 'LabelledStatement':
-      return LexicallyScopedDeclarations(node.LabelledItem);
+      return [...LexicallyScopedDeclarations(node.LabelledItem).filter(({ type }) => type !== 'MatchBindingPattern' && type !== 'CaptureBinding'), ...PatternNamesAfter(node)];
+    // #sec-is-pattern: the names that a test leaves to the statements after it.
+    case 'IfStatement':
+    case 'WhileStatement':
+    case 'DoWhileStatement':
+    case 'ForStatement':
+      return [...PatternNamesAfter(node)];
     case 'Script':
       if (node.ScriptBody) {
         return LexicallyScopedDeclarations(node.ScriptBody);
@@ -38,6 +45,8 @@ export function LexicallyScopedDeclarations(node: ParseNode | readonly ParseNode
       return [];
     case 'ClassDeclaration':
     case 'LexicalDeclaration':
+    case 'UsingDeclaration':
+    case 'AwaitUsingDeclaration':
     case 'FunctionDeclaration':
     case 'GeneratorDeclaration':
     case 'AsyncFunctionDeclaration':

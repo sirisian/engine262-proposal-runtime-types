@@ -1,4 +1,4 @@
-import { SameValue, R } from '../abstract-ops/all.mts';
+import { SameValue, exactNumericEquals, exactNumericValue, R } from '../abstract-ops/all.mts';
 import { NormalizeMetadataRecord } from '../abstract-ops/runtime-types.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value, ObjectValue, NumberValue, isTypedNumber } from '../value.mts';
@@ -6,7 +6,7 @@ import { TupleStorageShapeOf, TupleLengthRange, TupleStorageSatisfies, TupleFixe
 import { keyAdmittedBy } from './literal-fit.mts';
 import { MetadataKeys } from './metadata-keys.mts';
 import type { ConstructContract, ParameterRecord, SignatureRecord, TypeRecord, TupleElementRecord, PropertyTypeRecord } from './records.mts';
-import { IsFamilyRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
+import { IsFamilyRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT, unknownType } from './records.mts';
 import { IsPlainData, IsValueType, SubclassAddsStorageOver } from './layout.mts';
 import { AssignScalarRests, ScalarRestsOf } from './scalar-rests.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
@@ -17,9 +17,12 @@ import {
   parameterArgumentType, restElementType, makePrimitive,
   substituteTypeParameters, substituteFreeTypeParameters, mentionsTypeParameter,
 } from './records.mts';
-import { builtinImplements, libraryExtends, iterationInterfaceRecord, protocolNameOf, builtinDeclaredProtocols, protocolInterfaceRecord } from './iteration-types.mts';
+import { builtinImplements, libraryExtends, iterationInterfaceRecord, IterationVariance, protocolNameOf, builtinDeclaredProtocols, protocolInterfaceRecord } from './iteration-types.mts';
 import { isTemplateArgumentType, templateMembersType } from './template-argument.mts';
 import { matchesFamilyPattern } from './family-patterns.mts';
+import { CapturedTypesOf, IsOpenCapture } from './repeated-classes.mts';
+import { isRangeFamilyName } from './std-signatures.mts';
+import { unifyTypeParameters } from './unify.mts';
 
 /**
  * proposal-runtime-types #sec-structural-identity and #sec-subtyping-and-assignability
@@ -211,7 +214,26 @@ export function SameMetadata(a: unknown, b: unknown): boolean {
  * recur through it.
  */
 export function SameType(s: TypeRecord, t: TypeRecord): boolean {
-  return IsSubtype(s, t, []) && IsSubtype(t, s, []);
+  return withArgumentsOf(false, () => IsSubtype(s, t, []) && IsSubtype(t, s, []));
+}
+
+/**
+ * #sec-isassignable: whether an `any` in a type argument or a member fits both ways,
+ * as a whole type that is `any` does. It does so in a question of assignability, at
+ * every depth. In subtyping, and so in the sameness of two types, `any` is the widest
+ * type and no more.
+ */
+let anyArgumentFits = false;
+/** How the applications of a declaration compare in one parameter. _Discarded_: a type that a `void` there asks nothing of, as the completion of an iterator. */
+export interface VarianceOf { readonly Variance?: 'covariant' | 'contravariant' | string, readonly Discarded?: boolean }
+function withArgumentsOf<T>(assignability: boolean, ask: () => T): T {
+  const outer = anyArgumentFits;
+  anyArgumentFits = assignability;
+  try {
+    return ask();
+  } finally {
+    anyArgumentFits = outer;
+  }
 }
 
 /**
@@ -267,13 +289,56 @@ function sameDefault(a: unknown, b: unknown): boolean {
   return false;
 }
 
+/** Whether two types are one Type Object. There, a type that names a class by its declaration is none that names the class itself. */
+export function SameTypeObject(s: TypeRecord, t: TypeRecord): boolean {
+  classesThemselves = true;
+  try {
+    return SameTypeStructural(s, t);
+  } finally {
+    classesThemselves = false;
+  }
+}
+
+let classesThemselves = false;
+type NominalType = Extract<TypeRecord, { Kind: 'nominal' }>;
+/** Whether a declaration is one of the top level of its source text, which binds it once. */
+const isBoundOnce = (declaration: ParseNode): boolean => {
+  let at = declaration.parent;
+  while (at && ['ExportDeclaration', 'ModuleBody', 'ScriptBody'].includes(at.type)) at = at.parent;
+  return at?.type === 'Module' || at?.type === 'Script';
+};
+/**
+ * #sec-dependent-result-instantiation: whether two types name one class or interface.
+ * A type that was worked out names a class that can be made more than once by its
+ * declaration and by what the type parameters around it are bound to.
+ * #sec-interface-declaration-identity: the checker describes an interface that isn't
+ * bound yet, and what a module that has run exports holds the bound one. Those are
+ * one where the declaration is bound once.
+ */
+function sameDeclaration(s: NominalType, t: NominalType, assumptions: readonly Assumption[]): boolean {
+  if (s.Declaration !== t.Declaration || (classesThemselves && s.ByDeclaration !== t.ByDeclaration)) return false;
+  const byDeclaration = !classesThemselves && (s.ByDeclaration || t.ByDeclaration);
+  if (!byDeclaration) {
+    return s.DeclarationIdentity === t.DeclarationIdentity
+      || (!sameRecords && !classesThemselves && (!s.DeclarationIdentity || !t.DeclarationIdentity) && s.Declaration.type === 'InterfaceDeclaration' && isBoundOnce(s.Declaration as ParseNode));
+  }
+  const wanted = (t.CapturedBindings?.length ? t : s).CapturedBindings ?? [];
+  const other = CapturedTypesOf(t.CapturedBindings?.length ? s : t, wanted);
+  return wanted.every((capture, index) => IsOpenCapture(capture.Type) || IsOpenCapture(other[index]) || SameTypeWithAssumptions(capture.Type, other[index]!, assumptions));
+}
+
+/** Set while the question is whether one record can stand for another. There, one that describes an interface is none that holds the evaluated one. */
+let sameRecords = false;
 export function SameTypeStructural(s: TypeRecord, t: TypeRecord): boolean {
   const outer = structuralOnly;
+  const outerRecords = sameRecords;
   structuralOnly = true;
+  sameRecords = true;
   try {
     return SameTypeWithAssumptions(s, t, []);
   } finally {
     structuralOnly = outer;
+    sameRecords = outerRecords;
   }
 }
 
@@ -355,6 +420,32 @@ export function SameTuplePositions(s: TypeRecord & { Kind: 'tuple' }, t: TypeRec
   return positions === undefined || TuplePositionsAre(positions, t);
 }
 
+/**
+ * Whether two literal types are one enumerator. Until its enum is evaluated the
+ * checker has the value as it is written, and from then on at the type that
+ * underlies the enum (#sec-enums).
+ */
+function sameEnumerator(s: Extract<TypeRecord, { Kind: 'literal' }>, t: Extract<TypeRecord, { Kind: 'literal' }>): boolean {
+  if (s.Base.Kind !== 'nominal' || t.Base.Kind !== 'nominal' || !s.Base.EnumMembers || s.Base.Declaration !== t.Base.Declaration) return false;
+  const [x, y] = [exactNumericValue(s.Value), exactNumericValue(t.Value)];
+  return x !== undefined && y !== undefined && exactNumericEquals(x, y);
+}
+
+/**
+ * What one question has found of the types within its own, for each way of
+ * asking. `type B = { l: A | null, r: A | null }` and the types over it would
+ * ask of each part again and again otherwise, four times as often with each.
+ * A yes that rests on an assumption (#sec-sametypewithassumptions) goes with
+ * the pair that was assumed, and nothing is kept where two signatures are read
+ * with their type parameters taken for each other.
+ */
+const answers: (Map<TypeRecord, Map<TypeRecord, boolean>> | undefined)[] = [];
+const agreements: [Map<TypeRecord, boolean>, TypeRecord][] = [];
+let askedWithin = 0;
+const forgetAgreements = (since: number): void => {
+  for (const [of, other] of agreements.splice(since)) of.delete(other);
+};
+
 /** #sec-sametypewithassumptions */
 export function SameTypeWithAssumptions(s: TypeRecord, t: TypeRecord, assumptions: readonly Assumption[]): boolean {
   if (s === t) {
@@ -363,6 +454,30 @@ export function SameTypeWithAssumptions(s: TypeRecord, t: TypeRecord, assumption
   if (assumed(assumptions, s, t)) {
     return true;
   }
+  if (s.Kind === 'primitive' || t.Kind === 'primitive' || assumptions.some(({ First }) => First.Kind === 'parameter')) return compareTypes(s, t, assumptions);
+  const way = (structuralOnly ? 1 : 0) + (anyArgumentFits ? 2 : 0) + (classesThemselves ? 4 : 0) + (sameRecords ? 8 : 0);
+  const known = answers[way]?.get(s)?.get(t);
+  if (known !== undefined) return known;
+  const mark = agreements.length;
+  askedWithin += 1;
+  try {
+    const same = compareTypes(s, t, assumptions);
+    if (!same) forgetAgreements(mark);
+    if (askedWithin > 1) {
+      const found = answers[way] ??= new Map();
+      let of = found.get(s);
+      if (!of) found.set(s, of = new Map());
+      of.set(t, same);
+      if (same) agreements.push([of, t]);
+    }
+    return same;
+  } finally {
+    askedWithin -= 1;
+    if (askedWithin === 0) answers.length = agreements.length = 0;
+  }
+}
+
+function compareTypes(s: TypeRecord, t: TypeRecord, assumptions: readonly Assumption[]): boolean {
   // A literal refines its base and a parameterized type its [[Base]]; the
   // refinement steps of the specification fold those subtype paths in here.
   if (!structuralOnly && s.Kind === 'literal' && t.Kind !== 'literal') {
@@ -446,13 +561,10 @@ export function SameTypeWithAssumptions(s: TypeRecord, t: TypeRecord, assumption
     return element !== undefined && typeof element !== 'number'
       && (element.Kind === 'any' || SameType(element, { Kind: 'primitive', Name: 'string', Arguments: [] } as unknown as TypeRecord));
   }
-  // An argument of `any` asks nothing of its position: `Iterable.<any>`, which
-  // is also what the bare name `Iterable` means in an annotation, is every
-  // iterable. The structural form cannot say that, since `any` sits inside the
-  // result of a method there, so where the target has such an argument the
-  // source is compared by the protocol application it declares instead.
-  if (!structuralOnly && protocolNameOf(t) !== undefined && t.Kind === 'nominal'
-      && t.Arguments.some((argument) => typeof argument !== 'number' && argument.Kind === 'any')) {
+  // A built-in declares the protocols that it implements (#sec-iteration-types),
+  // and an application of one is compared by its declared variance: a
+  // `Set.<Circle>` is an `Iterable.<Shape>`, and every iterable an `Iterable.<any>`.
+  if (!structuralOnly && protocolNameOf(t) !== undefined && t.Kind === 'nominal') {
     const stringType = { Kind: 'primitive', Name: 'string', Arguments: [] } as unknown as TypeRecord;
     const iterableOf = (element: TypeRecord): TypeRecord[] => {
       const record = protocolInterfaceRecord('Iterable', [element]);
@@ -607,7 +719,7 @@ export function SameTypeWithAssumptions(s: TypeRecord, t: TypeRecord, assumption
     case 'primitive':
       return t.Kind === 'primitive' && s.Name === t.Name && SameArgumentList(s.Arguments, t.Arguments, next);
     case 'literal':
-      return t.Kind === 'literal' && SameValue(s.Value, t.Value) && SameTypeWithAssumptions(s.Base, t.Base, next);
+      return t.Kind === 'literal' && (SameValue(s.Value, t.Value) || sameEnumerator(s, t)) && SameTypeWithAssumptions(s.Base, t.Base, next);
     case 'parameterized':
       return t.Kind === 'parameterized' && SameMetadata(NormalizeMetadataRecord(s.Metadata), NormalizeMetadataRecord(t.Metadata)) && SameTypeWithAssumptions(s.Base, t.Base, next);
     case 'nominal':
@@ -617,11 +729,10 @@ export function SameTypeWithAssumptions(s: TypeRecord, t: TypeRecord, assumption
       if (s.LibraryName !== undefined || (t.Kind === 'nominal' && t.LibraryName !== undefined)) {
         return t.Kind === 'nominal' && s.LibraryName === t.LibraryName && SameArgumentList(s.Arguments, t.Arguments, next);
       }
-      return t.Kind === 'nominal' && s.Declaration === t.Declaration
-        && s.DeclarationIdentity === t.DeclarationIdentity && SameArgumentList(s.Arguments, t.Arguments, next)
+      return t.Kind === 'nominal' && sameDeclaration(s, t, next) && SameArgumentList(s.Arguments, t.Arguments, next)
         // Distinct open member environments must not collapse an inference
         // join. Evaluated nominal identity remains DeclarationIdentity.
-        && (!s.CapturedBindings?.length || !t.CapturedBindings?.length
+        && (s.ByDeclaration || t.ByDeclaration || !s.CapturedBindings?.length || !t.CapturedBindings?.length
           || s.CapturedBindings.length === t.CapturedBindings.length
             && s.CapturedBindings.every((capture, index) => capture.Declaration === t.CapturedBindings![index].Declaration
               && SameTypeWithAssumptions(capture.Type, t.CapturedBindings![index].Type, next)));
@@ -1079,13 +1190,13 @@ function InterfaceStructureOf(t: TypeRecord): TypeRecord | undefined {
 /** Extra receiving evidence for a class value at an object-member interface.
  * Keep nominal subtyping and writable-location compatibility independent. */
 export function ClassValueFitsInterface(source: TypeRecord, target: TypeRecord,
-  describe?: (type: TypeRecord) => TypeRecord | null): boolean {
+  describe?: (type: TypeRecord) => TypeRecord | null, assumptions: readonly Assumption[] = []): boolean {
   if (source.Kind !== 'nominal' || source.LibraryName !== undefined
       || (source.Declaration.type !== 'ClassDeclaration' && source.Declaration.type !== 'ClassExpression')) return false;
-  if (target.Kind === 'union') return target.Members.some((member) => ClassValueFitsInterface(source, member, describe));
+  if (target.Kind === 'union') return target.Members.some((member) => ClassValueFitsInterface(source, member, describe, assumptions));
   if (target.Kind === 'intersection') {
-    return target.Members.some((member) => ClassValueFitsInterface(source, member, describe))
-      && target.Members.every((member) => IsSubtype(source, member, []) || ClassValueFitsInterface(source, member, describe));
+    return target.Members.some((member) => ClassValueFitsInterface(source, member, describe, assumptions))
+      && target.Members.every((member) => IsSubtype(source, member, assumptions) || ClassValueFitsInterface(source, member, describe, assumptions));
   }
   if (target.Kind !== 'nominal') return false;
   const required = InterfaceStructureOf(target);
@@ -1095,8 +1206,16 @@ export function ClassValueFitsInterface(source: TypeRecord, target: TypeRecord,
   if (shape?.Kind !== 'object' || contract?.Kind !== 'object') return false;
   const members = shape.Properties.some((property) => property.protected || property.lookupOnly)
     ? { ...shape, Properties: shape.Properties.filter((property) => !property.protected && !property.lookupOnly) } : shape;
-  return IsSubtype(members, contract, []);
+  return IsSubtype(members, contract, [...assumptions, { First: source, Second: target }]);
 }
+
+/**
+ * #sec-issignaturesubtype: what a call passes and returns is received by value,
+ * where an interface takes an instance of a class for its members
+ * (#sec-interfaces-semantics).
+ */
+const receivesValueOf = (s: TypeRecord, t: TypeRecord, assumptions: readonly Assumption[]): boolean => IsSubtype(s, t, assumptions)
+  || (s.Kind === 'union' ? s.Members : [s]).every((member) => IsSubtype(member, t, assumptions) || ClassValueFitsInterface(member, t, undefined, assumptions));
 
 /** A literal type whose value is a Number, which a complex position may lift. */
 function isNumericLiteralRecord(s: TypeRecord & { Kind: 'literal' }): boolean {
@@ -1228,6 +1347,14 @@ function ReachedByRefined(refined: TypeRecord, t: TypeRecord): TypeRecord | unde
 }
 
 export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly Assumption[]): boolean {
+  const mark = agreements.length;
+  const is = isSubtypeOf(s, t, assumptions);
+  if (!is) forgetAgreements(mark);
+  return is;
+}
+
+function isSubtypeOf(s: TypeRecord, t: TypeRecord, assumptions: readonly Assumption[]): boolean {
+  if (s === unknownType || t === unknownType) return true;
   if (t?.Kind === 'family-pattern') return matchesFamilyPattern(s, t, SameTypeStructural);
   // A family bound (`extends uint`) admits every member of its family.
   if (IsFamilyRecord(t)) {
@@ -1301,6 +1428,14 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
       && libraryExtends(s.LibraryName, t.LibraryName)) {
     return true;
   }
+  // #sec-ranges: each shape of range implements `RangeBounds`, an interface that
+  // only reads the endpoints of a range.
+  if (s.Kind === 'nominal' && t.Kind === 'nominal' && t.LibraryName === 'RangeBounds' && isRangeFamilyName(s.LibraryName)) {
+    const [from] = s.Arguments;
+    const [to] = t.Arguments;
+    return typeof from !== 'object' || typeof to !== 'object' || (anyArgumentFits && from.Kind === 'any')
+      || IsSubtype(from, to, [...assumptions, { First: s, Second: t }]);
+  }
   // Two declarations compared inside their own comparison, each time at
   // arguments no smaller than before, are a proof that does not close: the
   // members of `A.<[].<T>>` against those of `B.<[].<T>>` ask for
@@ -1341,8 +1476,8 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
   if (s.Kind === 'union') {
     return s.Members.every((m) => IsSubtype(m, t, next));
   }
-  // #sec-narrowing-flow: a tuple that a test narrowed is still of the type it is declared with.
-  if (s.Kind === 'tuple' && s.declared && IsSubtype(s.declared, t, next)) {
+  // #sec-narrowing-flow: a sequence of whose elements a test found more is still of the type it is declared with.
+  if ((s.Kind === 'tuple' || s.Kind === 'array') && s.declared && IsSubtype(s.declared, t, next)) {
     return true;
   }
   // #sec-where-clauses: a refinement is a subtype of the type it refines.
@@ -1517,8 +1652,7 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
   const sameFamily = t.Kind === 'nominal' && s.Kind === 'nominal'
     && (t.LibraryName !== undefined
       ? (t.LibraryName === s.LibraryName && COLLECTION_LIBRARY_NAMES.has(t.LibraryName))
-      : (s.LibraryName === undefined && t.Declaration !== undefined && t.Declaration === s.Declaration
-        && t.DeclarationIdentity === s.DeclarationIdentity));
+      : (s.LibraryName === undefined && t.Declaration !== undefined && sameDeclaration(s, t, next)));
   if (sameFamily && t.Kind === 'nominal' && s.Kind === 'nominal'
       && t.Arguments.length > 0 && t.Arguments.length === s.Arguments.length
       && t.Arguments.some((a) => typeof a !== 'number' && (a as TypeRecord).Kind === 'any')) {
@@ -1697,7 +1831,8 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
     }
     const sourceClassShape = ClassShapeOf(s);
     if (sourceClassShape && t.Kind === 'object') {
-      return IsSubtype(sourceClassShape, t, next);
+      const { Declaration, Arguments } = s as Extract<TypeRecord, { Kind: 'nominal' }>;
+      return IsSubtype(SubstituteTypeArguments(sourceClassShape, Declaration, Arguments), t, next);
     }
     // Interface to interface, where neither refines the other: both have a
     // structural form, so the question is width subtyping between them.
@@ -1863,7 +1998,7 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
           && tn.Arguments.length === 0) {
         return true;
       }
-      if (s.Declaration === tn.Declaration && s.DeclarationIdentity === tn.DeclarationIdentity
+      if (s.LibraryName === tn.LibraryName && sameDeclaration(s, tn, next)
         && s.Arguments.length === tn.Arguments.length
         && s.Arguments.length > 0) {
         // A LIBRARY type has no Declaration to carry a variance annotation - it
@@ -1875,47 +2010,24 @@ export function IsSubtype(s: TypeRecord, t: TypeRecord, assumptions: readonly As
         // from is a HANDLER'S PARAMETER". So the mutable-container hazard that
         // makes `Map`'s parameters invariant does not arise, and `Map` is
         // deliberately absent from this table.
-        const libraryVariance: Record<string, readonly string[]> = { Promise: ['covariant', 'covariant'] };
-        const declaredLibrary = s.LibraryName ? libraryVariance[s.LibraryName] : undefined;
-        const params = declaredLibrary
-          ? declaredLibrary.map((v) => ({ Variance: v }))
-          : (s.Declaration as { TypeParameters?: { TypeParameterList?: readonly { Variance?: string }[] } } | undefined)
-            ?.TypeParameters?.TypeParameterList;
+        //
+        // The iteration types declare theirs with their parameters (#sec-iteration-types).
+        const params: readonly VarianceOf[] | undefined = s.LibraryName === 'Promise' ? [{ Variance: 'covariant' }, { Variance: 'covariant' }]
+          : (s.LibraryName && IterationVariance(s.LibraryName))
+            || (s.Declaration as { TypeParameters?: { TypeParameterList?: readonly VarianceOf[] } } | undefined)?.TypeParameters?.TypeParameterList;
         if (params?.some((p) => p.Variance !== undefined)) {
           return s.Arguments.every((sa, i) => {
             const ta = tn.Arguments[i] as TypeRecord;
-            const variance = params[i]?.Variance;
-            // #sec-generic-variance: a position declared covariant admits an
-            // argument the position's own type is ASSIGNABLE FROM, not merely a
-            // subtype of.
-            //
-            // The two differ for `any`, which is assignable both ways while
-            // being a subtype only upward. Read by `IsSubtype` alone, the same
-            // pair answered one way at the top level - `let e: Error = a` for an
-            // `any` a is admitted - and another one position in, which is one
-            // relation asked two ways.
-            //
-            // It matters because it is unavoidable: every promise method
-            // rejects with `any` ("the reject type is never inferred: anything
-            // may throw"), so `let q: Promise.<uint8, Error> = p.then(f)` was
-            // unwritable under invariance AND under covariance until this.
-            //
-            // An INVARIANT parameter is untouched, which is what a mutable
-            // container has: `Map.<string, uint8>` remains usable as no other
-            // instantiation, `Map.<string, any>` included.
-            //
-            // `IsAssignable` is `IsSubtype` plus the `any` rule, and cannot be
-            // called here because it discards the assumption set a recursive
-            // comparison needs; the rule is applied directly instead.
-            const assignable = (from: TypeRecord, to: TypeRecord): boolean => (
-              from.Kind === 'any' || to.Kind === 'any' || IsSubtype(from, to, next)
-            );
-            if (variance === 'covariant') {
-              return assignable(sa as TypeRecord, ta);
-            }
-            if (variance === 'contravariant') {
-              return assignable(ta, sa as TypeRecord);
-            }
+            const { Variance: variance, Discarded: discarded } = params[i] ?? {};
+            // In a question of assignability an `any` fits both ways here as it
+            // does as a whole type (#sec-isassignable). Every promise method
+            // rejects with `any`, since anything may throw, and has to fit a
+            // `Promise.<uint8, Error>`. An invariant parameter, as a mutable
+            // container has, is compared exactly.
+            const fits = (from: TypeRecord, to: TypeRecord): boolean => (anyArgumentFits && (from.Kind === 'any' || to.Kind === 'any'))
+              || (to.Kind === 'void' && discarded === true) || IsSubtype(from, to, next);
+            if (variance === 'covariant') return fits(sa as TypeRecord, ta);
+            if (variance === 'contravariant') return fits(ta, sa as TypeRecord);
             return SameTypeWithAssumptions(sa as TypeRecord, ta, next);
           });
         }
@@ -1983,16 +2095,17 @@ export function IsObjectSubtype(s: Extract<TypeRecord, { Kind: 'object' }>, t: E
       if (sp.readonly) {
         return false;
       }
-      // ~any~ satisfies an invariant position from either side. The clause's
-      // soundness argument is that a write through the wider view puts a value
-      // in the slot that the narrower view's readers do not expect - and that
-      // argument does not apply to a member whose type is ~any~, which is the
-      // program saying it has opted out of the check for that member. Requiring
-      // identity there would make the escape hatch unusable in any writable
-      // position, which is not what "a writable member is invariant" is for.
-      if (sp.type.Kind === 'any' || tp.type.Kind === 'any') {
+      // A member of ~any~ admits every type, as an element of a `[].<any>` does:
+      // a store through the wider view is checked against the type that the
+      // object has for the member. The other way round it fits in a question of
+      // assignability alone (#sec-isassignable), so `{ x: any }` and
+      // `{ x: uint8 }` are two types.
+      if (tp.type.Kind === 'any' || sp.type === unknownType || (anyArgumentFits && sp.type.Kind === 'any')) {
         return true;
       }
+      // A field without an annotation takes every store, so only what its
+      // initializer puts there can be wrong for the target.
+      if (sp.fromInitializer) return read(sp.key, sp.type, tp.type);
       if (SameTypeStrict(sp.type, tp.type, assumptions)) {
         return true;
       }
@@ -2165,7 +2278,7 @@ export function matchTypeStructurally(pattern: TypeRecord, target: TypeRecord, b
     }
     case 'nominal': {
       const tn = target as typeof pattern;
-      return pattern.Declaration === tn.Declaration && pattern.DeclarationIdentity === tn.DeclarationIdentity
+      return sameDeclaration(pattern, tn, [])
         && pattern.Arguments.length === tn.Arguments.length
         && pattern.Arguments.every((a, i) => {
           const b = tn.Arguments[i]!;
@@ -2233,15 +2346,12 @@ export function InferSignatureInstantiation(sg: SignatureRecord, tg: SignatureRe
   assumptions: readonly Assumption[] = [], preserveReferences = true): Map<string, TypeRecord> | undefined {
   const sTP = sg.TypeParameters ?? [];
   if (!sTP.length || tg.TypeParameters?.length) return undefined;
-  if (sg.Parameters.length !== tg.Parameters.length) {
-    return undefined;
-  }
   const bindings = new Map<TypeRecord, TypeRecord>();
-  for (let j = 0; j < sg.Parameters.length; j += 1) {
-    if (!matchTypeStructurally(sg.Parameters[j]!.Type, tg.Parameters[j]!.Type, bindings)) {
-      return undefined;
-    }
-  }
+  // The arguments that the position passes bind the parameters which take them.
+  // A function ignores an argument that it declares no parameter for.
+  const supplied = expandTupleRests(tg.Parameters);
+  const elementOf = (parameter: ParameterRecord): TypeRecord => (parameter.Rest && parameter.Type.Kind === 'array' ? parameter.Type.Element : parameter.Type);
+  const names = new Set(sTP.map(({ Name }) => Name));
   const byName = new Map<string, TypeRecord>();
   const collectBindings = (): boolean => {
     for (const [pattern, bound] of bindings) {
@@ -2252,6 +2362,21 @@ export function InferSignatureInstantiation(sg: SignatureRecord, tg: SignatureRe
     }
     return true;
   };
+  for (const [j, parameter] of sg.Parameters.entries()) {
+    const given = supplied[j] ?? (supplied.at(-1)?.Rest ? supplied.at(-1) : undefined);
+    if (!given) break;
+    const passed = parameter.Rest && !given.Rest ? supplied.slice(j) : [given];
+    const known = new Map(bindings);
+    const matched = !!parameter.Rest === !!given.Rest ? matchTypeStructurally(parameter.Type, given.Type, bindings)
+      : passed.every((argument) => matchTypeStructurally(elementOf(parameter), elementOf(argument), bindings));
+    if (matched) continue;
+    // A parameter that is a union, or that takes its argument for its members,
+    // is bound as in a call. What it then takes is compared below.
+    bindings.clear();
+    known.forEach((bound, pattern) => bindings.set(pattern, bound));
+    if (!collectBindings()) return undefined;
+    unifyTypeParameters(passed.map(() => ({ Type: elementOf(parameter) })), passed.map(elementOf), names, byName);
+  }
   if (!collectBindings()) return undefined;
   const declarations = sTP.map((parameter) => parameter.Declaration);
   const sourceResult = substituteFreeTypeParameters(signatureResult(sg), byName, declarations);
@@ -2264,7 +2389,7 @@ export function InferSignatureInstantiation(sg: SignatureRecord, tg: SignatureRe
   if (!collectBindings()) return undefined;
   // Inference does not discharge bounds, including dependent constraints.
   for (const u of sTP) {
-    const bound = u.Parameter ? bindings.get(u.Parameter) : byName.get(u.Name);
+    const bound = (u.Parameter && bindings.get(u.Parameter)) ?? byName.get(u.Name);
     if (!bound) return undefined;
     if (u.Constraint) {
       const constraint = substituteFreeTypeParameters(u.Constraint, byName, declarations)!;
@@ -2592,7 +2717,7 @@ function IsSignatureSubtypeCore(sgIn: SignatureRecord, tgIn: SignatureRecord, as
       }
       return sg.Parameters.every((sp, i) => sp.Rest === tg.Parameters[i].Rest
         && receives(tg.Parameters[i], sp))
-        && (!sg.Return || returnRequiredOfNothing(tg.Return) || IsSubtype(sg.Return, tg.Return!, assumptions));
+        && (!sg.Return || returnRequiredOfNothing(tg.Return) || receivesValueOf(sg.Return, tg.Return!, assumptions));
     }
     // Where the SOURCE has several rests and the target supplies a finite list,
     // the exact question is whether some assignment of that list to the source's
@@ -2605,7 +2730,7 @@ function IsSignatureSubtypeCore(sgIn: SignatureRecord, tgIn: SignatureRecord, as
       if (assigned === 'unmatched') {
         return false;
       }
-      return !sg.Return || returnRequiredOfNothing(tg.Return) || IsSubtype(sg.Return, tg.Return!, assumptions);
+      return !sg.Return || returnRequiredOfNothing(tg.Return) || receivesValueOf(sg.Return, tg.Return!, assumptions);
     }
     // Equal parameter contracts admit the same argument sequences, including a
     // rest before a fixed tail. Parameter indices are not argument positions
@@ -2667,7 +2792,7 @@ function IsSignatureSubtypeCore(sgIn: SignatureRecord, tgIn: SignatureRecord, as
       if (returnRequiredOfNothing(tg.Return)) {
         return true;
       }
-      return IsSubtype(sg.Return, tg.Return, assumptions);
+      return receivesValueOf(sg.Return, tg.Return, assumptions);
     }
     return true;
 }
@@ -2708,7 +2833,7 @@ function parameterAccepts(target: TypeRecord, source: TypeRecord, assumptions: r
   if (target.Kind === 'any' || source.Kind === 'any') {
     return true;
   }
-  return IsSubtype(target, source, assumptions);
+  return receivesValueOf(target, source, assumptions);
 }
 
 export function IsAssignable(s: TypeRecord, t: TypeRecord): boolean {
@@ -2750,7 +2875,7 @@ export function IsAssignable(s: TypeRecord, t: TypeRecord): boolean {
     }
     return t.Name === 'plain' ? IsPlainData(s) : IsValueType(s);
   }
-  return IsSubtype(s, t, []);
+  return withArgumentsOf(true, () => IsSubtype(s, t, []));
 }
 
 /**
@@ -2893,16 +3018,16 @@ function areDisjoint(s: TypeRecord, t: TypeRecord, active: readonly Assumption[]
   if (sPrim.Kind === 'primitive' && tPrim.Kind === 'primitive') {
     return !SameType(sPrim, tPrim);
   }
-  // An ENUM against a primitive is decided by its UNDERLYING type: `E === s`
+  // An ENUM against another type is decided by its UNDERLYING type: `E === s`
   // for a string is disjoint because no value of `E` is a string, and
   // `E === n` for a numeric type is not, the two being able to hold the same
-  // number.
+  // number. Nor is an instance of a class a value of an enum over a primitive.
   const sUnder = enumUnderlying(sPrim);
   const tUnder = enumUnderlying(tPrim);
-  if (sUnder && tPrim.Kind === 'primitive') {
+  if (sUnder && !tUnder) {
     return areDisjoint(sUnder, tPrim, next);
   }
-  if (tUnder && sPrim.Kind === 'primitive') {
+  if (tUnder && !sUnder) {
     return areDisjoint(sPrim, tUnder, next);
   }
   if (sPrim.Kind === 'primitive' && isObjectLike(tPrim)) {

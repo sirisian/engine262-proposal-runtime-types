@@ -15,6 +15,7 @@ import {
   Q, X, type ValueCompletion, type ValueEvaluator,
 } from '../completion.mts';
 import { __ts_cast__ } from '../utils/language.mts';
+import { SearchMiss } from '../type-system/searches.mts';
 import { bootstrapPrototype } from './bootstrap.mts';
 import { CreateRegExpStringIterator } from './RegExpStringIteratorPrototype.mts';
 import { isRegExpObject, type RegExpObject } from './RegExp.mts';
@@ -569,7 +570,7 @@ function* RegExpProto_search([string = Value.undefined]: Arguments, { thisValue 
   }
 
   if (result instanceof NullValue) {
-    return F(-1);
+    return SearchMiss();
   }
 
   return Q(yield* Get(result, Value('index')));

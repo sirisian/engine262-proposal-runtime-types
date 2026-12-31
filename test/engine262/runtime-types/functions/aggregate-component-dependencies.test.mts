@@ -50,7 +50,7 @@ function fixture() {
   setSurroundingAgent(agent);
   const realm = new ManagedRealm();
   const producer = EnsureCompletion(realm.evaluateScriptSkipDebugger(
-    'function make(){value class P{tag:string="p";constructor(v:string){}}return()=>{const p:P="x";return p;};}make();',
+    'value class P{tag:string="p";constructor(v:string){}}function make(){return()=>{const p:P="x";return p;};}make();',
   ));
   expect(producer.Type).toBe('normal');
   const pop = realm.pushTopContext();

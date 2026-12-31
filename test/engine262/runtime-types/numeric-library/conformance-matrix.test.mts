@@ -253,10 +253,10 @@ test('a function with no numeric parameter is NOT overloaded, and untyped code i
   expect(evaluated('let n = Number("65"); String((65 := uint16) === n);')).toBe('false');
   // parseInt and parseFloat are excluded by the same rule, and by name.
   expect(evaluated('String(parseInt("42px") === 42) + "/" + String(parseFloat("1.5x") === 1.5);')).toBe('true/true');
-  // What IS overloaded dispatches on an argument: Math's rows, and an array's
-  // length, which is typed only for a TYPED array.
+  // What IS overloaded dispatches on an argument, as Math's rows do. The length
+  // of an array is a Number, whatever its element type is (#sec-array-length).
   expect(evaluated('String(Math.abs((5 := int32)) is int32);')).toBe('true');
-  expect(evaluated('let a: [].<uint8> = [1]; const b = [1]; String(a.length is uint64) + "/" + String(b.length is uint64);')).toBe('true/false');
+  expect(evaluated('let a: [].<uint8> = [1]; const b = [1]; String(a.length is number) + "/" + String(b.length is number) + "/" + String(a.length === b.length);')).toBe('true/true/true');
 });
 
 test('inventory: the complex Math additions exist and answer their own family', () => {

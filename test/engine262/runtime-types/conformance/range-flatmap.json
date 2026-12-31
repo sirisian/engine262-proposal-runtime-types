@@ -1108,10 +1108,10 @@
       ]
     },
     {
-      "name": "callback index uses uint64",
+      "name": "callback index is a Number",
       "steps": [
         {
-          "source": "const r:ClosedRange.<uint8>=1..=2;const it=r.flatMap((v,i)=>{const vv:any=v;const ii:any=i;if(!(vv is uint8)||!(ii is uint64))throw new Error(\"context\");return [i];});const xs=it.toArray();if(xs[0]!==0||xs[1]!==1)throw new Error(\"index\");\"ok\";",
+          "source": "const r:ClosedRange.<uint8>=1..=2;const it=r.flatMap((v,i)=>{const vv:any=v;const ii:any=i;if(!(vv is uint8)||!(ii is number))throw new Error(\"context\");return [i];});const xs=it.toArray();if(xs[0]!==0||xs[1]!==1)throw new Error(\"index\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

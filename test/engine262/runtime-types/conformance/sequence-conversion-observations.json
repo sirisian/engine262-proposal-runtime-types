@@ -830,7 +830,7 @@
       "name": "implicit array-like fallback retains rejected source [uint8]",
       "steps": [
         {
-          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}let reads=0,lengths=0;const raw:any={get length(){lengths++;return 1;},get 0(){reads++;return reads===1?1:uint8(2);}};const e=attempt(()=>{const t:[uint8]=raw;});e+\"/\"+lengths+\"/\"+reads;",
+          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}let reads=0,lengths=0;const raw:any={get length(){lengths++;return 1;},get 0(){reads++;return reads===1?Number(1):uint8(2);}};const e=attempt(()=>{const t:[uint8]=raw;});e+\"/\"+lengths+\"/\"+reads;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -844,7 +844,7 @@
       "name": "implicit array-like fallback retains rejected source [].<uint8>",
       "steps": [
         {
-          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}let reads=0,lengths=0;const raw:any={get length(){lengths++;return 1;},get 0(){reads++;return reads===1?1:uint8(2);}};const e=attempt(()=>{const t:[].<uint8>=raw;});e+\"/\"+lengths+\"/\"+reads;",
+          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}let reads=0,lengths=0;const raw:any={get length(){lengths++;return 1;},get 0(){reads++;return reads===1?Number(1):uint8(2);}};const e=attempt(()=>{const t:[].<uint8>=raw;});e+\"/\"+lengths+\"/\"+reads;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -858,7 +858,7 @@
       "name": "explicit array-like fallback retains rejected source [uint8]",
       "steps": [
         {
-          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}let reads=0,lengths=0;const raw:any={get length(){lengths++;return 1;},get 0(){reads++;return reads===1?1:uint8(2);}};const e=attempt(()=>{const t=(raw:=[uint8]);});e+\"/\"+lengths+\"/\"+reads;",
+          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}let reads=0,lengths=0;const raw:any={get length(){lengths++;return 1;},get 0(){reads++;return reads===1?Number(1):uint8(2);}};const e=attempt(()=>{const t=(raw:=[uint8]);});e+\"/\"+lengths+\"/\"+reads;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -872,7 +872,7 @@
       "name": "explicit array-like fallback retains rejected source [].<uint8>",
       "steps": [
         {
-          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}let reads=0,lengths=0;const raw:any={get length(){lengths++;return 1;},get 0(){reads++;return reads===1?1:uint8(2);}};const e=attempt(()=>{const t=(raw:=[].<uint8>);});e+\"/\"+lengths+\"/\"+reads;",
+          "source": "function attempt(f:any){try{f();return \"ok\";}catch(e){return e.name;}}let reads=0,lengths=0;const raw:any={get length(){lengths++;return 1;},get 0(){reads++;return reads===1?Number(1):uint8(2);}};const e=attempt(()=>{const t=(raw:=[].<uint8>);});e+\"/\"+lengths+\"/\"+reads;",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

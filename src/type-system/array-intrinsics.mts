@@ -6,6 +6,8 @@ import { AddWrittenNames, EffectFreeConstruction, IsDeclaredEnumeratorRead, IsDi
 const searchMethods = new Set(['includes', 'indexOf', 'lastIndexOf']);
 const methods = new Set([...searchMethods, 'with', 'toSpliced', 'sort', 'toSorted', 'reduce', 'reduceRight', 'slice', 'filter', 'map', 'flatMap', 'forEach', 'toReversed', 'splice', 'concat', 'push', 'pop', 'shift', 'unshift', 'reverse', 'copyWithin', 'fill']);
 const storeMethods = new Set(['push', 'unshift', 'splice', 'fill', 'with', 'toSpliced']);
+// The other methods whose signatures come from the receiver's type.
+const typedMethods = new Set([...methods, 'at', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex', 'some', 'reserve', 'shrinkToFit', 'subarray', 'window']);
 const inputs = new WeakSet<Value>();
 export function IsArrayStoreMethod(name: string): boolean {
   return storeMethods.has(name);
@@ -27,12 +29,37 @@ export function IsDefaultArraySpeciesFunction(realm: Realm, fn: Value): boolean 
 
 /** Record identities before user code can replace any Array method. */
 export function RememberArrayIntrinsics(realm: Realm, prototype: ObjectValue): void {
-  const original = new Map([...methods].map((name) => [name, intrinsicData(prototype, Value(name))!]));
+  const original = new Map([...typedMethods].map((name) => [name, intrinsicData(prototype, Value(name))!]));
   originals.set(realm, original);
   for (const name of [...storeMethods, ...searchMethods]) inputs.add(original.get(name)!);
   const constructor = realm.Intrinsics['%Array%'];
   const descriptor = constructor?.properties.get(wellKnownSymbols.species);
   if (descriptor) species.set(realm, descriptor);
+}
+
+/** Whether the realm's array prototypes hold the original of a method while a source text is checked. */
+export function ArrayMethodIsOriginal(realm: Realm, name: string): boolean {
+  const original = originals.get(realm)?.get(name);
+  if (!original) return true;
+  return intrinsicData(realm.Intrinsics['%Array.prototype%'], Value(name)) === original && !realm.Intrinsics['%TypedArrayLike.prototype%'].properties.has(Value(name))
+    && (!IsArraySearchMethod(name) || [realm.Intrinsics['%Span.prototype%'], realm.Intrinsics['%ReadonlySpan.prototype%']].every((window) => intrinsicData(window, Value(name)) === original));
+}
+
+const iteration = new WeakMap<Realm, readonly (readonly [ObjectValue, Value, Value | undefined])[]>();
+
+/** Record how the built-in iterables are iterated, before user code can replace that. */
+export function RememberIterationIntrinsics(realm: Realm): void {
+  const { Intrinsics: intrinsics } = realm;
+  iteration.set(realm, [
+    ...[intrinsics['%Array.prototype%'], intrinsics['%String.prototype%'], intrinsics['%Map.prototype%'], intrinsics['%Set.prototype%']].map((holder) => [holder, wellKnownSymbols.iterator] as const),
+    ...[intrinsics['%ArrayIteratorPrototype%'], intrinsics['%StringIteratorPrototype%'], intrinsics['%MapIteratorPrototype%'], intrinsics['%SetIteratorPrototype%']].map((holder) => [holder, Value('next')] as const),
+  ].map(([holder, key]) => [holder, key, intrinsicData(holder, key) as Value | undefined]));
+}
+
+/** Whether a built-in iterable of the realm gives what it holds, while a source text is checked. */
+export function IterationIsOriginal(realm: Realm): boolean {
+  return iteration.get(realm)?.every(([holder, key, original]) => intrinsicData(holder, key as never) === original) === true
+    && !realm.Intrinsics['%TypedArrayLike.prototype%'].properties.has(wellKnownSymbols.iterator);
 }
 
 /**

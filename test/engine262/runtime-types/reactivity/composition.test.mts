@@ -116,12 +116,12 @@ test('virtual repetition checks count domains before realization and reads only 
     let plain=view([2]),typed=view(a);
     function twice(v){return v.concat(v)}
     for(let i=0;i<53;i++)plain=twice(plain);
-    for(let i=0;i<63;i++)typed=twice(typed);
+    for(let i=0;i<52;i++)typed=twice(typed);
     function attempt(fn){try{return fn()}catch(e){return e.name}}
     out.push(attempt(()=>plain.length),String(typed.length),typed.at(-1),
       attempt(()=>twice(typed).length),attempt(()=>typed.snapshot()),String(typed.take(uint64(9223372036854775808)).length),
-      typed.window(uint64(9223372036854775807),1).snapshot());`);
-  expect(h.sample()).toEqual(['RangeError', '9223372036854775808', 7, 'RangeError', 'RangeError', '9223372036854775808', [7]]);
+      typed.window(uint64(4503599627370495),1).snapshot());`);
+  expect(h.sample()).toEqual(['RangeError', '4503599627370496', 7, 'RangeError', 'RangeError', '4503599627370496', [7]]);
 });
 
 test('slicing a projection reads only its page, filtering still needs offscreen decisions', () => {

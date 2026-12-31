@@ -128,17 +128,12 @@ test('shrinkToFit is available only on an array with an element type', () => {
 // -- the index type is one type, so both counts read at it -------------------
 
 test('capacity reads at the index type, as length does', () => {
-  // `length` reads as a typed value and `capacity` read as a plain Number, so
-  // the two counts of one array disagreed while sharing a static type. A single
-  // index type is the claim that they ARE one type, and two representations
-  // contradict it.
-  //
-  // The typed `length` is the settled side: check-insertion.test.mts pins it,
-  // and #sec-arithmetic-never-promotes is why it does not mix with an untyped
-  // operand. So `capacity` moves to match `length`, not the reverse.
-  expect(bool('let a: [].<uint32> = [1]; String(a.capacity is uint64);')).toBe(true);
-  expect(bool('let a: [].<uint32> = [1]; String(a.length is uint64);')).toBe(true);
-  expect(bool('let a: [4].<uint32> = [1, 2, 3, 4]; String(a.capacity is uint64);')).toBe(true);
+  // #index-type: one type describes every count of an array, and it is `number`.
+  for (const setup of ['let a: [].<uint32> = [1];', 'let a: [4].<uint32> = [1, 2, 3, 4];']) {
+    expect(bool(`${setup} String(a.capacity is number);`)).toBe(true);
+    expect(bool(`${setup} String(a.length is number);`)).toBe(true);
+    expect(bool(`${setup} String(a.capacity is uint64);`)).toBe(false);
+  }
 });
 
 test('the value a capacity reports is unchanged', () => {
@@ -148,25 +143,19 @@ test('the value a capacity reports is unchanged', () => {
 });
 
 test('a capacity carries the same comparison rules a length does', () => {
-  // #sec-arithmetic-never-promotes: a literal adopts the other operand's type,
-  // so the comparison against a literal is true; a binding initialized with an
-  // untyped value adopts nothing, so the comparison against one is false, and
-  // a literal-initialized binding takes the type its test decides
-  // (#sec-static-type-of-an-expression). These are the rules of `length`, true
-  // of `capacity` as well.
+  // Both counts are Numbers, so any Number of the same value equals them.
   expect(bool('let a: [4].<uint32> = [1, 2, 3, 4]; String(a.capacity === 4);')).toBe(true);
-  expect(bool('let a: [4].<uint32> = [1, 2, 3, 4]; let n = Number("4"); String(a.capacity === n);')).toBe(false);
+  expect(bool('let a: [4].<uint32> = [1, 2, 3, 4]; let n = Number("4"); String(a.capacity === n);')).toBe(true);
   expect(bool('let a: [4].<uint32> = [1, 2, 3, 4]; let n = 4; String(a.capacity === n);')).toBe(true);
 });
 
-test('a loop over a capacity takes a typed counter, as one over a length does', () => {
-  // A literal-initialized counter takes the capacity's type from its test
-  // (#sec-static-type-of-an-expression), as one over a length does; a Number
-  // counter still does not mix with either.
+test('a loop over a capacity takes a Number for its counter, as one over a length does', () => {
   expect(evaluated('let a: [].<uint32> = [1, 2, 3]; let n = 0; for (let i = 0; i < a.capacity; i++) { n += 1; if (n > 99) break; } String(n > 0);')).toBe('true');
-  expectThrownKind('let a: [].<uint32> = [1, 2, 3]; let i = Number("0"); i < a.capacity;', 'TypeError');
+  expect(evaluated('let a: [].<uint32> = [1, 2, 3]; let i = Number("0"); String(i < a.capacity);')).toBe('true');
+  // A counter that is written as a sized integer meets a count that is converted to it.
   expect(evaluated('let a: [].<uint32> = [1, 2, 3]; let n = 0;'
-    + ' for (let i = (0 := uint64); i < a.capacity; i++) { n += 1; } String(n);')).toBe('3');
+    + ' for (let i: uint64 = 0; i < uint64(a.capacity); i++) { n += 1; } String(n);')).toBe('3');
+  expectStaticTypeError('let a: [].<uint32> = [1, 2, 3]; let n = 0; for (let i: uint64 = 0; i < a.capacity; i++) { n += 1; }');
 });
 
 // -- the index type: capacity and reserve are typed, not `any` ---------------
@@ -179,15 +168,15 @@ test('capacity has the index type rather than any', () => {
   // capacity is at least a length is unstateable unless the two are one type.
   expectStaticTypeError('let a: [].<uint32> = [1]; let n: string = a.capacity;');
   expectStaticTypeError('let a: [].<uint32> = [1]; let b: boolean = a.capacity;');
-  expect(evaluated('let a: [].<uint32> = [1]; let n: uint64 = a.capacity; String(n);')).toBe('1');
-  expect(evaluated('let a: [4].<uint32> = [1, 2, 3, 4]; let n: uint64 = a.capacity; String(n);')).toBe('4');
+  expect(evaluated('let a: [].<uint32> = [1]; let n: number = a.capacity; String(n);')).toBe('1');
+  expect(evaluated('let a: [4].<uint32> = [1, 2, 3, 4]; let n: number = a.capacity; String(n);')).toBe('4');
 });
 
 test('length keeps the same index type', () => {
   // The control for the above: whatever `capacity` gets, `length` already had,
   // and the two must not drift apart.
   expectStaticTypeError('let a: [].<uint32> = [1]; let s: string = a.length;');
-  expect(evaluated('let a: [].<uint32> = [1]; let n: uint64 = a.length; String(n);')).toBe('1');
+  expect(evaluated('let a: [].<uint32> = [1]; let n: number = a.length; String(n);')).toBe('1');
 });
 
 test('reserve takes the index type and answers nothing', () => {
@@ -446,7 +435,7 @@ test('a count is checked as a count, not coerced', () => {
 
 test('a count that is a count still works, however written', () => {
   expect(evaluated('const o = [].<uint32>.withCapacity(8); String(o.capacity);')).toBe('8');
-  expect(evaluated('const o = [].<uint32>.withCapacity((8 := uint64)); String(o.capacity);')).toBe('8');
+  expect(evaluated('const o = [].<uint32>.withCapacity(Number((8 := uint64))); String(o.capacity);')).toBe('8');
   expect(evaluated('let a: [].<uint32> = []; a.reserve(64); String(a.capacity);')).toBe('64');
   // and the ceiling is unaffected by the check that now precedes it
   expectThrownKind('[].<uint32>.withCapacity(4294967296);', 'TypeError');
@@ -469,7 +458,7 @@ test('a count is checked as a count, not coerced', () => {
 
 test('a count that is a count still works, however written', () => {
   expect(evaluated('const o = [].<uint32>.withCapacity(8); String(o.capacity);')).toBe('8');
-  expect(evaluated('const o = [].<uint32>.withCapacity((8 := uint64)); String(o.capacity);')).toBe('8');
+  expect(evaluated('const o = [].<uint32>.withCapacity(Number((8 := uint64))); String(o.capacity);')).toBe('8');
   expect(evaluated('let a: [].<uint32> = []; a.reserve(64); String(a.capacity);')).toBe('64');
   // and the ceiling is unaffected by the check that now precedes it
   // The index-type range is allocatable; this engine cannot reach past the

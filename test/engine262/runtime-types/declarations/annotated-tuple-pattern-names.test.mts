@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectStaticTypeError, ok } from '../harness.mts';
+import { evaluated, expectStaticTypeError } from '../harness.mts';
 
 // #sec-type-annotations: an annotation on a pattern annotates the value being
 // destructured, and each name's type follows from the annotated type's
@@ -26,6 +26,7 @@ test('an array annotation types each name by its element type, checked where it 
   expectStaticTypeError('const a: [].<uint8> = [(1 := uint8)]; const [z]: [].<uint8> = a; const s: string = z;');
   expect(evaluated(`const a: [].<uint8> = [(1 := uint8)]; const u: any = a; u[Symbol.iterator] = function* () { yield "s"; };
     let r = "none"; try { const [y]: [].<uint8> = a; r = typeof y; } catch (e) { r = e.constructor.name; } r;`)).toBe('TypeError');
-  // Without an annotation on the pattern, storage alone infers nothing.
-  expect(ok('const a: [].<uint8> = [(1 := uint8)]; const [z] = a; const s: string = z;')).toBe(true);
+  // Without an annotation on the pattern a name has the type too, but no contract to check.
+  expectStaticTypeError('const a: [].<uint8> = [(1 := uint8)]; const [z] = a; const s: string = z;');
+  expect(evaluated('const a: [].<uint8> = [(1 := uint8)]; const u: any = a; u[Symbol.iterator] = function* () { yield "s"; }; const [y] = a; y;')).toBe('s');
 });

@@ -1,12 +1,17 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { canCompleteNormally, containsBreak } from './control-flow.mts';
+
+/** What binds a name in a pattern: `let n` or `const n`, or a capture of an `extends` pattern. */
+export type PatternBindingNode = ParseNode.MatchBindingPattern | ParseNode.CaptureBinding;
+export type PatternBindingName = Pick<ParseNode.MatchBindingPattern, 'Name' | 'IsConst'> & { readonly Node: PatternBindingNode };
 
 /** #sec-is-pattern: binding sites, including the bindings of structural patterns. */
-export function PatternBindingNames(pattern: ParseNode.MatchPattern | null): Pick<ParseNode.MatchBindingPattern, 'Name' | 'IsConst'>[] {
+export function PatternBindingNames(pattern: ParseNode.MatchPattern | null): PatternBindingName[] {
   if (!pattern) return [];
   switch (pattern.type) {
-    case 'MatchBindingPattern': return [pattern];
+    case 'MatchBindingPattern': return [{ Name: pattern.Name, IsConst: pattern.IsConst, Node: pattern }];
     case 'MatchExtendsPattern':
-      return pattern.Captures.map((capture) => ({ Name: capture.BindingIdentifier.name, IsConst: true }));
+      return pattern.Captures.map((capture) => ({ Name: capture.BindingIdentifier.name, IsConst: true, Node: capture }));
     case 'MatchAndPattern':
     case 'MatchOrPattern': return [...PatternBindingNames(pattern.Left), ...PatternBindingNames(pattern.Right)];
     case 'MatchNotPattern': return PatternBindingNames(pattern.Operand);
@@ -69,6 +74,63 @@ export function PatternBindingsWhen(test: ParseNode, truth: boolean): Sites {
   return pair[truth ? 1 : 0];
 }
 
+const after = new WeakMap<ParseNode, Sites>();
+/**
+ * #sec-is-pattern: the matches that have succeeded wherever a statement
+ * completes normally. Only the statement's syntax decides, so a name is in
+ * scope whatever the types say, in checked and in plain code alike.
+ */
+export function PatternBindingsAfter(statement: ParseNode): Sites {
+  const known = after.get(statement);
+  if (known) return known;
+  let sites: Sites = [];
+  switch (statement.type) {
+    case 'IfStatement': {
+      const taken = canCompleteNormally(statement.Statement_a);
+      const other = !statement.Statement_b || canCompleteNormally(statement.Statement_b);
+      if (taken !== other) sites = PatternBindingsWhen(statement.Expression, taken);
+      break;
+    }
+    case 'WhileStatement':
+    case 'DoWhileStatement':
+      if (!containsBreak(statement.Statement)) sites = PatternBindingsWhen(statement.Expression, false);
+      break;
+    case 'ForStatement': {
+      const { test } = ForPatternPositions(statement);
+      if (test && !containsBreak(statement.Statement)) sites = PatternBindingsWhen(test, false);
+      break;
+    }
+    case 'LabelledStatement':
+      if (!containsBreak(statement.LabelledItem, statement.LabelIdentifier.name)) sites = PatternBindingsAfter(statement.LabelledItem);
+      break;
+    default: break;
+  }
+  after.set(statement, sites);
+  return sites;
+}
+
+/** The nodes that bind the names of each of some patterns, one for each name: the alternatives of an `or` bind the same ones. */
+export function PatternNamesOf(sites: readonly { readonly Pattern?: ParseNode.MatchPattern | null }[]): readonly PatternBindingNode[] {
+  return sites.flatMap((site) => {
+    const names = new Set<string>();
+    return PatternBindingNames(site.Pattern ?? null).filter(({ Name }) => !names.has(Name) && names.add(Name)).map(({ Node }) => Node);
+  });
+}
+
+/** The names that a statement of a statement list declares there. */
+export function PatternNamesAfter(statement: ParseNode): readonly PatternBindingNode[] {
+  return PatternNamesOf(PatternBindingsAfter(statement));
+}
+
+const STATEMENT_LIST_OWNERS = new Set(['Block', 'CaseClause', 'DefaultClause', 'ScriptBody', 'ModuleBody', 'FunctionBody', 'GeneratorBody',
+  'AsyncBody', 'AsyncGeneratorBody', 'ClassStaticBlockBody']);
+/** The names that a statement declares in the statement list around it, or none where it stands in no list. */
+export function DeclaredPatternBindings(statement: ParseNode): Sites {
+  if (statement.type !== 'IfStatement' && statement.type !== 'LabelledStatement' && statement.type !== 'ForStatement'
+    && statement.type !== 'WhileStatement' && statement.type !== 'DoWhileStatement') return [];
+  return statement.parent && STATEMENT_LIST_OWNERS.has(statement.parent.type) ? PatternBindingsAfter(statement) : [];
+}
+
 /** #sec-narrowing: positions entered only after a particular test outcome. */
 export function PatternScopeOf(node: ParseNode): Sites {
   const cached = scopes.get(node);
@@ -106,9 +168,26 @@ export function PatternScopeOf(node: ParseNode): Sites {
   return sites;
 }
 
+const enclosing = new WeakMap<ParseNode, readonly ParseNode[]>();
+/**
+ * The positions from a statement down to _node_, _node_ included and the
+ * outermost first, that a test in the same statement governs.
+ */
+export function EnclosingPatternScopes(node: ParseNode): readonly ParseNode[] {
+  const known = enclosing.get(node);
+  if (known) return known;
+  const own = PatternScopeOf(node).length > 0;
+  const { parent } = node;
+  const outer = parent && !/Statement$|Declaration$|^Script|^Module|^CaseClause|^DefaultClause|Body$|^Block$|Function|Method|^Class/.test(parent.type) ? EnclosingPatternScopes(parent) : [];
+  const result = own ? [...outer, node] : outer;
+  enclosing.set(node, result);
+  return result;
+}
+
 export function PatternHasGovernedPosition(site: ParseNode.IsExpression): boolean {
   for (let parent = site.parent; parent; parent = parent.parent) {
     const positions: ParseNode[] = [];
+    if (DeclaredPatternBindings(parent).includes(site)) return true;
     switch (parent.type) {
       case 'IfStatement': positions.push(parent.Statement_a, ...(parent.Statement_b ? [parent.Statement_b] : [])); break;
       case 'WhileStatement': positions.push(parent.Statement); break;

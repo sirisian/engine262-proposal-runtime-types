@@ -29,9 +29,9 @@ test('a test of an enumerator read is decided before the body', () => {
 });
 
 test('void through a pattern, a conditional, and an object-literal value is refused', () => {
-  refused('function f(): void {} const [y] = [f()];', 'rt-void-use');
-  refused('function f(): void {} const y = true ? f() : f();', 'rt-void-use');
-  refused('function f(): void {} const o = { x: f() };', 'rt-void-use');
+  refused('const t: uint8 = 1; function f(): void {} const [y] = [f()];', 'rt-void-use');
+  refused('const t: uint8 = 1; function f(): void {} const y = true ? f() : f();', 'rt-void-use');
+  refused('const t: uint8 = 1; function f(): void {} const o = { x: f() };', 'rt-void-use');
   expect(evaluated('function f(): void {} let y = f(); "ok";')).toBe('ok');
 });
 

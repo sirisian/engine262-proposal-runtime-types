@@ -1,8 +1,10 @@
 import { builtinTypeRecord } from '../type-system/records.mts';
+import { PatternNamesAfter } from '../type-system/pattern-scopes.mts';
 import { PrimitiveDeclaresParameters, PrimitiveParameterKinds } from '../type-system/specialization-patterns.mts';
 import type { Mutable } from '../utils/language.mts';
+import { ContainsUsing } from '../static-semantics/ContainsUsing.mts';
 import { CollectCaptures } from './TypeParser.mts';
-import { Token, isAutomaticSemicolon } from './tokens.mts';
+import { Token, isAnyIdentifier, isAutomaticSemicolon } from './tokens.mts';
 import { TypeParser } from './TypeParser.mts';
 import { FunctionKind } from './FunctionParser.mts';
 import { getDeclarations, type LabelType } from './Scope.mts';
@@ -13,6 +15,16 @@ export abstract class StatementParser extends TypeParser {
 
   // proposal-runtime-types: meta-declared type names seen in this parse.
   private declaredMetaTypes?: Set<string>;
+
+  private canParseAwaitUsingDeclaration() {
+    if (!this.test(Token.AWAIT) || !this.scope.hasAwait() || !this.testAhead('using')) {
+      return false;
+    }
+    const usingToken = this.peekAhead();
+    const bindingToken = this.peekAhead(2);
+    if (usingToken.hadLineTerminatorBefore || bindingToken.hadLineTerminatorBefore) return false;
+    return isAnyIdentifier(bindingToken.type);
+  }
 
   eatSemicolonWithASI() {
     if (this.eat(Token.SEMICOLON)) {
@@ -77,6 +89,15 @@ export abstract class StatementParser extends TypeParser {
   //   ClassDeclaration
   //   LexicalDeclaration
   parseStatementListItem(): ParseNode.StatementListItem {
+    // What a decorator list decorates is parsed by this operation again.
+    const decorated = this.test(Token.AT);
+    const item = this.parseStatementOrDeclaration();
+    // #sec-is-pattern: a test whose other outcome leaves declares its names for the rest of the list.
+    if (!decorated) PatternNamesAfter(item).forEach((name) => this.scope.declare(name, 'lexical'));
+    return item;
+  }
+
+  private parseStatementOrDeclaration(): ParseNode.StatementListItem {
     switch (this.peek().type) {
       case Token.FUNCTION:
         return this.parseHoistableDeclaration();
@@ -102,26 +123,26 @@ export abstract class StatementParser extends TypeParser {
         }
         return this.parseStatement();
       default:
-        // proposal-runtime-types (explicit resource management): a `using`
-        // declaration, recognized only where the contextual keyword is followed by
-        // an identifier on the same line.
-        if (this.test('using') && this.startsUsingDeclaration()) {
-          return this.parseLexicalDeclaration();
-        }
         if (this.test('let')) {
           switch (this.peekAhead().type) {
             case Token.LBRACE:
             case Token.LBRACK:
-            case Token.IDENTIFIER:
-            case Token.YIELD:
-            case Token.AWAIT:
               return this.parseLexicalDeclaration();
             default:
+              if (isAnyIdentifier(this.peekAhead().type)) return this.parseLexicalDeclaration();
               break;
           }
         }
+        if (this.test('using')
+            && !this.peekAhead().hadLineTerminatorBefore
+            && isAnyIdentifier(this.peekAhead().type)) {
+          return this.parseLexicalDeclaration();
+        }
         if (this.test('async') && this.testAhead(Token.FUNCTION) && !this.peekAhead().hadLineTerminatorBefore) {
           return this.parseHoistableDeclaration();
+        }
+        if (this.canParseAwaitUsingDeclaration()) {
+          return this.parseLexicalDeclaration();
         }
         if (this.testClassModifierRun()) {
           // proposal-runtime-types ClassDeclaration : ClassModifiers? `class` ...
@@ -617,42 +638,22 @@ export abstract class StatementParser extends TypeParser {
     }
   }
 
-  /**
-   * proposal-runtime-types (explicit resource management): `using` is a valid
-   * identifier, so it opens a declaration only when an identifier follows it on the
-   * same line. A line break between them means the `using` was an expression
-   * statement of its own, and a `[` or `{` after it is not a using declaration
-   * either, since a resource is bound to a single name rather than destructured.
-   */
-  startsUsingDeclaration(): boolean {
-    // Gated with the rest of this work: with the feature off the engine is the
-    // base engine, where `using` is an ordinary identifier and a using
-    // declaration is a Syntax Error. Upstream this belongs behind a feature of
-    // its own, since explicit resource management is a base-language proposal
-    // rather than part of the type system.
-    if (!this.feature('runtime-types')) {
-      return false;
-    }
-    const ahead = this.peekAhead();
-    return !ahead.hadLineTerminatorBefore
-      && (ahead.type === Token.IDENTIFIER || ahead.type === Token.YIELD || ahead.type === Token.AWAIT);
-  }
-
-  // LexicalDeclaration : LetOrConst BindingList `;`
+  // LexicalDeclaration :
+  //   LetOrConst BindingList `;`
+  //   UsingDeclaration
+  //   [+Await] AwaitUsingDeclaration
   parseLexicalDeclaration(): ParseNode.LexicalDeclarationLike {
-    const node = this.startNode<ParseNode.LexicalDeclaration>();
-    // proposal-runtime-types (explicit resource management): `using` is a
-    // contextual keyword, so it begins a declaration only when the next token is an
-    // identifier on the same line; anywhere else it stays an ordinary identifier.
-    let letOrConst: ParseNode.LetOrConst;
-    if (this.test('using') && this.startsUsingDeclaration()) {
-      this.eat('using');
-      letOrConst = 'using';
-    } else {
-      letOrConst = this.eat('let') ? 'let' : this.expect(Token.CONST) && 'const';
+    if (this.test('using')) {
+      return this.parseUsingDeclaration();
     }
+    if (this.test(Token.AWAIT)) {
+      return this.parseAwaitUsingDeclaration();
+    }
+
+    const node = this.startNode<ParseNode.LexicalDeclaration>();
+    const letOrConst = this.eat('let') ? 'let' : this.expect(Token.CONST) && 'const';
     node.LetOrConst = letOrConst;
-    node.BindingList = this.parseBindingList();
+    node.BindingList = this.parseBindingList(true);
     this.semicolon();
 
     this.scope.declare(node.BindingList, 'lexical');
@@ -696,14 +697,56 @@ export abstract class StatementParser extends TypeParser {
     return this.finishNode(node, 'LexicalDeclaration');
   }
 
+  // UsingDeclaration :
+  //   `using` [no LineTerminator here] BindingList `;`
+  parseUsingDeclaration(): ParseNode.UsingDeclaration {
+    const node = this.startNode<ParseNode.UsingDeclaration>();
+    this.expect('using');
+    node.BindingList = this.parseBindingList(false);
+    this.semicolon();
+    this.scope.declare(node.BindingList, 'lexical');
+    node.BindingList.forEach((binding) => {
+      if (!binding.Initializer && !binding.TypedInitializer) {
+        this.addEarlyError(() => Throw.SyntaxError('Missing initializer in using declaration'), binding);
+      }
+    });
+    return this.finishNode(node, 'UsingDeclaration');
+  }
+
+  // AwaitUsingDeclaration :
+  //   `await` [no LineTerminator here] `using` [no LineTerminator here] BindingList `;`
+  parseAwaitUsingDeclaration(): ParseNode.AwaitUsingDeclaration {
+    const node = this.startNode<ParseNode.AwaitUsingDeclaration>();
+    this.expect(Token.AWAIT);
+    if (this.peek().hadLineTerminatorBefore) this.unexpected();
+    this.expect('using');
+    if (this.peek().hadLineTerminatorBefore) this.unexpected();
+    node.BindingList = this.parseBindingList(false);
+    this.semicolon();
+    this.scope.declare(node.BindingList, 'lexical');
+    node.BindingList.forEach((binding) => {
+      if (!binding.Initializer && !binding.TypedInitializer) {
+        this.addEarlyError(() => Throw.SyntaxError('Missing initializer in await using declaration'), binding);
+      }
+    });
+    this.noteAwaitUsing(node);
+    return this.finishNode(node, 'AwaitUsingDeclaration');
+  }
+
+  /** An `await using` awaits, so it makes a module asynchronous, and the parameters of an async arrow can't hold one. */
+  private noteAwaitUsing(node: object): void {
+    if (!this.scope.hasReturn()) this.state.hasTopLevelAwait = true;
+    this.scope.arrowInfo?.awaitExpressions.push(node as ParseNode);
+  }
+
   // BindingList :
   //   LexicalBinding
   //   BindingList `,` LexicalBinding
   //
   // LexicalBinding :
   //   BindingIdentifier Initializer?
-  //   BindingPattern Initializer
-  parseBindingList(): ParseNode.BindingList {
+  //   [+Pattern] BindingPattern Initializer
+  parseBindingList(allowPattern = true): ParseNode.BindingList {
     const bindingList: Mutable<ParseNode.BindingList> = [];
     do {
       // proposal-runtime-types (references extension): `let ref b = a[0]` binds
@@ -713,6 +756,7 @@ export abstract class StatementParser extends TypeParser {
       // base meanings.
       let ref = false;
       if (surroundingAgent.feature('runtime-types')
+          && allowPattern
           && this.test('ref')
           && (this.peekAhead().type === Token.IDENTIFIER
             || this.peekAhead().type === Token.YIELD
@@ -722,6 +766,8 @@ export abstract class StatementParser extends TypeParser {
         this.next();
         ref = true;
       }
+      // A resource is bound to a single name.
+      if (!allowPattern && (this.test(Token.LBRACE) || this.test(Token.LBRACK))) this.unexpected();
       const node = this.parseBindingElement({ allowTypedInitializer: true, allowOptionalMarker: false, ref });
       if (ref && node.Initializer) this.markLocationConsuming(node.Initializer);
       bindingList.push(this.repurpose(node, 'LexicalBinding'));
@@ -1039,52 +1085,58 @@ export abstract class StatementParser extends TypeParser {
     if (moded !== undefined) {
       return moded as unknown as ParseNode.StatementListItem;
     }
-    const give = <T,>(node: T): T => {
-      (node as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators = decorators;
-      return node;
-    };
-    switch (this.peek().type) {
-      case Token.FUNCTION:
-        return give(this.parseHoistableDeclaration());
-      case Token.CONST:
-        return give(this.parseLexicalDeclaration());
-      case Token.ENUM:
-        // proposal-runtime-types decorators.md: `@f enum Count { ... }`.
-        return give(this.parseEnumDeclaration());
-      case Token.LBRACE:
-        // A decorated BLOCK. The decorators were consumed above, so the block is
-        // parsed directly and given them here rather than through parseBlock's
-        // own list.
-        return give(this.parseBlockInner());
-      case Token.CLASS:
-        return this.parseClassDeclaration(decorators);
-      default: {
-        if (this.test('let')) {
-          return give(this.parseLexicalDeclaration());
-        }
-        // A class with a modifier is a class: `@packed value class V { }`. A decorator list
-        // was followed by `class` or by a statement, so a modifier made the class one.
-        if (this.test(Token.CLASS) || this.testClassModifierRun()) {
-          return this.parseClassDeclaration(decorators);
-        }
-        // Any other STATEMENT is admitted here and judged by the static
-        // semantics, because whether it is legal depends on the decoration's
-        // KIND and the grammar does not know that.
-        //
-        // decoratorreplacement.md 7.7, "two tables, not one": syntax replacement
-        // is constrained by GRAMMAR and value replacement by TYPE. A statement
-        // has syntax, so a REPLACEMENT decorator may rewrite one - which is what
-        // a cfg-style macro over `@m return 1;` needs. A RUNTIME decorator may
-        // not: it runs when the declaration it decorates is evaluated, and a
-        // statement declares nothing to run at.
-        //
-        // The marker records that the fallback was taken, so the early error
-        // need not re-derive which forms are declarations.
-        const stmt = give(this.parseStatement());
-        (stmt as { DecoratedStatement?: boolean }).DecoratedStatement = true;
-        return stmt;
-      }
+    const declaration = this.parseDecoratedDeclaration(decorators);
+    if (declaration) {
+      return declaration;
     }
+    // A decorated BLOCK. The decorators were consumed above, so the block is
+    // parsed directly and given them here rather than through parseBlock's
+    // own list.
+    const isBlock = this.test(Token.LBRACE);
+    const stmt = isBlock ? this.parseBlockInner() : this.parseStatementListItem();
+    (stmt as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators = decorators;
+    if (!isBlock) {
+      // Any other STATEMENT is admitted here and judged by the static
+      // semantics, because whether it is legal depends on the decoration's
+      // KIND and the grammar does not know that.
+      //
+      // decoratorreplacement.md 7.7, "two tables, not one": syntax replacement
+      // is constrained by GRAMMAR and value replacement by TYPE. A statement
+      // has syntax, so a REPLACEMENT decorator may rewrite one - which is what
+      // a cfg-style macro over `@m return 1;` needs. A RUNTIME decorator may
+      // not: it runs when the declaration it decorates is evaluated, and a
+      // statement declares nothing to run at.
+      //
+      // The marker records that the fallback was taken, so the early error
+      // need not re-derive which forms are declarations.
+      (stmt as { DecoratedStatement?: boolean }).DecoratedStatement = true;
+    }
+    return stmt;
+  }
+
+  /**
+   * The declaration that a decorator list decorates (#sec-decorators): a class,
+   * an enum, a `let` or `const` binding or a function of any kind. Answers
+   * *undefined* where none follows.
+   */
+  parseDecoratedDeclaration(decorators: readonly ParseNode.Decorator[] | null): ParseNode.Declaration | undefined {
+    // A class with a modifier is a class: `@packed value class V { }`.
+    if (this.test(Token.CLASS) || this.testClassModifierRun()) {
+      return this.parseClassDeclaration(decorators);
+    }
+    let declaration: ParseNode.Declaration;
+    if (this.test(Token.FUNCTION) || (this.test('async') && this.testAhead(Token.FUNCTION) && !this.peekAhead().hadLineTerminatorBefore)) {
+      declaration = this.parseHoistableDeclaration();
+    } else if (this.test(Token.CONST) || this.test('let')) {
+      declaration = this.parseLexicalDeclaration();
+    } else if (this.test(Token.ENUM)) {
+      // proposal-runtime-types decorators.md: `@f enum Count { ... }`.
+      declaration = this.parseEnumDeclaration();
+    } else {
+      return undefined;
+    }
+    (declaration as { Decorators?: readonly ParseNode.Decorator[] | null }).Decorators = decorators;
+    return declaration;
   }
 
   // Statement :
@@ -1332,9 +1384,9 @@ export abstract class StatementParser extends TypeParser {
     this.expect(Token.LPAREN);
     node.Expression = this.parseExpression();
     this.expect(Token.RPAREN);
-    node.Statement_a = this.markBlockKind(this.parseStatement(), 'IfBlock', { condition: node.Expression });
+    node.Statement_a = this.markBlockKind(this.withPatternNames(node.Expression, true, () => this.parseStatement()), 'IfBlock', { condition: node.Expression });
     if (this.eat(Token.ELSE)) {
-      const alternative = this.parseStatement();
+      const alternative = this.withPatternNames(node.Expression, false, () => this.parseStatement());
       // `else if (...) { }` is an IfStatement in the alternative position; its
       // CONSEQUENT is the ElseIfBlock, and a bare `else { }` is the ElseBlock.
       if ((alternative as { type?: string }).type === 'IfStatement') {
@@ -1360,7 +1412,7 @@ export abstract class StatementParser extends TypeParser {
     this.inIterationHead = false;
     this.expect(Token.RPAREN);
     this.scope.with({ label: 'loop' }, () => {
-      node.Statement = this.markBlockKind(this.parseStatement(), 'WhileBlock', { condition: node.Expression });
+      node.Statement = this.markBlockKind(this.withPatternNames(node.Expression, true, () => this.parseStatement()), 'WhileBlock', { condition: node.Expression });
     });
     return this.finishNode(node, 'WhileStatement');
   }
@@ -1380,20 +1432,107 @@ export abstract class StatementParser extends TypeParser {
     return this.finishNode(node, 'DoWhileStatement');
   }
 
-  // `for` `(` [lookahead != `let` `[`] Expression? `;` Expression? `;` Expression? `)` Statement
-  // `for` `(` `var` VariableDeclarationList `;` Expression? `;` Expression? `)` Statement
-  // `for` `(` LexicalDeclaration Expression? `;` Expression? `)` Statement
-  // `for` `(` [lookahead != `let` `[`] LeftHandSideExpression `in` Expression `)` Statement
-  // `for` `(` `var` ForBinding `in` Expression `)` Statement
-  // `for` `(` ForDeclaration `in` Expression `)` Statement
-  // `for` `(` [lookahead != { `let`, `async` `of` }] LeftHandSideExpression `of` AssignmentExpression `)` Statement
-  // `for` `(` `var` ForBinding `of` AssignmentExpression `)` Statement
-  // `for` `(` ForDeclaration `of` AssignmentExpression `)` Statement
-  // `for` `await` `(` [lookahead != `let`] LeftHandSideExpression `of` AssignmentExpression `)` Statement
-  // `for` `await` `(` `var` ForBinding `of` AssignmentExpression `)` Statement
-  // `for` `await` `(` ForDeclaration `of` AssignmentExpression `)` Statement
+  // ForStatement :
+  //   `for` `(` [lookahead != `let` `[`] Expression? `;` Expression? `;` Expression? `)` Statement
+  //   `for` `(` `var` VariableDeclarationList `;` Expression? `;` Expression? `)` Statement
+  //   `for` `(` LexicalDeclaration Expression? `;` Expression? `)` Statement
   //
-  // ForDeclaration : LetOrConst ForBinding
+  // ForInOfStatement :
+  //   `for` `(` [lookahead != `let` `[`] LeftHandSideExpression `in` Expression `)` Statement
+  //   `for` `(` `var` ForBinding `in` Expression `)` Statement
+  //   `for` `(` ForDeclaration `in` Expression `)` Statement
+  //   `for` `(` [lookahead not in { `let`, `async` `of` }] LeftHandSideExpression `of` AssignmentExpression `)` Statement
+  //   `for` `(` `var` ForBinding `of` AssignmentExpression `)` Statement
+  //   `for` `(` [lookahead != `using` `of`] ForDeclaration `of` AssignmentExpression `)` Statement
+  //   [+Await] `for` `await` `(` [lookahead != `let`] LeftHandSideExpression `of` AssignmentExpression `)` Statement
+  //   [+Await] `for` `await` `(` `var` ForBinding `of` AssignmentExpression `)` Statement
+  //   [+Await] `for` `await` `(` [lookahead != `using` `of`] ForDeclaration `of` AssignmentExpression `)` Statement
+  //
+  // ForDeclaration :
+  //   LetOrConst ForBinding
+  //   [+Using] `using` [no LineTerminator here] ForBinding
+  //   [+Using, +Await] `await` [no LineTerminator here] `using`
+  //     [no LineTerminator here] ForBinding
+  protected finishForDeclaration(
+    node: ParseNode.Unfinished<ParseNode.LexicalDeclarationLike | ParseNode.ForDeclaration>,
+    binding: ParseNode.LexicalBinding,
+    production: ParseNode.ForDeclaration['production'],
+  ): ParseNode.ForDeclaration {
+    if (production !== 'LetOrConst' && !this.test('of')) {
+      // example:
+      // for (using resource in object) {}
+      this.raise(Throw.SyntaxError('Using declarations are only allowed in for-of loop heads'), node);
+    }
+    node.ForBinding = this.repurpose(binding, 'ForBinding', (_, oldNode) => {
+      const initializer = oldNode.Initializer ?? oldNode.TypedInitializer;
+      if (initializer) {
+        this.raise(Throw.SyntaxError('Initializers are not allowed in for-in/of loop declarations'), initializer);
+      }
+    });
+    node.production = production;
+    const declaration = this.finishNode(node, 'ForDeclaration');
+    getDeclarations(declaration).forEach(({ name, node: bindingNode }) => {
+      if (name === 'let') {
+        // example:
+        // for (using let of resources) {}
+        this.addEarlyError(() => Throw.SyntaxError('For-in/of loop declarations cannot bind "let"'), bindingNode);
+      }
+    });
+    return declaration;
+  }
+
+  // Parses `Expression? ; Expression? ) Statement` after the first `;` of a ForStatement.
+  private parseForStatementTail() {
+    const test = this.test(Token.SEMICOLON) ? undefined : this.parseExpression();
+    this.expect(Token.SEMICOLON);
+    // #sec-is-pattern: what the test's pattern binds is in scope of the update and the body.
+    const update = this.test(Token.RPAREN) ? undefined : this.withPatternNames(test, true, () => this.parseExpression());
+    // The head ends here; the body is parsed after it.
+    this.inIterationHead = false;
+    this.expect(Token.RPAREN);
+    const statement = this.withPatternNames(test, true, () => this.parseStatement());
+    return { test, update, statement };
+  }
+
+  /** Finish a `for` statement around the tail that was parsed for it. */
+  private finishForStatement(
+    node: ParseNode.Unfinished<ParseNode.ForStatement | ParseNode.ForInOfStatement>,
+    statement: ParseNode.Statement,
+  ): ParseNode.ForStatement {
+    node.Statement = statement;
+    this.markBlockKind(statement, 'ForBlock', forParts(node));
+    return this.finishNode(node, 'ForStatement');
+  }
+
+  /** The body of a `for`-`in` or `for`-`of`, once what it iterates has been parsed. */
+  private parseForInOfBody(
+    node: ParseNode.Unfinished<ParseNode.ForStatement | ParseNode.ForInOfStatement>,
+    kind: 'ForInBlock' | 'ForOfBlock',
+  ): void {
+    // The head ends here; the body is parsed after it.
+    this.inIterationHead = false;
+    this.expect(Token.RPAREN);
+    node.Statement = this.parseStatement();
+    this.markBlockKind(node.Statement, kind, forInOfParts(node));
+  }
+
+  private parseForInStatementTail(
+    node: ParseNode.Unfinished<ParseNode.ForStatement | ParseNode.ForInOfStatement>,
+  ): ParseNode.ForInStatement {
+    node.Expression = this.parseExpression();
+    this.parseForInOfBody(node, 'ForInBlock');
+    return this.finishNode(node, 'ForInStatement');
+  }
+
+  private parseForOfStatementTail(
+    node: ParseNode.Unfinished<ParseNode.ForStatement | ParseNode.ForInOfStatement>,
+    isAwait: boolean,
+  ): ParseNode.ForOfStatement | ParseNode.ForAwaitStatement {
+    node.AssignmentExpression = this.parseAssignmentExpression();
+    this.parseForInOfBody(node, 'ForOfBlock');
+    return this.finishNode(node, isAwait ? 'ForAwaitStatement' : 'ForOfStatement');
+  }
+
   parseForStatement(): ParseNode.ForStatement | ParseNode.ForInOfStatement {
     return this.scope.with({
       lexical: true,
@@ -1411,37 +1550,119 @@ export abstract class StatementParser extends TypeParser {
       // entered, so an unlabelled break in any of them targets nothing yet.
       this.inIterationHead = true;
       if (isAwait && this.test(Token.SEMICOLON)) {
-        this.unexpected();
+        // for await ( ; ...; ...)
+        this.raise(Throw.SyntaxError('For-await syntax is only valid with for-of loops'));
       }
+      // for ( ; ... ; ... )
       if (this.eat(Token.SEMICOLON)) {
-        if (!this.test(Token.SEMICOLON)) {
-          node.Expression_b = this.parseExpression();
-        }
-        this.expect(Token.SEMICOLON);
-        if (!this.test(Token.RPAREN)) {
-          node.Expression_c = this.parseExpression();
-        }
-        // The head ends here; the body is parsed after it.
-        this.inIterationHead = false;
-        this.expect(Token.RPAREN);
-        node.Statement = this.parseStatement();
-        this.markBlockKind((node as { Statement?: unknown }).Statement, 'ForBlock', forParts(node));
-    return this.finishNode(node, 'ForStatement');
+        const tail = this.parseForStatementTail();
+        if (tail.test) node.Expression_b = tail.test;
+        if (tail.update) node.Expression_c = tail.update;
+        return this.finishForStatement(node, tail.statement);
       }
-      const isLexicalStart = () => {
+      const isLexicalBindingStart = () => {
         switch (this.peekAhead().type) {
           case Token.LBRACE:
           case Token.LBRACK:
-          case Token.IDENTIFIER:
-          case Token.YIELD:
-          case Token.AWAIT:
             return true;
           default:
-            return false;
+            return isAnyIdentifier(this.peekAhead().type);
         }
       };
-      if ((this.test('let') || this.test(Token.CONST)) && isLexicalStart()) {
-        const inner = this.startNode<ParseNode.LexicalDeclaration | ParseNode.ForDeclaration>();
+      let isUsingDeclaration = false;
+      // for (using ...
+      if (this.test('using')) {
+        // for (using [no LineTerminator here] ...
+        if (!this.peekAhead().hadLineTerminatorBefore) {
+          // for (using of ...
+          if (this.testAhead('of')) {
+            switch (this.peekAhead(2).type) {
+              // for (using of = ...
+              case Token.ASSIGN:
+              // for (using of,
+              // for (using of;
+              // this branch is for better error message
+              // for code:
+              // for (using of, ident2 = expr; condition; update)
+              // for (using of; condition; update)
+              case Token.COMMA:
+              case Token.SEMICOLON:
+                isUsingDeclaration = true;
+                break;
+              default:
+                // example: (using is a variable here)
+                // let using;
+                // for (using of resources) {}
+                // for (using of [resource1, resource2]) {}
+                // for (using of "abc") {}
+                isUsingDeclaration = false;
+                break;
+            }
+          } else {
+            // for (using ident ...
+            isUsingDeclaration = isAnyIdentifier(this.peekAhead().type);
+          }
+        }
+      }
+      const isAwaitUsingDeclaration = this.canParseAwaitUsingDeclaration();
+      if (isUsingDeclaration || isAwaitUsingDeclaration) {
+        const inner = this.startNode<
+          ParseNode.UsingDeclaration
+          | ParseNode.AwaitUsingDeclaration
+          | ParseNode.ForDeclaration_Using
+          | ParseNode.ForDeclaration_AwaitUsing
+        >();
+        if (isAwaitUsingDeclaration) {
+          this.expect(Token.AWAIT);
+          if (this.peek().hadLineTerminatorBefore) this.unexpected();
+          this.expect('using');
+          if (this.peek().hadLineTerminatorBefore) this.unexpected();
+          this.noteAwaitUsing(inner);
+        } else {
+          this.expect('using');
+        }
+        // here we parsed at `for (using = expr()`
+        //                              ^ here
+        const list = this.parseBindingList(false);
+        this.scope.declare(list, 'lexical');
+
+        // for (using ident1 = expr; condition; update) {}
+        const isTraditionalFor = list.length > 1 || this.test(Token.SEMICOLON) || !!(list[0]!.Initializer ?? list[0]!.TypedInitializer);
+        if (isTraditionalFor) {
+          if (isAwait) this.raise(Throw.SyntaxError('For-await syntax is only valid with for-of loops'));
+          list.forEach((binding) => {
+            if (!binding.Initializer && !binding.TypedInitializer) {
+              this.addEarlyError(() => (isAwaitUsingDeclaration
+                ? Throw.SyntaxError('Missing initializer in await using declaration')
+                : Throw.SyntaxError('Missing initializer in using declaration')), binding);
+            }
+          });
+          inner.BindingList = list;
+          node.LexicalDeclaration = this.finishNode(
+            inner,
+            isAwaitUsingDeclaration ? 'AwaitUsingDeclaration' : 'UsingDeclaration',
+          );
+          this.expect(Token.SEMICOLON);
+          const tail = this.parseForStatementTail();
+          if (tail.test) node.Expression_a = tail.test;
+          if (tail.update) node.Expression_b = tail.update;
+          return this.finishForStatement(node, tail.statement);
+        }
+        // for (using ident in expr) {}
+        //                  ^ invalid!
+        node.ForDeclaration = this.finishForDeclaration(
+          inner,
+          list[0]!,
+          isAwaitUsingDeclaration ? 'AwaitUsing' : 'Using',
+        );
+        this.expect('of');
+        return this.parseForOfStatementTail(node, isAwait);
+      }
+      // for (let/const [
+      // for (let/const {
+      // for (let/const ident
+      if ((this.test('let') || this.test(Token.CONST)) && isLexicalBindingStart()) {
+        const inner = this.startNode<ParseNode.LexicalDeclaration | ParseNode.ForDeclaration_LetOrConst>();
         if (this.eat('let')) {
           inner.LetOrConst = 'let';
         } else {
@@ -1452,11 +1673,12 @@ export abstract class StatementParser extends TypeParser {
         this.scope.declare(list, 'lexical');
         if (list.length > 1 || this.test(Token.SEMICOLON)) {
           if (isAwait) {
-            this.unexpected();
+            this.raise(Throw.SyntaxError('For-await syntax is only valid with for-of loops'));
           }
           if (inner.LetOrConst === 'const') {
             list.forEach((b) => {
-              if (!b.Initializer) {
+              // As in `parseLexicalDeclaration`: `:=` is an initializer, and an annotation supplies the type's default.
+              if (!b.Initializer && !b.TypedInitializer && !b.TypeAnnotation) {
                 this.addEarlyError(() => Throw.SyntaxError('Missing initializer in const declaration'), b);
               }
             });
@@ -1475,111 +1697,67 @@ export abstract class StatementParser extends TypeParser {
           inner.BindingList = list;
           node.LexicalDeclaration = this.finishNode(inner, 'LexicalDeclaration');
           this.expect(Token.SEMICOLON);
-          if (!this.test(Token.SEMICOLON)) {
-            node.Expression_a = this.parseExpression();
-          }
-          this.expect(Token.SEMICOLON);
-          if (!this.test(Token.RPAREN)) {
-            node.Expression_b = this.parseExpression();
-          }
-          // The head ends here; the body is parsed after it.
-          this.inIterationHead = false;
-          this.expect(Token.RPAREN);
-          node.Statement = this.parseStatement();
-          this.markBlockKind((node as { Statement?: unknown }).Statement, 'ForBlock', forParts(node));
-    return this.finishNode(node, 'ForStatement');
+          const tail = this.parseForStatementTail();
+          if (tail.test) node.Expression_a = tail.test;
+          if (tail.update) node.Expression_b = tail.update;
+          return this.finishForStatement(node, tail.statement);
         }
-        inner.ForBinding = this.repurpose(list[0], 'ForBinding', (_, oldNode) => {
-          if (oldNode.Initializer) {
-            this.unexpected(oldNode.Initializer);
-          }
-        });
-        node.ForDeclaration = this.finishNode(inner, 'ForDeclaration');
-        getDeclarations(node.ForDeclaration)
-          .forEach((d) => {
-            if (d.name === 'let') {
-              this.addEarlyError(() => Throw.SyntaxError('Unexpected token let'), d.node);
-            }
-          });
+        node.ForDeclaration = this.finishForDeclaration(inner, list[0], 'LetOrConst');
+        // for (const x in ...
         if (!isAwait && this.eat(Token.IN)) {
           // proposal-runtime-types #sec-reference-syntax: a ref binding is a
           // borrow of an ELEMENT SLOT, which a for-of over an array supplies
           // and a for-in, which walks property KEYS as strings, does not.
-          if (inner.ForBinding.Ref === true) {
-            this.addEarlyError(() => Throw.SyntaxError('A ref binding requires a for-of loop'), inner.ForBinding);
+          if (node.ForDeclaration.ForBinding.Ref === true) {
+            this.addEarlyError(() => Throw.SyntaxError('A ref binding requires a for-of loop'), node.ForDeclaration.ForBinding);
           }
-          node.Expression = this.parseExpression();
-          // The head ends here; the body is parsed after it.
-          this.inIterationHead = false;
-          this.expect(Token.RPAREN);
-          node.Statement = this.parseStatement();
-        this.markBlockKind((node as { Statement?: unknown }).Statement, 'ForInBlock', forInOfParts(node));
-    return this.finishNode(node, 'ForInStatement');
+          return this.parseForInStatementTail(node);
         }
         // proposal-runtime-types #sec-reference-syntax: reference iteration is
         // synchronous and index-based; a for await goes through the async
         // iterator protocol, which yields VALUES and has no element slot a
         // borrow could alias.
-        if (isAwait && inner.ForBinding.Ref === true) {
-          this.addEarlyError(() => Throw.SyntaxError('A ref binding is not allowed in a for await loop'), inner.ForBinding);
+        if (isAwait && node.ForDeclaration.ForBinding.Ref === true) {
+          this.addEarlyError(() => Throw.SyntaxError('A ref binding is not allowed in a for await loop'), node.ForDeclaration.ForBinding);
         }
+        // for (const x of ...
         this.expect('of');
-        node.AssignmentExpression = this.parseAssignmentExpression();
-        // The head ends here; the body is parsed after it.
-        this.inIterationHead = false;
-        this.expect(Token.RPAREN);
-        node.Statement = this.parseStatement();
-        this.markBlockKind((node as { Statement?: unknown }).Statement, 'ForOfBlock', forInOfParts(node));
-        return this.finishNode(node, isAwait ? 'ForAwaitStatement' : 'ForOfStatement');
+        return this.parseForOfStatementTail(node, isAwait);
       }
+
+      // for (var ...
       if (this.eat(Token.VAR)) {
         if (isAwait) {
           node.ForBinding = this.parseForBinding();
+          this.scope.declare(node.ForBinding, 'variable');
           this.expect('of');
-          node.AssignmentExpression = this.parseAssignmentExpression();
-          // The head ends here; the body is parsed after it.
-          this.inIterationHead = false;
-          this.expect(Token.RPAREN);
-          node.Statement = this.parseStatement();
-          return this.finishNode(node, 'ForAwaitStatement');
+          return this.parseForOfStatementTail(node, true);
         }
         const list = this.parseVariableDeclarationList(false);
+        this.scope.declare(list, 'variable');
         if (list.length > 1 || this.test(Token.SEMICOLON)) {
           node.VariableDeclarationList = list;
           this.expect(Token.SEMICOLON);
-          if (!this.test(Token.SEMICOLON)) {
-            node.Expression_a = this.parseExpression();
-          }
-          this.expect(Token.SEMICOLON);
-          if (!this.test(Token.RPAREN)) {
-            node.Expression_b = this.parseExpression();
-          }
-          // The head ends here; the body is parsed after it.
-          this.inIterationHead = false;
-          this.expect(Token.RPAREN);
-          node.Statement = this.parseStatement();
-          this.markBlockKind((node as { Statement?: unknown }).Statement, 'ForBlock', forParts(node));
-    return this.finishNode(node, 'ForStatement');
+          const tail = this.parseForStatementTail();
+          if (tail.test) node.Expression_a = tail.test;
+          if (tail.update) node.Expression_b = tail.update;
+          return this.finishForStatement(node, tail.statement);
         }
         node.ForBinding = this.repurpose(list[0], 'ForBinding', (_, oldNode) => {
-          if (oldNode.Initializer) {
-            this.unexpected(oldNode.Initializer);
+          const initializer = oldNode.Initializer ?? oldNode.TypedInitializer;
+          if (initializer) {
+            this.raise(Throw.SyntaxError('Initializers are not allowed in for-in/of loop declarations'), initializer);
           }
         });
         if (this.eat('of')) {
-          node.AssignmentExpression = this.parseAssignmentExpression();
+          return this.parseForOfStatementTail(node, false);
         } else {
           this.expect(Token.IN);
-          node.Expression = this.parseExpression();
+          return this.parseForInStatementTail(node);
         }
-        // The head ends here; the body is parsed after it.
-        this.inIterationHead = false;
-        this.expect(Token.RPAREN);
-        node.Statement = this.parseStatement();
-        this.markBlockKind((node as { Statement?: unknown }).Statement, node.AssignmentExpression ? 'ForOfBlock' : 'ForInBlock', forInOfParts(node));
-        return this.finishNode(node, node.AssignmentExpression ? 'ForOfStatement' : 'ForInStatement');
       }
 
+      // for (some_lhs_to_update ...
       this.scope.pushAssignmentInfo('for');
       const expression = this.scope.with({ in: false }, () => this.parseExpression());
       const validateLHS = (n: ParseNode) => {
@@ -1594,58 +1772,38 @@ export abstract class StatementParser extends TypeParser {
         assignmentInfo.clear();
         validateLHS(expression);
         node.LeftHandSideExpression = expression as ParseNode.LeftHandSideExpression; // NOTE: unsound cast
-        node.Expression = this.parseExpression();
-        // The head ends here; the body is parsed after it.
-        this.inIterationHead = false;
-        this.expect(Token.RPAREN);
-        node.Statement = this.parseStatement();
-        this.markBlockKind((node as { Statement?: unknown }).Statement, 'ForInBlock', forInOfParts(node));
-    return this.finishNode(node, 'ForInStatement');
+        return this.parseForInStatementTail(node);
       }
       const isExactlyAsync = expression.type === 'IdentifierReference'
         && !expression.escaped
         && expression.name === 'async';
+      // `for (value of values) {}`
+      // `for (\u0061sync of values) {}`
+      // `for await (async of values) {}`
+      // but not `for (async of values) {}`, which is excluded by the lookahead restriction.
       if ((!isExactlyAsync || isAwait) && this.eat('of')) {
         assignmentInfo.clear();
         validateLHS(expression);
         node.LeftHandSideExpression = expression as ParseNode.LeftHandSideExpression; // NOTE: unsound cast
-        node.AssignmentExpression = this.parseAssignmentExpression();
-        // The head ends here; the body is parsed after it.
-        this.inIterationHead = false;
-        this.expect(Token.RPAREN);
-        node.Statement = this.parseStatement();
-        this.markBlockKind((node as { Statement?: unknown }).Statement, 'ForOfBlock', forInOfParts(node));
-        return this.finishNode(node, isAwait ? 'ForAwaitStatement' : 'ForOfStatement');
+        return this.parseForOfStatementTail(node, isAwait);
       }
 
       if (isAwait) {
-        this.unexpected();
+        this.raise(Throw.SyntaxError('For-await syntax is only valid with for-of loops'));
       }
 
       node.Expression_a = expression;
       this.expect(Token.SEMICOLON);
-
-      if (!this.test(Token.SEMICOLON)) {
-        node.Expression_b = this.parseExpression();
-      }
-      this.expect(Token.SEMICOLON);
-
-      if (!this.test(Token.RPAREN)) {
-        node.Expression_c = this.parseExpression();
-      }
-      // The head ends here; the body is parsed after it.
-      this.inIterationHead = false;
-      this.expect(Token.RPAREN);
-
-      node.Statement = this.parseStatement();
-      this.markBlockKind((node as { Statement?: unknown }).Statement, 'ForBlock', forParts(node));
-    return this.finishNode(node, 'ForStatement');
+      const tail = this.parseForStatementTail();
+      if (tail.test) node.Expression_b = tail.test;
+      if (tail.update) node.Expression_c = tail.update;
+      return this.finishForStatement(node, tail.statement);
     });
   }
 
   // ForBinding :
   //   BindingIdentifier
-  //   BindingPattern
+  //   [+Pattern] BindingPattern
   parseForBinding(): ParseNode.ForBinding {
     const node = this.startNode<ParseNode.ForBinding>();
     // proposal-runtime-types #sec-reference-syntax: no ref claim here. This
@@ -1721,7 +1879,11 @@ export abstract class StatementParser extends TypeParser {
               StatementList = [];
               inner.StatementList = StatementList;
             }
-            StatementList.push(this.parseStatementListItem());
+            const statement = this.parseStatementListItem();
+            StatementList.push(statement);
+          }
+          if (StatementList && ContainsUsing(StatementList)) {
+            this.addEarlyError(() => Throw.SyntaxError('Using declarations are not allowed directly in switch clauses'), inner);
           }
           if (t === Token.DEFAULT) {
             node.DefaultClause = this.finishNode(inner, 'DefaultClause');

@@ -1,15 +1,10 @@
-import type { TypeRecord } from '../type-system/records.mts';
-import { GetTypeObject } from '../type-system/intern.mts';
-import { PublishedClassTypeOf } from '../type-system/check.mts';
-import { AssociateClassType } from '../abstract-ops/runtime-types.mts';
-import { InstallTypeObjectSurface } from '../intrinsics/TypePrototype.mts';
-import { RegisterStampedClass } from '../type-system/intern.mts';
-import { ObjectValue, Value } from '../value.mts';
+import { CompleteClassType } from '../abstract-ops/runtime-types.mts';
+import { Value } from '../value.mts';
 import { Q } from '../completion.mts';
 import { OutOfRange } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { ValueEvaluator } from '../evaluator.mts';
-import { ResolveImplementedInterfaces, RuntimeClassBaseOf } from './RuntimeTypesDeclarations.mts';
+import { AssociateDeclaredClass } from './RuntimeTypesDeclarations.mts';
 import {
   ClassDefinitionEvaluation,
   InstantiateOrdinaryFunctionExpression,
@@ -20,8 +15,8 @@ import {
   InstantiateAsyncArrowFunctionExpression,
   DecoratorListEvaluation,
 } from './all.mts';
-import { ApplyDecorators, ClassDecoratorContext } from './ClassDefinitionEvaluation.mts';
-import { ClassFamilyIdentityOf, surroundingAgent } from '#self';
+import { ApplyDecorators, ClassDecoratorContext, type ClassAssociation } from './ClassDefinitionEvaluation.mts';
+import { surroundingAgent } from '#self';
 import type {
   FunctionDeclaration, FunctionObject, PrivateName, PropertyKeyValue,
 } from '#self';
@@ -78,53 +73,11 @@ function* NamedEvaluation_ClassExpression(ClassExpression: ParseNode.ClassExpres
   const runtimeTypes = surroundingAgent.feature('runtime-types');
   const decorators = Decorators && !runtimeTypes ? Q(yield* DecoratorListEvaluation(Decorators)) : [];
   const sourceText = ClassExpression.sourceText;
+  const associate: ClassAssociation | undefined = runtimeTypes ? (F, statics) => AssociateDeclaredClass(ClassExpression, F, statics) : undefined;
   // 1. Let value be the result of ClassDefinitionEvaluation of ClassTail with arguments undefined and name.
-  const value = yield* ClassDefinitionEvaluation(ClassTail, Value.undefined, name, sourceText, decorators);
-  Q(value);
-  // proposal-runtime-types: associate the class type; this is the named
-  // evaluation path taken by `const C = class {}` and property definitions.
-  if (surroundingAgent.feature('runtime-types') && value instanceof ObjectValue) {
-    const published = PublishedClassTypeOf(ClassExpression as unknown as object);
-    const runtimeRecord: TypeRecord = {
-      Kind: 'nominal',
-      Declaration: ClassExpression,
-      Arguments: [],
-      Constructor: value,
-      DeclarationIdentity: ClassFamilyIdentityOf(value),
-      // As at ClassDeclaration: the relation
-      // reads these two and this record carried neither.
-      Implements: Q(yield* ResolveImplementedInterfaces(ClassExpression, value)),
-      InstanceFieldKeys: published?.Kind === 'nominal' ? published.InstanceFieldKeys : undefined,
-      Base: RuntimeClassBaseOf(value) ?? (published?.Kind === 'nominal' ? published.Base : undefined),
-      Structure: published?.Kind === 'nominal' ? published.Structure : undefined,
-    };
-    const typeObject = GetTypeObject(runtimeRecord);
-    // "A class's type object IS its constructor" (README, and the specification
-    // twice). The record is stamped onto the constructor and the type-object
-    // surface installed on it, so `V === type V` and a class name is the type
-    // wherever a type is a value.
-    //
-    // Stamped on EVERY class, generic or not: the stamp is what makes the
-    // accessors answer, while whether the bare NAME resolves to the constructor
-    // is GetTypeObject's decision and excludes a generic one.
-    // Only a NON-GENERIC class is stamped. An unapplied generic class is a type
-    // CONSTRUCTOR rather than a type, and it is what a higher-kinded position
-    // binds; giving its constructor a [[TypeRecord]] makes `isTypeObject` answer
-    // *true* for it, and the kinded machinery tells a type object from a bare
-    // generic declaration by exactly that test.
-    const genericParameters = (typeObject as unknown as {
-      TypeRecord?: { Declaration?: { TypeParameters?: { TypeParameterList?: readonly unknown[] } | null } },
-    }).TypeRecord?.Declaration?.TypeParameters?.TypeParameterList?.length ?? 0;
-    if (genericParameters === 0) {
-      // Keep this constructor's resolved interfaces when an older activation
-      // of the same source has already populated the nominal intern table.
-      (value as unknown as { TypeRecord?: unknown }).TypeRecord = runtimeRecord;
-      Q(yield* InstallTypeObjectSurface(surroundingAgent.currentRealmRecord, value as unknown as ObjectValue));
-      Q(AssociateClassType(value, value));
-      RegisterStampedClass((typeObject as unknown as { TypeRecord: { Declaration: object } }).TypeRecord.Declaration, value as unknown as ObjectValue);
-    } else {
-      Q(AssociateClassType(value, typeObject));
-    }
+  const value = Q(yield* ClassDefinitionEvaluation(ClassTail, Value.undefined, name, sourceText, decorators, undefined, undefined, undefined, associate));
+  if (runtimeTypes) {
+    Q(CompleteClassType(value));
     if (Decorators?.length) {
       const className = typeof name === 'object' && name !== null && 'stringValue' in name ? name as unknown as Value : Value.undefined;
       const replacement = Q(yield* ApplyDecorators(Decorators, Q(yield* ClassDecoratorContext(className, value))));

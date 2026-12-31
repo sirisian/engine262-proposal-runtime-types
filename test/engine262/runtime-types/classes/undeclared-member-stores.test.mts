@@ -45,9 +45,13 @@ test('the static type of the receiver decides, and a subclass is reached by narr
   const H = 'class P { x: uint8 = 0; } class Q extends P { y: uint8 = 0; } ';
   // `y` is not a member of `P`, though the object may be a `Q`.
   expect(observeScript(`${H}function f(p: P) { p.y = 1; }`)).toMatchObject(refused);
-  // `is` narrows; `instanceof` runs a hook and does not.
+  // `is` narrows, and so does `instanceof`, unless the class has a hook that promises nothing.
   expect(evaluated(`${H}function f(p: P) { if (p is Q) { p.y = 1; return String(p.y); } return 'no'; } f(new Q());`)).toBe('1');
-  expect(observeScript(`${H}function f(p: P) { if (p instanceof Q) { p.y = 1; } }`)).toMatchObject(refused);
+  expect(evaluated(`${H}function f(p: P) { if (p instanceof Q) { p.y = 1; return String(p.y); } return 'no'; } f(new Q());`)).toBe('1');
+  expect(observeScript('class P { x: uint8 = 0; } class Q extends P { y: uint8 = 0; static [Symbol.hasInstance](v: any): boolean { return true; } } function f(p: P) { if (p instanceof Q) { p.y = 1; } }')).toMatchObject(refused);
+  // A pattern leaves the class what it declares.
+  expect(observeScript(`${H}function f(p: P) { if (p is { x: 1 }) { p.y = 1; } }`)).toMatchObject(refused);
+  expect(observeScript(`${H}class R { p: P = new P(); } function f(r: R) { if (r is { p: { x: 1 } }) { r.p.y = 1; } }`)).toMatchObject(refused);
   // A conversion to the subclass, and a receiver declared as one.
   expect(evaluated(`${H}function f(p: P) { const q = p := Q; q.y = 2; return String(q.y); } f(new Q());`)).toBe('2');
   expect(evaluated(`${H}function f(q: Q) { q.y = 3; q.x = 4; return String(q.y) + String(q.x); } f(new Q());`)).toBe('34');

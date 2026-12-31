@@ -1,7 +1,11 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { ContainsUsing } from '../static-semantics/ContainsUsing.mts';
 import { ClassApplicationEffects, isClassCase } from './class-application-effects.mts';
 import { ResolveBindingDeclaration, type BindingDeclaration } from './compile-time-evaluability.mts';
+import { KeepsTypeValue } from './denoted-declarations.mts';
 import type { GlobalBindingMutations } from './global-binding-mutations.mts';
+import { ForPatternPositions } from './pattern-scopes.mts';
+import { AcquiresResources } from './resource-declarations.mts';
 
 type Node = ParseNode & Record<string, unknown>;
 interface Origin {
@@ -500,7 +504,7 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
       const binding = bindingAt(node, name);
       if (!binding) return;
       const declaration = binding.declaration.node as Node;
-      if (value && binding.declaration.kind !== 'parameter' && !declaration.TypeAnnotation && !declaration.Ref) state.values.set(binding, value);
+      if (value && binding.declaration.kind !== 'parameter' && KeepsTypeValue(declaration.TypeAnnotation as ParseNode.TypeAnnotation | null | undefined) && !declaration.Ref) state.values.set(binding, value);
       else state.values.delete(binding);
     });
   };
@@ -652,11 +656,17 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
     else if (['CallExpression', 'NewExpression', 'MemberExpression', 'AwaitExpression', 'YieldExpression', 'SpreadElement', 'Decorator',
       'UnaryExpression', 'UpdateExpression', 'AdditiveExpression', 'MultiplicativeExpression', 'RelationalExpression',
       'EqualityExpression', 'ShiftExpression', 'ExponentiationExpression', 'BitwiseANDExpression', 'BitwiseORExpression', 'BitwiseXORExpression',
-      'ForInStatement', 'ForOfStatement', 'ForAwaitStatement'].includes(node.type)) effect(state, node, directEval(node));
+      'ForInStatement', 'ForOfStatement', 'ForAwaitStatement'].includes(node.type) || AcquiresResources(node)) effect(state, node, directEval(node));
     typeEffects(node.TypeAnnotation ?? node.TypeArguments, state);
     children(node).forEach((child) => widen(child, state));
   };
   const visitPattern = (pattern: Node, state: State): void => {
+    // The type of a type pattern is a type position, as an annotation is.
+    if (pattern.type === 'MatchTypePattern') {
+      typeEffects(pattern.Type, state);
+      effect(state, pattern);
+      return;
+    }
     if (pattern.type === 'MatchExtractorPattern' || pattern.type === 'MatchJuxtapositionPattern') {
       visit(pattern.Head, state);
       effect(state, pattern);
@@ -746,8 +756,8 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
       case 'LexicalBinding': case 'VariableDeclaration': {
         const type = node.TypeAnnotation?.Type;
         const appliedInterface = type?.type === 'TypeReference' && inertInterfaceApplication(type, state);
-        if (!appliedInterface) typeEffects(node.TypeAnnotation, state);
-        const initial = visit(node.Initializer, state);
+        if (!appliedInterface && !(type && mutations.emptyCollectionType(node.TypeAnnotation!))) typeEffects(node.TypeAnnotation, state);
+        const initial = visit(node.Initializer ?? (node.type === 'LexicalBinding' ? node.TypedInitializer?.AssignmentExpression : undefined), state);
         // Structural admission can invoke a getter after the initializer
         // has captured its constructor and before the next binding reads it.
         if (appliedInterface || node.BindingPattern) effect(state, node);
@@ -854,16 +864,20 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
       }
       case 'ForStatement': case 'ForInStatement': case 'ForOfStatement': case 'ForAwaitStatement':
       case 'WhileStatement': case 'DoWhileStatement': {
-        visit(node.LexicalDeclaration ?? node.VariableDeclarationList ?? node.Expression_a, state);
+        // What `for (h;t;u)` starts with, or what the other heads iterate, runs once.
+        const { test, update } = node.type === 'ForStatement' ? ForPatternPositions(node as ParseNode.ForStatement)
+          : { test: ['WhileStatement', 'DoWhileStatement'].includes(node.type) ? node.Expression as ParseNode : undefined, update: undefined };
+        visit(node.type === 'ForStatement' ? node.LexicalDeclaration ?? node.VariableDeclarationList ?? node.Expression_a
+          : test ? undefined : node.Expression ?? node.AssignmentExpression, state);
         // Repeated evaluation can observe a previous iteration's writes. A
         // single conservative entry state prevents textual order from proving
         // a first-iteration fact for every iteration.
         widen(node, state);
         const entry = copy(state), body = copy(state);
         store(node.LeftHandSideExpression, undefined, body);
-        visit(node.Expression ?? node.Expression_b, body);
+        visit(test, body);
         visit(node.Statement, body);
-        visit(node.Expression_c, body);
+        visit(update, body);
         body.live = true;
         join(state, entry, body);
         return undefined;
@@ -895,6 +909,17 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
       case 'AwaitExpression': case 'YieldExpression':
         children(node).forEach((child) => visit(child, state));
         effect(state, node);
+        return undefined;
+      // Acquiring a resource reads its method, and leaving the block calls it.
+      case 'UsingDeclaration': case 'AwaitUsingDeclaration':
+        for (const binding of (node as ParseNode.UsingDeclaration).BindingList) {
+          visit(binding, state);
+          effect(state, binding as Node);
+        }
+        return undefined;
+      case 'Block':
+        visit(node.StatementList, state);
+        if (ContainsUsing((node as ParseNode.Block).StatementList)) effect(state, node);
         return undefined;
       case 'WithStatement':
         visit(node.Expression, state);
@@ -961,9 +986,15 @@ export function ClassValueOrigins(root: ParseNode, mutations: ReturnType<typeof 
           visit(clause.Body, state);
         }
         return undefined;
+      // The receiver of an optional chain is read before anything in the chain runs.
+      case 'OptionalExpression':
+        visit(node.MemberExpression, state);
+        effect(state, node, true, true);
+        suppress(node.OptionalChain);
+        return undefined;
       default: {
         if (node.type.endsWith('Literal') || ['BindingIdentifier', 'IdentifierName', 'EmptyStatement', 'ThisExpression', 'ImportDeclaration'].includes(node.type)) return undefined;
-        const transparent = ['Script', 'Module', 'ScriptBody', 'ModuleBody', 'Block', 'FunctionBody', 'AsyncBody',
+        const transparent = ['Script', 'Module', 'ScriptBody', 'ModuleBody', 'FunctionBody', 'AsyncBody',
           'GeneratorBody', 'AsyncGeneratorBody', 'ClassStaticBlockBody', 'ExpressionStatement', 'LexicalDeclaration',
           'VariableStatement', 'Finally', 'ExpressionBody', 'ConciseBody', 'AsyncConciseBody', 'NamedArgument',
           'FormalParameter', 'SingleNameBinding', 'BindingElement', 'FormalParameters', 'UniqueFormalParameters'].includes(node.type);

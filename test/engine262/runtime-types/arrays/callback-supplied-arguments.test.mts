@@ -8,8 +8,8 @@ test.each(methods)('%s supplies an element, index and receiver', (method) => {
   for (const callback of [
     '() => true',
     '(value: uint8) => true',
-    '(value: uint8, index: uint64) => true',
-    '(value: uint8, index: uint64, receiver: [].<uint8>) => true',
+    '(value: uint8, index: number) => true',
+    '(value: uint8, index: number, receiver: [].<uint8>) => true',
   ]) {
     expect(ok(`const a: [].<uint8> = [1]; a.${method}(${callback});`)).toBe(true);
   }
@@ -19,13 +19,13 @@ test.each(methods)('%s rejects incompatible supplied arguments and extra require
   for (const callback of [
     '(value: string) => true',
     '(value: uint8, index: string) => true',
-    '(value: uint8, index: uint64, receiver: [].<string>) => true',
-    '(value: uint8, index: uint64, receiver: [].<uint8>, extra: string) => true',
+    '(value: uint8, index: number, receiver: [].<string>) => true',
+    '(value: uint8, index: number, receiver: [].<uint8>, extra: string) => true',
   ]) {
     expectStaticTypeError(`if (false) { const a: [].<uint8> = [1]; a.${method}(${callback}); }`);
   }
 });
 
 test('a mapped index can be passed to another array method', () => {
-  expect(evaluated('let a: [].<uint8> = [4, 9]; String(a.map((value: uint8, index: uint64) => a.at(index))[1]);')).toBe('9');
+  expect(evaluated('let a: [].<uint8> = [4, 9]; String(a.map((value: uint8, index: number) => a.at(index))[1]);')).toBe('9');
 });

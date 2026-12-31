@@ -74,20 +74,23 @@ test('a fresh list of objects and a named object containing the list forward the
   `)).toBe('rbTypeError');
 });
 
-test('checked class identities can share an array without admitting another local family', () => {
+test('instances of one local class share an array without admitting another class', () => {
   expect(evaluated(`
     let log = "";
     {
       function make(n) { class C { p: number = n; } return new C(); }
+      class D { p: number = 7; }
       ${sources}
       ${plain}
       items[0] = b;
       const first = items[0]; log += first.p;
       items[0] = c; log += "w";
+      const second = items[0]; log += second.p;
+      const wrong: any = new D(); items[0] = wrong; log += "w";
       try { const other = items[0]; log += other.p; } catch (e) { log += e.name; }
     }
     log;
-  `)).toBe('i3wTypeError');
+  `)).toBe('i3w5wTypeError');
 });
 
 for (const [kind, init] of [['plain', plain], ['acquired', typed]]) {

@@ -14,9 +14,6 @@ function check(source: string) {
 }
 
 const invalid = [
-  'type R = { a: int32 } | R; let c: R = { a: 1 };',
-  'type R = { a: int32 } | R; let c: R = { a: (1 := int32) };',
-  'type R = { a: int32 } | R; if (false) { let c: R = { a: 1 }; }',
   'type R = { next: R }; let c: R;',
   'type R = [R]; let c: R;',
   'type R = [1].<R>; let c: R;',
@@ -54,6 +51,9 @@ test.each([
   'type U = V | null; type V = string | U;',
   'type U = ref U;',
   'function unused() { type U = U | null; }',
+  'type U = { a: int32 } | U; let c: U = { a: 1 };',
+  'type U = { a: int32 } | U; let c: U = { a: (1 := int32) };',
+  'type U = { a: int32 } | U; if (false) { let c: U = { a: 1 }; }',
 ])('a cycle of alternatives or modifiers alone cannot describe the input: %s', (source) => {
   const { result, diagnostic, bodyRan } = check(source);
   expect(result.Type).toBe('throw');

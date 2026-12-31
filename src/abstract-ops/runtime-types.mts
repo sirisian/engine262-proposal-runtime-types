@@ -12,8 +12,10 @@ import { classResultPrefix, resultParameterSubtype } from '../type-system/inheri
 import { ContractPartsOf, ContractTypeParameters } from '../type-system/predicate-implication.mts';
 import { ResultPredicateBindings, SameResultPredicate } from '../type-system/entry-predicate-contracts.mts';
 import { PublishClassMethodFamily } from '../type-system/partial-method-families.mts';
+import { SettleTypeObjectSurface } from '../intrinsics/TypePrototype.mts';
 import { ContractFormalName, ContractFormals, ContractReadsCall, PredicateNamesReturn } from '../type-system/contract-parameters.mts';
-import { ClassFamilyIdentityOf, ClassTypeContextOf, InterfaceTypeContextOf, LexicalClassFamily } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { ClassFamilyConstructorOf, ClassFamilyIdentityOf, ClassTypeContextOf, InterfaceTypeContextOf, LexicalClassFamily } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
+import { IsRepeatedClass, MentionsClassByDeclaration, WithFoundParts } from '../type-system/repeated-classes.mts';
 import { GeneratorTypeOfProtocol } from '../type-system/iteration-types.mts';
 import { AdmitWherePredicate, EvaluateWherePredicate } from '../type-system/where-predicates.mts';
 import { IsWhereMetaType } from '../intrinsics/Where.mts';
@@ -48,6 +50,7 @@ import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import { skipDebugger } from '../evaluator.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { binaryFloatHoldsExactly, IsCheckElided, PublishedReturnTypeOf, PublishedNarrowingOf, DirectWhereDeclarationsOf, InheritedResultDeclarationsOf, InheritedWhereDeclarationOf, InheritedWhereDeclarationsOf, InterfaceOfSignature } from '../type-system/check.mts';
+import { indexTypeRecord } from '../type-system/index-type.mts';
 import { CanonicalWidthArgument, AbstractMethodDeclaration, generatorDeclaredType, generatorParameters, anyType, displayType, makePrimitive, builtinTypeRecord, UnderlyingOf, type TypeRecord, type TypeParameterRecord, type SignatureRecord, type ParameterRecord, substituteFreeTypeParameters, type MetadataRecord, propertyKeyValue, mentionsTypeParameter, typeParameterRecordsOf } from '../type-system/records.mts';
 import { IsAssignable, IsSubtype, SameMetadata, SameType, SameTypeStructural, TuplePositionsAre, COLLECTION_LIBRARY_NAMES, InterfaceApplicationsOf } from '../type-system/relations.mts';
 import { IsReferenceClass, IsValueTypeClass, LayoutOf, SubclassAddsStorageOver, IsValueType, ValueFieldsOf } from '../type-system/layout.mts';
@@ -58,7 +61,7 @@ import { fitsNumericType, IsOfType, RuntimeTypeOf, TypeNodeToTypeRecord, TypeNod
 import { unifyTypeParameters, mentionsParameterNamed, substituteParametersNamed } from '../type-system/unify.mts';
 import { containsComputedType } from '../type-system/runtime.mts';
 import { BindCallArgumentItems } from '../runtime-semantics/ArgumentListEvaluation.mts';
-import { TakeBodyContext, TakePendingCalleeContext, SetPendingCalleeContext } from '../type-system/runtime.mts';
+import { TakeBodyContext, TakePendingCalleeContext, SetPendingCalleeContext, IsConversionTargetContext } from '../type-system/runtime.mts';
 import { ClassFamilyOf, GenericClassDeclarationOf, MaterializeSpecialization } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
 import { classConstructorOfNode, ImplementedAbstractSignature } from '../runtime-semantics/ClassDefinitionEvaluation.mts';
 import { describeParameters, minimumArity, resolveOverloadChecked, resolveOverloadByTypes, type OverloadResolution, type OverloadParameter, type OverloadSignature, type PlacedOverload, operatorTableKey } from '../type-system/overloads.mts';
@@ -74,7 +77,7 @@ import {
 } from '../intrinsics/Float128Arithmetic.mts';
 import { roundRationalToBinaryFloat } from '../intrinsics/BinaryFloatRounding.mts';
 import { rationalPartsFitWidth } from '../intrinsics/Rational.mts';
-import { FillGenericConstraintFrame } from '../type-system/runtime.mts';
+import { FillGenericConstraintFrame, FrameBindsDeclaration, StartTypeFrames, UnbindTypeParameter, UnjudgedFrames } from '../type-system/runtime.mts';
 import { IsCheckedCode } from '../type-system/checked-code.mts';
 import { isOrdinaryObject } from './objects.mts';
 import { FunctionCallSlot, isECMAScriptFunctionObject, type FunctionObject } from './function-operations.mts';
@@ -2578,18 +2581,21 @@ function restElementType(collected: TypeRecord): TypeRecord {
 
 /**
  * The constructor a class type's record names: its [[Constructor]], or, for a
- * record resolved before its class was evaluated, the constructor of the
- * family its declaration last evaluated to. A type alias of an application,
- * `type B8 = Box.<uint8>`, is resolved where it is declared, and its record
- * carried no constructor, so `{ v: 1 } := B8` converted nothing while
- * `{ v: 1 } := Box.<uint8>` filled a `Box.<uint8>`.
+ * record resolved before its class was evaluated, the class that its scope has
+ * for the declaration. A type alias of an application, `type B8 = Box.<uint8>`,
+ * is resolved where it is declared, and its record carried no constructor, so
+ * `{ v: 1 } := B8` converted nothing while `{ v: 1 } := Box.<uint8>` filled a
+ * `Box.<uint8>`. A type that names a class by its declaration alone has none.
  */
 export function ClassRecordConstructor(t: TypeRecord): Value | undefined {
   if (t.Kind !== 'nominal') return undefined;
   const own = (t as unknown as { Constructor?: Value }).Constructor;
   if (own) return own;
   const declaration = (t as unknown as { Declaration?: { type?: string } }).Declaration;
-  if (declaration?.type !== 'ClassDeclaration' && declaration?.type !== 'ClassExpression') return undefined;
+  if (declaration?.type !== 'ClassDeclaration' && declaration?.type !== 'ClassExpression' || t.ByDeclaration) return undefined;
+  const family = t.DeclarationIdentity ? ClassFamilyConstructorOf(t.DeclarationIdentity)
+    : LexicalClassFamily(declaration as ParseNode, surroundingAgent.runningExecutionContext.LexicalEnvironment);
+  if (family || IsRepeatedClass(declaration as ParseNode)) return family;
   const evaluated = classConstructorOfNode.get(declaration);
   return evaluated ? ClassFamilyOf(evaluated) : undefined;
 }
@@ -3981,38 +3987,15 @@ export function LookupClassOperator(value: Value, opText: string): Value | null 
 }
 
 /**
- * ToIndexType ( _value_ ) - #sec-toindextype.
- *
- * "It checks that _value_ is a count and answers its mathematical value.
- *  1. If _value_ is not a value of the index type, throw a *TypeError*
- *     exception.
- *  1. Return the mathematical value of _value_."
- *
- * A COUNT is CHECKED rather than
- * coerced, and the clause gives the reason: "`length` and `capacity` READ at the
- * index type, so a count that could be written as a String and silently
- * converted would make the operations that accept a count disagree with the
- * ones that report one - `a.reserve(\"4\")` would be accepted while `a.length`
- * could never be a String."
- *
- * `reserve` and `Span.<T>` used `ToLength`, which coerces: through an
- * `any`-typed value they accepted a String, a negative, and a fraction, all
- * silently. `withCapacity` had the check written inline, with a comment saying
- * both clauses now say ToIndexType - so the operation existed in three
- * different states across three call sites, which is what this replaces.
+ * ToIndexType ( _value_ ) - #sec-toindextype. A count is checked and not
+ * coerced: it is a Number, and an integer from 0 to 2**53 - 1.
  */
 export function* ToIndexType(value: Value): PlainEvaluator<number> {
-  if (!isTypedNumber(value) && !(value instanceof NumberValue)) {
-    return Throw.TypeError('$1 is not assignable to $2', value, Value('the index type'));
+  const count = R(Q(yield* RequireType(value, indexTypeRecord())) as NumberValue);
+  if (!Number.isSafeInteger(count) || count < 0) {
+    return Throw.RangeError('$1 is not a count, which is an integer from 0 to $2', value, Value('2**53 - 1'));
   }
-  const n = Number(Q(yield* ToNumber(value)).numberValue()); // eslint-disable-line @engine262/mathematical-value -- the stored payload is the Number, and R would normalize a negative zero away
-  // A count is a non-negative INTEGER. `ToLength` clamped both of these away -
-  // a negative became 0 and a fraction was truncated - so `reserve(-1)` and
-  // `reserve(2.5)` were accepted as `reserve(0)` and `reserve(2)`.
-  if (!Number.isInteger(n) || n < 0) {
-    return Throw.TypeError('$1 is not assignable to $2', value, Value('the index type'));
-  }
-  return n;
+  return count;
 }
 
 /**
@@ -5919,7 +5902,7 @@ export function* InferGenericCallBindings(fn: AnnotatedFunction, args: readonly 
     return null;
   }
   const formals = (fn.FormalParameters as readonly ParseNode[] | undefined) ?? [];
-  const values = args.map((a) => a ?? Value.undefined);
+  const values = CopyArgumentResults(args, args.map((a) => a ?? Value.undefined));
   // proposal-runtime-types #sec-constructing-a-generic-class, the same ladder
   // for a call: the CONTEXTUAL type of the call binds, before the arguments,
   // the parameters its declared return type mentions - `const r: uint8 = f(1)`
@@ -5942,6 +5925,36 @@ export function* InferGenericCallBindings(fn: AnnotatedFunction, args: readonly 
     }
   }
   return Q(yield* InferGenericBindings(typeParameters, formals, values, seeded, AdoptedTypeParametersOf(fn as object), adoptedTypeParameters.get(fn)?.Inputs, defaulted));
+}
+
+/**
+ * #sec-computed-constraints: bind what a function declares to what this call
+ * gives it, before the function runs: the written type arguments, those the
+ * checker found, the type its position wants, the arguments and the defaults.
+ * A parameter that a frame of the call binds already keeps that type. Answers
+ * whether a frame was pushed, which the caller of this pops.
+ */
+export function* BindTypeParameters(fn: AnnotatedFunction, args: readonly (Value | undefined)[], callContext: TypeRecord | undefined): PlainEvaluator<boolean> {
+  const declared = functionTypeParameters(fn);
+  const { runningExecutionContext: context } = surroundingAgent;
+  // The parameters of an enclosing class are bound by whatever frame has them.
+  const bound = currentTypeParameterFrame(declared ? context.TypeFramesOfCall : 0);
+  if (bound && declared?.every((parameter) => FrameBindsDeclaration(bound, parameter)) && !UnjudgedFrames(context.TypeFramesOfCall).length) return false;
+  const bindings = Q(yield* InferGenericCallBindings(fn, args, bound, callContext));
+  if (!bindings) return false;
+  if (declared) {
+    for (const parameter of bound ? declared : []) {
+      // The arguments can tell the class that a type which the checker found names by its declaration.
+      const completed = bindings.get(parameter.BindingIdentifier.name);
+      if (FrameBindsDeclaration(bound!, parameter) && !(completed && MentionsClassByDeclaration(completed))) UnbindTypeParameter(bindings, parameter);
+    }
+  } else {
+    // `any` stands for a class's parameter only where nothing better is known.
+    for (const name of bound?.keys() ?? []) bindings.delete(name);
+  }
+  pushTypeParameterFrame(bindings);
+  StartTypeFrames(context);
+  return true;
 }
 
 /**
@@ -5987,10 +6000,7 @@ function* contextualCallSeeds(
   if (!shape || !mentionsParameterNamed(shape, names)) {
     return seeds;
   }
-  unifyTypeParameters([{ Type: shape }], [callContext], names, seeds, {
-    mentionsTypeParameter: (t) => mentionsParameterNamed(t, names),
-    substituteTypeParameters: substituteParametersNamed,
-  });
+  unifyTypeParameters([{ Type: shape }], [callContext], names, seeds);
   for (const [name, record] of [...seeds]) {
     if (record.Kind === 'parameter' || record.Kind === 'any') {
       seeds.delete(name);
@@ -5998,6 +6008,14 @@ function* contextualCallSeeds(
   }
   if (seeds.size === 0) {
     return seeds;
+  }
+  if (IsConversionTargetContext(callContext)) {
+    // #sec-contextual-types: the operand of a conversion is typed on its own,
+    // so a parameter that an argument supplies is left to it.
+    for (const f of formals.slice(0, args.length) as { TypeAnnotation?: { Type?: ParseNode.Type } | null }[]) {
+      for (const name of [...seeds.keys()]) if (annotationMentionsName(f.TypeAnnotation?.Type, name)) seeds.delete(name);
+    }
+    if (seeds.size === 0) return seeds;
   }
   // Verification: every formal that mentions a seeded parameter, resolved with
   // the seeds (and the parameters they leave open as placeholders), must accept
@@ -7635,7 +7653,11 @@ export function* EnforceReturnType(fn: AnnotatedFunction, value: Value, completi
       // declared one: it constrains the consumer, not the value leaving.
       // A fresh object literal's own accessors are not called to admit it.
       const target = WithoutFreshAccessors(published, returnedLiteralOf(fn));
-      const result = Q(yield* RequireType(value, target, undefined, ConstructionSelectionsOf(completion)));
+      const found = WithFoundParts(target, value);
+      let result = value;
+      let admitted = false;
+      if (found !== target) admitted = Q(yield* IsOfType(value, found));
+      if (!admitted) result = Q(yield* RequireType(value, target, undefined, ConstructionSelectionsOf(completion)));
       RetainCheckedResult(completion, published);
       return result;
     }
@@ -7752,14 +7774,20 @@ export function RegisteredEnumOf(value: Value): TypeRecord | undefined {
 
 const classTypeObjects = new WeakMap<object, Value>();
 
-export function AssociateClassType(ctor: object, typeObject: Value): PlainCompletion<void> {
+/** Makes a class value the type that _typeObject_ stands for. */
+export function AssociateClassType(ctor: object, typeObject: Value): void {
+  classTypeObjects.set(ctor, typeObject);
+}
+
+/** The definition of a class has completed, and binds the parts and the subclasses that follow. */
+export function CompleteClassType(ctor: ObjectValue): PlainCompletion<void> {
+  SettleTypeObjectSurface(ctor);
   Q(PublishClassMethodFamily(ctor));
   const groups = formingMethodGroups.get(ctor);
   if (groups) {
     for (const group of groups) delete group.InitialInherited;
     formingMethodGroups.delete(ctor);
   }
-  classTypeObjects.set(ctor, typeObject);
   return undefined;
 }
 

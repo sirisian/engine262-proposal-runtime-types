@@ -7,11 +7,10 @@ import { evaluated, expectThrown, observeScript } from '../harness.mts';
  * runs; and a bad conversion source is a static error where the argument's type is known, so `uint32("s")` is
  * refused even in a dead branch.
  *
- * Return-type overloading is where a conversion call does not help: `uint32(f())` for a return-type-overloaded
- * `f` remains ambiguous, since the argument of a conversion call gets no contextual type. And converting the
- * result first does not resolve an overloaded callee: `h(uint32(f()))`, for `h` overloaded on `uint8` and
- * `string`, is refused, because a boundary checks a typed value rather than converting it, so a `uint32`
- * reaches neither parameter.
+ * The argument of a conversion call is typed on its own, and the type converted to only selects one of several
+ * results: `uint32(f())` takes the signature of `f` that returns a `uint32`. Converting the result first does not
+ * resolve an overloaded callee: `h(uint32(f()))`, for `h` overloaded on `uint8` and `string`, is refused, because
+ * a boundary checks a typed value rather than converting it, so a `uint32` reaches neither parameter.
  */
 
 test('a conversion call resolves its callee by ORDINARY SCOPE', () => {

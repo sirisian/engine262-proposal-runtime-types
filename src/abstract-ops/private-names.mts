@@ -1,13 +1,17 @@
 import { external, refused, read, changed, addedBrand } from '../reactivity/collector.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
-import { ObjectValue, PrivateName, Value } from '../value.mts';
+import type { TypeRecord } from '../type-system/records.mts';
+import { DefaultValueOf } from '../type-system/runtime.mts';
+import { ObjectValue, PrivateName, Value, type PropertyKeyValue } from '../value.mts';
 import { Q, X } from '../completion.mts';
 import { ClassElementDefinitionRecord, PrivateElementRecord } from '../runtime-semantics/all.mts';
 import { ReadonlyReasonOf } from './array-view.mts';
 import {
   Assert, Call, IsExtensible,
 } from './all.mts';
-import { RequireType, Throw, surroundingAgent, type PlainEvaluator } from '#self';
+import {
+  LookupTypeDefault, RequireType, Throw, surroundingAgent, type PlainEvaluator, type ValueEvaluator,
+} from '#self';
 
 /**
  * The fields of an instance that no store has initialized yet (#sec-typed-classes).
@@ -19,10 +23,39 @@ import { RequireType, Throw, surroundingAgent, type PlainEvaluator } from '#self
  * still here throws. Keyed as [[TypedProperties]] is: a String key by its text, and a Symbol or a
  * Private Name by itself.
  */
-export type UninitializedField = { readonly owner: object, readonly display: string };
+export type UninitializedField = {
+  readonly owner: object,
+  readonly display: string,
+  /** The type of a field that the class has yet to define, whether an initializer gives it its value, and the default that a read of it has given. */
+  readonly type?: { TypeRecord: TypeRecord },
+  readonly initialized?: boolean,
+  held?: Value,
+  /** Until an instance has the field, a read of it finds what the prototypes have by its name. */
+  readonly ofInstance?: boolean,
+};
 
 export function UninitializedFieldsOf(O: object): Map<unknown, UninitializedField> | undefined {
   return (O as { UninitializedFields?: Map<unknown, UninitializedField> }).UninitializedFields;
+}
+
+/**
+ * #sec-typed-classes: a read of a field that is not defined yet never answers
+ * *undefined*. A field that its class has yet to define holds the default of
+ * its type.
+ */
+export function* ReadUninitializedField(field: UninitializedField, P: PropertyKeyValue): ValueEvaluator {
+  if (field.type === undefined) return Throw.TypeError('$1 is read before its constructor has assigned it, and its type has no default', P);
+  if (field.held === undefined) {
+    field.held = LookupTypeDefault(field.type);
+  }
+  if (field.held === undefined) {
+    field.held = Q(yield* DefaultValueOf(field.type.TypeRecord));
+  }
+  if (field.held === undefined) {
+    return field.initialized ? Throw.TypeError('$1 is read before its initializer has run, and its type has no default', P)
+      : Throw.TypeError('$1 is read before its constructor has assigned it, and its type has no default', P);
+  }
+  return field.held;
 }
 
 /** https://tc39.es/ecma262/#sec-privateelementfind */

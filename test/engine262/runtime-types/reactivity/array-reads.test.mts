@@ -143,5 +143,5 @@ test('forward searches follow the visited prefix, terminal miss and relative sta
     a.push(3); out.push(hit===first,start===later,relative);
     a[0]=0; out.push(hit); a.pop(); out.push(hit);
     a.push(2,2,3); out.push(hit,later.v,relative);`);
-  expect(h.sample()).toEqual([-1, false, true, true, 2, [3, 2, true, 2], [null, -1, false, -1], [3, 4, true, 4], true, 4]);
+  expect(h.sample()).toEqual([null, false, true, true, 2, [3, 2, true, 2], [null, null, false, null], [3, 4, true, 4], true, 4]);
 });

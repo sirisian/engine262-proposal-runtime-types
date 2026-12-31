@@ -63,12 +63,16 @@ test('a class is held to its clauses for the arguments that a construction infer
 
 /**
  * #sec-constructing-a-generic-class: a construction infers its arguments from
- * the values that the constructor receives, so a union is not one of them.
+ * the types that its own arguments have, as a call does. What the value is
+ * counts only where its type isn't known.
  */
-test('a class infers from the value and not from the type of the argument', () => {
-  const C = "class C<T: type> where T !== string { constructor(x: T) {} } function make(x: string | uint8): string { new C(x); return 'ran'; } ";
-  runs(`${C}make(5);`);
-  refusedAtRuntime(`${C}make('a');`);
+test('a class infers from the type of the argument, and from the value where it has none', () => {
+  const C = (type: string) => `class C<T: type> where T !== string { constructor(x: T) {} } function make(x: ${type}): string { new C(x); return 'ran'; } `;
+  runs(`${C('string | uint8')}make(5);`);
+  runs(`${C('string | uint8')}make('a');`);
+  runs(`${C('any')}make(5);`);
+  refusedAtRuntime(`${C('any')}make('a');`);
+  refused(`${C('string')}make('a');`);
   const P = 'class P<...I: [].<uint8>> where I.length > 1 { constructor(...x: I) {} } ';
   runs(`${P}new P(1, 2); 'ran';`);
   refusedAtRuntime(`${P}new P(1);`);

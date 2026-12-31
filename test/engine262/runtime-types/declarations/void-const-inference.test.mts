@@ -14,8 +14,8 @@ import { evaluated, observeScript } from '../harness.mts';
 
 test('a const whose inferred type is void is refused before the body', () => {
   for (const source of [
-    'function f(): void {} const y = f();',
-    'function f(): void {} function g() { return f(); } const z = g();',
+    'const t: uint8 = 1; function f(): void {} const y = f();',
+    'const t: uint8 = 1; function f(): void {} function g() { return f(); } const z = g();',
   ]) {
     expect(observeScript(source)).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-void-use', phase: 'static' } });
   }
@@ -24,4 +24,6 @@ test('a const whose inferred type is void is refused before the body', () => {
 test('an untyped let and a const of undefined are unchanged', () => {
   expect(evaluated('function f(): void {} let y = f(); "ok";')).toBe('ok');
   expect(evaluated('const y = undefined; String(y);')).toBe('undefined');
+  // Neither is a const in plain code (#sec-type-rule-applicability).
+  expect(evaluated('function f(): void {} const y = f(); String(y);')).toBe('undefined');
 });

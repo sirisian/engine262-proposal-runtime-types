@@ -18,7 +18,7 @@ test('an array literal takes the one array or tuple member of a union', () => {
   expect(evaluated(typeOf('[].<uint8> | string', '[3]'))).toBe('[].<uint.<8>>');
   expect(evaluated(typeOf('uint8 | [].<uint8>', '[3]'))).toBe('[].<uint.<8>>');
   expect(evaluated(typeOf('[2].<uint8> | null', '[1, 2]'))).toBe('[2].<uint.<8>>');
-  expect(evaluated('const t: [uint8, string] | null = [1, "a"]; t === null ? "" : String(Reflect.typeOf(t[0])) + t[1];')).toBe('uint.<8>a');
+  expect(evaluated('const t: [uint8, string] | null = [1, "a"]; String(Reflect.typeOf(t[0])) + t[1];')).toBe('uint.<8>a');
   // At every depth, as at the member alone.
   expect(evaluated(typeOf('[].<[].<uint8> | null>', '[[1], null]'))).toBe('[].<null | [].<uint.<8>>>');
   expect(evaluated('function f(x: [].<uint8> | null) { return String(Reflect.typeOf(x)); } f([3]);')).toBe('[].<uint.<8>>');

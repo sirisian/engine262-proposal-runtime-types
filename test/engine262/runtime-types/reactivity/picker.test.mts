@@ -28,7 +28,7 @@ test.each([false, true])('promotion and repeated sections, shared validation, cu
     globalThis.search=s=>{query=s};globalThis.selection=()=>selected;
     globalThis.collide=()=>{const role=new Role("owner","Other");role.allowed=false;catalog.push(role)};
     globalThis.repair=()=>catalog.pop();
-    globalThis.bad=()=>history.splice(0,0,null);
+    globalThis.bad=()=>{const missing:any=null;history.splice(0,0,missing)};
     globalThis.miss=()=>history.unshift("other");
     globalThis.restore=()=>catalog.push(new Role("other","Other"));
     globalThis.recentIds=()=>recent.snapshot().map(r=>r.id);

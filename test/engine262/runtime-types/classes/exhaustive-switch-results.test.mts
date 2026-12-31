@@ -27,7 +27,6 @@ for (const [label, source, expected] of [
 
 for (const [label, source] of [
   ['a clause that breaks', `${colors} function f(c: Color): uint8 { switch (c) { case Color.Red: break; case Color.Green: return 2; } }`],
-  ['a member without a label', `${shapes} function f(s: Shape): uint8 { switch (s) { case Round: return 1; } }`],
   ['a discriminant without a type', `${colors} function f(c): uint8 { switch (c) { case Color.Red: return 1; case Color.Green: return 2; } }`],
 ] as const) {
   test(`a switch that can be left still needs a return after it: ${label}`, () => {
@@ -35,6 +34,11 @@ for (const [label, source] of [
     expectThrown(source, 'can complete without a return');
   });
 }
+
+test('a member without a label is what the message names', () => {
+  expectThrown(`${shapes} function f(s: Shape): uint8 { switch (s) { case Round: return 1; } }`, 'missing "Square"');
+  expectThrown(`${colors} function f(c: Color): uint8 { switch (c) { case Color.Red: return 1; } }`, 'missing "Green"');
+});
 
 test('each call is judged with its own argument types', () => {
   // The inferred result is read once for each argument type. What one reading found covered says nothing about another.

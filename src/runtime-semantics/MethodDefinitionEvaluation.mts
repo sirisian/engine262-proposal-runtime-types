@@ -13,7 +13,6 @@ import {
   OrdinaryObjectCreate,
   OrdinaryFunctionCreate,
   DefinePropertyOrThrow,
-  IsCallable,
   MakeOverloadedFunction,
   functionHasAnnotations,
   SetFunctionName,
@@ -109,17 +108,21 @@ function* DefineMethodProperty(key: PropertyKeyValue | PrivateName, homeObject: 
       // constructor: "The annotation is what admits the set." One annotation
       // across the pair is enough, so `m(a: uint8)` beside `m(a)` is still an
       // overload set.
-      const existingIsScripted = !!(existing as { ECMAScriptCode?: unknown }).ECMAScriptCode;
-      const eitherAnnotated = existingIsScripted
-        ? functionHasAnnotations(existing as never) || functionHasAnnotations(closure as never)
-        : true;
-      if (existing !== Value.undefined && existing !== closure && IsCallable(existing) && eitherAnnotated) {
+      //
+      // The class that `constructor` names on its prototype is no declaration of
+      // a method, so a method with the computed name `['constructor']` replaces
+      // it, and so does a method after a property that holds a built-in.
+      const { ECMAScriptCode, IsClassConstructor, OverloadFunctions: members } = existing as {
+        ECMAScriptCode?: unknown, IsClassConstructor?: Value, OverloadFunctions?: readonly Value[],
+      };
+      const declared = IsClassConstructor !== Value.true && (!!members || !!ECMAScriptCode);
+      if (declared && existing !== closure
+          && (members || functionHasAnnotations(existing as never) || functionHasAnnotations(closure as never))) {
         // A third same-named method joins the set FLAT - its members and the
         // new one - rather than nesting the set as a member, so the group is
         // one list of declarations, as a statement list's functions are
         // (`collectOverloadGroups`); a group holding a specialized case is
         // analyzed from that list.
-        const members = (existing as { OverloadFunctions?: readonly Value[] }).OverloadFunctions;
         value = Q(yield* MakeOverloadedFunction(
           key instanceof JSStringValue ? key : Value(String(key)),
           members ? [...members, closure as Value] : [existing as Value, closure as Value],

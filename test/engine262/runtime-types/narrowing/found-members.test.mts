@@ -1,11 +1,11 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, ok } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrownKind, ok } from '../harness.mts';
 
 // What a test finds of the members of an object, or of the elements of a tuple,
 // is known of its value and changes nothing of its type (#sec-narrowing-flow):
 // the object is still of the type it is declared with, a store to a member takes
 // the type the member is declared with, and an effect that may write the member
-// ends what was found.
+// takes the proof of what was found, or ends it where the write is seen.
 
 const both = "type D = { k: 'a', v: uint8 } | { k: 'b', v: uint8 }; function g(x: D): uint8 { return x.v; } ";
 const one = 'type D = { a: 1 | 2, b: uint8 }; function g(x: D): uint8 { return x.b; } ';
@@ -70,9 +70,20 @@ test.each([
   ['a loop that writes no member', 'function f(x: { a: 1 | 2, b: uint8 }) { if (x is { a: 1 }) { for (let i = 0; i < 2; i += 1) { if (x.a === 2) { } } } }'],
 ])('and nothing else does: %s', (_, source) => expectStaticTypeError(source));
 
+// Code that isn't seen to store to the member leaves its type, which the check at
+// each use then stands behind.
 test.each([
-  ['a call', 'function g() {} function f(x: { a: 1 | 2, b: uint8 }) { if (x is { a: 1 }) { g(); const y: 1 = x.a; } }'],
-  ['a store', 'function f(x: { a: 1 | 2, b: uint8 }, o: { a: 1 | 2 }) { if (x is { a: 1 }) { o.a = 2; const y: 1 = x.a; } }'],
+  ['a call', 'function g() {} function f(x: { a: 1 | 2, b: uint8 }) { if (x is { a: 1 }) { g(); const y: 1 = x.a; return y; } return 0; } String(f({ a: 1, b: 7 }));', '1'],
+  ['a store to another object', 'function f(x: { a: 1 | 2, b: uint8 }, o: { a: 1 | 2 }) { if (x is { a: 1 }) { o.a = 2; const y: 1 = x.a; return y; } return 0; } String(f({ a: 1, b: 7 }, { a: 1 }));', '1'],
+])('a member read after it keeps the type that was found: %s', (_, source, value) => expect(evaluated(source)).toBe(value));
+
+test('and a store that is hidden behind another name is stopped where the member is used', () => {
+  expectThrownKind('const d: { a: 1 | 2, b: uint8 } = { a: 1, b: 7 }; function f(x: { a: 1 | 2, b: uint8 }, o: { a: 1 | 2, b: uint8 }) { if (x is { a: 1 }) { o.a = 2; const y: 1 = x.a; } } f(d, d);', 'TypeError');
+});
+
+test.each([
+  ['a store to the member', 'function f(x: { a: 1 | 2, b: uint8 }) { if (x is { a: 1 }) { x.a = 2; const y: 1 = x.a; } }'],
+  ['a call that is seen to store to it', 'const d: { a: 1 | 2, b: uint8 } = { a: 1, b: 7 }; function g() { d.a = 2; } function f() { if (d is { a: 1 }) { g(); const y: 1 = d.a; } }'],
 ])('a member read after it is of its declared type: %s', (_, source) => expectStaticTypeError(source));
 
 // -- the elements of a tuple ----------------------------------------------------------

@@ -1,10 +1,10 @@
 {
   "cases": [
     {
-      "name": "static separate activations",
+      "name": "static separate declarations",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}function make2(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -18,7 +18,7 @@
       "name": "static no invocation before admission",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}function make2(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -60,7 +60,7 @@
       "name": "static captured and own arguments",
       "steps": [
         {
-          "source": "function make<T:type>(){class P<A:type,B:type>{}class C{static f<U:type>(v:U){return new P.<T,U>();}}return C.f;}const a=make.<uint8>(),b=make.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make<T:type>(){class P<A:type,B:type>{}class C{static f<U:type>(v:U){return new P.<T,U>();}}return C.f;}function make2<T:type>(){class P<A:type,B:type>{}class C{static f<U:type>(v:U){return new P.<T,U>();}}return C.f;}const a=make.<uint8>(),b=make2.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -74,7 +74,7 @@
       "name": "static own binder shadows captured binder",
       "steps": [
         {
-          "source": "function make<U:type>(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}const a=make.<string>(),b=make.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make<U:type>(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}function make2<U:type>(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}const a=make.<string>(),b=make2.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -88,7 +88,7 @@
       "name": "static value parameter result",
       "steps": [
         {
-          "source": "function make(){class P<N:uint32>{}class C{static f<N:uint32>(v:uint8){return new P.<N>();}}return C.f;}const a=make(),b=make();const h={f:a.<12>};h.f(1);function replace(o:any){o.f=b.<12>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<N:uint32>{}class C{static f<N:uint32>(v:uint8){return new P.<N>();}}return C.f;}function make2(){class P<N:uint32>{}class C{static f<N:uint32>(v:uint8){return new P.<N>();}}return C.f;}const a=make(),b=make2();const h={f:a.<12>};h.f(1);function replace(o:any){o.f=b.<12>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -99,10 +99,10 @@
       ]
     },
     {
-      "name": "object separate activations",
+      "name": "object separate declarations",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}function make2(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -116,7 +116,7 @@
       "name": "object no invocation before admission",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}function make2(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -158,7 +158,7 @@
       "name": "object captured and own arguments",
       "steps": [
         {
-          "source": "function make<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}const a=make.<uint8>(),b=make.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}function make2<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}const a=make.<uint8>(),b=make2.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -172,7 +172,7 @@
       "name": "object own binder shadows captured binder",
       "steps": [
         {
-          "source": "function make<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make.<string>(),b=make.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}function make2<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make.<string>(),b=make2.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -186,7 +186,7 @@
       "name": "object value parameter result",
       "steps": [
         {
-          "source": "function make(){class P<N:uint32>{}const o={f<N:uint32>(v:uint8){return new P.<N>();}};return o.f;}const a=make(),b=make();const h={f:a.<12>};h.f(1);function replace(o:any){o.f=b.<12>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<N:uint32>{}const o={f<N:uint32>(v:uint8){return new P.<N>();}};return o.f;}function make2(){class P<N:uint32>{}const o={f<N:uint32>(v:uint8){return new P.<N>();}};return o.f;}const a=make(),b=make2();const h={f:a.<12>};h.f(1);function replace(o:any){o.f=b.<12>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -197,10 +197,10 @@
       ]
     },
     {
-      "name": "instance separate activations",
+      "name": "instance separate declarations",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}function make2(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -214,7 +214,7 @@
       "name": "instance no invocation before admission",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}function make2(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -256,7 +256,7 @@
       "name": "instance captured and own arguments",
       "steps": [
         {
-          "source": "function make<T:type>(){class P<A:type,B:type>{}class C{f<U:type>(v:U){return new P.<T,U>();}}const o=new C();return o.f;}const a=make.<uint8>(),b=make.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make<T:type>(){class P<A:type,B:type>{}class C{f<U:type>(v:U){return new P.<T,U>();}}const o=new C();return o.f;}function make2<T:type>(){class P<A:type,B:type>{}class C{f<U:type>(v:U){return new P.<T,U>();}}const o=new C();return o.f;}const a=make.<uint8>(),b=make2.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -270,7 +270,7 @@
       "name": "instance own binder shadows captured binder",
       "steps": [
         {
-          "source": "function make<U:type>(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}const a=make.<string>(),b=make.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make<U:type>(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}function make2<U:type>(){class P<T:type>{}class C{f<U:type>(v:U){return new P.<U>();}}const o=new C();return o.f;}const a=make.<string>(),b=make2.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -284,7 +284,7 @@
       "name": "instance value parameter result",
       "steps": [
         {
-          "source": "function make(){class P<N:uint32>{}class C{f<N:uint32>(v:uint8){return new P.<N>();}}const o=new C();return o.f;}const a=make(),b=make();const h={f:a.<12>};h.f(1);function replace(o:any){o.f=b.<12>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<N:uint32>{}class C{f<N:uint32>(v:uint8){return new P.<N>();}}const o=new C();return o.f;}function make2(){class P<N:uint32>{}class C{f<N:uint32>(v:uint8){return new P.<N>();}}const o=new C();return o.f;}const a=make(),b=make2();const h={f:a.<12>};h.f(1);function replace(o:any){o.f=b.<12>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -295,10 +295,10 @@
       ]
     },
     {
-      "name": "function separate activations",
+      "name": "function separate declarations",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}function make2(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -312,7 +312,7 @@
       "name": "function no invocation before admission",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}function make2(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -354,7 +354,7 @@
       "name": "function captured and own arguments",
       "steps": [
         {
-          "source": "function make<T:type>(){class P<A:type,B:type>{}function f<U:type>(v:U){return new P.<T,U>();}return f;}const a=make.<uint8>(),b=make.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make<T:type>(){class P<A:type,B:type>{}function f<U:type>(v:U){return new P.<T,U>();}return f;}function make2<T:type>(){class P<A:type,B:type>{}function f<U:type>(v:U){return new P.<T,U>();}return f;}const a=make.<uint8>(),b=make2.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -368,7 +368,7 @@
       "name": "function own binder shadows captured binder",
       "steps": [
         {
-          "source": "function make<U:type>(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}const a=make.<string>(),b=make.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make<U:type>(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}function make2<U:type>(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}const a=make.<string>(),b=make2.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -382,7 +382,7 @@
       "name": "function value parameter result",
       "steps": [
         {
-          "source": "function make(){class P<N:uint32>{}function f<N:uint32>(v:uint8){return new P.<N>();}return f;}const a=make(),b=make();const h={f:a.<12>};h.f(1);function replace(o:any){o.f=b.<12>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<N:uint32>{}function f<N:uint32>(v:uint8){return new P.<N>();}return f;}function make2(){class P<N:uint32>{}function f<N:uint32>(v:uint8){return new P.<N>();}return f;}const a=make(),b=make2();const h={f:a.<12>};h.f(1);function replace(o:any){o.f=b.<12>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -548,7 +548,7 @@
       "name": "static inherited method",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}class D extends C{}return D.f;}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}class D extends C{}return D.f;}function make2(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}class D extends C{}return D.f;}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -562,7 +562,7 @@
       "name": "static established computed key",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C[\"f\"];}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C[\"f\"];}function make2(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C[\"f\"];}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -576,7 +576,7 @@
       "name": "static local class shadows outer class",
       "steps": [
         {
-          "source": "class C{static f<U:type>(v:U):any{return v;}}function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "class C{static f<U:type>(v:U):any{return v;}}function make(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}function make2(){class P<T:type>{}class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -590,7 +590,7 @@
       "name": "static lexical block class shadows sibling class",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}{class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}{class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}}function make2(){class P<T:type>{}{class C{static f<U:type>(v:U){return new P.<U>();}}return C.f;}}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -604,7 +604,7 @@
       "name": "object established computed key",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o[\"f\"];}const a=make(),b=make();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o[\"f\"];}function make2(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o[\"f\"];}const a=make(),b=make2();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -618,7 +618,7 @@
       "name": "object generator symbolic result",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}const o={*f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}const o={*f<U:type>(v:U){return new P.<U>();}};return o.f;}function make2(){class P<T:type>{}const o={*f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -632,7 +632,7 @@
       "name": "object async symbolic result",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}const o={async f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}const o={async f<U:type>(v:U){return new P.<U>();}};return o.f;}function make2(){class P<T:type>{}const o={async f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -646,7 +646,7 @@
       "name": "object async generator symbolic result",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}const o={async *f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}const o={async *f<U:type>(v:U){return new P.<U>();}};return o.f;}function make2(){class P<T:type>{}const o={async *f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

@@ -1,0 +1,35 @@
+#####################################################
+### Tests that `runtime-types` changes on purpose ###
+#####################################################
+
+# Comments start with `#` or `;`.
+# Paths are relative to the `test262/test` directory.
+# Paths may contain globs. A path that ends in `[sloppy]` fails in sloppy mode only.
+# Each group names the section of the specification of the proposal that allows it.
+
+# A rest parameter can stand anywhere in a parameter list, and a comma can follow it (sec-type-annotations)
+language/**/*rest-params-trailing-comma-early-error.js
+language/rest-parameters/position-invalid.js
+
+# A call can be an assignment target, since a function can return a reference.
+# One that returns none is a TypeError at the assignment (sec-location-consuming-contexts)
+language/expressions/assignmenttargettype/direct-callexpression.js
+language/expressions/assignmenttargettype/direct-callexpression-as-for-*-lhs.js
+language/expressions/assignmenttargettype/direct-callexpression-in-*.js
+language/expressions/assignmenttargettype/parenthesized-callexpression.js
+language/expressions/assignmenttargettype/parenthesized-callexpression-in-*.js
+language/expressions/logical-assignment/lgcl-*-assignment-operator-non-simple-lhs.js
+
+# Two dots after an integer start a range, so `1..toString()` is written `1.0.toString()` (sec-range-literals)
+built-ins/Number/prototype/toString/numeric-literal-tostring-*.js
+language/expressions/property-accessors/S11.2.1_A3_T2.js
+language/types/reference/get-value-prop-base-primitive.js
+language/types/reference/put-value-prop-base-primitive.js
+language/types/reference/put-value-prop-base-primitive-realm.js
+staging/sm/Number/toString-radix-handling.js
+staging/sm/expressions/primitive-this-boxing-behavior.js
+
+# A program that reads an undeclared `object` finds the type of that name (sec-type-names)
+language/expressions/instanceof/S11.8.6_A2.1_T2.js
+language/expressions/instanceof/S11.8.6_A2.4_T3.js [sloppy]
+language/expressions/property-accessors/S11.2.1_A2.js

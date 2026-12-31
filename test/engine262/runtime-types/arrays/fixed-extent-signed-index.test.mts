@@ -22,8 +22,10 @@ test('a negative or out-of-range signed index is refused, read or written', () =
   expectStaticTypeError('const j = 4; let a: [4].<uint8>; a[j];');
 });
 
-test('in-range indices and dynamic arrays are unchanged', () => {
+test('an index in range is accepted, and a dynamic array refuses what is no index of any array', () => {
   expect(evaluated('let a: [4].<uint8>; a[3] = 7; String(a[3]) + String(a[+0]);')).toBe('70');
   expect(evaluated('const k = 2; let a: [4].<uint8>; a[k] = 5; String(a[k]);')).toBe('5');
-  expect(evaluated('let d: [].<uint8> = [1]; let r = "no"; try { d[-1]; } catch (e) { r = "run time"; } r;')).toBe('run time');
+  expect(evaluated('let d: [].<uint8> = [1]; const i: any = -1; let r = "no"; try { d[i]; } catch (e) { r = "run time"; } r;')).toBe('run time');
+  expect(evaluated('let d: [].<uint8> = [1]; let r = "no"; try { d[4]; } catch (e) { r = "run time"; } r;')).toBe('run time');
+  expectStaticTypeError('let d: [].<uint8> = [1]; d[-1];');
 });

@@ -104,7 +104,7 @@ test('a value the type cannot hold is refused as the literal is', () => {
   // The judgments of a literal operand read the expression's value as well.
   expect(observeScript('function f(z: uint8) { return z / (1 - 1); }')).toMatchObject(early('rt-zero-divisor'));
   expect(observeScript('function f(z: uint8) { return z << (4 + 4); }')).toMatchObject(early('rt-shift-distance'));
-  expect(observeScript('class V { x: uint8 = 1; } new V() * (4 * 4);')).toMatchObject(early('rt-numeric-operator'));
+  expect(observeScript('class V { x: uint8 = 1; } new V() * (4 * 4);')).toMatchObject(early('rt-operator-argument'));
   // In an equality a value the type cannot hold is equal to nothing of it.
   expect(evaluated('function f(z: uint8) { return z === 200 + 100; } String(f(44));')).toBe('false');
 });

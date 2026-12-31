@@ -266,12 +266,11 @@ test('numeric types: a library position that means NUMERIC accepts a numeric val
   // that stopped short would have
   // turned every valid typed length into an error.
   expectThrownKind('Array((4.5 := float64));', 'RangeError');
-  // The array this produces is an ORDINARY array, not a typed one: the
-  // `length` typing applies at the [[Get]] of a TYPED array, and a plain array
-  // built from a typed length is still plain. Pinned in both directions so
-  // neither is "fixed" into the other.
-  expect(evaluated('String(Array((3 := uint32)).length is uint64);')).toBe('false');
-  expect(evaluated('let t: [].<uint8> = [1, 2, 3]; String(t.length is uint64);')).toBe('true');
+  // The array this produces is an ORDINARY array, not a typed one, whatever
+  // type the length had. Pinned in both directions so neither is "fixed" into
+  // the other.
+  expect(evaluated('const a: any = Array((3 := uint32)); a.push("s"); String(a.length);')).toBe('4');
+  expect(evaluated('let t: [].<uint8> = [1, 2, 3]; const a: any = t; let kind = "stored"; try { a.push("s"); } catch (e) { kind = e.name; } kind;')).toBe('TypeError');
 
   // JSON.stringify's indentation is the same shape: a numeric position that
   // silently ignored a typed value, so the output came back unindented.

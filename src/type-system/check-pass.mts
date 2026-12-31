@@ -5,7 +5,7 @@ import { ModuleEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindi
 import type { AbstractModuleRecord } from '../modules.mts';
 import { BoundNames } from '../static-semantics/BoundNames.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
-import { MakeOverloadedFunction, collectOverloadGroups, RequireType, ConvertValue, PushContractReturn, PopContractReturn, CheckedConvertValue, ApplyMetaHook, GoverningMetaTypes, LookupMetaHook, SnapshotMetadataValue, HasMetaHooks, MetaTypeClaiming, MetaTypeGoverns, MetadataPortion, LookupTypeDefault, PlanBareImplicitCasts, PlanParameterizationConversion } from '../abstract-ops/runtime-types.mts';
+import { MakeOverloadedFunction, collectOverloadGroups, RequireType, PushContractReturn, PopContractReturn, CheckedConvertValue, ApplyMetaHook, GoverningMetaTypes, LookupMetaHook, SnapshotMetadataValue, HasMetaHooks, MetaTypeClaiming, MetaTypeGoverns, MetadataPortion, LookupTypeDefault, PlanBareImplicitCasts, PlanParameterizationConversion } from '../abstract-ops/runtime-types.mts';
 import {
   Evaluate_MetaDeclaration, Evaluate_RuntimeTypesBindingDeclaration, preEvaluatedTypeDeclarations,
   BeginTypeDeclarationPreparation,
@@ -35,7 +35,7 @@ import {
   type DeferredTypeCheck, type DeferredMetadataCheck, type NarrowingRequest, type NarrowingResolution, type GenericDefaultCheck, type GenericWhereCheck, type EvaluatedConstant,
 } from './check.mts';
 import { BeginTypeEvaluation, BudgetExhaustionKind, EndTypeEvaluation, IsBudgetExhausted } from './budget.mts';
-import { FirstNonEvaluableForm } from './evaluable-fragment.mts';
+import { FirstNonEvaluableForm, FirstNonEvaluableValue } from './evaluable-fragment.mts';
 import { LexicalFreeReferences, ResolveBindingDeclaration, ModuleBindingDeclaration } from './compile-time-evaluability.mts';
 import { TypeExpressionEvaluabilityViolation } from './builder-evaluability.mts';
 import { ReachesCapturedObject } from './where-predicates.mts';
@@ -92,7 +92,7 @@ const FRAGMENT_FLOOR: readonly string[] = [
 // which the obligation's evaluation reports. Closed specialization predicates
 // admit the same constructors; type defaults keep their existing admission rule.
 const ERROR_CONSTRUCTORS: readonly string[] = [
-  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError', 'SuppressedError',
 ];
 
 /** A class Type Object cannot expose its constructor or layout before class evaluation. */
@@ -233,7 +233,7 @@ function sourcePreparationItems(root: ParseNode.Script | ParseNode.Module): read
     // Keep the original node so preparation and body evaluation share identity.
     const declaration = item.type === 'ExportDeclaration' ? item.Declaration : undefined;
     return declaration?.type === 'TypeAliasDeclaration' || declaration?.type === 'InterfaceDeclaration'
-      ? declaration : item;
+      || declaration?.type === 'EnumDeclaration' && !(item as ParseNode.ExportDeclaration).Decorators?.length ? declaration : item;
   });
 }
 
@@ -806,7 +806,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
       // obligation path below already uses. A default naming anything else is
       // still skipped: #sec-evaluatetotypeobject only evaluates what it can read
       // at check time, and a name this pass cannot resolve is not one of them.
-      if (FirstNonEvaluableForm(check.initializer)
+      if (FirstNonEvaluableValue(check.initializer)
         || FirstFreeReference(initializer, new Set([...FRAGMENT_FLOOR, ...(check.bindings?.keys() ?? [])]))) continue;
       const outer = context.LexicalEnvironment;
       if (check.bindings?.size) {
@@ -843,10 +843,9 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
     }
     if (value === undefined) continue;
     const exact = check.value === undefined && check.initializer
-      ? EvaluatedDefaultValue(check.initializer, check.type, check.checked)
-      : IntegerDefaultValue(check.initializer, check.type, check.checked);
-    const converted = exact === null ? undefined : EnsureCompletion(yield* (check.checked
-      ? CheckedConvertValue(exact ?? value, check.type) : ConvertValue(exact ?? value, check.type)));
+      ? EvaluatedDefaultValue(check.initializer, check.type)
+      : IntegerDefaultValue(check.initializer, check.type);
+    const converted = exact === null ? undefined : EnsureCompletion(yield* CheckedConvertValue(exact ?? value, check.type));
     if (converted?.Type !== 'normal') {
       if (IsBudgetExhausted()) break;
       return CreateTypeDiagnostic('rt-default-conversion', check.initializer ?? root, 'pre-evaluation', 'a default is not convertible to $1', Value(displayType(check.type)));
@@ -1315,7 +1314,7 @@ function* runPreEvaluationTypeCheckMetered(root: ParseNode.Script | ParseNode.Mo
       const enumScope = new Set(available);
       const freeInitializer = item.type === 'EnumDeclaration' && item.EnumMemberList.some((member) => {
         const free = member.Initializer
-          && (FirstNonEvaluableForm(member.Initializer) || FirstFreeReference(member.Initializer, enumScope));
+          && (FirstNonEvaluableValue(member.Initializer) || FirstFreeReference(member.Initializer, enumScope));
         enumScope.add(member.IdentifierName.name);
         return free;
       });

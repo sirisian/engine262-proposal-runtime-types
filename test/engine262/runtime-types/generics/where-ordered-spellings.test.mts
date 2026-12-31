@@ -80,17 +80,18 @@ test.each(cases)('$before$type: tests that hold together are accepted in every s
  * answer the second alike, and only there.
  */
 const zoo: readonly { type: string, before?: string, tests: readonly string[], values: readonly string[] }[] = [
-  { type: 'uint8 | null', tests: ['x < 4', '0 < x', 'x != 4', 'x is 0..=4', 'x', 'x === null'], values: ['null', '0', '3', '4', '5', '255'] },
-  { type: 'uint8 | undefined', tests: ['x < 4', 'x >= 4', 'x is not 4', '!x', 'x === undefined'], values: ['undefined', '0', '3', '4', '5', '255'] },
+  // A value that may be missing is ordered beside nothing (#sec-missing-operands), so its tests are the others.
+  { type: 'uint8 | null', tests: ['x === 4', 'x !== 0', 'x != 4', 'x is 0..=4', 'x', 'x === null'], values: ['null', '0', '3', '4', '5', '255'] },
+  { type: 'uint8 | undefined', tests: ['x === 4', 'x != 4', 'x is not 4', '!x', 'x === undefined'], values: ['undefined', '0', '3', '4', '5', '255'] },
   { type: 'float32', tests: ['x < 2.5', 'x >= 2.5', 'x !== 0', 'x is ..<2.5', 'x', 'x is not 2.5'], values: ['NaN', '-1', '-0', '0', '2', '2.5', '3'] },
-  { type: 'bigint | null', tests: ['x <= 4n', '4n < x', 'x == 0n', '!x', 'x is 0n..=4n'], values: ['null', '-1n', '0n', '3n', '4n', '5n'] },
-  { type: 'E | null', before: "enum E: string { a = 'z', b = 'm', c = '' } ", tests: ['x < E.c', 'x >= E.b', 'x is not E.c', 'x', 'x != E.b'], values: ['null', 'E.a', 'E.b', 'E.c'] },
+  { type: 'bigint | null', tests: ['x === 4n', 'x != 4n', 'x == 0n', '!x', 'x is 0n..=4n'], values: ['null', '-1n', '0n', '3n', '4n', '5n'] },
+  { type: 'E', before: "enum E: string { a = 'z', b = 'm', c = '' } ", tests: ['x < E.c', 'x >= E.b', 'x is not E.c', 'x', 'x != E.b'], values: ['E.a', 'E.b', 'E.c'] },
   { type: 'string', tests: ["x < 'm'", "x <= 'm'", "x is ..<'m'", 'x', "x !== 'm'", "x > 'm'"], values: ["''", "'a'", "'m'", "'m\\u0000'", "'z'"] },
   { type: 'decimal64', tests: ['x < 2.5', 'x >= 2.5', 'x === 0', 'x is 0..=2.5', '!x'], values: ['NaN := decimal64', '-1', '0', '2', '2.5', '2.50 := decimal64', '3'] },
   { type: 'rational64', tests: ['x <= 2.5', 'x > 2.5', 'x != 0', 'x is ..<2.5', 'x'], values: ['-1', '0', '2', '2.5', '3'] },
-  { type: 'rational64 | null', tests: ['x < 1.5', 'x >= 1.5', 'x === 0', 'x is 0..=1.5', 'x !== null'], values: ['null', '-1', '0', '1', '1.5', '2'] },
+  { type: 'rational64 | null', tests: ['x === 1.5', 'x !== 1.5', 'x === 0', 'x is 0..=1.5', 'x !== null'], values: ['null', '-1', '0', '1', '1.5', '2'] },
   { type: 'boolean', tests: ['x < true', 'x >= true', '!x', 'x === false', 'x != true'], values: ['false', 'true'] },
-  { type: 'boolean | null', tests: ['x < true', 'x > false', '!x', 'x !== false', 'x === null'], values: ['null', 'false', 'true'] },
+  { type: 'boolean | null', tests: ['x === true', 'x == false', '!x', 'x !== false', 'x === null'], values: ['null', 'false', 'true'] },
 ];
 test.each(zoo)('$before$type: a sequence is refused where its values answer alike, and only there', ({ type, before = '', tests, values }) => {
   const answers = tests.map((one) => String(evaluated(`${before}function f(x: ${type}) { return ${one}; } const values: [].<any> = [${values.join(', ')}];

@@ -66,9 +66,11 @@ test('short circuit contexts preserve the stored domain of the left operand', ()
 
 test('a losing trial leaves neither a diagnostic nor an argument construction', () => {
   const defs = pre + byte + fallback + 'const g:any=f;let n:number=2;let b:bigint=2n;const q:2|3=c?2:3;';
-  for (const v of ['c?2:256', 'c?2:1+255', 'c?2:256n', 'c?2:n', 'c?2:b', 'c?2:uint16(3)', 'q', 'n', 'b']) {
+  for (const v of ['c?2:256', 'c?2:1+255', 'c?2:256n', 'c?2:n', 'c?2:b', 'q', 'n', 'b']) {
     expect(evaluated(defs + `f(${v})+"|"+g(${v});`)).toBe('A/2|uint8/2');
   }
+  // A number that is written beside a `uint16` is one, before any call.
+  expect(evaluated(defs + 'f(c?2:uint16(3))+"|"+g(c?2:uint16(3));')).toBe('A/2|A/2');
   expect(evaluated(defs + 'const o={get x():number{log+="g";return 2;}};f(c?o.x:3)+"/"+log;')).toBe('A/2/g');
   expect(evaluated(defs + 'f(d?2:256);')).toBe('A/256');
   expect(evaluated(defs + 'f(300n)+"|"+g(300n)+"|"+f(uint8(300n));')).toBe('A/300|A/300|uint8/44');

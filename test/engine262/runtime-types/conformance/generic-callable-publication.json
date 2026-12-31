@@ -155,10 +155,10 @@
       ]
     },
     {
-      "name": "ordinary generic result rejects a different activation target",
+      "name": "ordinary generic result rejects a different declaration target",
       "steps": [
         {
-          "source": "function make(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}const a=make(),b=make();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
+          "source": "function make(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}function make2(){class P<T:type>{}function f<U:type>(v:U){return new P.<U>();}return f;}const a=make(),b=make2();const h={f:a.<uint8>};function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

@@ -45,9 +45,10 @@ test("checks rest pattern names in arrows", () => {
 
 // #sec-type-annotations: an annotation on the pattern types each name taken
 // out of it, an array's names by its element type, checked where each is
-// bound. Inference from indexed storage alone still types nothing, since the
-// iterator is replaceable (#sec-static-flattening-contribution).
-test("an annotated rest pattern types its names; storage alone infers nothing", () => {
+// bound. Without one a name has the type that the array gives, unless this
+// source replaces its iterator (#sec-static-iteration-contribution).
+test("a pattern types its names, with an annotation and without", () => {
   expectStaticTypeError("function f(...[x]:[].<uint8>){let s:string=x;}");
-  expect(ok("function f(...r:[].<uint8>){const [x] = r; let s:string=x;}")).toBe(true);
+  expectStaticTypeError("function f(...r:[].<uint8>){const [x] = r; let s:string=x;}");
+  expect(ok("function f(...r:[].<uint8>){r[Symbol.iterator] = function* () { yield 's'; }; const [x] = r; let s:string=x;}")).toBe(true);
 });

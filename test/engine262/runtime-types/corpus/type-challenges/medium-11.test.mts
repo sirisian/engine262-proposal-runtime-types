@@ -20,7 +20,7 @@ test('medium 9142 - CheckRepeatedChars', () => {
 
 // 9286 - FirstUniqueCharIndex - index of the first non-repeating character.
 test('medium 9286 - FirstUniqueCharIndex', () => {
-  const f = `    function firstUniqueCharIndex(s) { const chars = [...s]; return literal(chars.findIndex(c => chars.indexOf(c) === chars.lastIndexOf(c))); }`;
+  const f = `    function firstUniqueCharIndex(s) { const chars = [...s]; return literal(chars.findIndex(c => chars.indexOf(c) === chars.lastIndexOf(c)) ?? -1); }`;
   expectBuilderTrue(kit(`${f}\n String(firstUniqueCharIndex('leetcode') === type 0);`));
   expectBuilderTrue(kit(`${f}\n String(firstUniqueCharIndex('loveleetcode') === type 2);`));
   expectBuilderTrue(kit(`${f}\n String(firstUniqueCharIndex('aabb') === type -1);`));

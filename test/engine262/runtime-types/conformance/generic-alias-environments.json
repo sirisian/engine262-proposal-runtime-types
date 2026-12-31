@@ -673,8 +673,8 @@
             "scriptBodies": 0,
             "errorClass": "StaticTypeError",
             "diagnostic": {
-              "code": "RT_TYPE_EVALUATION",
-              "phase": "pre-evaluation"
+              "code": "RT_UNPRODUCTIVE_TYPE",
+              "phase": "static"
             }
           }
         },

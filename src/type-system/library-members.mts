@@ -62,6 +62,9 @@ export const LIBRARY_INSTANCE_MEMBERS: Readonly<Record<string, LibraryInstanceMe
   TypeError: { base: 'Error', instance: [], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
   URIError: { base: 'Error', instance: [], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
   AggregateError: { base: 'Error', instance: ['errors'], optional: ['message', 'cause'], prototype: ERROR_PROTOTYPE },
+  SuppressedError: { base: 'Error', instance: ['error', 'suppressed'], optional: ['message'], prototype: ERROR_PROTOTYPE },
+  DisposableStack: { base: null, instance: [], optional: [], prototype: ['adopt', 'defer', 'dispose', 'disposed', 'move', 'use', 'constructor'] },
+  AsyncDisposableStack: { base: null, instance: [], optional: [], prototype: ['adopt', 'defer', 'disposeAsync', 'disposed', 'move', 'use', 'constructor'] },
   Map: {
     base: null, instance: [], optional: [],
     prototype: ['clear', 'delete', 'entries', 'forEach', 'get', 'getOrInsert', 'getOrInsertComputed', 'has', 'keys', 'set', 'size', 'values', 'constructor'],

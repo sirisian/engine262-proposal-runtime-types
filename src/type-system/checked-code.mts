@@ -12,6 +12,7 @@ interface Unit {
 interface Classification {
   units: Unit[];
   nodes: ParseNode[];
+  typed: boolean;
 }
 const owners = new WeakMap<object, Unit>();
 const classifications = new WeakMap<object, Classification>();
@@ -49,7 +50,7 @@ function classify(root: ParseNode, inherited = false): Classification {
   };
   visit(root);
   for (const unit of units) unit.checked = inherited || unit.own || !!unit.parent?.checked;
-  const result = { units, nodes };
+  const result = { units, nodes, typed: units.some((unit) => unit.checked) };
   classifications.set(root, result);
   return result;
 }
@@ -57,11 +58,13 @@ function classify(root: ParseNode, inherited = false): Classification {
 export function MarkInheritedChecked(root: ParseNode): void {
   inheritedRoots.add(root);
   const known = classifications.get(root);
-  if (known) for (const unit of known.units) unit.checked = true;
+  if (!known) return;
+  known.typed = true;
+  for (const unit of known.units) unit.checked = true;
 }
 
-/** Parameter and body fragments need no parent links to share their owning unit. */
-export function ClassifyDynamicFunction(expression: ParseNode): void {
+/** The fragments of a dynamic function, and a source text just parsed, have no parent links to find their unit by. */
+export function ClassifyUnits(expression: ParseNode): void {
   classify(expression);
 }
 
@@ -72,7 +75,9 @@ export function CheckedCodeOwner(node: ParseNode): ParseNode | undefined {
     while (root.parent) root = root.parent as ParseNode;
     if (!isUnit(root)) return undefined;
     if (!classifications.has(root)) classify(root, inheritedRoots.has(root));
-    owner = owners.get(node);
+    // A node that a check makes from one of the source stands where that one does.
+    for (let at: ParseNode | undefined = node; at && !owner; at = at.parent) owner = owners.get(at);
+    if (owner) owners.set(node, owner);
   }
   return owner?.node;
 }
@@ -81,6 +86,13 @@ export function IsCheckedCode(node: ParseNode): boolean {
   CheckedCodeOwner(node);
   // Generated nodes must inherit an explicit source obligation; absent one, no check is suppressed.
   return owners.get(node)?.checked ?? true;
+}
+
+/** Whether the source text that a node lies in has checked code anywhere, so that it can write a type argument. */
+export function IsInTypedSource(node: ParseNode): boolean {
+  let root = CheckedCodeOwner(node) ?? node;
+  while (root.parent) root = root.parent as ParseNode;
+  return classifications.get(root)?.typed ?? true;
 }
 
 export type CheckedRange = readonly [number, number];

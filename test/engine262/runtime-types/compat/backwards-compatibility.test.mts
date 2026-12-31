@@ -35,11 +35,11 @@ test('old and new co-exist in ONE program', () => {
   // The property that matters and that test262 cannot state: a program using the
   // proposal's types still sees the language's own behaviour everywhere it did.
   expect(evaluated("const n: uint8 = 1; String('A'.charCodeAt(0) === 65) + String(n === (1 := uint8));")).toBe('truetrue');
-  expect(evaluated('const a: [].<uint8> = [1, 2]; String([9].indexOf(1) === -1);')).toBe('true');
-  // An UNTYPED array reports a Number length; a TYPED one reports the index
-  // type. Both in one program, neither displacing the other.
+  expect(evaluated('const a: [].<uint8> = [1, 2]; String([9].indexOf(1) === undefined);')).toBe('true');
+  // #index-type: a typed array counts in Numbers, as an untyped one does, so a
+  // length of either compares with a length of the other.
   expect(evaluated('const u = [1, 2]; String(typeof u.length === "number");')).toBe('true');
-  expect(evaluated('const a: [].<uint8> = [1, 2]; String(Reflect.typeOf(a.length) === (type uint64));')).toBe('true');
+  expect(evaluated('const a: [].<uint8> = [1, 2]; const u = [3, 4]; String(Reflect.typeOf(a.length) === (type number)) + String(a.length === u.length);')).toBe('truetrue');
 });
 
 test('a fixed-result static does not change what a call RETURNS', () => {
@@ -85,7 +85,7 @@ test('a value type is NOT given to a function that has nothing to select on', ()
   // program writes a conversion." So the value-type annotation is refused and
   // the Number one is not - which is the shape of every row in the bound.
   expect(ok("let n: number = 'A'.charCodeAt(0);")).toBe(true);
-  expect(ok('let n: number = [1].indexOf(1);')).toBe(true);
+  expect(ok('let n: number | undefined = [1].indexOf(1);')).toBe(true);
   expect(ok('let n: number = new Date(0).getFullYear();')).toBe(true);
   // The conversion a program writes when it wants one.
   expect(evaluated("const c: uint16 = ('A'.charCodeAt(0) := uint16); String(c === (65 := uint16));")).toBe('true');
@@ -101,25 +101,18 @@ test('an untyped program is untouched end to end', () => {
   expect(evaluated('function f(x) { return x + 1; } String(f(1)) + f("a");')).toBe('2a1');
 });
 
-test('an untyped array reads its length and indexOf as Number, as the run time does', () => {
-  // The index type belongs to an array THAT HAS AN ELEMENT TYPE, which is the
-  // clause's own scope and what the run time does: a declared `[].<uint8>` reads
-  // its `length` as a `uint64`, and a bare literal reads it as a Number, because
-  // the literal carries no [[TypedElement]]. The checker inferred `[].<number>`
-  // for `[1]` and could not tell it from a declared one, so these were refused.
+test('every array reads its length as a Number, and a search in checked code says when it finds nothing', () => {
   expect(ok('let n: number = [1].length;')).toBe(true);
   expect(ok('let n: number = ([1]).length;')).toBe(true);
   expect(ok('let n: number = [].length;')).toBe(true);
-  // `indexOf` and `lastIndexOf` return Number on EVERY array, typed or not. The
-  // clause names them: their `=== -1` is the universal idiom, and a `uint64` is
-  // not a type `-1` can inhabit. The run time already returned a plain Number;
-  // the checker claimed otherwise.
-  expect(ok('let n: number = [1].indexOf(1);')).toBe(true);
-  expect(ok('let n: number = [1].lastIndexOf(1);')).toBe(true);
-  expect(ok('const a: [].<uint8> = [1]; let n: number = a.indexOf(1);')).toBe(true);
-  expect(ok('const a: [].<uint8> = [1]; let n: uint64 = a.indexOf(1);')).toBe(false);
-  // A DECLARED array's length is the index type, unchanged.
-  expect(ok('const a: [].<uint8> = [1]; let n: uint64 = a.length;')).toBe(true);
-  expect(ok('const a: [].<uint8> = [1]; let n: number = a.length;')).toBe(false);
-  expect(ok('const a: [].<any> = [1]; let n: uint64 = a.length;')).toBe(true);
+  // #sec-searches: a position is a Number too, and a search that finds
+  // nothing gives undefined to code that uses types, for every array alike.
+  expect(ok('let n: number | undefined = [1].indexOf(1);')).toBe(true);
+  expect(ok('let n: number | undefined = [1].lastIndexOf(1);')).toBe(true);
+  expect(ok('let n: number = [1].indexOf(1);')).toBe(false);
+  expect(ok('const a: [].<uint8> = [1]; let n: number | undefined = a.indexOf(1);')).toBe(true);
+  expect(ok('const a: [].<uint8> = [1]; let n: uint64 | undefined = a.indexOf(1);')).toBe(false);
+  expect(ok('const a: [].<uint8> = [1]; let n: number = a.length;')).toBe(true);
+  expect(ok('const a: [].<uint8> = [1]; let n: uint64 = a.length;')).toBe(false);
+  expect(ok('const a: [].<any> = [1]; let n: number = a.length;')).toBe(true);
 });

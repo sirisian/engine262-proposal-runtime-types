@@ -5,9 +5,9 @@ import { evaluated, expectStaticTypeError, expectThrown } from '../harness.mts';
  * #sec-static-type-of-an-expression: in checked code a `let` or `var`
  * initialized with a numeric literal takes the one numeric type its relational
  * and equality tests meet, as though annotated with it. Only tests decide; a
- * test against `number`, `bigint`, a literal, a constant, a value generic, a
- * union or a type parameter decides nothing; two types are an error at the
- * declaration; a scope a direct eval or `with` could write infers nothing.
+ * test against `bigint`, a literal, a constant, a union or a type parameter
+ * decides nothing; two types are an error at the declaration; a scope a direct
+ * eval or `with` could write infers nothing. A count is a Number.
  */
 const A = 'let a: [].<uint8> = [1, 2, 3]; let c = 0;';
 const N = 'const N: uint64 = 3; let c = 0;';
@@ -40,10 +40,18 @@ test('the bound decides the type, whatever supplies it', () => {
 test('equality tests decide too, so an equality loop ends', () => {
   expect(counted(N, 'for (let i = 0; i !== N; ++i)')).toBe('3');
   expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let n = 3; String(a.length === n);')).toBe('true');
-  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let n = Number("3"); String(a.length === n);')).toBe('false');
+  expect(evaluated('const N: uint64 = 3; let n = Number("3"); String(N === n);')).toBe('false');
 });
 
-test('a bound that is not one proposal numeric type decides nothing', () => {
+test('a value parameter decides its domain, as a constant with a written type does', () => {
+  expect(evaluated('function g<M: uint32>(): any { let i = 0; while (i !== M) ++i; return String(i) + " " + String(i is uint32); } g.<3>();')).toBe('3 true');
+  expect(evaluated('class C<M: uint32> { m(): any { let i = 0; while (i !== M) ++i; return String(i) + " " + String(i is uint32); } } new C.<3>().m();')).toBe('3 true');
+  expect(evaluated('function g<M: number>(): any { let i = 0; while (i !== M) ++i; return String(i) + " " + String(i is number); } g.<3>();')).toBe('3 true');
+  expectStaticTypeError('function g<M: uint32>(xs: [M].<uint8>): any { let c = 0; for (let i = 0; i < M && i < xs.length; ++i) c += 1; return c; }');
+  expect(evaluated('function g<T: type>(x: T): any { let i = 0; return String(i === x) + " " + String(i is number); } g(0);')).toBe('true true');
+});
+
+test('a bound that has no one numeric type decides nothing, and a Number leaves a Number', () => {
   const isNumber = (setup: string, bound: string) => evaluated(`${setup} let t = ''; for (let i = 0; i < ${bound}; ++i) { t = typeof i + ' ' + String(i is number); } t;`);
   expect(isNumber('const u = new Uint8Array(2);', 'u.length')).toBe('number true');
   expect(isNumber('', "'ab'.length")).toBe('number true');
@@ -56,20 +64,24 @@ test('a bound that is not one proposal numeric type decides nothing', () => {
 
 test('tests meeting two types are refused at the declaration', () => {
   expectStaticTypeError('let a: [].<uint8> = [1, 2, 3]; const k: uint32 = 2; for (let i = 0; i < a.length && i < k; ++i) { }');
-  // A test against `number` decides nothing, so it meets the decided type as
-  // any other mixed comparison does.
-  expectStaticTypeError('let a: [].<uint8> = [1, 2, 3]; const m: number = 2; var i = 0; for (; i < a.length; i++) { } for (i = 0; i < m; i++) { }');
+  expectStaticTypeError('const N: uint64 = 3; const m: number = 2; var i = 0; for (; i < N; i++) { } for (i = 0; i < m; i++) { }');
+  // A count and a Number are of one type.
+  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; const m: number = 2; var i = 0; for (; i < a.length; i++) { } for (i = 0; i < m; i++) { } String(i);')).toBe('2');
 });
 
 test('every write must agree with the inferred type', () => {
-  const S = 'let a: [].<uint8> = [1, 2, 3]; let i = 0; for (; i < a.length; ++i) { }';
+  const S = 'const N: uint64 = 3; let i = 0; for (; i < N; ++i) { }';
   expectStaticTypeError(`${S} const m: number = 2; i = m;`);
   expectStaticTypeError(`${S} i = 'x';`);
   expectStaticTypeError(`${S} i = -1;`);
   expectStaticTypeError(`${S} i += 0.5;`);
-  expectStaticTypeError('let a: [].<uint8> = [1, 2, 3]; let i = 0; const f = () => i < a.length; const g = () => { i = 0.5; };');
+  expectStaticTypeError('const N: uint64 = 3; let i = 0; const f = () => i < N; const g = () => { i = 0.5; };');
   expect(evaluated(`${S} let q: any = 2; i = q; String(i is uint64);`)).toBe('true');
   expectThrown(`${S} let q: any = 'x'; i = q;`, 'conversion source');
+  const counted = 'let a: [].<uint8> = [1, 2, 3]; let i = 0; for (; i < a.length; ++i) { }';
+  expectStaticTypeError(`${counted} i = 'x';`);
+  expectStaticTypeError(`${counted} const k: uint32 = 2; i = k;`);
+  expect(evaluated(`${counted} i = 0.5; String(i);`)).toBe('0.5');
 });
 
 test('arithmetic and stores decide nothing', () => {
@@ -80,19 +92,24 @@ test('arithmetic and stores decide nothing', () => {
 });
 
 test('declaration forms and dynamic scope', () => {
-  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let c = 0; var i = 0; for (; i < a.length; i++) c += 1; String(c) + " " + String(i is uint64);')).toBe('3 true');
-  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let t = ""; for (var i = 0; i < a.length; i++) { t = String(i is uint64); } t;')).toBe('true');
-  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let i = 0; const f = () => i < a.length; String(f()) + " " + String(i is uint64);')).toBe('true true');
+  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let c = 0; var i = 0; for (; i < a.length; i++) c += 1; String(c) + " " + String(i is number);')).toBe('3 true');
+  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let t = ""; for (var i = 0; i < a.length; i++) { t = String(i is number); } t;')).toBe('true');
+  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let i = 0; const f = () => i < a.length; String(f()) + " " + String(i is number);')).toBe('true true');
+  expect(evaluated('const N: uint64 = 3; let c = 0; var i = 0; for (; i < N; i++) c += 1; String(c) + " " + String(i is uint64);')).toBe('3 true');
+  expect(evaluated('const N: uint64 = 3; let i = 0; const f = () => i < N; String(f()) + " " + String(i is uint64);')).toBe('true true');
   expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let i = 0; eval(""); i = 0.5; String(i);')).toBe('0.5');
-  expectStaticTypeError('let a: [].<uint8> = [1, 2, 3]; class C { i = 0; m() { return this.i < a.length; } }');
+  expectStaticTypeError('const N: uint64 = 3; class C { i = 0; m() { return this.i < N; } }');
   expect(evaluated('let a: [].<uint8> = [1, 2, 3]; const i = 0; String(i < a.length);')).toBe('true');
 });
 
 test('the counter has its type\'s arithmetic, and the count-down idiom', () => {
-  const S = 'let a: [].<uint8> = [1, 2, 3, 4]; let i = 0; while (i < a.length - 1) { ++i; }';
+  const S = 'const N: uint64 = 4; let i = 0; while (i < N - 1) { ++i; }';
   expect(evaluated(`${S} String(i / 2) + " " + String(i - 5);`)).toBe('1 18446744073709551614');
   expectStaticTypeError(`${S} i + 0.5;`);
-  expectStaticTypeError('let a: [].<uint8> = [1, 2, 3]; for (let i := a.length - 1; i >= 0; --i) { }');
+  expectStaticTypeError('const N: uint64 = 3; for (let i := N - 1; i >= 0; --i) { }');
+  const counted = 'let a: [].<uint8> = [1, 2, 3, 4]; let i = 0; while (i < a.length - 1) { ++i; }';
+  expect(evaluated(`${counted} String(i / 2) + " " + String(i - 5) + " " + String(i + 0.5);`)).toBe('1.5 -2 3.5');
+  expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let s = ""; for (let i := a.length - 1; i >= 0; --i) { s += String(a[i]); } s;')).toBe('321');
   expect(evaluated('let a: [].<uint8> = [1, 2, 3]; let s = ""; for (let i = a.length; i > 0; --i) { s += String(a[i - 1]); } s;')).toBe('321');
 });
 

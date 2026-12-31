@@ -34,9 +34,11 @@ test('negation respects the 64-bit bound', () => {
 
 test('operators the table does not list for rationals stay refused', () => {
   // The same table lists neither bitwiseNOT nor remainder for the family.
-  // Refused before the program runs.
-  expectStaticTypeError('~rational64(3, 4);');
-  expectStaticTypeError('rational64(3, 4) % rational64(1, 2);');
+  // Refused before the program runs, and outside checked code when the operator does (#sec-checked-code).
+  for (const operation of ['~rational64(3, 4)', 'rational64(3, 4) % rational64(1, 2)']) {
+    expectStaticTypeError(`const r: rational64 = ${operation};`);
+    expectThrownKind(`${operation};`, 'TypeError');
+  }
 });
 
 test('the other families are unchanged', () => {

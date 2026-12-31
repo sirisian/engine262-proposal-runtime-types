@@ -407,10 +407,10 @@
       ]
     },
     {
-      "name": "case wrong activation replacement",
+      "name": "case wrong class replacement",
       "steps": [
         {
-          "source": "function make(){class C{}function f<T:type>(v:T){return new C();}function f<uint8>(v:uint8){return new C();}return f;}const f=make(),g=make();const a=f.<uint8>,b=g.<uint8>;const h={selected:a};function replace(o:any){o.selected=b;}replace(h);let rejected=false;try{const selected=h.selected;const x=selected(1);}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(rejected!==true)throw new Error(\"admission\");\"ok\";",
+          "source": "function make(){class C{}function f<T:type>(v:T){return new C();}function f<uint8>(v:uint8){return new C();}return f;}function make2(){class C{}function f<T:type>(v:T){return new C();}function f<uint8>(v:uint8){return new C();}return f;}const f=make(),g=make2();const a=f.<uint8>,b=g.<uint8>;const h={selected:a};function replace(o:any){o.selected=b;}replace(h);let rejected=false;try{const selected=h.selected;const x=selected(1);}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(rejected!==true)throw new Error(\"admission\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -491,10 +491,10 @@
       ]
     },
     {
-      "name": "owner wrong activation replacement",
+      "name": "owner wrong class replacement",
       "steps": [
         {
-          "source": "function make(){class C{}function f<T:type>(v:T){return new C();}function f<uint8>(v:uint8){return new C();}return f;}const f=make(),g=make();const a=f.<string>,b=g.<string>;const h={selected:a};function replace(o:any){o.selected=b;}replace(h);let rejected=false;try{const selected=h.selected;const x=selected(\"x\");}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(rejected!==true)throw new Error(\"admission\");\"ok\";",
+          "source": "function make(){class C{}function f<T:type>(v:T){return new C();}function f<uint8>(v:uint8){return new C();}return f;}function make2(){class C{}function f<T:type>(v:T){return new C();}function f<uint8>(v:uint8){return new C();}return f;}const f=make(),g=make2();const a=f.<string>,b=g.<string>;const h={selected:a};function replace(o:any){o.selected=b;}replace(h);let rejected=false;try{const selected=h.selected;const x=selected(\"x\");}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(rejected!==true)throw new Error(\"admission\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,
@@ -575,10 +575,10 @@
       ]
     },
     {
-      "name": "plain wrong activation replacement",
+      "name": "plain wrong class replacement",
       "steps": [
         {
-          "source": "function make(){class C{}function f<T:type>(v:T){return new C();}return f;}const f=make(),g=make();const a=f.<uint8>,b=g.<uint8>;const h={selected:a};function replace(o:any){o.selected=b;}replace(h);let rejected=false;try{const selected=h.selected;const x=selected(1);}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(rejected!==true)throw new Error(\"admission\");\"ok\";",
+          "source": "function make(){class C{}function f<T:type>(v:T){return new C();}return f;}function make2(){class C{}function f<T:type>(v:T){return new C();}return f;}const f=make(),g=make2();const a=f.<uint8>,b=g.<uint8>;const h={selected:a};function replace(o:any){o.selected=b;}replace(h);let rejected=false;try{const selected=h.selected;const x=selected(1);}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(rejected!==true)throw new Error(\"admission\");\"ok\";",
           "expected": {
             "completion": "normal",
             "bodyEntered": true,

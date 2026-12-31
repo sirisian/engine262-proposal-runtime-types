@@ -25,10 +25,11 @@ test('literal elements adopt the parameter type, as direct arguments do', () => 
   expect(evaluated('function f(a: uint32, b: uint32) { return a + b; } String(f(...[3, 4]));')).toBe('7');
 });
 
-test('a typed array, tuple or collection does not establish what it yields', () => {
+test('a typed array, tuple or collection gives what it holds, unless its iterator is replaced', () => {
   const F = 'function f(a: uint8) {} ';
   for (const source of ['[].<string>', '[string, string]', 'Set.<string>', 'Map.<string, uint8>']) {
-    expect(evaluated(`${F}function g(s: ${source}) { f(...s); } 'ok';`)).toBe('ok');
+    expectStaticTypeError(`${F}function g(s: ${source}) { f(...s); }`);
+    expect(evaluated(`${F}function g(s: ${source}) { s[Symbol.iterator] = function* () { yield uint8(9); }; f(...s); } 'ok';`)).toBe('ok');
   }
   expect(evaluated('function take(n: uint8): uint8 { return n; } let xs: [].<string> = ["bad"]; xs[Symbol.iterator] = function* () { yield uint8(9); }; String(take(...xs));')).toBe('9');
 });

@@ -34,8 +34,9 @@ test('every compile-time-evaluable argument form decides the clause (round 5, Q9
   // #sec-generic-where: a default its own clause rejects can never be taken,
   // so the declaration is refused before any call omits the argument.
   expect(observeScript('function f(i: uint32 = 5) where i > 10 { return i; } f();')).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-unreachable-default' } });
-  // An omitted optional parameter binds undefined and the predicate decides, as the run time does.
-  refused('function f(i?: uint32) where i > 10 { return i; } f();');
+  // An omitted optional parameter binds undefined, which an ordered comparison takes none of (#sec-missing-operands).
+  expect(observeScript('function f(i?: uint32) where i > 10 { return i; } f();')).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-missing-operand' } });
+  refused('function f(i?: uint32) where i !== undefined && i > 10 { return i; } f();');
   expect(evaluated('function f(i?: uint32) where i === undefined || i > 10 { return 1; } String(f());')).toBe('1');
   expect(evaluated('function f(a: uint32, b: uint32) where a < b { return a; } String(f(b: 5, a: 1));')).toBe('1');
   // A union-typed argument is not decided.

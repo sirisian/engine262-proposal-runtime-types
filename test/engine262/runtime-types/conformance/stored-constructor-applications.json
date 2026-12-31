@@ -2203,7 +2203,7 @@
     {
       "name": "captured-identity-extraction",
       "modules": {
-        "main": "function make<T:type>(){class P<V:type>{}const Alias=P.<T>;function f<U:type>(value:U){return new Alias();}return f;}const a=make.<uint8>(),b=make.<uint8>();const h={f:a.<string>};function replace(o:any){o.f=b.<string>;}replace(h);const result=h.f;"
+        "main": "function make<T:type>(){class P<V:type>{}const Alias=P.<T>;function f<U:type>(value:U){return new Alias();}return f;}function make2<T:type>(){class P<V:type>{}const Alias=P.<T>;function f<U:type>(value:U){return new Alias();}return f;}const a=make.<uint8>(),b=make2.<uint8>();const h={f:a.<string>};function replace(o:any){o.f=b.<string>;}replace(h);const result=h.f;"
       },
       "expected": {
         "status": "rejected",

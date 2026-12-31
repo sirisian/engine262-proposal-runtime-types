@@ -107,9 +107,9 @@ test('a subclass of a specialization carries its type arguments', () => {
   expect(ok(`${M} const m = new M(); const bad = (300 := any); m.set("a", bad);`)).toBe(false);
   expect(ok(`${S} const s = new S(); const bad = (300 := any); s.add(bad);`)).toBe(false);
   expect(evaluated(`${M} const m = new M(); m.set("a", 1); String(m.get("a"));`)).toBe('1');
-  // The typed surface follows: `size` reads at the index type and membership
-  // discriminates.
-  expect(evaluated(`${M} const m = new M(); String(Reflect.typeOf(m.size) === (type uint64));`)).toBe('true');
+  // The typed surface follows: `size` is a Number, as of every collection, and
+  // membership discriminates.
+  expect(evaluated(`${M} const m = new M(); String(Reflect.typeOf(m.size) === (type number));`)).toBe('true');
   expect(evaluated(`${M} const m = new M(); String(m is Map.<string, uint8>);`)).toBe('true');
   expect(evaluated(`${M} const m = new M(); String(m is Map.<string, string>);`)).toBe('false');
 });

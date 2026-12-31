@@ -5,6 +5,7 @@ import {
 } from '../type-system/runtime.mts';
 import { parameterTypeRecord, type TypeRecord } from '../type-system/records.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
+import { MentionsClassByDeclaration } from '../type-system/repeated-classes.mts';
 import { RetainParameterDomain } from '../type-system/open-applications.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
@@ -69,6 +70,8 @@ export interface ClassFieldDefinitionRecord {
   // also what the store check needs, since a field's declared type must be
   // recorded on the instance for #table-check-sites to enforce it.
   readonly TypeObject?: object;
+  /** What a store to the field is checked against. A Type Object is a class itself, and a field typed by a parameter compares a class by its declaration. */
+  readonly StorageType?: { readonly TypeRecord: TypeRecord };
   /** The declaration's resolved initializer context, before Type Object
    * interning can select an alpha-equivalent signature with other binders. */
   readonly InitializerContext?: TypeRecord;
@@ -211,6 +214,7 @@ export function* ClassFieldDefinitionEvaluation(FieldDefinition: ParseNode.Field
       typeObject = GetTypeObject(record);
     }
   }
+  const storageType = initializerContext && MentionsClassByDeclaration(initializerContext) ? { TypeRecord: initializerContext } : typeObject as { TypeRecord: TypeRecord } | undefined;
   // README: "An `accessor` field declares a typed
   // field together with a getter and setter over it. It desugars to a private
   // typed field and the matching pair."
@@ -310,6 +314,7 @@ export function* ClassFieldDefinitionEvaluation(FieldDefinition: ParseNode.Field
       Initializer: initializer,
       TypeAnnotation: typeAnnotation,
       TypeObject: typeObject,
+      StorageType: storageType,
       InitializerContext: initializerContext,
       TypeObjectUnbound: typeObjectUnbound,
       Readonly: (FieldDefinition as { readonly?: boolean }).readonly === true,
@@ -321,6 +326,7 @@ export function* ClassFieldDefinitionEvaluation(FieldDefinition: ParseNode.Field
     Initializer: initializer,
     TypeAnnotation: typeAnnotation,
     TypeObject: typeObject,
+    StorageType: storageType,
     InitializerContext: initializerContext,
     TypeObjectUnbound: typeObjectUnbound,
     Readonly: (FieldDefinition as { readonly?: boolean }).readonly === true,

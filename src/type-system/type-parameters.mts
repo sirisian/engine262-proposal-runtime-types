@@ -3,7 +3,7 @@ import type { ParseNode } from '../parser/ParseNode.mts';
 // `substituteTypeParameters` and `mentionsTypeParameter` when those moved to
 // `records.mts`; nothing here reads them now.
 import type { TypeRecord, Known } from './records.mts';
-import { unifyTypeParameters } from './unify.mts';
+import { unifyTypeParameters, type ArgumentValues } from './unify.mts';
 import { BlockCapturesOf } from './specialization-patterns.mts';
 import { mentionsTypeParameter, substituteTypeParameters, substituteFreeTypeParameters } from './records.mts';
 
@@ -113,26 +113,23 @@ export const mentionsTypeName = (node: ParseNode | null | undefined, name: strin
  * direct contributions join before structural inference supplies any
  * missing names. Existing explicit and contextual bindings stay fixed.
  *
- * The matching is the shared walk in unify.mts, over Static Types here, with
- * this checker's own `mentionsTypeParameter` and `substituteTypeParameters`
- * supplied where the walk needs them. The run time calls the same walk over
- * RuntimeTypeOf of its values, which is what makes `f<T>(items: [].<T>)` and
- * `new L(items)` bind the same `T` on both sides.
+ * The matching is the shared walk in unify.mts, over Static Types here. The run
+ * time calls the same walk over RuntimeTypeOf of its values, which is what makes
+ * `f<T>(items: [].<T>)` and `new L(items)` bind the same `T` on both sides.
  */
 export const bindTypeParametersFromArguments = (
   parameters: readonly { Type?: Known }[],
   argumentTypes: readonly Known[],
   names: ReadonlySet<string>,
   into: Map<string, TypeRecord>,
+  values?: ArgumentValues,
 ): void => {
   unifyTypeParameters(
     parameters as readonly { Type?: TypeRecord | null, Rest?: boolean }[],
     argumentTypes as readonly (TypeRecord | null)[],
     names,
     into,
-    {
-      mentionsTypeParameter: (t) => mentionsTypeParameter(t as Known),
-      substituteTypeParameters: (t, bindings) => substituteTypeParameters(t as Known, bindings) as TypeRecord | null,
-    },
+    [],
+    values,
   );
 };

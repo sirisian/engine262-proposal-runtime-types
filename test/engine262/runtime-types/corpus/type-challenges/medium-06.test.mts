@@ -73,7 +73,7 @@ test('medium 2946 - ObjectEntries', () => {
 // 5153 - IndexOf - the index of the first element type identical to U, or -1.
 // The corpus note: identity, not assignability (1 does not match uint32).
 test('medium 5153 - IndexOf', () => {
-  const f = ` function indexOf(T, U) { return literal(Reflect.getReflection(T).elements.findIndex(e => e.type === U)); }`;
+  const f = ` function indexOf(T, U) { return literal(Reflect.getReflection(T).elements.findIndex(e => e.type === U) ?? -1); }`;
   expectBuilderTrue(kit(`${f}\n type T = [1, 2, 3]; String(indexOf(T, type 2) === type 1);`));
   expectBuilderTrue(kit(`${f}\n type T = [0, 0, 0]; String(indexOf(T, type 2) === type -1);`));
   // identity: a literal 1 does not match uint32
@@ -104,7 +104,7 @@ test('medium 5117 - Without', () => {
 
 // 5140 - Trunc - the integer part of a number/string as a string literal type.
 test('medium 5140 - Trunc', () => {
-  const f = `    function trunc(n) { const s = String(n); const i = s.indexOf('.'); return literal(i === -1 ? s : (s.slice(0, i) || '0')); }`;
+  const f = `    function trunc(n) { const s = String(n); const i = s.indexOf('.'); return literal(i === undefined ? s : (s.slice(0, i) || '0')); }`;
   expectBuilderTrue(kit(`${f}\n String(trunc(12.345) === type '12');`));
   expectBuilderTrue(kit(`${f}\n String(trunc(-5.1) === type '-5');`));
   expectBuilderTrue(kit(`${f}\n String(trunc('.3') === type '0');`));

@@ -400,7 +400,7 @@
       "name": "missing heritage argument fails before bodies",
       "modules": {
         "dep": "export class E<T:type>{}",
-        "main": "import {E} from \"dep\";class D extends E{}"
+        "main": "import {E} from \"dep\";const typed:uint8=0;class D extends E{}"
       },
       "expected": {
         "status": "rejected",

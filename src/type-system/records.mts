@@ -43,6 +43,8 @@ export interface PropertyTypeRecord {
   readonly lookupOnly?: true;
   /** Effective setter contract, when distinct from the readable type. */
   readonly writeType?: TypeRecord;
+  /** A field without an annotation has the type of its initializer. A store can put any value there, so that type proves nothing. */
+  readonly fromInitializer?: true;
   /**
    * #sec-narrowing-flow: the member as the type of the object declares it,
    * where a test has found more of its value, or null where that type declares
@@ -204,26 +206,24 @@ export function requiredArity(params: readonly ParameterRecord[]): number {
  * `AsyncGenerator` on a synchronous one or the reverse - which the caller
  * reports as a type error.
  */
-export function generatorDeclaredType(annotation: TypeRecord | null, isAsync: boolean, inferredReturn: TypeRecord | null = null): TypeRecord | null {
+export function generatorDeclaredType(annotation: TypeRecord, isAsync: boolean): TypeRecord | null {
   const want = isAsync ? 'AsyncGenerator' : 'Generator';
   const other = isAsync ? 'Generator' : 'AsyncGenerator';
-  if (annotation && annotation.Kind === 'nominal' && annotation.LibraryName === other) {
+  if (annotation.Kind === 'nominal' && annotation.LibraryName === other) {
     return null;
   }
-  if (annotation && annotation.Kind === 'nominal' && annotation.LibraryName === want) {
+  if (annotation.Kind === 'nominal' && annotation.LibraryName === want) {
     return annotation;
   }
-  const [Y, R, N] = iterationArguments(annotation ? [annotation] : []);
-  // #sec-inference-and-function-forms: "_R_ is the join of its return contributions",
-  // said in the same breath as "_N_ is not inferred, being the type of what a
-  // caller sends IN". So _R_ WAS meant to be inferred where an annotation does
-  // not supply it, and this defaulted it to `void` instead - which refused
-  // `function* g() { yield 1; return "done"; }`, ordinary JavaScript, with
-  // `"a literal type of string" is not assignable to "void"`.
-  //
-  // A found return contribution wins over shorthand, including undefined
-  // from normal completion. An absent inference answer keeps the default.
-  return libraryTypeRecord(want, [Y, inferredReturn ?? R, N]);
+  return libraryTypeRecord(want, iterationArguments([annotation]));
+}
+
+/**
+ * #sec-inference-and-function-forms: the type of a generator without an annotation.
+ * A part that is not known is `any`, and what a caller sends in never is.
+ */
+export function inferredGeneratorType(isAsync: boolean, yields: TypeRecord | null, returns: TypeRecord | null, next: TypeRecord | null = null): TypeRecord | null {
+  return libraryTypeRecord(isAsync ? 'AsyncGenerator' : 'Generator', [yields, returns, next].map((part) => part ?? anyType));
 }
 
 /**
@@ -619,7 +619,8 @@ export type Known = TypeRecord | null;
 
 export type TypeRecord =
   | FamilyPatternRecord
-  | { readonly Kind: 'any' }
+  /** _StandsFor_: the type parameter of a call that nothing supplies, which a message names. */
+  | { readonly Kind: 'any', readonly StandsFor?: string }
   /**
    * A DEFERRED COMPUTATION over a generic parameter - the one kind for every
    * type-level operation that cannot be performed until a specialization binds
@@ -725,6 +726,8 @@ export type TypeRecord =
     readonly Arguments: readonly (TypeRecord | number)[],
     /** Free inputs of a local class's member template, owned by outer declarations. */
     readonly CapturedBindings?: readonly GenericTypeCapture[],
+    /** The type was worked out, and means every class that its declaration makes with these arguments (`repeated-classes.mts`). */
+    readonly ByDeclaration?: true,
     // proposal-runtime-types: evaluated enum member values, and the
     // resolved structural shape of an interface, attached at declaration
     // evaluation. Interface identity also includes [[DeclarationIdentity]].
@@ -796,7 +799,11 @@ export type TypeRecord =
    * [[Extent]] is a NUMBER, ~dynamic~, or a Type Record for a VALUE PARAMETER
    * that fixes it - `[`_N_`].<uint8>` for an `<`_N_`: uint32>`.
    */
-  | { readonly Kind: 'array', readonly Element: TypeRecord, readonly Extent: number | 'dynamic' | TypeRecord }
+  | {
+    readonly Kind: 'array', readonly Element: TypeRecord, readonly Extent: number | 'dynamic' | TypeRecord,
+    /** #sec-narrowing-flow: the type the value is declared with, where more is known of its elements, as for a tuple. */
+    readonly declared?: TypeRecord,
+  }
   | { readonly Kind: 'reference', readonly Target: TypeRecord }
   // proposal-runtime-types #sec-threading-shared-modifier: `shared T` is a value
   // type whose storage is shared between the threads of one heap. A VALUE of it
@@ -889,6 +896,8 @@ export function constructGroups(type: TypeRecord | null | undefined): readonly F
 }
 
 export const anyType: TypeRecord = { Kind: 'any' };
+/** A type that isn't known yet, as one is that a module imports before the modules are linked. It relates to every type as that type does to itself. */
+export const unknownType: TypeRecord = { Kind: 'any' };
 export const voidType: TypeRecord = { Kind: 'void' };
 export const neverType: TypeRecord = { Kind: 'union', Members: [] };
 
@@ -1021,10 +1030,10 @@ const libraryTypeNames = new Set([
   // type names. Each is a nominal type whose values are its instances, tested by
   // the prototype chain of the global (see IsOfType). This is what lets
   // `let e: Error`, `catch (e: TypeError)`, `let m: Map`, and the rest work.
-  'AggregateError', 'ArrayBuffer', 'DataView', 'Date', 'Error', 'EvalError',
+  'AggregateError', 'ArrayBuffer', 'AsyncDisposableStack', 'DataView', 'Date', 'DisposableStack', 'Error', 'EvalError',
   'FinalizationRegistry', 'Map', 'Proxy', 'RangeError', 'ReferenceError',
   'ProxyHandler',
-  'RegExp', 'Set', 'SharedArrayBuffer', 'StaticTypeError', 'Symbol', 'SyntaxError', 'TypeError',
+  'RegExp', 'Set', 'SharedArrayBuffer', 'StaticTypeError', 'SuppressedError', 'Symbol', 'SyntaxError', 'TypeError',
   'URIError', 'WeakMap', 'WeakRef', 'WeakSet',
   // proposal-runtime-types (decoratorreplacement.md): the stream a replacement
   // decorator receives and returns. It belongs in this list for the same reason
@@ -1899,6 +1908,13 @@ function displayTypeArgument(a: TypeRecord | number, seen: readonly TypeRecord[]
   return displayType(a as TypeRecord, seen);
 }
 
+/** The name that evaluation gives a class expression without one of its own: that of the binding it initializes. */
+function givenName(declaration: ParseNode | undefined): string | undefined {
+  const holder = declaration?.type === 'ClassExpression' ? declaration.parent : undefined;
+  return holder && (holder.type === 'LexicalBinding' || holder.type === 'VariableDeclaration') && holder.Initializer === declaration
+    ? holder.BindingIdentifier?.name : undefined;
+}
+
 export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): string {
   // An ABSENT record renders rather than crashing. A diagnostic is built on the
   // failure path, so it is the last place that should raise: a type that could
@@ -1917,7 +1933,7 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
   const within = [...seen, t];
   const displayType = (x: TypeRecord): string => displayTypeWithin(x, within);
   switch (t.Kind) {
-    case 'any': return 'any';
+    case 'any': return t.StandsFor ?? 'any';
     case 'void': return 'void';
     case 'family-pattern': return t.Wildcards.reduce((text, name) => text.split(name).join('_'), displayType(t.Template));
     case 'primitive': {
@@ -2009,7 +2025,8 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
           return `${alias}.<${typeof element === 'number' ? String(element) : displayType(element)}>`;
         }
       }
-      const name = intrinsicDeclarationName(t) ?? t.LibraryName ?? declared?.BindingIdentifier?.name ?? declared?.TypeName?.IdentifierReference?.name;
+      const name = intrinsicDeclarationName(t) ?? t.LibraryName ?? declared?.BindingIdentifier?.name ?? declared?.TypeName?.IdentifierReference?.name
+        ?? givenName(t.Declaration as ParseNode | undefined);
       const args = t.Arguments.length > 0 ? `.<${t.Arguments.map((a) => displayTypeArgument(a, seen)).join(', ')}>` : '';
       return name ? `${name}${args}` : `nominal${args}`;
     }
@@ -2376,10 +2393,11 @@ export function ArgumentWeight(args: readonly (TypeRecord | number)[] | undefine
  * does not yet infer a binding from the arguments, so a parameter or return
  * that names one is UNCONSTRAINED at such a call: comparing an argument
  * against a bare `T` would refuse `id(5)` for `function id<T>(v: T): T`,
- * which is the ordinary way a generic is called.
+ * which is the ordinary way a generic is called. Given _which_, only a
+ * parameter that it accepts counts.
  */
-export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): boolean => {
-  if (t?.Kind === 'family-pattern') return mentionsTypeParameter(substituteTypeParameters(t.Template, new Map(t.Wildcards.map((name) => [name, anyType]))), seen);
+export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set(), which?: (parameter: TypeRecord) => boolean): boolean => {
+  if (t?.Kind === 'family-pattern') return mentionsTypeParameter(substituteTypeParameters(t.Template, new Map(t.Wildcards.map((name) => [name, anyType]))), seen, which);
   if (!t) {
     return false;
   }
@@ -2397,32 +2415,32 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
   }
   seen.add(t);
   if (t.Kind === 'parameter') {
-    return true;
+    return which ? which(t) : true;
   }
-  if (t.Kind === 'object' && ((t.Call && mentionsTypeParameter(t.Call, seen)) || (t.Construct && mentionsTypeParameter(t.Construct, seen)))) return true;
-  if (t.Kind === 'nominal' && t.CapturedBindings?.some((capture) => mentionsTypeParameter(capture.Type, seen))) return true;
-  if ((t.Kind === 'reference' || t.Kind === 'shared') && mentionsTypeParameter(t.Target, seen)) return true;
+  if (t.Kind === 'object' && ((t.Call && mentionsTypeParameter(t.Call, seen, which)) || (t.Construct && mentionsTypeParameter(t.Construct, seen, which)))) return true;
+  if (t.Kind === 'nominal' && t.CapturedBindings?.some((capture) => mentionsTypeParameter(capture.Type, seen, which))) return true;
+  if ((t.Kind === 'reference' || t.Kind === 'shared') && mentionsTypeParameter(t.Target, seen, which)) return true;
   const withMembers = t as { Members?: readonly TypeRecord[] };
-  if (withMembers.Members?.some((m) => mentionsTypeParameter(m, seen))) {
+  if (withMembers.Members?.some((m) => mentionsTypeParameter(m, seen, which))) {
     return true;
   }
   const withArgs = t as { Arguments?: readonly (TypeRecord | number)[] };
-  if (withArgs.Arguments?.some((a) => typeof a !== 'number' && mentionsTypeParameter(a, seen))) {
+  if (withArgs.Arguments?.some((a) => typeof a !== 'number' && mentionsTypeParameter(a, seen, which))) {
     return true;
   }
   // A ~deferred~ record mentions a parameter exactly when an operand does; by
   // construction one always does, since a closed computation is evaluated
   // rather than carried.
   const withOperands = t as { Operands?: readonly (TypeRecord | Value)[] };
-  if (withOperands.Operands?.some((a) => a && typeof a === 'object' && 'Kind' in a && mentionsTypeParameter(a as TypeRecord, seen))) {
+  if (withOperands.Operands?.some((a) => a && typeof a === 'object' && 'Kind' in a && mentionsTypeParameter(a as TypeRecord, seen, which))) {
     return true;
   }
   const withElement = t as { Element?: TypeRecord, Extent?: number | 'dynamic' | TypeRecord };
-  if (withElement.Element && mentionsTypeParameter(withElement.Element, seen)) {
+  if (withElement.Element && mentionsTypeParameter(withElement.Element, seen, which)) {
     return true;
   }
   // The extent of `[N].<T>` is a parameter position too (round 5, Q8).
-  if (withElement.Extent && typeof withElement.Extent === 'object' && mentionsTypeParameter(withElement.Extent, seen)) {
+  if (withElement.Extent && typeof withElement.Extent === 'object' && mentionsTypeParameter(withElement.Extent, seen, which)) {
     return true;
   }
   // A TUPLE's elements, beside the array's singular [[Element]] one line above.
@@ -2430,15 +2448,15 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
   // apart - so `type P<T> = [T, string]` read as mentioning no parameter, and
   // the substitution arm keyed on this predicate never ran for it.
   const withElements = t as { Elements?: readonly { Type?: TypeRecord }[], declared?: TypeRecord | null };
-  if (withElements.Elements?.some((el) => !!el?.Type && mentionsTypeParameter(el.Type, seen))
-    || (withElements.declared && mentionsTypeParameter(withElements.declared, seen))) {
+  if (withElements.Elements?.some((el) => !!el?.Type && mentionsTypeParameter(el.Type, seen, which))
+    || (withElements.declared && mentionsTypeParameter(withElements.declared, seen, which))) {
     return true;
   }
   // An array's EXTENT may be a VALUE PARAMETER - the same omission the
   // next comment records for a function type's signature.
   const withExtentM = t as { Extent?: number | 'dynamic' | TypeRecord };
   if (withExtentM.Extent && typeof withExtentM.Extent === 'object'
-      && mentionsTypeParameter(withExtentM.Extent as TypeRecord, seen)) {
+      && mentionsTypeParameter(withExtentM.Extent as TypeRecord, seen, which)) {
     return true;
   }
   // A FUNCTION type mentions a parameter through its signature. Without this
@@ -2454,16 +2472,16 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
   const withSignatures = t as {
     Signatures?: readonly SignatureRecord[],
   };
-  if (withSignatures.Signatures?.some((sig) => (sig.Parameters ?? []).some((prm) => !!prm?.Type && mentionsTypeParameter(prm.Type, seen))
-    || sig.ConstructContract?.Inputs?.some((input) => mentionsTypeParameter(input.Type, seen))
-    || (!!sig.Return && mentionsTypeParameter(sig.Return, seen))
-    || (!!sig.InferredReturn && mentionsTypeParameter(sig.InferredReturn, seen))
-    || (!!sig.RangeIntersectionReceiver && mentionsTypeParameter(sig.RangeIntersectionReceiver, seen))
-    || (!!sig.ThisType && mentionsTypeParameter(sig.ThisType, seen))
-    || sig.Narrows?.some((rule) => mentionsTypeParameter(rule.Type, seen))
-    || sig.TypeParameters?.some((parameter) => mentionsTypeParameter(parameter.Constraint ?? null, seen)
-      || mentionsTypeParameter(parameter.Default ?? null, seen)
-      || parameter.Captures?.some((capture) => mentionsTypeParameter(capture.Type, seen))))) {
+  if (withSignatures.Signatures?.some((sig) => (sig.Parameters ?? []).some((prm) => !!prm?.Type && mentionsTypeParameter(prm.Type, seen, which))
+    || sig.ConstructContract?.Inputs?.some((input) => mentionsTypeParameter(input.Type, seen, which))
+    || (!!sig.Return && mentionsTypeParameter(sig.Return, seen, which))
+    || (!!sig.InferredReturn && mentionsTypeParameter(sig.InferredReturn, seen, which))
+    || (!!sig.RangeIntersectionReceiver && mentionsTypeParameter(sig.RangeIntersectionReceiver, seen, which))
+    || (!!sig.ThisType && mentionsTypeParameter(sig.ThisType, seen, which))
+    || sig.Narrows?.some((rule) => mentionsTypeParameter(rule.Type, seen, which))
+    || sig.TypeParameters?.some((parameter) => mentionsTypeParameter(parameter.Constraint ?? null, seen, which)
+      || mentionsTypeParameter(parameter.Default ?? null, seen, which)
+      || parameter.Captures?.some((capture) => mentionsTypeParameter(capture.Type, seen, which))))) {
     return true;
   }
   // An OBJECT type mentions a parameter through its members. An interface
@@ -2481,14 +2499,14 @@ export const mentionsTypeParameter = (t: Known, seen: Set<Known> = new Set()): b
   const withIndexSignatures = t as {
     IndexSignatures?: readonly { Key?: TypeRecord, Value?: TypeRecord }[],
   };
-  if (withIndexSignatures.IndexSignatures?.some((ix) => (!!ix?.Key && mentionsTypeParameter(ix.Key, seen))
-    || (!!ix?.Value && mentionsTypeParameter(ix.Value, seen)))) {
+  if (withIndexSignatures.IndexSignatures?.some((ix) => (!!ix?.Key && mentionsTypeParameter(ix.Key, seen, which))
+    || (!!ix?.Value && mentionsTypeParameter(ix.Value, seen, which)))) {
     return true;
   }
   const withProperties = t as { Properties?: readonly { type?: TypeRecord, writeType?: TypeRecord, declared?: { type: TypeRecord } | null }[] };
-  return !!withProperties.Properties?.some((prop) => (!!prop?.type && mentionsTypeParameter(prop.type, seen))
-    || (!!prop?.writeType && mentionsTypeParameter(prop.writeType, seen))
-    || (!!prop?.declared && mentionsTypeParameter(prop.declared.type, seen)));
+  return !!withProperties.Properties?.some((prop) => (!!prop?.type && mentionsTypeParameter(prop.type, seen, which))
+    || (!!prop?.writeType && mentionsTypeParameter(prop.writeType, seen, which))
+    || (!!prop?.declared && mentionsTypeParameter(prop.declared.type, seen, which)));
 };
 
 /**
@@ -2733,6 +2751,7 @@ const substituteTypeParametersUncached = (t: Known, bindings: ReadonlyMap<string
         ...t,
         Element: walk(withElement.Element) as TypeRecord,
         ...(withExtentS.Extent !== undefined ? { Extent: nextExtent } : {}),
+        ...(withElements.declared ? { declared: walk(withElements.declared) } : {}),
       } as Known;
     }
   }

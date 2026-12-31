@@ -8,6 +8,7 @@ import { intrinsicArgumentProblem } from './intrinsic-generics.mts';
 import { joinTypes } from './logical-types.mts';
 import { isFloatTypeName, isIntegerTypeName } from './numeric-signatures.mts';
 import { bindTypeParametersFromArguments } from './type-parameters.mts';
+import { bindFromWithin, type ArgumentValues } from './unify.mts';
 import { builtinTypeRecord, compositeShapeOf, makePrimitive, mentionsTypeParameter, substituteFreeTypeParameters, type TypeParameterRecord, type TypeRecord } from './records.mts';
 
 export function nominalClass(type: TypeRecord): type is Extract<TypeRecord, { Kind: 'nominal' }> {
@@ -147,11 +148,16 @@ export function directResultBindings(binders: readonly TypeParameterRecord[], re
  * direct formal contributes to the same union as ordinary parameter binding. */
 export function directOverloadBindings(binders: readonly TypeParameterRecord[], written: readonly TypeRecord[],
   supplied: readonly (TypeRecord | null)[], dependent = false,
-  fixed?: ReadonlyMap<string, TypeRecord>): ReadonlyMap<string, TypeRecord> | undefined {
+  fixed?: ReadonlyMap<string, TypeRecord>, values?: ArgumentValues): ReadonlyMap<string, TypeRecord> | undefined {
   if (binders.some((p) => !fixed?.has(p.Name) && (p.Kind !== 'type' || p.Arity || p.Variadic || p.ConstraintNode
       || (p.Constraint && p.Constraint.Kind !== 'any'))) || written.length !== supplied.length) return undefined;
   const names = new Map(binders.map((p) => [p.Name, p]));
   const bindings = new Map<string, TypeRecord>(fixed);
+  const literals: [string, number][] = [];
+  const contribute = (name: string, i: number): void => {
+    const prior = bindings.get(name);
+    bindings.set(name, prior ? joinTypes(prior, supplied[i]!) : supplied[i]!);
+  };
   for (let i = 0; i < written.length; i += 1) {
     const formal = written[i];
     if (formal.Kind !== 'parameter') {
@@ -162,18 +168,23 @@ export function directOverloadBindings(binders: readonly TypeParameterRecord[], 
     if (!actual || !binder || (formal.CapturedDeclaration && formal.CapturedDeclaration !== binder.Declaration)) return undefined;
     if (fixed?.has(binder.Name)) continue;
     if (!directInferenceEvidence(actual)) return undefined;
-    const prior = bindings.get(binder.Name);
-    bindings.set(binder.Name, prior ? joinTypes(prior, actual) : actual);
+    if (values?.literal?.(i)) literals.push([binder.Name, i]);
+    else contribute(binder.Name, i);
   }
-  if (dependent && bindings.size < binders.length) {
+  // A literal is of the type that the values beside it have, where that type can hold it (#sec-numbers-beside-values).
+  const typed = new Map(bindings);
+  for (const [name, i] of literals) if (!typed.has(name) || !values!.fits(i, typed.get(name)!)) contribute(name, i);
+  if (dependent) {
     // Structural inference uses only already formed data. A directly bound
-    // variable is a seed and is checked at every nested occurrence.
+    // variable is checked at every nested occurrence.
+    const direct = [...bindings.keys()].filter((name) => !fixed?.has(name));
     const pending = new Set(binders.filter((b) => !bindings.has(b.Name)).map((b) => b.Name));
     const shapes = written.map((t, i) => ({
       Type: supplied[i] && t.Kind !== 'parameter' && mentionsTypeParameter(t) && dataPattern(t, names) ? t : null,
     }));
-    bindTypeParametersFromArguments(shapes, supplied, pending, bindings);
-    for (const name of pending) if (bindings.has(name) && !directInferenceEvidence(bindings.get(name)!)) return undefined;
+    if (pending.size > 0) bindTypeParametersFromArguments(shapes, supplied, pending, bindings);
+    bindFromWithin(written.map((t, i) => (t.Kind === 'parameter' ? t : shapes[i].Type)), supplied, new Set(names.keys()), direct, bindings, values);
+    for (const name of [...pending, ...direct]) if (bindings.has(name) && !directInferenceEvidence(bindings.get(name)!)) return undefined;
   }
   // Only an already resolved closed default supplies evidence here.
   for (const p of binders) {

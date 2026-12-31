@@ -50,11 +50,11 @@ test('no argument, or a nullish one, is the default value of the type', () => {
 });
 
 test('a value that is not iterable is not a count and not a value to fill with', () => {
-  expect(observeScript('new [4].<uint8>(7);')).toMatchObject(early('rt-iterable-required'));
+  expect(observeScript('new [4].<uint8>(7);')).toMatchObject(early('rt-call-argument'));
   expectThrown('new [4].<uint8>(7);', 'the argument to the constructor of "[4].<uint.<8>>" is the source of its elements, and a value of "7" is not iterable');
-  expect(observeScript('new [].<uint8>(8);')).toMatchObject(early('rt-iterable-required'));
-  expect(observeScript('new [].<uint8>(false);')).toMatchObject(early('rt-iterable-required'));
-  expect(observeScript('const n: uint32 = 3; new [].<uint8>(n);')).toMatchObject(early('rt-iterable-required'));
+  expect(observeScript('new [].<uint8>(8);')).toMatchObject(early('rt-call-argument'));
+  expect(observeScript('new [].<uint8>(false);')).toMatchObject(early('rt-call-argument'));
+  expect(observeScript('const n: uint32 = 3; new [].<uint8>(n);')).toMatchObject(early('rt-call-argument'));
   // Where the checker did not see the value, the construction refuses it.
   expectThrown('function f(s) { return new [2].<uint8>(s); } f(7);', 'is the source of its elements, and 7 is not iterable');
   expectThrown('function f(s) { return new [].<uint8>(s); } f(false);', 'and false is not iterable');
@@ -103,12 +103,12 @@ test('a class over an array type has that constructor where it declares none', (
   expect(evaluated(`${G}const a: [4].<uint8> = [1, 2, 3, 4]; const g = new G(a); String(g.sum()) + "," + String(g is G) + "," + String(Reflect.typeOf(g) === (type G));`))
     .toBe('10,true,true');
   expect(evaluated(`${G}String(new G([1, 2, 3, 4]).sum()) + "," + String(new G().sum());`)).toBe('10,0');
-  expect(observeScript(`${G}new G(7);`)).toMatchObject(early('rt-iterable-required'));
+  expect(observeScript(`${G}new G(7);`)).toMatchObject(early('rt-call-argument'));
   expect(observeScript(`${G}new G(1, 2, 3, 4);`)).toMatchObject(early('rt-call-argument'));
   expect(observeScript(`${G}new G([1, 2, 3]);`)).toMatchObject(early('rt-assignability'));
   // Through a base that declares none either, and for an array that grows.
   expect(evaluated('class A extends [].<uint8> { } class B extends A { } String(new B([1, 2, 3]).length) + "," + String(new B(new Set([4])).length);')).toBe('3,1');
-  expect(observeScript('class A extends [].<uint8> { } class B extends A { } new B(7);')).toMatchObject(early('rt-iterable-required'));
+  expect(observeScript('class A extends [].<uint8> { } class B extends A { } new B(7);')).toMatchObject(early('rt-call-argument'));
   expect(evaluated('class Stack<T: type> extends [].<T> { } const s = new Stack.<uint8>([1, 2, 3]); String(s.length) + "," + String(s[2]);')).toBe('3,3');
   expect(evaluated('value class Grid<W: uint32, H: uint32> extends [W * H].<uint8> { } const src: [4].<uint8> = [1, 2, 3, 4]; String(new Grid.<2, 2>(src)[3]);')).toBe('4');
   expectThrown('value class Grid<W: uint32, H: uint32> extends [W * H].<uint8> { } const src: [4].<uint8> = [1, 2, 3, 4]; new Grid.<2, 3>(src);',
@@ -120,7 +120,7 @@ test('a class over an array type has that constructor where it declares none', (
 test('a class that declares a constructor has its own parameters, and passes a source to super', () => {
   expect(evaluated('value class G extends [4].<uint8> { constructor(a: [4].<uint8>) { super(a); } } const a: [4].<uint8> = [1, 2, 3, 4]; String(new G(a)[2]);')).toBe('3');
   expect(evaluated('value class G extends [4].<uint8> { constructor(v: uint8) { super(); this.fill(v); } } String(new G(7)[2]);')).toBe('7');
-  expect(observeScript('value class G extends [4].<uint8> { constructor(v: uint8) { super(v); } }')).toMatchObject(early('rt-iterable-required'));
+  expect(observeScript('value class G extends [4].<uint8> { constructor(v: uint8) { super(v); } }')).toMatchObject(early('rt-call-argument'));
   expect(observeScript('class A extends [].<uint8> { constructor(a: [].<uint8>, b: [].<uint8>) { super(a, b); } }')).toMatchObject(early('rt-call-argument'));
 });
 
@@ -128,7 +128,7 @@ test('the target-typed form is the same construction', () => {
   expect(evaluated('let a: [4].<uint8> = new.(); String(a.join(","));')).toBe('0,0,0,0');
   expect(evaluated('let a: [4].<uint8> = new.([1, 2, 3, 4]); String(a.join(","));')).toBe('1,2,3,4');
   expect(evaluated('const s = new Set([1, 2]); let a: [].<uint8> = new.(s); String(a.length);')).toBe('2');
-  expect(observeScript('let a: [4].<uint8> = new.(7);')).toMatchObject(early('rt-iterable-required'));
+  expect(observeScript('let a: [4].<uint8> = new.(7);')).toMatchObject(early('rt-call-argument'));
   expect(observeScript('let a: [4].<uint8> = new.(1, 2, 3, 4);')).toMatchObject(early('rt-call-argument'));
   expect(evaluated(`${G}let g: G = new.([1, 2, 3, 4]); String(g.sum());`)).toBe('10');
 });

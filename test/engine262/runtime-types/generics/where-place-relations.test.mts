@@ -92,16 +92,17 @@ test('both equalities relate two places, in either order', () => {
   neverSucceeds('function f(a: uint8, b: uint8, c: uint8) where a == b where b == c where a > c { return a; }');
 });
 
-test('null and undefined stand to a value as a comparison reads them', () => {
-  neverSucceeds('function f(a: number | null, b: number | null) where a < b where b === null where a >= 0 { return a; }');
-  accepted('function f(a: number | null, b: number | null) where a <= b where a === null where b === null { return a; }');
+test('null and undefined stand to a value as an equality reads them', () => {
   neverSucceeds('function f(a: uint8 | null, b: uint8 | null) where a !== b where a === null where b === null { return a; }');
-  accepted('function f(a: uint8 | undefined, b: uint8 | undefined) where !(a < b) where !(a >= b) { return a; }');
   neverSucceeds('function f(a: uint8 | undefined, b: uint8 | undefined) where a === b where a === undefined where b !== undefined { return a; }');
-  neverSucceeds('function f(a: uint8 | undefined, b: uint8) where a < b where a === undefined { return b; }');
-  // Two typed values compare, and one of them beside null throws.
-  neverSucceeds('function f(a: uint8 | null, b: uint8) where a <= b where a === null { return b; }');
-  accepted('function f(a: uint8 | null, b: uint8 | null) where a <= b where a === null { return a; }');
+  // #sec-missing-operands: they are in no order, so a comparison waits until a clause has ruled them out.
+  for (const clause of ['a < b', 'a <= b', 'b > a', '!(a >= b)']) {
+    for (const type of ['number | null', 'uint8 | undefined']) {
+      expect(observeScript(`function f(a: ${type}, b: ${type}) where ${clause} { return a; }`)).toMatchObject({ bodyEntered: false, errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-missing-operand' } });
+    }
+  }
+  accepted('function f(a: uint8 | null, b: uint8 | null) where a !== null where b !== null where a < b { return a; }');
+  neverSucceeds('function f(a: uint8 | null, b: uint8) where a !== null where a < b where a >= b { return b; }');
 });
 
 test('a test within a pattern or a match passes to a related place', () => {

@@ -54,7 +54,7 @@ test('a discriminant\'s literal is read at the numeric type of each member', () 
   expect(evaluated(`${S}function f(s: S): string { if (s.t === 3) { return s.b; } return 'other'; } [f({ t: 3, b: 'b' }), f({ t: 4, b: 'b' })].join();`)).toBe('b,other');
   expect(evaluated(`${S}function f(s: S): string { if (s.t !== 3) { return 'other'; } return s.b; } [f({ t: 3, b: 'b' }), f({ t: 4, b: 'b' })].join();`)).toBe('b,other');
   // A member whose `t` is a `uint8` admits 1 as well, so `a` is not on every one left.
-  refused(`${S}function f(s: S) { if (s.t === 1) { return s.a; } return 'other'; }`, 'rt-undeclared-member');
+  refused(`${S}function f(s: S) { if (s.t === 1) { return s.a; } return 'other'; }`, 'rt-undeclared-member-use');
   // A member whose type cannot hold the literal is dropped.
   accepted("type S = { t: uint8, a: string } | { t: uint16, b: string }; function f(s: S): string { if (s.t === 300) { return s.b; } return 'other'; }");
   refused("type S = { t: uint8, a: string } | { t: string, b: string }; function f(s: S) { if (s.t === 300) { return 'x'; } return 'other'; }");

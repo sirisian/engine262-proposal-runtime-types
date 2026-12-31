@@ -14,12 +14,14 @@ import { OutOfRange } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { GetTypeObject, NoDefaultValueError } from '../type-system/intern.mts';
 import { TypeNodeToTypeRecord, DefaultValueOf } from '../type-system/runtime.mts';
-import { CreateRefBinding, RefBindingHolder, EnvironmentRecord } from '../execution-context/Environment.mts';
+import {
+  CreateRefBinding, RefBindingHolder, EnvironmentRecord, DeclarativeEnvironmentRecord,
+} from '../execution-context/Environment.mts';
 import { IsOfTypeNode } from '../abstract-ops/runtime-types.mts';
-import { EnforceInferredBinding } from '../type-system/inferred-binding.mts';
+import { CounterTypeOf, EnforceInferredBinding } from '../type-system/inferred-binding.mts';
 import { InferredConstTypeOf, ImmutableCallableTypeOf, StringConstantEvidenceOf } from '../type-system/check.mts';
 import { IsCallableStorage, PublishConstantEvidence } from '../type-system/published-constants.mts';
-import { AddDisposableResource } from '../abstract-ops/disposal.mts';
+import { AddDisposableResource, type DisposableResourceKind } from '../abstract-ops/disposable-operations.mts';
 import { pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { ApplyDecorators } from './ClassDefinitionEvaluation.mts';
@@ -28,20 +30,33 @@ import { RequireBorrowableReference, SoAElementLocationFor } from './RefExpressi
 import { InitializerTokensOf } from './ClassDefinitionEvaluation.mts';
 import {
   surroundingAgent,
+  Assert,
   GetValue,
   InitializeReferencedBinding, PutValue,
   CopyValueClassInstance,
   ResolveBinding,
   LookupTypeDefault,
+  ReferenceRecord,
   Throw,
   OrdinaryObjectCreate,
   CreateDataProperty,
   GetResultValue, EvaluateResultValue, RetainBindingResult, RetainSymbolBinding, RetainClassExpressionBinding,
 } from '#self';
 
+/**
+ * #sec-typed-resource-management: the value of a `using` or `await using` binding is acquired after it has crossed
+ * the boundary of the binding's type, and before the binding holds it.
+ */
+function* AcquireResource(lhs: ReferenceRecord, value: Value, kind: 'normal' | DisposableResourceKind): PlainEvaluator {
+  if (kind === 'normal') return undefined;
+  Assert(lhs.Base instanceof DeclarativeEnvironmentRecord);
+  Q(yield* AddDisposableResource(lhs.Base.DisposableResourceStack, value, kind));
+  return undefined;
+}
+
 /** Initialize an explicitly inferred binding and retain its type for later stores. */
 export function* EvaluateTypedInitializer(node: ParseNode.LexicalBinding | ParseNode.VariableDeclaration,
-  identifier: ParseNode.BindingIdentifier, initializer: ParseNode.TypedInitializer): PlainEvaluator {
+  identifier: ParseNode.BindingIdentifier, initializer: ParseNode.TypedInitializer, kind: 'normal' | DisposableResourceKind = 'normal'): PlainEvaluator {
   const lhs = Q(yield* ResolveBinding(StringValue(identifier), undefined, identifier.strict));
   const expression = initializer.AssignmentExpression;
   const rhs = EnsureCompletion(yield* EvaluateResultValue(expression));
@@ -50,6 +65,7 @@ export function* EvaluateTypedInitializer(node: ParseNode.LexicalBinding | Parse
   if (node.type === 'VariableDeclaration') {
     Q(yield* PutValue(lhs, value));
   } else {
+    Q(yield* AcquireResource(lhs, value, kind));
     Q(yield* InitializeReferencedBinding(lhs, value));
   }
   if (type) {
@@ -132,10 +148,10 @@ function* evaluateInitialValue(node: ParseNode.LexicalBinding) {
     // type the checker inferred from its tests builds its literal at that
     // type, as an annotation would, rather than converting a Number.
     if (!TypeAnnotation && !contextual && surroundingAgent.feature('runtime-types')) {
-      const counter = InferredConstTypeOf(node);
+      const counter = CounterTypeOf(node);
       let literal = Initializer as ParseNode | null;
       while (literal?.type === 'ParenthesizedExpression') literal = (literal as unknown as { Expression: ParseNode }).Expression;
-      if (counter?.Kind === 'primitive' && (literal?.type === 'NumericLiteral' || literal?.type === 'UnaryExpression')) contextual = counter;
+      if (counter && (literal?.type === 'NumericLiteral' || literal?.type === 'UnaryExpression')) contextual = counter;
     }
     // Tagged with the initializer: the position is the initializer's, and
     // nothing nested under it inherits it (contextualTypeFor).
@@ -173,7 +189,6 @@ function* evaluateInitialValue(node: ParseNode.LexicalBinding) {
   if (copiesOnBinding(Initializer)) {
     value = Q(yield* CopyValueClassInstance(value));
   }
-  // 5. Return InitializeReferencedBinding(lhs, value).
   return { value, inferred, valueResult };
 }
 
@@ -191,7 +206,7 @@ function* demand(node: ParseNode.LexicalBinding): ValueEvaluator {
 //   LexicalBinding :
 //     BindingIdentifier
 //     BindingIdentifier Initializer
-function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBinding): PlainEvaluator {
+function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBinding, kind: 'normal' | DisposableResourceKind): PlainEvaluator {
   const {
     BindingIdentifier, Initializer, TypedInitializer, strict, TypeAnnotation,
   } = node;
@@ -233,7 +248,7 @@ function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBindi
     return NormalCompletion(undefined);
   }
   if (TypedInitializer) {
-    return yield* EvaluateTypedInitializer(node, BindingIdentifier!, TypedInitializer);
+    return yield* EvaluateTypedInitializer(node, BindingIdentifier!, TypedInitializer, kind);
   }
   if (Initializer) {
     // 1. Let bindingId be StringValue of BindingIdentifier.
@@ -241,6 +256,8 @@ function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBindi
     // 2. Let lhs be ResolveBinding(bindingId).
     const lhs = X(ResolveBinding(bindingId, undefined, strict));
     const { value, inferred, valueResult } = Q(yield* evaluateInitialValue(node));
+    Q(yield* AcquireResource(lhs, value, kind));
+    // 5. Return InitializeReferencedBinding(lhs, value).
     const initialized = Q(yield* InitializeReferencedBinding(lhs, value));
     RetainSymbolBinding(lhs, node, value);
     RetainClassExpressionBinding(lhs, Initializer);
@@ -411,28 +428,36 @@ export function copiesOnBinding(node: ParseNode | null | undefined): boolean {
   return node.type !== 'NewExpression' && node.type !== 'ObjectLiteral' && node.type !== 'ArrayLiteral';
 }
 
-export function* Evaluate_LexicalBinding(LexicalBinding: ParseNode.LexicalBinding) {
+/** https://tc39.es/ecma262/#sec-bindingevaluation */
+function* BindingEvaluation_LexicalBinding(
+  LexicalBinding: ParseNode.LexicalBinding,
+  kind: 'normal' | DisposableResourceKind,
+) {
   switch (true) {
     case !!LexicalBinding.BindingIdentifier:
-      return yield* Evaluate_LexicalBinding_BindingIdentifier(LexicalBinding);
+      return yield* Evaluate_LexicalBinding_BindingIdentifier(LexicalBinding, kind);
     case !!LexicalBinding.BindingPattern:
+      Assert(kind === 'normal');
       return yield* Evaluate_LexicalBinding_BindingPattern(LexicalBinding);
     default:
       throw OutOfRange.nonExhaustive(LexicalBinding);
   }
 }
 
-/** https://tc39.es/ecma262/#sec-let-and-const-declarations-runtime-semantics-evaluation */
+/** https://tc39.es/ecma262/#sec-bindingevaluation */
 //   BindingList : BindingList `,` LexicalBinding
 //
 // (implicit)
 //   BindingList : LexicalBinding
-export function* Evaluate_BindingList(BindingList: ParseNode.BindingList) {
+export function* BindingEvaluation(
+  BindingList: ParseNode.BindingList,
+  kind: 'normal' | DisposableResourceKind,
+) {
   // 1. Let next be the result of evaluating BindingList.
   // 3. Return the result of evaluating LexicalBinding.
   let next;
   for (const LexicalBinding of BindingList) {
-    next = yield* Evaluate_LexicalBinding(LexicalBinding);
+    next = yield* BindingEvaluation_LexicalBinding(LexicalBinding, kind);
     Q(next);
   }
   return next;
@@ -440,7 +465,15 @@ export function* Evaluate_BindingList(BindingList: ParseNode.BindingList) {
 
 /** https://tc39.es/ecma262/#sec-let-and-const-declarations-runtime-semantics-evaluation */
 //   LexicalDeclaration : LetOrConst BindingList `;`
-export function* Evaluate_LexicalDeclaration({ BindingList, LetOrConst, Decorators }: ParseNode.LexicalDeclaration): PlainEvaluator {
+export function* Evaluate_LexicalDeclaration(
+  declaration: ParseNode.LexicalDeclaration | ParseNode.UsingDeclaration | ParseNode.AwaitUsingDeclaration,
+): PlainEvaluator {
+  // A `using` declaration takes no decorators: `Let` and `Const` are the only contexts of a binding.
+  if (declaration.type !== 'LexicalDeclaration') {
+    Q(yield* BindingEvaluation(declaration.BindingList, declaration.type === 'UsingDeclaration' ? 'sync-dispose' : 'async-dispose'));
+    return undefined;
+  }
+  const { BindingList, LetOrConst, Decorators } = declaration;
   if (Decorators?.some(memoDecorator)) {
     const [node] = BindingList;
     if (Decorators.length !== 1 || Decorators[0].CallExpression || LetOrConst !== 'const'
@@ -470,34 +503,15 @@ export function* Evaluate_LexicalDeclaration({ BindingList, LetOrConst, Decorato
       if (typeof id?.name !== 'string') {
         continue;
       }
-      const value = Q(yield* GetValue(Q(yield* ResolveBinding(Value(id.name)))));
+      const value = Q(yield* GetValue(Q(yield* ResolveBinding(Value(id.name), undefined, (id as { strict?: boolean }).strict))));
       Q(yield* ApplyDecorators(Decorators, Q(yield* BindingDecoratorContext(
         LetOrConst === 'const' ? 'Const' : 'Let', Value(id.name), value, binding as ParseNode,
       ))));
     }
     return NormalCompletion(undefined);
   };
-  // proposal-runtime-types (explicit resource management): each binding of a
-  // `using` declaration registers its value as a resource of the running
-  // environment, to be disposed when that environment is left.
-  if (LetOrConst === 'using') {
-    // A `using` declaration takes no decorator context of its own; decorators.md
-    // names only Let and Const.
-    const next = yield* Evaluate_BindingList(BindingList);
-    Q(next);
-    for (const binding of BindingList) {
-      const name = (binding as { BindingIdentifier?: { name: string } }).BindingIdentifier;
-      if (!name) {
-        continue;
-      }
-      const ref = X(ResolveBinding(Value(name.name), undefined, false));
-      const value = Q(yield* GetValue(ref));
-      Q(yield* AddDisposableResource(surroundingAgent.runningExecutionContext.LexicalEnvironment, value));
-    }
-    return NormalCompletion(undefined);
-  }
   // 1. Let next be the result of evaluating BindingList.
-  Q(yield* Evaluate_BindingList(BindingList));
+  Q(yield* BindingEvaluation(BindingList, 'normal'));
   Q(yield* applyBindingDecorators());
   // 3. Return NormalCompletion(empty).
   return undefined;

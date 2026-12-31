@@ -6,10 +6,8 @@ import { beginMutation, ValidateArrayMutation } from '../abstract-ops/array-muta
 import {
   BooleanValue,
   Descriptor,
-  INDEX_TYPE,
   JSStringValue,
   ObjectValue,
-  TypedNumberValue,
   UndefinedValue,
   Value,
   wellKnownSymbols,
@@ -553,10 +551,10 @@ function* ArrayProto_byteOffset(_args: Arguments, { thisValue }: FunctionCallCon
   const O = Q(ToObject(thisValue));
   const offset = ArrayViewByteOffsetOf(O as unknown as object);
   if (offset !== undefined) {
-    return new TypedNumberValue(offset, INDEX_TYPE);
+    return Value(offset);
   }
   if (Q(yield* MaterializeArrayBytes(O)) !== undefined) {
-    return new TypedNumberValue(ArrayViewByteOffsetOf(O as unknown as object) ?? 0, INDEX_TYPE);
+    return Value(ArrayViewByteOffsetOf(O as unknown as object) ?? 0);
   }
   return Throw.TypeError('the bytes beneath this array are specified but not implemented in this engine');
 }
@@ -566,7 +564,7 @@ function* ArrayProto_byteLength(_args: Arguments, { thisValue }: FunctionCallCon
   const O = Q(ToObject(thisValue)) as ObjectValue & { TypedElement?: unknown };
   const byteLength = ArrayViewByteLengthOf(O as unknown as object);
   if (byteLength !== undefined) {
-    return new TypedNumberValue(byteLength, INDEX_TYPE);
+    return Value(byteLength);
   }
   // An owned typed array reports its byte length from its LAYOUT. Reading the
   // property back here would re-enter this accessor and recurse without end,
@@ -576,7 +574,7 @@ function* ArrayProto_byteLength(_args: Arguments, { thisValue }: FunctionCallCon
     if (layout) {
       const lenValue = Q(yield* Get(O, Value('length')));
       const len = R(Q(yield* ToLength(lenValue)));
-      return new TypedNumberValue(len * layout.byteLength, INDEX_TYPE);
+      return Value(len * layout.byteLength);
     }
   }
   return Throw.TypeError('the bytes beneath this array are specified but not implemented in this engine');
@@ -676,7 +674,7 @@ function* ArrayProto_capacity(_args: Arguments, { thisValue }: FunctionCallConte
   // the allocation's. Falling through to the length below returned the right
   // number only while such an array was full.
   if (O.TypedExtent !== undefined) {
-    return new TypedNumberValue(O.TypedExtent, INDEX_TYPE);
+    return Value(O.TypedExtent);
   }
   let len;
   if (collectArrayBounds(O)) {
@@ -686,7 +684,7 @@ function* ArrayProto_capacity(_args: Arguments, { thisValue }: FunctionCallConte
     len = R(Q(yield* ToLength(length)));
   }
   read(O, capacity);
-  return new TypedNumberValue(Math.max(O.TypedCapacity ?? 0, len), INDEX_TYPE);
+  return Value(Math.max(O.TypedCapacity ?? 0, len));
 }
 
 /** https://tc39.es/ecma262/#sec-array.prototype.push */

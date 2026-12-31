@@ -575,20 +575,15 @@
       ]
     },
     {
-      "name": "effectful parameter default remains an early error",
+      "name": "a parameter default runs once in the selected constructor",
       "steps": [
         {
-          "source": "let log=\"\";function initial():boolean{log+=\"d\";return true;}value class P{x:uint8=1;constructor(v:boolean=initial()){log+=\"c\";}}const raw:any=undefined;const p:P=raw;",
+          "source": "let log=\"\";function initial():boolean{log+=\"d\";return true;}value class P{x:uint8=1;constructor(v:boolean=initial()){log+=\"c\";}}const raw:any=undefined;const p:P=raw;log;",
           "expected": {
-            "completion": "throw",
-            "bodyEntered": false,
-            "scriptBodies": 0,
-            "errorClass": "StaticTypeError",
-            "diagnostic": {
-              "code": "RT_COMPILE_TIME_EVALUABILITY",
-              "phase": "static",
-              "errorClass": "StaticTypeError"
-            }
+            "completion": "normal",
+            "bodyEntered": true,
+            "scriptBodies": 1,
+            "value": "dc"
           }
         }
       ]

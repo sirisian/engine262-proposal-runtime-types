@@ -67,7 +67,7 @@ test('medium 21104 - FindAll', () => {
       if (pattern === '') { return tupleOf([]); }
       const out = [];
       let i = s.indexOf(pattern);
-      while (i !== -1) { out.push(literal(i)); i = s.indexOf(pattern, i + 1); }
+      while (i !== undefined) { out.push(literal(i)); i = s.indexOf(pattern, i + 1); }
       return tupleOf(out);
     }`;
   expectBuilderTrue(kit(`${f}\n type Expected = [14]; String(findAll('Collection of TypeScript type challenges', 'Type') === Expected);`));

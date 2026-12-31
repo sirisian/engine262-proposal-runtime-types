@@ -56,7 +56,7 @@ test('Module refuses an incompatible known generic bound before entry', async ()
 });
 
 for (const [kind, source, program] of [
-  ['native', '(0..<1).map;', 'const r:any=1..<3;const f:(callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>=foreignFunction;const callback:any=v=>v;const it:any=f.call(r,callback);String(f===foreignFunction.<string>)+"/"+typeof it.next().value;'],
+  ['native', '(0..<1).map;', 'const r:any=1..<3;const f:(callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>=foreignFunction;const callback:any=v=>v;const it:any=f.call(r,callback);String(f===foreignFunction.<string>)+"/"+typeof it.next().value;'],
   ['source', 'function make<T:type>():T{const value:any=1;return value;}make;', 'const f:()=>string=foreignFunction;const g:any=f;String(f===foreignFunction.<string>)+"/"+typeof g();'],
 ]) {
   test(`${kind} concrete boundary reuses a foreign specialization`, () => {

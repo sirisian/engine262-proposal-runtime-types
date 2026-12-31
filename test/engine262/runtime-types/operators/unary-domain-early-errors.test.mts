@@ -17,8 +17,13 @@ test('typed members and return contracts contribute to the judgment', () => {
   expectStaticTypeError('function unused(o: { x: symbol }) { const { x } = o; -x; }');
   expectStaticTypeError('function unused(a: [].<symbol>) { for (const x of a) { -x; } }');
   expectStaticTypeError('value class C { x: bigint = 1n; unused() { +this.x; } }');
-  expectStaticTypeError('function f(): bigint { return 1n; } function unused() { +f(); }');
+  expectStaticTypeError('function f(): bigint { return 1n; } function unused(): any { +f(); }');
   expectStaticTypeError('type B = bigint; function unused(x: B) { +x; }');
+});
+
+test('a function without types applies the operator when it runs', () => {
+  expect(ok('function f(): bigint { return 1n; } function unused() { +f(); }')).toBe(true);
+  expectThrownKind('function f(): bigint { return 1n; } function unused() { +f(); } unused();', 'TypeError');
 });
 
 test('only all-forbidden unions establish failure', () => {

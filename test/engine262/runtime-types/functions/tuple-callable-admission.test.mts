@@ -57,7 +57,7 @@ test('Module rejects an incompatible known generic element before entry', async 
 });
 
 for (const [kind, source, program] of [
-  ['native', '(0..<1).map;', 'const r:any=1..<3;const a:[(callback:(value:any,index:uint64)=>string)=>Iterator.<string,undefined,any>]=[foreignFunction];const cb:any=v=>v;const f:any=a[0];const it:any=f.call(r,cb);String(f===foreignFunction.<string>)+"/"+typeof it.next().value;'],
+  ['native', '(0..<1).map;', 'const r:any=1..<3;const a:[(callback:(value:any,index:number)=>string)=>Iterator.<string,undefined,any>]=[foreignFunction];const cb:any=v=>v;const f:any=a[0];const it:any=f.call(r,cb);String(f===foreignFunction.<string>)+"/"+typeof it.next().value;'],
   ['source', 'function make<T:type>():T{const value:any=1;return value;}make;', 'const a:[()=>string]=[foreignFunction];const f:any=a[0];String(f===foreignFunction.<string>)+"/"+typeof f();'],
 ]) {
   test(`${kind} tuple element reuses a foreign specialization`, () => {

@@ -379,7 +379,7 @@ class PacketReader<Size: uint32 = 1400, HeaderSize: uint32 = 16, BufferBits: uin
 	@doc('Reads an exact 64-bit float.')
 	read<float64>(): float64 where BufferBits >= 64 {
 		let scratch: [1].<uint64>;
-		scratch[0] = this.#readBits(64);
+		scratch[0] = uint64(this.#readBits(64));
 		return Span.<float64>(scratch)[0];
 	}
 

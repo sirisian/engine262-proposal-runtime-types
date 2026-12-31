@@ -1,5 +1,5 @@
 import type { TypeRecord } from './records.mts';
-import { IsReferenceClass, LayoutOf } from './layout.mts';
+import { IsReferenceClass, IsValueType, LayoutOf } from './layout.mts';
 
 export interface InlineField {
   readonly key: string;
@@ -14,9 +14,10 @@ interface ClassNode {
 }
 
 /**
- * #sec-layout-finiteness: find a cycle among classes whose fields otherwise
- * admit inline layout. Unknown, decorated and non-value layouts are deferred
- * by fieldsOf; LayoutOf classifies the remaining leaf and reference positions.
+ * #sec-layout-finiteness: find a cycle among classes that hold their fields in
+ * place. Unknown, decorated and non-value layouts are deferred by fieldsOf;
+ * LayoutOf classifies the remaining leaf and reference positions. A field with
+ * a value type that has no layout, as a `string`, leaves the others in place.
  */
 export function FirstClassInlineCycle(
   roots: readonly TypeRecord[],
@@ -31,9 +32,13 @@ export function FirstClassInlineCycle(
     if (fields === undefined) return undefined;
     const node: ClassNode = { type, edges: [], incoming: [], blocked: fields === null };
     nodes.set(type.Declaration, node);
+    const inPlace = (record: TypeRecord): boolean => LayoutOf(record) !== null || IsValueType(record);
     const fieldType = (record: TypeRecord, key: string): boolean => {
       if (record.Kind === 'array') {
         return typeof record.Extent === 'number' && fieldType(record.Element, key);
+      }
+      if (record.Kind === 'tuple' && !record.Elements.some((element) => element.Rest)) {
+        return record.Elements.map((element) => fieldType(element.Type, key)).every((known) => known);
       }
       if (record.Kind === 'parameterized') {
         // A parameterization is stored as its base is, so it is the base that
@@ -56,7 +61,10 @@ export function FirstClassInlineCycle(
         // testing it here read a self-referential payload as a reference and
         // lost the very cycle this walk exists to find. `collect` answers from
         // the DECLARATION, which is available whether or not the layout is.
-        const payload = record.Members.find((m) => m.Kind === 'nominal');
+        // A union of several types has no single layout, and is a reference
+        // whichever of them comes first (#table-layout-by-type).
+        const held = record.Members.filter((m) => !(m.Kind === 'primitive' && (m.Name === 'null' || m.Name === 'undefined')));
+        const payload = held.length === 1 && held[0]!.Kind === 'nominal' ? held[0] : undefined;
         if (payload !== undefined && !IsReferenceClass(payload)) {
           const target = collect(payload);
           if (target) {
@@ -68,7 +76,7 @@ export function FirstClassInlineCycle(
         // No collectable payload: a `dynamic` class, one with an untyped field,
         // or a reference type. The union is then whatever LayoutOf makes it,
         // which for these is a reference's width.
-        return LayoutOf(record) !== null;
+        return inPlace(record);
       }
       if (record.Kind === 'nominal') {
         const target = collect(record);
@@ -78,7 +86,7 @@ export function FirstClassInlineCycle(
           return true;
         }
       }
-      return LayoutOf(record) !== null;
+      return inPlace(record);
     };
     for (const field of fields ?? []) {
       if (!fieldType(field.type, field.key)) node.blocked = true;

@@ -57,15 +57,13 @@ function* BindingInitialization_ObjectBindingPattern({ BindingPropertyList, Bind
   return NormalCompletion(undefined);
 }
 
-export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.ForDeclaration | ParseNode.BindingIdentifier | ParseNode.ObjectBindingPattern | ParseNode.ArrayBindingPattern | ParseNode.BindingPattern, value: Value, environment: EnvironmentRecord | UndefinedValue, sourceResult?: object, position?: ContractIteratorPosition): PlainEvaluator {
+export function* BindingInitialization(node: ParseNode.ForBinding | ParseNode.BindingIdentifier | ParseNode.ObjectBindingPattern | ParseNode.ArrayBindingPattern | ParseNode.BindingPattern, value: Value, environment: EnvironmentRecord | UndefinedValue, sourceResult?: object, position?: ContractIteratorPosition): PlainEvaluator {
   switch (node.type) {
     case 'ForBinding':
       if (node.BindingIdentifier) {
         return yield* BindingInitialization(node.BindingIdentifier, value, environment, sourceResult);
       }
       return yield* BindingInitialization(node.BindingPattern!, value, environment, sourceResult);
-    case 'ForDeclaration':
-      return yield* BindingInitialization(node.ForBinding, value, environment, sourceResult);
     case 'BindingIdentifier': {
       // 1. Let name be StringValue of Identifier.
       const name = StringValue(node);

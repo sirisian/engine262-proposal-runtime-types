@@ -221,9 +221,13 @@
           "source": "const a:[number]=[1];const t:[...[].<number>,...[2].<number>,...[].<number>]=[...a];\"ran\";",
           "expected": {
             "completion": "throw",
-            "bodyEntered": true,
-            "scriptBodies": 1,
-            "errorClass": "TypeError"
+            "bodyEntered": false,
+            "scriptBodies": 0,
+            "errorClass": "StaticTypeError",
+            "diagnostic": {
+              "code": "RT_ASSIGNABILITY",
+              "phase": "static"
+            }
           }
         }
       ]

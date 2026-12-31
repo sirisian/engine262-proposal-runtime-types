@@ -8,7 +8,7 @@
     {
       "name": "family-original",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -22,7 +22,7 @@
     {
       "name": "family-checked",
       "modules": {
-        "main": "type Audit=number;function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "type Audit=number;function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -50,7 +50,7 @@
     {
       "name": "family-declared-return",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -64,7 +64,7 @@
     {
       "name": "family-outer-anchor",
       "modules": {
-        "main": "function make(seed:number){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(0),b=make(0);const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(seed:number){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}function make2(seed:number){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(0),b=make2(0);const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -78,7 +78,7 @@
     {
       "name": "family-direct-return",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return get;}const a=make(),b=make();const h={get:a};function replace(o:any){o.get=b;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return get;}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return get;}const a=make(),b=make2();const h={get:a};function replace(o:any){o.get=b;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -92,7 +92,7 @@
     {
       "name": "family-direct-return-declared",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return get;}const a=make(),b=make();const h={get:a};function replace(o:any){o.get=b;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return get;}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get():P.<C>{const p:P.<C>=\"x\";return p;}return get;}const a=make(),b=make2();const h={get:a};function replace(o:any){o.get=b;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -106,7 +106,7 @@
     {
       "name": "family-nongeneric-result",
       "modules": {
-        "main": "function make(){class P{constructor(v:string){}}class C{}function get(){const p:P=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P{constructor(v:string){}}class C{}function get(){const p:P=\"x\";return p;}return {get};}function make2(){class P{constructor(v:string){}}class C{}function get(){const p:P=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -120,7 +120,7 @@
     {
       "name": "family-invoke-first",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make();const first=a.get();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make2();const first=a.get();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -134,7 +134,7 @@
     {
       "name": "family-explicit-new",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p=new P.<C>(\"x\");return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p=new P.<C>(\"x\");return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p=new P.<C>(\"x\");return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -148,7 +148,7 @@
     {
       "name": "family-pure-type-argument",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<string>=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<string>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<string>=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -162,7 +162,7 @@
     {
       "name": "family-property",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get:get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get:get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get:get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -176,7 +176,7 @@
     {
       "name": "family-parenthesized",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return ({get});}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return ({get});}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return ({get});}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -190,7 +190,7 @@
     {
       "name": "family-nested",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {inner:{get}};}const a=make(),b=make();const h={get:a.inner.get};function replace(o:any){o.get=b.inner.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {inner:{get}};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {inner:{get}};}const a=make(),b=make2();const h={get:a.inner.get};function replace(o:any){o.get=b.inner.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -204,7 +204,7 @@
     {
       "name": "family-local-const",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}const result={get};return result;}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}const result={get};return result;}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}const result={get};return result;}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -218,7 +218,7 @@
     {
       "name": "family-local-let",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}let result={get};return result;}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}let result={get};return result;}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}let result={get};return result;}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -232,7 +232,7 @@
     {
       "name": "family-arrow",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}return {get:()=>{const p:P.<C>=\"x\";return p;}};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}return {get:()=>{const p:P.<C>=\"x\";return p;}};}function make2(){class P<T:type>{constructor(v:string){}}class C{}return {get:()=>{const p:P.<C>=\"x\";return p;}};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -246,7 +246,7 @@
     {
       "name": "family-method",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}return {get(){const p:P.<C>=\"x\";return p;}};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}return {get(){const p:P.<C>=\"x\";return p;}};}function make2(){class P<T:type>{constructor(v:string){}}class C{}return {get(){const p:P.<C>=\"x\";return p;}};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -260,7 +260,7 @@
     {
       "name": "family-computed",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {[\"get\"]:get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {[\"get\"]:get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {[\"get\"]:get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -274,7 +274,7 @@
     {
       "name": "family-keyed-extraction",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const {get:fn}=h;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const {get:fn}=h;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -288,7 +288,7 @@
     {
       "name": "family-reflective-replacement",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){Object.defineProperty(o,\"get\",{value:b.get});}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){Object.defineProperty(o,\"get\",{value:b.get});}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -372,7 +372,7 @@
     {
       "name": "family-same-target-after-failure",
       "modules": {
-        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");replace=function(o:any){o.get=a.get;};replace(h);const fn=h.get;if(fn!==a.get)throw new Error(\"recovery\");\"ok\";"
+        "main": "function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");replace=function(o:any){o.get=a.get;};replace(h);const fn=h.get;if(fn!==a.get)throw new Error(\"recovery\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -1072,7 +1072,7 @@
     {
       "name": "immutable-failed-extraction",
       "modules": {
-        "main": "let saved;function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{saved=()=>fn;const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");let dead=false;try{saved();}catch(e){if(!(e instanceof ReferenceError))throw e;dead=true;}if(!dead)throw new Error(\"initialized\");"
+        "main": "let saved;function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{saved=()=>fn;const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");let dead=false;try{saved();}catch(e){if(!(e instanceof ReferenceError))throw e;dead=true;}if(!dead)throw new Error(\"initialized\");"
       },
       "expected": {
         "status": "fulfilled",
@@ -1086,8 +1086,8 @@
     {
       "name": "imported-family",
       "modules": {
-        "dep": "export function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}",
-        "main": "import {make} from \"dep\";const a=make(),b=make();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
+        "dep": "export function make(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}export function make2(){class P<T:type>{constructor(v:string){}}class C{}function get(){const p:P.<C>=\"x\";return p;}return {get};}",
+        "main": "import {make,make2} from \"dep\";const a=make(),b=make2();const h={get:a.get};function replace(o:any){o.get=b.get;}replace(h);let refused=false;try{const fn=h.get;}catch(e){if(!(e instanceof TypeError))throw e;refused=true;}if(!refused)throw new Error(\"family\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -1136,7 +1136,7 @@
     {
       "name": "captured-object captured and own arguments",
       "modules": {
-        "main": "function make<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}const a=make.<uint8>(),b=make.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
+        "main": "function make<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}function make2<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}const a=make.<uint8>(),b=make2.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -1150,7 +1150,7 @@
     {
       "name": "captured-nested-object captured and own arguments",
       "modules": {
-        "main": "function make<T:type>(){class P<A:type,B:type>{}const o={inner:{f<U:type>(v:U){return new P.<T,U>();}}};return o.inner.f;}const a=make.<uint8>(),b=make.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
+        "main": "function make<T:type>(){class P<A:type,B:type>{}const o={inner:{f<U:type>(v:U){return new P.<T,U>();}}};return o.inner.f;}function make2<T:type>(){class P<A:type,B:type>{}const o={inner:{f<U:type>(v:U){return new P.<T,U>();}}};return o.inner.f;}const a=make.<uint8>(),b=make2.<uint8>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -1178,7 +1178,7 @@
     {
       "name": "captured-reflection-object captured and own arguments",
       "modules": {
-        "main": "function make<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}const a=make.<uint8>(),b=make.<uint8>();Reflect.typeOf(a);const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
+        "main": "function make<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}function make2<T:type>(){class P<A:type,B:type>{}const o={f<U:type>(v:U){return new P.<T,U>();}};return o.f;}const a=make.<uint8>(),b=make2.<uint8>();Reflect.typeOf(a);const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -1206,7 +1206,7 @@
     {
       "name": "captured-object own binder shadows captured binder",
       "modules": {
-        "main": "function make<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make.<string>(),b=make.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
+        "main": "function make<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}function make2<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make.<string>(),b=make2.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -1220,7 +1220,7 @@
     {
       "name": "captured-nested-object own binder shadows captured binder",
       "modules": {
-        "main": "function make<U:type>(){class P<T:type>{}const o={inner:{f<U:type>(v:U){return new P.<U>();}}};return o.inner.f;}const a=make.<string>(),b=make.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
+        "main": "function make<U:type>(){class P<T:type>{}const o={inner:{f<U:type>(v:U){return new P.<U>();}}};return o.inner.f;}function make2<U:type>(){class P<T:type>{}const o={inner:{f<U:type>(v:U){return new P.<U>();}}};return o.inner.f;}const a=make.<string>(),b=make2.<string>();const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",
@@ -1248,7 +1248,7 @@
     {
       "name": "captured-reflection-object own binder shadows captured binder",
       "modules": {
-        "main": "function make<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make.<string>(),b=make.<string>();Reflect.typeOf(a);const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
+        "main": "function make<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}function make2<U:type>(){class P<T:type>{}const o={f<U:type>(v:U){return new P.<U>();}};return o.f;}const a=make.<string>(),b=make2.<string>();Reflect.typeOf(a);const h={f:a.<uint8>};h.f(1);function replace(o:any){o.f=b.<uint8>;}replace(h);let rejected=false;try{const f=h.f;}catch(e){if(!(e instanceof TypeError))throw e;rejected=true;}if(!rejected)throw new Error(\"identity\");\"ok\";"
       },
       "expected": {
         "status": "fulfilled",

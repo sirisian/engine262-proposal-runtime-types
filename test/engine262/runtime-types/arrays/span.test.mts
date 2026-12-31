@@ -121,7 +121,7 @@ test('an element read through a window has the element type', () => {
 });
 
 test('length reads at the index type', () => {
-  expect(evaluated('function f(p: Span.<uint32>) { let n: uint64 = p.length; return n; }'
+  expect(evaluated('function f(p: Span.<uint32>) { let n: number = p.length; return n; }'
     + ' let a: [].<uint32> = [1, 2]; String(f(a));')).toBe('2');
 });
 
@@ -513,20 +513,14 @@ test('a legacy TypedArray reaches a window through its buffer', () => {
 
 test('every count an array reports reads at the index type', () => {
   // #index-type is a claim about ALL of them - a `length`, a `capacity`, and
-  // the length of a view. Three of the five places a count comes from read as
-  // plain Numbers, so the type that says "one type describes every count"
-  // described two of them.
-  //
-  // Asserted together rather than one per site, because the point is that they
-  // AGREE: a widening that reached only some of these would be worse than one
-  // that reached none.
-  expect(bool('let a: [].<uint32> = [1, 2]; String(a.length is uint64);')).toBe(true);
-  expect(bool('let a: [].<uint32> = [1, 2]; String(a.capacity is uint64);')).toBe(true);
-  expect(bool('const b = new ArrayBuffer(4); String(Span.<uint8>(b).length is uint64);')).toBe(true);
+  // the length of a view - so they are asserted together.
+  expect(bool('let a: [].<uint32> = [1, 2]; String(a.length is number);')).toBe(true);
+  expect(bool('let a: [].<uint32> = [1, 2]; String(a.capacity is number);')).toBe(true);
+  expect(bool('const b = new ArrayBuffer(4); String(Span.<uint8>(b).length is number);')).toBe(true);
   expect(bool('function w(s: Span.<uint32>) { return s; }'
-    + ' let a: [].<uint32> = [1, 2]; String(w(a).length is uint64);')).toBe(true);
+    + ' let a: [].<uint32> = [1, 2]; String(w(a).length is number);')).toBe(true);
   expect(bool('value class P { x: float32; } const s = new SoA.<P>(); s.push({ x: 1 });'
-    + ' String(s.fields.x.length is uint64);')).toBe(true);
+    + ' String(s.fields.x.length is number);')).toBe(true);
 });
 
 test('typing the counts does not change what they report', () => {
@@ -798,8 +792,8 @@ test('a view exposes its buffer, byte offset, and byte length', () => {
   expect(evaluated(`${b}String(v.byteLength);`)).toBe('6');
   expect(bool(`${b}String(v.buffer === b);`)).toBe(true);
   // the counts are counts, so they read at the index type
-  expect(bool(`${b}String(v.byteOffset is uint64);`)).toBe(true);
-  expect(bool(`${b}String(v.byteLength is uint64);`)).toBe(true);
+  expect(bool(`${b}String(v.byteOffset is number);`)).toBe(true);
+  expect(bool(`${b}String(v.byteLength is number);`)).toBe(true);
   // and the byte length follows the element size, not the length
   expect(evaluated('const b2 = new ArrayBuffer(8); String(Span.<uint32>(b2).byteLength);')).toBe('8');
 });

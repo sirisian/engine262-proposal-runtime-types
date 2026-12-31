@@ -3,13 +3,16 @@ import { evaluated, evaluatedSequence, expectStaticTypeError, expectThrownKind }
 
 // #sec-intrinsic-array-contracts
 for (const method of ['map', 'flatMap', 'forEach']) {
-  test(`${method} contextualizes callbacks only at proved intrinsics`, () => {
+  test(`${method} gives its callback the types of the array wherever the code stands`, () => {
     for (const binding of ['const', 'let']) {
       expectStaticTypeError(`${binding} a: [].<uint8> = [1]; a.${method}(x => { let s: string = x; return s; });`);
     }
-    expect(evaluated(`function f(a: [].<uint8>) { a.${method}(x => { let s: string = x; return s; }); } "ok";`)).toBe('ok');
-    expect(evaluated(`if (false) { let a: [].<uint8> = [1]; a = []; a.${method}(x => { let s: string = x; return s; }); } "ok";`)).toBe('ok');
-    expectThrownKind(`function f(a: [].<number>) { a.${method}(x => { let n: uint8 = x; return n; }); } f([300]);`, 'RangeError');
+    expectStaticTypeError(`function f(a: [].<uint8>) { a.${method}(x => { let s: string = x; return s; }); }`);
+    expectStaticTypeError(`if (false) { let a: [].<uint8> = [1]; a = []; a.${method}(x => { let s: string = x; return s; }); }`);
+    expectStaticTypeError(`function f(a: [].<number>) { a.${method}(x => { let n: uint8 = x; return n; }); }`);
+    // Nothing is known of the array here, so the check of the variable is the one that finds it.
+    expect(evaluated(`function f(a: any) { a.${method}(x => { let s: string = x; return s; }); } "ok";`)).toBe('ok');
+    expectThrownKind(`function f(a: any) { a.${method}(x => { let n: uint8 = x; return n; }); } f([300]);`, 'RangeError');
   });
 
   test(`${method} accepts callbacks for an own replacement`, () => {

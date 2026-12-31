@@ -5,6 +5,7 @@ import { RememberFragmentBuiltIns } from '../type-system/fragment-library.mts';
 import { RememberLibraryOperations } from '../type-system/library-operation-origin.mts';
 import { AddRestrictedFunctionProperties, type Intrinsics } from '../abstract-ops/realms.mts';
 import { RegisterGenericBuiltin } from '../type-system/generic-builtins.mts';
+import { IsArraySearch, IsStringSearch, RegisterSearch } from '../type-system/searches.mts';
 import { bootstrapAggregateError } from '../intrinsics/AggregateError.mts';
 import { bootstrapAggregateErrorPrototype } from '../intrinsics/AggregateErrorPrototype.mts';
 import { bootstrapAbstractModuleSource } from '../intrinsics/AbstractModuleSource.mts';
@@ -20,6 +21,8 @@ import { bootstrapAsyncGeneratorFunction } from '../intrinsics/AsyncGeneratorFun
 import { bootstrapAsyncGeneratorFunctionPrototype } from '../intrinsics/AsyncGeneratorFunctionPrototype.mts';
 import { bootstrapAsyncGeneratorFunctionPrototypePrototype } from '../intrinsics/AsyncGeneratorFunctionPrototypePrototype.mts';
 import { bootstrapAsyncIteratorPrototype } from '../intrinsics/AsyncIteratorPrototype.mts';
+import { bootstrapAsyncDisposableStack } from '../intrinsics/AsyncDisposableStack.mts';
+import { bootstrapAsyncDisposableStackPrototype } from '../intrinsics/AsyncDisposableStackPrototype.mts';
 import { bootstrapBigInt } from '../intrinsics/BigInt.mts';
 import { bootstrapBigIntPrototype } from '../intrinsics/BigIntPrototype.mts';
 import { bootstrapBoolean } from '../intrinsics/Boolean.mts';
@@ -28,6 +31,8 @@ import { bootstrapDataView } from '../intrinsics/DataView.mts';
 import { bootstrapDataViewPrototype } from '../intrinsics/DataViewPrototype.mts';
 import { bootstrapDate } from '../intrinsics/Date.mts';
 import { bootstrapDatePrototype } from '../intrinsics/DatePrototype.mts';
+import { bootstrapDisposableStack } from '../intrinsics/DisposableStack.mts';
+import { bootstrapDisposableStackPrototype } from '../intrinsics/DisposableStackPrototype.mts';
 import { bootstrapError } from '../intrinsics/Error.mts';
 import { bootstrapErrorPrototype } from '../intrinsics/ErrorPrototype.mts';
 import { bootstrapEval } from '../intrinsics/eval.mts';
@@ -53,6 +58,7 @@ import { bootstrapIteratorPrototype } from '../intrinsics/IteratorPrototype.mts'
 import { bootstrapJSON } from '../intrinsics/JSON.mts';
 import { bootstrapMap } from '../intrinsics/Map.mts';
 import { bootstrapMapIteratorPrototype } from '../intrinsics/MapIteratorPrototype.mts';
+import { RememberIterationIntrinsics } from '../type-system/array-intrinsics.mts';
 import { bootstrapMapPrototype } from '../intrinsics/MapPrototype.mts';
 import { bootstrapMath } from '../intrinsics/Math.mts';
 import { bootstrapNativeError } from '../intrinsics/NativeError.mts';
@@ -96,6 +102,8 @@ import { bootstrapStringIteratorPrototype } from '../intrinsics/StringIteratorPr
 import { bootstrapStringPrototype } from '../intrinsics/StringPrototype.mts';
 import { bootstrapSymbol } from '../intrinsics/Symbol.mts';
 import { bootstrapSymbolPrototype } from '../intrinsics/SymbolPrototype.mts';
+import { bootstrapSuppressedError } from '../intrinsics/SuppressedError.mts';
+import { bootstrapSuppressedErrorPrototype } from '../intrinsics/SuppressedErrorPrototype.mts';
 import { bootstrapThrowTypeError } from '../intrinsics/ThrowTypeError.mts';
 import { bootstrapTypedArray } from '../intrinsics/TypedArray.mts';
 import { bootstrapUint8Array } from '../intrinsics/TypedArray_Uint8Array.mts';
@@ -123,7 +131,9 @@ import {
   DefinePropertyOrThrow,
   Descriptor,
   F as toNumberValue,
+  JSStringValue,
   Value,
+  wellKnownSymbols,
   X,
   OrdinaryObjectCreate,
   surroundingAgent,
@@ -208,6 +218,8 @@ export function CreateIntrinsics(realmRec: Realm) {
   // `%SyntaxError.prototype%` - both are this pair's [[Prototype]].
   bootstrapStaticTypeErrorPrototype(realmRec);
   bootstrapStaticTypeError(realmRec);
+  bootstrapSuppressedErrorPrototype(realmRec);
+  bootstrapSuppressedError(realmRec);
 
   bootstrapFunction(realmRec);
   bootstrapAbstractModuleSource(realmRec);
@@ -218,6 +230,10 @@ export function CreateIntrinsics(realmRec: Realm) {
   bootstrapWrapForValidIteratorPrototype(realmRec);
 
   bootstrapAsyncIteratorPrototype(realmRec);
+  bootstrapDisposableStackPrototype(realmRec);
+  bootstrapDisposableStack(realmRec);
+  bootstrapAsyncDisposableStackPrototype(realmRec);
+  bootstrapAsyncDisposableStack(realmRec);
   bootstrapArrayIteratorPrototype(realmRec);
   bootstrapMapIteratorPrototype(realmRec);
   bootstrapSetIteratorPrototype(realmRec);
@@ -535,6 +551,7 @@ export function SetDefaultGlobalBindings(realmRec: Realm) {
     // whole vocabulary is what a program's `partial interface` declarations
     // contribute.
     bindMetadataInterfaceGlobals(realmRec);
+    RememberIterationIntrinsics(realmRec);
 
     // proposal-runtime-types (temporal.md): when Temporal is present, its classes
     // and enums become types. This runs after the Temporal intrinsics exist and
@@ -587,6 +604,7 @@ export function SetDefaultGlobalBindings(realmRec: Realm) {
     // proposal-runtime-types #sec-type-errors: reachable so a loader can
     // tell a failed TYPE check from a failed parse.
     'StaticTypeError',
+    'AsyncDisposableStack',
     'Array',
     'ArrayBuffer',
     'Boolean',
@@ -595,6 +613,7 @@ export function SetDefaultGlobalBindings(realmRec: Realm) {
     'BigUint64Array',
     'DataView',
     'Date',
+    'DisposableStack',
     'Error',
     'EvalError',
     'FinalizationRegistry',
@@ -619,6 +638,7 @@ export function SetDefaultGlobalBindings(realmRec: Realm) {
     // 'SharedArrayBuffer',
     'String',
     'Symbol',
+    'SuppressedError',
     'SyntaxError',
     'Temporal',
     'TypeError',
@@ -709,5 +729,11 @@ export function SetDefaultGlobalBindings(realmRec: Realm) {
         if (fn) RegisterGenericBuiltin(fn as ObjectValue);
       }
     }
+    for (const [owner, isSearch] of [['Array', IsArraySearch], ['TypedArray', IsArraySearch], ['String', IsStringSearch]] as const) {
+      for (const [key, { Value: method }] of realmRec.Intrinsics[`%${owner}.prototype%`].properties) {
+        if (key instanceof JSStringValue && isSearch(key.stringValue())) RegisterSearch(method as ObjectValue);
+      }
+    }
+    RegisterSearch(realmRec.Intrinsics['%RegExp.prototype%'].properties.get(wellKnownSymbols.search)!.Value as ObjectValue);
   }
 }

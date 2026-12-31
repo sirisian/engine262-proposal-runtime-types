@@ -116,12 +116,16 @@ test('an opaque constructor returning the next activation fails without retrying
     other=new B.<N>();
     return C;
   }`;
-  expect(evaluated('let calls=0;let other:any;' + factory + build + two + `
+  const activations = (first: number, second: number) => `const I=make.<string,${first}>("first"),J=make.<string,${second}>("second");`;
+  const run = `
     let log="";
     try{log+=new I().m;}catch(e){log+=e.name;}
     const y=new J();
     [log,y===other,y.m,calls].join("/");
-  `)).toBe('TypeError/true/second/2');
+  `;
+  expect(evaluated('let calls=0;let other:any;' + factory + build + activations(7, 8) + run)).toBe('TypeError/true/second/2');
+  // Two activations with the same arguments make classes of one type (#sec-dependent-result-instantiation).
+  expect(evaluated('let calls=0;let other:any;' + factory + build + activations(7, 7) + run)).toBe('second/true/second/2');
 });
 
 test('construction does not keep a reference live across relocation', async () => {
