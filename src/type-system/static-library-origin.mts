@@ -125,7 +125,9 @@ export function ProvenStaticLibraryOperations(
     const operation = selected(callee.type === 'TypeArgumentsExpression' ? callee.Expression : callee);
     if (!operation) return false;
     if (!operation.generic || operation.name === 'of') return node.Arguments.every(literalData);
-    if (operation.owner === 'Promise') return callee.type === 'MemberExpression'
+    if (operation.owner === 'Promise') return (callee.type === 'MemberExpression'
+        || (callee.type === 'TypeArgumentsExpression' && callee.Expression.type === 'MemberExpression'
+          && callee.TypeArguments.TypeArgumentList.every((t) => t.type === 'TypeReference' && !t.TypeArguments)))
       && OriginalLibraryFunction(realm, '%Promise%', 'resolve') && scalarIterationAbsent()
       && node.Arguments.length === 1 && scalar(node.Arguments[0]);
     if (operation.name === 'groupBy' && intrinsicData(realm.Intrinsics['%ArrayIteratorPrototype%'], Value('next'))

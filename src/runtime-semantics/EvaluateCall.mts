@@ -99,7 +99,7 @@ function deferredMethodViews(views: readonly SignatureRecord[], inputs?: CallNum
   return { signatures, inputs: numeric };
 }
 
-export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: ParseNode.TemplateLiteral | ParseNode.Arguments, tailPosition: boolean, callExpression?: ParseNode.CallExpression | ParseNode.OptionalExpression, evaluatedArguments?: readonly Value[], invoke = Call) {
+export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: ParseNode.TemplateLiteral | ParseNode.Arguments, tailPosition: boolean, callExpression?: ParseNode.CallExpression | ParseNode.OptionalExpression, evaluatedArguments?: readonly Value[], invoke = Call, aggregateContext?: TypeRecord) {
   // The call expression's own position, read before its arguments push theirs.
   const callContext = surroundingAgent.feature('runtime-types') ? contextualTypeFor(callExpression) : undefined;
   // 1. If Type(ref) is Reference, then
@@ -317,7 +317,7 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     if (methodView?.[AbstractMethodDeclaration] && key !== undefined && (func as { OverloadFunctions?: readonly Value[] }).OverloadFunctions) {
       SetAbstractMethodCall(argList, { target: func, key, signature: methodView });
     }
-    SetPendingCalleeContext(callContext);
+    SetPendingCalleeContext(aggregateContext ?? callContext);
     const site = (callExpression ?? args) as ParseNode;
     const outerCall = EnterCall(site);
     try {

@@ -199,7 +199,7 @@ const receiverOf = (node: ParseNode, path: Path): Source[] => {
 };
 
 /** The names that this proposal adds to the global scope, beside those of its types. */
-const addedNames = new Set(['Range', 'Bound', 'Interval', 'Identity', 'TokenStream', 'IteratorResult', 'Iterable', 'IterableIterator', 'AsyncIterator', 'AsyncIterable',
+const addedNames = new Set(['Range', 'Bound', 'Interval', 'Identity', 'TokenStream', 'IteratorResult', 'PromiseSettledResult', 'Iterable', 'IterableIterator', 'AsyncIterator', 'AsyncIterable',
   'AsyncIterableIterator', 'Composite', 'SoA', 'Span', 'TypeName', 'value', 'plain', 'int', 'uint', 'vector']);
 
 export const NamesAddition = (name: string): boolean => isBuiltinTypeNameString(name) || addedNames.has(name);

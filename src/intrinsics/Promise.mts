@@ -16,10 +16,12 @@ import {
   type ValueEvaluator,
   type ValueCompletion,
 } from '../completion.mts';
+import type { PlainEvaluator } from '../evaluator.mts';
 import { __ts_cast__, type Mutable } from '../utils/language.mts';
 import { TakePendingPromiseTypes } from '../type-system/promise-contracts.mts';
 import { anyType, type TypeRecord } from '../type-system/records.mts';
-import { libraryConstructParameters } from '../type-system/std-signatures.mts';
+import { TakeBodyContext } from '../type-system/runtime.mts';
+import { libraryConstructParameters, type PromiseAggregateName } from '../type-system/std-signatures.mts';
 import { RequireType } from '../abstract-ops/runtime-types.mts';
 import { bootstrapConstructor } from './bootstrap.mts';
 import {
@@ -38,6 +40,7 @@ import {
   GetIterator,
   Invoke,
   IsCallable,
+  isBuiltinFunctionObject,
   IsConstructor,
   IteratorClose,
   NewPromiseCapability,
@@ -216,12 +219,37 @@ export function SafePerformPromiseAll(promises: readonly PromiseObject[]) {
   return resultCapability.Promise;
 }
 
+/** Select by the function actually called, including a saved method. */
+export function PromiseAggregateOf(func: Value): PromiseAggregateName | undefined {
+  if (!isBuiltinFunctionObject(func)) return undefined;
+  switch (func.nativeFunction) {
+    case Promise_all: return 'all';
+    case Promise_allSettled: return 'allSettled';
+    case Promise_race: return 'race';
+    case Promise_any: return 'any';
+    default: return undefined;
+  }
+}
+
+/** #sec-typed-standard-library-statics. Only the fresh intrinsic result has
+ * the destination. The iterator and resolver see the original input, and
+ * ordinary failures (including iterator throws) retain their reasons. */
+function* AggregateCapability(constructor: Value): PlainEvaluator<PromiseCapabilityRecord> {
+  const context = surroundingAgent.feature('runtime-types') ? TakeBodyContext() : undefined;
+  const capability = Q(yield* NewPromiseCapability(constructor));
+  if (constructor === surroundingAgent.intrinsic('%Promise%') && context?.Kind === 'nominal' && context.LibraryName === 'Promise') {
+    const result = context.Arguments[0];
+    if (typeof result === 'object' && result.Kind !== 'any') capability.Promise.PromiseTypeArguments = [result, anyType];
+  }
+  return capability;
+}
+
 /** https://tc39.es/ecma262/#sec-promise.all */
 function* Promise_all([iterable = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   // 1. Let C be the this value.
   const constructor = thisValue;
   // 2. Let promiseCapability be ? NewPromiseCapability(C).
-  const promiseCapability = Q(yield* NewPromiseCapability(constructor));
+  const promiseCapability = Q(yield* AggregateCapability(constructor));
   __ts_cast__<FunctionObject>(constructor);
   // 3. Let promiseResolve be GetPromiseResolve(C).
   const promiseResolve = yield* GetPromiseResolve(constructor);
@@ -413,7 +441,7 @@ function CreateKeyedPromiseCombinatorResultObject(keys: readonly PropertyKeyValu
 /** https://tc39.es/ecma262/#sec-promise.allsettled */
 function* Promise_allSettled([iterable = Value.undefined]: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   const constructor = thisValue;
-  const promiseCapability = Q(yield* NewPromiseCapability(constructor));
+  const promiseCapability = Q(yield* AggregateCapability(constructor));
   __ts_cast__<FunctionObject>(constructor);
 
   const promiseResolve = yield* GetPromiseResolve(constructor);
@@ -637,7 +665,7 @@ function* Promise_any([iterable = Value.undefined]: Arguments, { thisValue }: Fu
   // 1. Let C be the this value.
   const constructor = thisValue;
   // 2. Let promiseCapability be ? NewPromiseCapability(C).
-  const promiseCapability = Q(yield* NewPromiseCapability(constructor));
+  const promiseCapability = Q(yield* AggregateCapability(constructor));
   __ts_cast__<FunctionObject>(constructor);
   // 3. Let promiseResolve be GetPromiseResolve(C).
   const promiseResolve = yield* GetPromiseResolve(constructor);
@@ -692,7 +720,7 @@ function* Promise_race([iterable = Value.undefined]: Arguments, { thisValue }: F
   // 1. Let C be the this value.
   const constructor = thisValue;
   // 2. Let promiseCapability be ? NewPromiseCapability(C).
-  const promiseCapability = Q(yield* NewPromiseCapability(constructor));
+  const promiseCapability = Q(yield* AggregateCapability(constructor));
   __ts_cast__<FunctionObject>(constructor);
   // 3. Let promiseResolve be GetPromiseResolve(C).
   const promiseResolve = yield* GetPromiseResolve(constructor);

@@ -1321,6 +1321,19 @@ export function* BindTypeArgumentRecordsInto(
   }
 }
 
+/** A permitted self-reference needs the argument before the bound can be read
+ * (#sec-computed-constraints). FreeReferences respects inner binders. */
+const selfBounds = new WeakMap<ParseNode.TypeParameter, boolean>();
+function hasSelfBound(parameter: ParseNode.TypeParameter): boolean {
+  if (parameter.IsValueParameter || parameter.IsVariadic || !parameter.TypeParameterConstraint) return false;
+  let result = selfBounds.get(parameter);
+  if (result === undefined) {
+    result = FreeReferences(parameter.TypeParameterConstraint).some((reference) => reference.name === parameter.BindingIdentifier.name);
+    selfBounds.set(parameter, result);
+  }
+  return result;
+}
+
 function* BindTypeArgumentRecordsInParameterEnvironment(
   params: readonly ParseNode.TypeParameter[],
   records: readonly TypeRecord[],
@@ -1373,9 +1386,7 @@ function* BindTypeArgumentRecordsInParameterEnvironment(
     const name = q.BindingIdentifier?.name;
     let constraint: TypeRecord | null = null;
     let selfArgument: TypeRecord | undefined;
-    const selfBound = !q.IsValueParameter && !q.IsVariadic && q.TypeParameterConstraint
-      && FreeReferences(q.TypeParameterConstraint).some((reference) => reference.name === name);
-    if (selfBound) {
+    if (hasSelfBound(q)) {
       selfArgument = run[0]?.record;
       if (!selfArgument && q.TypeParameterDefault) {
         pushTypeParameterFrame(frame);
@@ -2643,13 +2654,14 @@ export function* InferGenericBindingsFrom(
         }
         continue;
       }
-      // Evaluate the constraint over the bindings so far (computed constraints may
-      // read earlier parameters, which are already in `frame`).
+      // A bound still cues literal inference even when its own argument is
+      // needed to form it. Earlier bindings are available in either case.
+      const selfBound = hasSelfBound(tp);
       let constraint: TypeRecord | null = null;
-      if (tp.TypeParameterConstraint) {
+      if (tp.TypeParameterConstraint && !selfBound) {
         constraint = Q(yield* TypeParameterSourceRecord(tp, tp.TypeParameterConstraint, frame, parameterRecords));
       }
-      const literalRule = constraint !== null && constraintWantsLiteral(constraint);
+      const literalRule = !!tp.TypeParameterConstraint;
       // generics.md "Binding a value generic from an argument": a VALUE
       // parameter bound through a formal typed by it binds the LITERAL type of
       // the argument - `init(Component.Transform, ...)` binds C to that
@@ -2700,7 +2712,7 @@ export function* InferGenericBindingsFrom(
           // does not refuse first.
           //
           // The guard belongs on the VALUE rather than on the constraint:
-          // widening `constraintWantsLiteral` to "any constraint" is what
+          // applying the literal rule to any constraint is what
           // #sec-computed-constraints requires, and it is right for every
           // argument that is a literal. What it cannot do is make an Object one.
           const ref = byReference(i);
@@ -2788,7 +2800,8 @@ export function* InferGenericBindingsFrom(
       }
       // A value that is missing says nothing of the ones that aren't.
       const open = !tp.IsValueParameter && !tp.IsVariadic && !tp.Arity ? constraint ?? anyType : null;
-      if (bound !== null && open && IsMissing(bound)) bound = open;
+      if (selfBound && bound && (bound.Kind === 'any' || (bound.Kind === 'literal' && IsMissing(bound.Base)))) bound = null;
+      if (bound !== null && open && IsMissing(bound)) bound = selfBound ? null : open;
 
       if (bound === null && tp.TypeParameterDefault) {
         bound = Q(yield* TypeParameterSourceRecord(tp, tp.TypeParameterDefault, frame, parameterRecords));
@@ -2874,7 +2887,7 @@ export function* InferGenericBindingsFrom(
           if (typed >= 0) {
             return Throw.TypeError('$1 is not assignable to $2; use a spread to copy it', args.valueAt!(typed)!, Value(sourceTextOf((formals[typed] as { TypeAnnotation: ParseNode.TypeAnnotation }).TypeAnnotation.Type)));
           }
-          if (!kinded && !single && (annotationMentions(formals, paramName)
+          if (!selfBound && !kinded && !single && (annotationMentions(formals, paramName)
               || effectiveInputs?.some((input, index) => !(formals[index] as { TypeAnnotation?: unknown }).TypeAnnotation
                 && mentionsParameterNamed(input.Type, new Set([paramName]))))) {
             // REACHED but UNTYPED: a formal mentions the parameter and an
@@ -2892,12 +2905,24 @@ export function* InferGenericBindingsFrom(
             // `f<...I: [].<uint32>>()` called as `f()` binds I to `[]`. A pack a
             // tuple pattern mentions, `p: [T, ...Rest]`, is the case above.
             bound = { Kind: 'tuple', Elements: [] } as TypeRecord;
-          } else if (plain && open) {
+          } else if (plain && open && !selfBound) {
             bound = open;
           } else {
             const owner = ownerNameOfTypeParameters(typeParameters);
             return Throw.TypeError('the type parameter $1 of $2 is not determined by the arguments and has no default; supply it explicitly with $2.<...>', Value(paramName), Value(owner ?? 'the declaration'));
           }
+        }
+      }
+      if (selfBound && tp.TypeParameterConstraint) {
+        // Match explicit application. Only the bound sees the candidate until
+        // admission succeeds, including when the declaration context is captured.
+        const provisional = copyTypeParameterFrame(frame);
+        bindTypeParameter(provisional, paramName, CanonicalizeType(bound), tp);
+        pushTypeParameterFrame(provisional);
+        try {
+          constraint = Q(yield* TypeParameterSourceRecord(tp, tp.TypeParameterConstraint, provisional, parameterRecords));
+        } finally {
+          popTypeParameterFrame();
         }
       }
       // #sec-parameter-kinds: arguments that supply different values supply
@@ -3069,7 +3094,8 @@ function* inferenceInputsOf(
     for (const tp of typeParameters) {
       const name = tp.BindingIdentifier.name;
       const constraint = tp.TypeParameterConstraint;
-      if (!placeholders.has(name) || !constraint || tp.IsValueParameter || !/^(Literal|Union|KeyOf|Parenthesized)Type$|^TypeReference$/.test(constraint.type)
+      if (!placeholders.has(name) || !constraint || tp.IsValueParameter || hasSelfBound(tp)
+        || !/^(Literal|Union|KeyOf|Parenthesized)Type$|^TypeReference$/.test(constraint.type)
         || containsComputedType(constraint)) continue;
       const domain = EnsureCompletion(yield* TypeNodeToTypeRecord(constraint));
       const constrained = domain.Type === 'normal' && { ...placeholders.get(name), Constraint: domain.Value } as TypeRecord;
@@ -3270,30 +3296,6 @@ function annotationTypeName(annotation: ParseNode.TypeAnnotation | null | undefi
     return type.TypeName.IdentifierReference?.name ?? null;
   }
   return null;
-}
-
-/** True when an evaluated constraint is a literal type, or a union/tuple of them, so the literal rule applies. */
-/**
- * Does this constraint cue the literal binding rule?
- *
- * ANY constraint does. #sec-computed-constraints: "Where a parameter has an
- * evaluated constraint AT ALL, the binding inferred for it from a call argument
- * is the LITERAL type of the argument's value, not the widened base. This was
- * stated for a constraint that is a literal type or a union of literal types and
- * HOLDS FOR ANY CONSTRAINT."
- *
- * This enumerated the kinds instead - a literal, a union whose members are ALL
- * literals, a tuple, an array - and widened for a union with one non-literal
- * member and for an object constraint. It is the SECOND copy of the rule; the
- * checker's is in `unify.mts`, and the two had drifted to different lists, so a
- * binding kept its literal through inference and met a widened one at the
- * constraint check.
- *
- * The caller has already established that a constraint exists; an UNCONSTRAINED
- * parameter never reaches here and still widens.
- */
-function constraintWantsLiteral(_t: TypeRecord): boolean {
-  return true;
 }
 
 /**

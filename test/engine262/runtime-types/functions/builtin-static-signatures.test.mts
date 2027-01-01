@@ -442,9 +442,7 @@ test('Group B preserves participation and the run time', () => {
 const PS = 'let ps: [].<Promise.<uint8, Error>> = []; ';
 
 test('the combinators differ only in what they resolve with', () => {
-  // #sec-typed-standard-library-statics, the Promise combinators. Each takes
-  // `Iterable.<Promise.<R, E>>`, so R and E come from the ELEMENT's own arguments - a nominal carrying
-  // two, which the checker already binds.
+  // Here every element supplies its fulfillment and rejection arguments.
   //   all  -> Promise.<[].<R>, E>              every value, or the first failure
   //   race -> Promise.<R, E>                   whichever settles first
   //   any  -> Promise.<R, AggregateError>      one value, or every failure
@@ -464,12 +462,8 @@ test('Promise.resolve carries its value', () => {
   expectStaticTypeError('let p: Promise.<string, any> = Promise.resolve((1 := uint8));');
 });
 
-test('allSettled reports every outcome and NEVER REJECTS', () => {
-  // Its element is `PromiseSettledResult.<R, E>`, which is `{ status: string, value?: R, reason?: E }`
-  // (#sec-typed-standard-library-statics): structural rather than among the library nominals, so a
-  // program may write the shape. Guarded: what is asserted is the STATIC answer, and the run time would
-  // meet an unrelated boundary.
-  expect(ok(`if (false) { ${PS} let p: Promise.<[].<PromiseSettledResult.<uint8, Error>>, undefined> = Promise.allSettled(ps); } 1;`)).toBe(true);
+test('allSettled reports each input rejection in a settled result', () => {
+  expect(ok(`${PS} let p: Promise.<[].<PromiseSettledResult.<uint8, Error>>, undefined> = Promise.allSettled(ps);`)).toBe(true);
   expectStaticTypeError(`${PS} let p: Promise.<[].<PromiseSettledResult.<string, Error>>, undefined> = Promise.allSettled(ps);`);
   // The rejection is `undefined`, not the elements' E: every outcome is reported
   // as a settled result, which is the one thing distinguishing it from `all`.
@@ -478,8 +472,7 @@ test('allSettled reports every outcome and NEVER REJECTS', () => {
 });
 
 test('Group D preserves participation and the run time', () => {
-  // An untyped source yields an untyped result, as everywhere else: the element
-  // must be a `Promise.<R, E>` for R and E to exist at all.
+  // An unconstrained empty literal supplies no element evidence.
   expect(ok('if (false) { let n: uint8 = Promise.all([]); } 1;')).toBe(true);
   expect(evaluated('const p = Promise.all([]); String(typeof p.then);')).toBe('function');
   expect(evaluated('String(typeof Promise.resolve(1).then) + String(typeof Promise.race([]).then);')).toBe('functionfunction');
@@ -852,22 +845,8 @@ test('the rest-annotation rule leaves the neighbouring forms alone', () => {
 });
 
 test('a resolved promise reaches a declared rejection type', () => {
-  // #table-typed-statics: `(value: R): Promise.<R, E>`, E from the contextual
-  // type and `any` without one.
-  //
-  // It was written `Promise.<R, any>` - `any` as a LITERAL type argument - and a
-  // generic class was INVARIANT in its arguments, so that was a subtype of no
-  // other instantiation and `Promise.<uint8, any>` was the ONLY declared type a
-  // resolved promise fitted.
-  //
-  // A contextual arm read the rejection from the target to fix it. It is GONE:
-  // #sec-generic-variance now declares a promise `Promise.<out R, out E>` and a
-  // covariant position admits what it is ASSIGNABLE FROM, so an `any` rejection
-  // reaches any declared one. Removed, every row here answered
-  // identically and the suite passed - it computed by hand, one call at a time,
-  // what the variance rule gives.
-  //
-  // These rows therefore pin the VARIANCE rule, not the arm.
+  // A plain value contributes never on the rejection side. Covariance
+  // admits that result at each declared rejection type.
   expect(ok('if (false) { let a: Promise.<uint8, Error> = Promise.resolve((1 := uint8)); } 1;')).toBe(true);
   expect(ok('if (false) { let a: Promise.<uint8, any> = Promise.resolve((1 := uint8)); } 1;')).toBe(true);
   expect(ok('if (false) { function g(p: Promise.<uint8, Error>) { return 1; } g(Promise.resolve((1 := uint8))); } 1;')).toBe(true);
@@ -876,10 +855,7 @@ test('a resolved promise reaches a declared rejection type', () => {
 });
 
 test('the resolved-promise row narrows nothing it should not', () => {
-  // A wrong RESOLUTION type is still refused - only the rejection was unfixable.
   expectStaticTypeError('let a: Promise.<string, Error> = Promise.resolve((1 := uint8));');
-  // With no contextual type the rejection stays `any`, which is what a call
-  // outside any target has always produced.
   expect(ok('if (false) { let a = Promise.resolve((1 := uint8)); } 1;')).toBe(true);
   // A NON-Promise target is not a source of arguments.
   expectStaticTypeError('let a: uint8 = Promise.resolve((1 := uint8));');
@@ -1017,8 +993,7 @@ test('an ITERABLE argument carries the wanted element through', () => {
   expect(ok('if (false) { let a: [].<uint8> = Array.from([1, 2]); } 1;')).toBe(true);
   expect(ok('if (false) { let i: IteratorHelper.<uint8, void, void> = Iterator.from([1, 2]); } 1;')).toBe(true);
   expect(ok('if (false) { let p: Promise.<[].<uint8>, any> = Array.fromAsync([1, 2]); } 1;')).toBe(true);
-  // `Promise.all`'s iterable holds PROMISES, so the target's element is wrapped
-  // before being pushed down - the one thing separating it from the other three.
+  // The fulfillment destination guides the nested resolver.
   expect(ok('if (false) { let p: Promise.<[].<uint8>, any> = Promise.all([Promise.resolve(1)]); } 1;')).toBe(true);
 });
 

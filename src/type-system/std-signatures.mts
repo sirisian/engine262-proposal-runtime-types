@@ -70,6 +70,72 @@ export const awaitedElementType = (t: Known): Known => {
   return t;
 };
 
+export type PromiseAggregateName = 'all' | 'allSettled' | 'any' | 'race';
+export const isPromiseAggregate = (name: string): name is PromiseAggregateName =>
+  name === 'all' || name === 'allSettled' || name === 'any' || name === 'race';
+
+export interface PromiseContribution {
+  resolved: TypeRecord;
+  rejected: TypeRecord;
+}
+
+const joined = (members: readonly TypeRecord[]): TypeRecord => !members.length ? neverType
+  : members.every((m) => SameType(m, members[0]!)) ? members[0]! : CanonicalizeType({ Kind: 'union', Members: members });
+
+/** #sec-typed-standard-library-statics. The fulfillment and rejection joins
+ * are independent. A bare value contributes no rejection. Only follow known
+ * Promise applications. A structural thenable can settle either way. */
+export function promiseContribution(type: TypeRecord, mayAssimilate: (t: TypeRecord) => boolean): PromiseContribution {
+  const resolved: TypeRecord[] = [];
+  const rejected: TypeRecord[] = [];
+  const seen = new Set<TypeRecord>();
+  const collect = (item: TypeRecord, adopted = false): void => {
+    if (seen.has(item)) {
+      resolved.push(anyType);
+      rejected.push(anyType);
+    } else if (item.Kind === 'union') {
+      seen.add(item);
+      for (const member of item.Members) collect(member, adopted);
+      seen.delete(item);
+    } else if (item.Kind === 'nominal' && item.LibraryName === 'Promise') {
+      const [value, error] = item.Arguments;
+      rejected.push(typeof error === 'object' ? error : anyType);
+      seen.add(item);
+      collect(typeof value === 'object' ? value : anyType, true);
+      seen.delete(item);
+    } else if (item.Kind === 'any' || mayAssimilate(item)) {
+      resolved.push(anyType);
+      // An unknown fulfillment of a known promise does not erase its E.
+      if (!adopted) rejected.push(anyType);
+    } else {
+      resolved.push(item);
+    }
+  };
+  collect(type);
+  return { resolved: joined(resolved), rejected: joined(rejected) };
+}
+
+/** A tuple keeps each settled record's own pair. A single winner always
+ * joins the possible values, even when the source has known positions. */
+export function promiseAggregateResult(name: PromiseAggregateName, parts: readonly PromiseContribution[], positional: boolean): TypeRecord {
+  const settled = name === 'allSettled';
+  const slot = ({ resolved, rejected }: PromiseContribution): TypeRecord => settled
+    ? iterationInterfaceRecord('PromiseSettledResult', [resolved, rejected])! : resolved;
+  const errors = joined(parts.map((p) => p.rejected));
+  let result: TypeRecord;
+  if (name === 'race' || name === 'any') {
+    result = joined(parts.map((p) => p.resolved));
+  } else if (positional) {
+    result = { Kind: 'tuple', Elements: parts.map((part) => ({ Type: slot(part), Rest: false, Initial: 'none' })) };
+  } else {
+    const element = slot({ resolved: joined(parts.map((p) => p.resolved)), rejected: errors });
+    result = { Kind: 'array', Element: element, Extent: 'dynamic' };
+  }
+  const error = settled ? makePrimitive('undefined')
+    : name === 'any' ? libraryTypeRecord('AggregateError')! : errors;
+  return libraryTypeRecord('Promise', [result, error])!;
+}
+
 // #sec-overload-resolution over the numeric library's listing
 // (table-numeric-library-signatures), driven statically. The listing's
 // structure collapses the general algorithm: every signature takes its

@@ -511,7 +511,7 @@ export function SetDefaultGlobalBindings(realmRec: Realm) {
       // comes from identityRecord rather than the interface builder, because it
       // reduces to its argument rather than describing a shape.
       'Identity',
-      'IteratorResult', 'Iterable', 'IterableIterator',
+      'IteratorResult', 'PromiseSettledResult', 'Iterable', 'IterableIterator',
       // `AsyncIterator` is bound here and `Iterator` is not, because iterator
       // helpers made `Iterator` a global already and the async proposal has not
       // shipped. Omitting it was an oversight caught by asserting that the two

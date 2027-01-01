@@ -184,7 +184,7 @@ import {
 } from './type-parameters.mts';
 import {
   awaitedElementType, numericFamilyOf, isRangeFamilyName, rangePropertyType, rangeArithmeticResultType, rangeIntersectionResultType, boundOrdinalOf, spanElementOfReceiver, isReadonlySpanReceiver, WINDOW_LIBRARY_NAMES, spanExtentOfReceiver, iteratorMethodSignature, collectionMethodSignature, promiseMethodSignature,
-  libraryConstructParameters, iteratorHelperType,
+  libraryConstructParameters, iteratorHelperType, isPromiseAggregate, promiseContribution, promiseAggregateResult, type PromiseAggregateName, type PromiseContribution,
 } from './std-signatures.mts';
 import { ordinaryTypedMethod, declaredFamilyMethod, memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, callableOnReceiver, replacementMethodMismatch, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
 import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, isLaneType, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
@@ -24672,6 +24672,156 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   // ---- standard-library signatures ----------------------------------
 
+  // A signature can guide checking without proving the callee's identity.
+  // A visible replacement, including the resolver used by the combinators,
+  // defeats that assumption. Never consult a user accessor here.
+  const writesPromiseMember = (name: string): boolean => (membersReplacedHere ??= ReplacedMembers(root)).some(({ object, key }) => {
+    if (key !== name) return false;
+    let target = unparenthesized(object);
+    const seen = new Set<ParseNode>();
+    while (target.type === 'IdentifierReference' && !seen.has(target)) {
+      if (isUnshadowedGlobal(target, 'Promise')) return true;
+      seen.add(target);
+      const binding = ResolveBindingDeclaration(target, target.name);
+      const initial = binding?.kind === 'const' ? binding.initializer
+        : binding?.kind === 'let' && binding.node.type === 'LexicalBinding' ? binding.node.Initializer : null;
+      if (!initial) break;
+      target = unparenthesized(initial);
+    }
+    return globalStaticName(target, 'globalThis') === 'Promise';
+  });
+  const promiseStaticStands = (name: string): boolean => {
+    const realm = surroundingAgent.currentRealmRecord;
+    return !hasDirectEval && !shadowedByProgram('Promise')
+      && intrinsicData(realm.GlobalObject, Value('Promise')) === realm.Intrinsics['%Promise%']
+      && !assignedNames.has('Promise') && !assignedGlobalProperties.has('Promise')
+      && !writesPromiseMember(name) && OriginalLibraryFunction(realm, '%Promise%', name)
+      && (name === 'resolve' || (!writesPromiseMember('resolve') && OriginalLibraryFunction(realm, '%Promise%', 'resolve')));
+  };
+
+  const promisePart = (type: TypeRecord): PromiseContribution => promiseContribution(type, (item) => {
+    if (knownNonObject(item)) return false;
+    const then = protocolMember(item, 'then');
+    return then !== null && !notCallable(then);
+  });
+
+  const promiseInput = (expression: ParseNode, wanted: Known): Known => {
+    if (expressionViewTypes.has(expression)) return staticType(expression);
+    const node = unparenthesized(expression);
+    if (!wanted || wanted.Kind === 'any') return staticType(node);
+    const method = node.type === 'CallExpression' && globalStaticName(node.CallExpression, 'Promise');
+    if ((method && (method === 'resolve' || isPromiseAggregate(method)))
+        || (node.type === 'NewExpression' && isUnshadowedGlobal(node.MemberExpression, 'Promise'))) {
+      return staticTypeIn(node, libraryTypeRecord('Promise', [wanted, anyTypeRecord]));
+    }
+    if (node.type === 'ObjectLiteral' || node.type === 'CallExpression' || node.type === 'NewExpression') {
+      const source = staticType(node);
+      if (source?.Kind === 'nominal' && source.LibraryName === 'Promise') {
+        return staticTypeIn(node, libraryTypeRecord('Promise', [wanted, anyTypeRecord]));
+      }
+      if (source && protocolMember(source, 'then')) return source;
+    }
+    return receivedTypeIn(node, wanted);
+  };
+
+  const promiseAggregate = (method: PromiseAggregateName, source: ParseNode | undefined, context: Known, explicit?: readonly TypeRecord[]): Known => {
+    if (!source || source.type === 'AssignmentRestElement' || source.type === 'NamedArgument' || !promiseStaticStands(method)) return null;
+    const input = unparenthesized(source);
+    const many = method === 'all' || method === 'allSettled';
+    const contract = context?.Kind === 'nominal' && context.LibraryName === 'Promise' ? context.Arguments : [];
+    const output = typeof contract[0] === 'object' ? contract[0] : null;
+    const inputError = (method === 'all' || method === 'race') && typeof contract[1] === 'object' ? contract[1] : null;
+    const tuple = many && output?.Kind === 'tuple' && output.Elements.every((e) => !e.Rest && !e.DeclaredDefault) ? output : null;
+    const destination = (index: number): { value: Known, reason?: Known } => {
+      if (explicit) return { value: explicit[0]!, reason: explicit[1] };
+      if (!many) return { value: output };
+      const slot = tuple?.Elements[index]?.Type ?? (output?.Kind === 'array' ? output.Element : null);
+      if (method !== 'allSettled' || !slot) return { value: slot };
+      const shape = structureOf(slot);
+      if (shape?.Kind !== 'object') return { value: null };
+      return { value: shape.Properties.find((p) => p.key === 'value')?.type ?? null,
+        reason: shape.Properties.find((p) => p.key === 'reason')?.type };
+    };
+    const parts: PromiseContribution[] = [];
+    const contribute = (type: Known, at: ParseNode, wanted: ReturnType<typeof destination>, fresh: boolean) => {
+      const part = type ? promisePart(type) : { resolved: anyTypeRecord, rejected: anyTypeRecord };
+      if (wanted.value && wanted.value.Kind !== 'any') {
+        if (part.resolved.Kind !== 'any') requireValueAssignable(part.resolved, wanted.value, at);
+        // The result container is fresh. The source retains its storage type.
+        if (many || (part.resolved.Kind === 'literal' && literalFitsNumericType(part.resolved, wanted.value))) {
+          part.resolved = wanted.value;
+        }
+      } else if (fresh) part.resolved = widen(part.resolved);
+      // An unknown neighbor can absorb a join. First check every known
+      // rejection independently, just as for the fulfillment side.
+      if (inputError && inputError.Kind !== 'any' && part.rejected.Kind !== 'any') requireValueAssignable(part.rejected, inputError, at);
+      if (wanted.reason && wanted.reason.Kind !== 'any') {
+        if (part.rejected.Kind !== 'any') requireValueAssignable(part.rejected, wanted.reason, at);
+        part.rejected = wanted.reason;
+      }
+      parts.push(part);
+    };
+    const contributions = (operand: ParseNode): IterationContribution => {
+      const values = staticType(operand);
+      const result = iterationContribution(values);
+      if (values?.Kind === 'tuple' && !values.Elements.length && !replacesOfArrays(IteratorKey)
+          && IterationIsOriginal(surroundingAgent.currentRealmRecord) && assumed()) return { element: neverType, positions: [] };
+      if (result.element && values?.Kind === 'tuple' && values.Elements.some((e) => e.Rest)) {
+        const members = values.Elements.map((e) => e.Rest ? restElementType(e.Type) : e.Type);
+        return { element: CanonicalizeType({ Kind: 'union', Members: members }) };
+      }
+      return result;
+    };
+    let positional = false;
+    if (input.type === 'ArrayLiteral') {
+      if ((!input.ElementList.length && !tuple) || replacesOfArrays(IteratorKey) || !IterationIsOriginal(surroundingAgent.currentRealmRecord) || !assumed()) return null;
+      withValueQueryFlow(() => {
+        // Under the intact array iterator, a spread of a fresh literal still
+        // has its individual destinations. Stored arrays keep their element type.
+        const flatten = (list: readonly ParseNode[]): ParseNode[] => list.flatMap((item) => {
+          const operand = item.type === 'SpreadElement' && unparenthesized(item.AssignmentExpression);
+          return operand && operand.type === 'ArrayLiteral' ? flatten(operand.ElementList) : [item];
+        });
+        const elements = expandValueSpreads(flatten(input.ElementList));
+        const firstSpread = elements.findIndex((item) => item.type === 'SpreadElement');
+        const fixed = firstSpread < 0;
+        positional = !!tuple && fixed;
+        if (tuple && !fixed) {
+          const minimum = elements.filter((item) => item.type !== 'SpreadElement').length;
+          if (minimum > tuple.Elements.length) report({ Kind: 'array', Element: anyTypeRecord, Extent: minimum }, tuple);
+        }
+        const lastSpread = fixed ? -1 : elements.reduce((last, item, i) => item.type === 'SpreadElement' ? i : last, -1);
+        for (const [i, item] of elements.entries()) {
+          const wanted = !tuple || fixed || i < firstSpread ? destination(i)
+            : i > lastSpread ? destination(tuple.Elements.length - (elements.length - i)) : { value: null };
+          if (item.type === 'SpreadElement') {
+            const operand = item.AssignmentExpression;
+            contribute(contributions(operand).element, operand, wanted, false);
+            previewFlowEffects(operand);
+            invalidateCapturedReads();
+            invalidateCapturedAliases();
+          } else if (item.type === 'Elision') {
+            contribute(undefinedType, item, wanted, false);
+          } else {
+            contribute(promiseInput(item, wanted.value), item, wanted, true);
+            previewFlowEffects(item);
+          }
+        }
+      });
+    } else {
+      const { positions, element } = contributions(input);
+      if (positions) {
+        positional = !explicit;
+        for (const [i, position] of positions.entries()) contribute(position, input,
+          tuple || explicit ? destination(i) : { value: null }, false);
+      } else if (element) {
+        contribute(element, input, tuple ? { value: null } : destination(0), false);
+      } else return null;
+    }
+    if (!positional && (tuple || !parts.length)) return null;
+    return promiseAggregateResult(method, parts, positional);
+  };
+
   /** `[].<T>`, the dynamic array of an element type. */
   const arrayOfElement = (element: TypeRecord): Known => ({
     Kind: 'array', Element: element, Extent: 'dynamic',
@@ -24765,30 +24915,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (base.name === 'JSON' && method === 'parse') {
       return (args) => (args.length === 1 ? args[0]! : null);
     }
-    // The generic statics: `Promise.resolve` is written `(value: R): Promise.<R,
-    // any>` (the invariance note under #sec-type-rule-applicability), and
-    // `Promise.reject` the same with its E; `Promise.all`, `race` and `any` over
-    // an iterable of T settle to T's array or T; `Array.of` and `Array.from`
-    // produce `[].<T>`. These threw "type arguments require a generic function"
-    // at evaluation and were ~any~ to the checker.
-    if (base.name === 'Promise' && ['resolve', 'race', 'any'].includes(method)) {
+    if (base.name === 'Promise' && method === 'resolve') {
       return (args) => (args.length === 1 ? libraryTypeRecord('Promise', [args[0]!, anyTypeRecord]) ?? null : null);
-    }
-    if (base.name === 'Promise' && method === 'all') {
-      return (args) => (args.length === 1 ? libraryTypeRecord('Promise', [{ Kind: 'array', Element: args[0]!, Extent: 'dynamic' } as TypeRecord, anyTypeRecord]) ?? null : null);
     }
     if (base.name === 'Promise' && method === 'reject') {
       return (args) => (args.length === 1 ? libraryTypeRecord('Promise', [anyTypeRecord, args[0]!]) ?? null : null);
-    }
-    // The applied form of the combinator typed below for inferred calls:
-    // `allSettled` never rejects, and each element is a settled record
-    // (`PromiseSettledResult`, standardlibrary.md), so `Promise.allSettled.<T>`
-    // is a promise of an array of them (round 5 follow-up, Q16).
-    if (base.name === 'Promise' && method === 'allSettled') {
-      return (args) => (args.length === 1 ? libraryTypeRecord('Promise', [
-        arrayOfElement(iterationInterfaceRecord('PromiseSettledResult', [args[0]!, anyTypeRecord]) as TypeRecord) as TypeRecord,
-        makePrimitive('undefined'),
-      ]) ?? null : null);
     }
     if (base.name === 'Array' && (method === 'of' || method === 'from')) {
       return (args) => (args.length === 1 ? ({ Kind: 'array', Element: args[0]!, Extent: 'dynamic' } as Known) : null);
@@ -24840,7 +24971,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
      * An ITERABLE argument's wanted type, given the ELEMENT the target wants of
      * the result.
      *
-     * `Array.from`, `Array.fromAsync`, `Iterator.from` and `Promise.all` take an
+     * `Array.from`, `Array.fromAsync` and `Iterator.from` take an
      * iterable rather than per-argument values, so the wanted type is pushed
      * through it: an array OF the wanted element. An array literal argument then
      * adapts its own literals contextually, exactly as
@@ -25020,120 +25151,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           : null;
       };
     }
-    // The `Promise` statics.
-    // `standardlibrary.md` states all six of the combinators plus `resolve` and
-    // `reject`; the shapes they need - `Iterable.<Promise.<R, E>>` as a
-    // parameter, and a nominal carrying two arguments - the checker already had.
     if (base.name === 'Promise') {
-      // Each combinator takes `Iterable.<Promise.<R, E>>` and differs only in
-      // the result, so the derivation is shared and this holds the difference:
-      //
-      //   all   -> Promise.<[].<R>, E>   every value, or the first failure
-      //   any   -> Promise.<R, AggregateError>  one value, or every failure
-      //   race  -> Promise.<R, E>        whichever settles first
-      //
-      // `allSettled` is ABSENT. Its element is `PromiseSettledResult.<R, E>`, a
-      // type alias the engine has no declaration for, and a signature naming a
-      // type the program cannot write would be worse than none.
-      const combinator: ((resolved: TypeRecord, rejected: TypeRecord | null) => Known) | undefined = {
-        all: (resolved: TypeRecord, rejected: TypeRecord | null) => libraryTypeRecord('Promise', [
-          arrayOfElement(resolved) as TypeRecord, rejected ?? anyTypeRecord,
-        ]) ?? null,
-        race: (resolved: TypeRecord, rejected: TypeRecord | null) => libraryTypeRecord('Promise', [
-          resolved, rejected ?? anyTypeRecord,
-        ]) ?? null,
-        // `AggregateError` is a LIBRARY nominal, not a declared class, so
-        // `classTypeOf` does not know it - the same distinction the library
-        // rule turned on. Resolved through `libraryTypeRecord`, which does.
-        // `allSettled` NEVER REJECTS - every outcome is reported as a settled
-        // result - so its rejection type is `undefined` and not the elements'
-        // _E_. That is the one thing distinguishing it from `all`.
-        allSettled: (resolved: TypeRecord, rejected: TypeRecord | null) => libraryTypeRecord('Promise', [
-          arrayOfElement(iterationInterfaceRecord('PromiseSettledResult', [
-            resolved, rejected ?? anyTypeRecord,
-          ]) as TypeRecord) as TypeRecord,
-          makePrimitive('undefined'),
-        ]) ?? null,
-        any: (resolved: TypeRecord) => libraryTypeRecord('Promise', [
-          resolved, libraryTypeRecord('AggregateError') ?? anyTypeRecord,
-        ]) ?? null,
-      }[method];
-      if (combinator) {
-        return (args, contextual) => {
-          // `Promise.all`'s argument is an iterable of PROMISES, so the
-          // target's element must be wrapped before it can be pushed down:
-          // a `Promise.<[].<uint8>, any>` target wants
-          // `[].<Promise.<uint8, any>>`. That extra wrap is the only thing
-          // separating this arm from the other three iterable ones.
-          const wantedAll = contextual && contextual.Kind === 'nominal'
-            && contextual.LibraryName === 'Promise' && contextual.Arguments.length === 2
-            && (contextual.Arguments[0] as TypeRecord).Kind === 'array'
-            ? iterableOf(libraryTypeRecord('Promise', [
-              (contextual.Arguments[0] as { Element: TypeRecord }).Element, anyTypeRecord,
-            ]) as TypeRecord)
-            : null;
-          const items = adaptArgument(args[0], wantedAll);
-          // A TUPLE of differently typed promises resolves POSITIONALLY.
-          // `standardlibrary.md`: "Over a tuple of differently typed promises the
-          // combinators return tuples instead: `Promise.all` of
-          // `[Promise.<uint8, Error>, Promise.<string, Error>]` resolves to
-          // `[uint8, string]`."
-          //
-          // Read per POSITION rather than through `elementTypeOfIterable`, which
-          // answers the union of a tuple's positions - and a union of two
-          // `Promise` nominals is not a `Promise`, so a tuple argument reached
-          // the combinator with no element at all and the call had no type.
-          if (items && items.Kind === 'tuple') {
-            const positions = (items as { Elements?: readonly { Type: TypeRecord }[] }).Elements ?? [];
-            const resolvedEach: TypeRecord[] = [];
-            const rejectedEach: TypeRecord[] = [];
-            for (const position of positions) {
-              const t = position.Type;
-              if (t.Kind !== 'nominal' || t.LibraryName !== 'Promise') {
-                return null;
-              }
-              const [r, e] = t.Arguments;
-              if (typeof r === 'number' || r === undefined) {
-                return null;
-              }
-              resolvedEach.push(r as TypeRecord);
-              if (e !== undefined && typeof e !== 'number') {
-                rejectedEach.push(e as TypeRecord);
-              }
-            }
-            if (resolvedEach.length === 0) {
-              return null;
-            }
-            // The rejection is the JOIN of what any of them may reject with: any
-            // one failing rejects the whole, so a single arm's type would state
-            // less than the call supports.
-            const rejection = rejectedEach.length === 0
-              ? anyTypeRecord
-              : CanonicalizeType({ Kind: 'union', Members: rejectedEach } as TypeRecord);
-            return method === 'all'
-              ? libraryTypeRecord('Promise', [{
-                Kind: 'tuple',
-                Elements: resolvedEach.map((x) => ({ Type: x, Rest: false, Initial: 'none' })),
-              } as unknown as TypeRecord, rejection as TypeRecord]) ?? null
-              // `race` and `any` settle on ONE of them, so a tuple gives the
-              // union of what its positions resolve with rather than a tuple.
-              : libraryTypeRecord('Promise', [
-                CanonicalizeType({ Kind: 'union', Members: resolvedEach } as TypeRecord) as TypeRecord,
-                method === 'any' ? (libraryTypeRecord('AggregateError') ?? anyTypeRecord) : rejection as TypeRecord,
-              ]) ?? null;
-          }
-          const element = items ? elementTypeOfIterable(items) : null;
-          // The element is a `Promise.<R, E>`; R and E are its own arguments.
-          if (!element || element.Kind !== 'nominal' || element.LibraryName !== 'Promise') {
-            return null;
-          }
-          const [resolved, rejected] = element.Arguments;
-          if (typeof resolved === 'number' || resolved === undefined) {
-            return null;
-          }
-          return combinator(resolved as TypeRecord,
-            typeof rejected === 'number' || rejected === undefined ? null : rejected as TypeRecord);
-        };
+      if (isPromiseAggregate(method)) {
+        return (args, contextual) => promiseAggregate(method, args[0], contextual ?? null);
       }
       if (method === 'reject') {
         // `Promise.reject<E>(reason: E): Promise.<any, E>`. The mirror of
@@ -25185,46 +25205,15 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         };
       }
       if (method === 'resolve') {
-        // #table-typed-statics: `(value: `R`): Promise.<`R`, `E`>`, E from the
-        // contextual type and `any` without one.
-        //
-        // The rejection is `any` HERE because nothing in the call says what it
-        // could be - and that is now harmless, where once it made the result
-        // assignable to `Promise.<`R`, any>` and to no other instantiation.
-        // #sec-generic-variance declares a promise `Promise.<out `R`, out `E`>`
-        // and a covariant position admits what it is ASSIGNABLE FROM, so an
-        // `any` rejection reaches any declared one.
-        //
-        // No arm reads E from the CONTEXTUAL type here: that would compute by
-        // hand, one call at a time, what the variance rule gives, and a checker
-        // path that answers no question invites the next reader to extend it.
         return (args, contextual) => {
-          // The target's RESOLUTION type, where it wants a promise: the single
-          // argument becomes it, so that is what its literals adapt to.
-          const wantedValue = contextual && contextual.Kind === 'nominal'
-            && contextual.LibraryName === 'Promise' && contextual.Arguments.length === 2
-            ? contextual.Arguments[0] as TypeRecord
-            : null;
-          const value = adaptArgument(args[0], wantedValue);
-          return value
-          // The REJECTION type is ~never~, not ~any~, which is the exact
-          // mirror of the `reject` arm above and was the half not done.
-          //
-          // The statics table gives `Promise.resolve` the row
-          // "`(value: R): Promise.<R, never>`, a RESOLVED PROMISE HAVING
-          // NOTHING TO REJECT WITH". `any` says the opposite - that it may
-          // reject with anything.
-          //
-          // Both spellings ACCEPT identically at every target: `any` is
-          // assignable to everything, and `never` is assignable to everything
-          // for the opposite reason. So nothing observable changes. What
-          // changes is what the type CLAIMS, and the `reject` arm records why
-          // that is worth fixing anyway - a weaker type than the engine can
-          // state is a claim that goes stale, and it would become visible the
-          // moment a promise reports its arguments (`Reflect.typeOf` answers a
-          // bare `Promise` today).
-            ? libraryTypeRecord('Promise', [widen(value) as TypeRecord, neverType]) ?? null
-            : null;
+          if (!args[0] || !promiseStaticStands('resolve')) return null;
+          const target = contextual?.Kind === 'nominal' && contextual.LibraryName === 'Promise' ? contextual.Arguments[0] : null;
+          const wanted = typeof target === 'object' ? target : null;
+          const value = promiseInput(args[0], wanted);
+          if (!value) return null;
+          const part = promisePart(widen(value));
+          if (wanted && literalFitsNumericType(value, wanted)) part.resolved = wanted;
+          return libraryTypeRecord('Promise', [part.resolved, part.rejected]);
         };
       }
     }
@@ -34574,6 +34563,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const bareCallee = calleeNode?.type === 'TypeArgumentsExpression'
             ? (calleeNode as unknown as { Expression?: ParseNode }).Expression
             : calleeNode;
+          const aggregate = written && globalStaticName(bareCallee, 'Promise');
+          if (written && aggregate && isPromiseAggregate(aggregate) && promiseStaticStands(aggregate)) {
+            const types = resolvedLibraryArguments(`Promise.${aggregate}`, written as readonly ParseNode.Type[]);
+            return types ? promiseAggregateResult(aggregate, [{ resolved: types[0]!, rejected: types[1]! }], false) : null;
+          }
           const explicitSig = written && written.length > 0
             ? builtinStaticTypeArgumentSignature(bareCallee)
             : undefined;
@@ -54724,19 +54718,24 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // `Promise.resolve.<R>(v)` takes `v: R` (a thenable is assimilated, so only
   // a value known not to be an object is judged), `Promise.reject.<E>(r)`
   // takes `r: E`, `Array.of.<T>(...items)` takes each item as a T, and an
-  // iterable argument of `Array.from.<T>` or `Promise.all/race/any.<T>` is
+  // iterable argument of `Array.from.<T>` or a Promise combinator is
   // judged element by element when it is a fresh array literal, as a fresh
   // literal's positions are known to the checker (#sec-typed-destructuring).
   const checkTypedStaticArguments = (call: ParseNode.CallExpression): void => {
     const callee = call.CallExpression;
     if (callee.type !== 'TypeArgumentsExpression') return;
     const inner = callee.Expression;
+    const written = callee.TypeArguments.TypeArgumentList;
+    const aggregate = globalStaticName(inner, 'Promise');
+    if (aggregate && isPromiseAggregate(aggregate) && promiseStaticStands(aggregate)) {
+      const types = resolvedLibraryArguments(`Promise.${aggregate}`, written as readonly ParseNode.Type[]);
+      if (types && !types.some((type) => mentionsTypeParameter(type))) promiseAggregate(aggregate, call.Arguments[0], null, types);
+      return;
+    }
     if (inner.type !== 'MemberExpression' || inner.MemberExpression.type !== 'IdentifierReference' || !inner.IdentifierName) return;
     const base = inner.MemberExpression.name;
     const method = inner.IdentifierName.name;
-    if (shadowedByProgram(base)) return;
-    const written = callee.TypeArguments.TypeArgumentList;
-    if (written.length !== 1) return;
+    if (shadowedByProgram(base) || written.length !== 1) return;
     const T = resolveType(written[0] as ParseNode.Type);
     if (!T || mentionsTypeParameter(T)) return;
     const items = (argument: ParseNode): void => {
@@ -54746,15 +54745,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       recordProduced(argument, T, argument);
       withProvenance(argument, () => requireValueAssignable(staticTypeIn(argument, T), T));
     };
-    const elements = (argument: ParseNode | undefined, thenables: boolean): void => {
+    const elements = (argument: ParseNode | undefined): void => {
       const literal = argument ? patternExpression(argument) : undefined;
       if (literal?.type !== 'ArrayLiteral') return;
       for (const element of literal.ElementList) {
         if (element.type === 'Elision' || element.type === 'SpreadElement') continue;
-        if (thenables) {
-          const type = staticType(element);
-          if (!type || !knownNonObject(type)) continue;
-        }
         items(element);
       }
     };
@@ -54767,9 +54762,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     } else if (base === 'Array' && method === 'of') {
       call.Arguments.forEach(items);
     } else if (base === 'Array' && method === 'from' && call.Arguments.length === 1) {
-      elements(first, false);
-    } else if (base === 'Promise' && ['all', 'race', 'any'].includes(method)) {
-      elements(first, true);
+      elements(first);
     }
   };
 

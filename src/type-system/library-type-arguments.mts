@@ -13,6 +13,8 @@ export function libraryTypeParameters(name: string): readonly LibraryTypeParamet
   switch (name) {
     case 'Map': case 'WeakMap': return [{ Name: 'K' }, { Name: 'V' }];
     case 'Set': case 'WeakSet': case 'WeakRef': case 'FinalizationRegistry': case 'Proxy': return [{ Name: 'T' }];
+    case 'Promise.all': case 'Promise.allSettled': case 'Promise.any': case 'Promise.race':
+      return [{ Name: 'R' }, { Name: 'E', Default: any }];
     case 'Promise': return [{ Name: 'R', Default: any }, { Name: 'E', Default: any }];
     case 'Generator': case 'AsyncGenerator': return [
       { Name: 'Y' }, { Name: 'R', Default: voidType }, { Name: 'N', Default: voidType },

@@ -1,3 +1,5 @@
+import { PromiseAggregateOf } from '../intrinsics/Promise.mts';
+import { promiseAggregateResult } from '../type-system/std-signatures.mts';
 import { CheckPartialFamilyMethod, HasPartialFamilyComparison, PublishPartialFamilyMethods } from '../type-system/partial-method-families.mts';
 import { admitNumericPattern } from '../type-system/literal-fit.mts';
 import { IsCollectionPosition } from '../type-system/argument-construction.mts';
@@ -3981,7 +3983,7 @@ const genericFunctionSpecializations = new WeakMap<object, Map<string, FunctionS
  * the callee must evaluate to the bare function there, not to a specialization
  * that would be bound twice.
  */
-export type TypeArgumentsCallTarget = { reference?: Value | ReferenceRecord };
+export type TypeArgumentsCallTarget = { reference?: Value | ReferenceRecord, aggregateContext?: TypeRecord };
 let evaluatingTypeArgumentsCallee: boolean | TypeArgumentsCallTarget = false;
 export function MarkTypeArgumentsCallee(target?: TypeArgumentsCallTarget): void {
   evaluatingTypeArgumentsCallee = target ?? true;
@@ -4346,7 +4348,8 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
     }
     if (IsGenericBuiltin(value)) {
       const intrinsics = surroundingAgent.currentRealmRecord.Intrinsics as unknown as Record<string, Value>;
-      const name = ['Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'WeakRef', 'FinalizationRegistry', 'Proxy']
+      const method = typeof asCallee === 'object' ? PromiseAggregateOf(value) : undefined;
+      const name = method ? `Promise.${method}` : ['Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'WeakRef', 'FinalizationRegistry', 'Proxy']
         .find((candidate) => intrinsics[`%${candidate}%`] === value);
       if (name) {
         const arguments_: TypeRecord[] = [];
@@ -4365,6 +4368,12 @@ export function* Evaluate_TypeArgumentsExpression(node: ParseNode.TypeArgumentsE
         }
         const bound = bindLibraryTypeArguments(name, arguments_, names)!;
         if ('Error' in bound) return Throw.TypeError('$1', Value(bound.Error));
+        if (method && typeof asCallee === 'object') {
+          // Preserve both the receiver and the value already obtained from it.
+          asCallee.reference = inspected.Value as Value | ReferenceRecord;
+          asCallee.aggregateContext = promiseAggregateResult(method, [{ resolved: bound.Arguments[0]!, rejected: bound.Arguments[1]! }], false);
+          return value;
+        }
         if (node.parent?.type === 'NewExpression' && node.parent.MemberExpression === node) RememberLibraryApplication(node, name, bound.Arguments);
       }
       return ref;

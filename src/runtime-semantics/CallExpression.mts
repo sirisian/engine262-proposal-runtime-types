@@ -1245,6 +1245,9 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
   const thisCall = CallExpression;
   // 8. Let tailCall be IsInTailPosition(thisCall).
   const tailCall = IsInTailPosition(thisCall);
+  if (preparedCallee.aggregateContext) {
+    return yield* EvaluateCall(func, ref, args, tailCall, CallExpression, undefined, Call, preparedCallee.aggregateContext);
+  }
   let explicitFrame: Map<string, TypeRecord> | undefined;
   if (surroundingAgent.feature('runtime-types') && memberExpr.type === 'TypeArgumentsExpression') {
     const inner = memberExpr.Expression;
