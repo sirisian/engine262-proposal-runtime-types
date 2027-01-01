@@ -59,7 +59,7 @@ export abstract class TypeParser extends ExpressionParser {
   // A function type can only stand at the top of a Type, so the parenthesized
   // cover is checked for `=>` here and refined to ParenthesizedType everywhere
   // else, which is exactly the grammar's precedence.
-  parseType(): ParseNode.Type {
+  parseType(reserveArrow = false): ParseNode.Type {
     // proposal-runtime-types #sec-type-names: every type production funnels
     // through here, so recording it once is enough for the "contains a production
     // this proposal adds" half of ADMITS TYPE NAMES. The call half is recorded
@@ -83,7 +83,7 @@ export abstract class TypeParser extends ExpressionParser {
     if (this.test(Token.LPAREN)) {
       const node = this.startNode<ParseNode.FunctionType | ParseNode.ParenthesizedType>();
       const { list, trailingComma } = this.parseCoverParenthesizedTypeAndFunctionTypeParameters();
-      if (this.eat(Token.ARROW)) {
+      if (!reserveArrow && this.eat(Token.ARROW)) {
         node.TypeParameters = null;
         node.FunctionTypeParameterList = list;
         node.ReturnType = this.parseType();
@@ -1034,30 +1034,28 @@ export abstract class TypeParser extends ExpressionParser {
         || !surroundingAgent.feature('runtime-types')) {
       return null;
     }
-    const savedEarlyErrors = new Set(this.earlyErrors);
     const checkpoint = this.getLexerCheckpoint();
     const scopeDepth = this.scope.depth;
-    try {
-      // An arrow's return position is a |TypeAnnotation| (#sec-arrow-function-
-      // definitions), so it admits the predicate form `: x is T` as the other
-      // return sites do. Return decorators are not changed.
-      const annotation = this.parseTypeAnnotation(false, true);
-      if (this.test(Token.ARROW) && !this.peek().hadLineTerminatorBefore) {
-        return annotation;
+    // First accept a complete function return type followed by the
+    // enclosing arrow. If it absorbed the only arrow, try grouping instead.
+    const grouped = this.testAhead(Token.LPAREN);
+    for (const reserveArrow of grouped ? [false, true] : [false]) {
+      const savedEarlyErrors = new Set(this.earlyErrors);
+      try {
+        const annotation = this.parseTypeAnnotation(false, true, reserveArrow);
+        if (this.test(Token.ARROW) && !this.peek().hadLineTerminatorBefore) return annotation;
+      } catch (e) {
+        if (this.scope.depth !== scopeDepth) throw e;
       }
-    } catch (e) {
-      if (this.scope.depth !== scopeDepth) {
-        throw e;
-      }
+      this.restoreLexerCheckpoint(checkpoint);
+      this.earlyErrors = savedEarlyErrors;
     }
-    this.restoreLexerCheckpoint(checkpoint);
-    this.earlyErrors = savedEarlyErrors;
     return null;
   }
 
   // TypeAnnotation :
   //   `:` Type
-  parseTypeAnnotation(allowDecorators = false, allowPredicate = allowDecorators): ParseNode.TypeAnnotation {
+  parseTypeAnnotation(allowDecorators = false, allowPredicate = allowDecorators, reserveArrow = false): ParseNode.TypeAnnotation {
     const node = this.startNode<ParseNode.TypeAnnotation>();
     this.expect(Token.COLON);
     // proposal-runtime-types decorators.md: `d(a: uint32): @f uint32` — a
@@ -1091,7 +1089,7 @@ export abstract class TypeParser extends ExpressionParser {
       node.Type = this.parseType();
       return this.finishNode(node, 'TypeAnnotation');
     }
-    node.Type = this.parseType();
+    node.Type = this.parseType(reserveArrow);
     return this.finishNode(node, 'TypeAnnotation');
   }
 

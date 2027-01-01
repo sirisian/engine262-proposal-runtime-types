@@ -14,6 +14,7 @@ import {
 import { __ts_cast__ } from '../utils/language.mts';
 import { PropertyKeyMap } from '../utils/container.mts';
 import type { ProxyObject } from '../intrinsics/Proxy.mts';
+import { ArraySpanBackingOf, ArrayViewBackingOf } from './array-view.mts';
 import {
   Assert,
   MakeBasicObject,
@@ -777,6 +778,9 @@ export function ProxyCreate(target: Value, handler: Value): ValueCompletion<Prox
     //
     // [[TypedElement]] is the stamp a typed array carries, the same one
     // `RuntimeTypeOf` reads to report `[N].<T>`.
+    if (ArraySpanBackingOf(target) || ArrayViewBackingOf(target)) {
+      return Throw.TypeError('$1 is a layout-backed view and cannot be proxied', target);
+    }
     if ((target as { TypedElement?: unknown }).TypedElement !== undefined) {
       return Throw.TypeError('$1 is a typed array and cannot be proxied', target);
     }

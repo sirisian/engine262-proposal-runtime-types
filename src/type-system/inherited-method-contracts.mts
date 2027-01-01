@@ -1,7 +1,7 @@
-import { EntryContractImplied, type EntryPredicate } from './entry-predicate-contracts.mts';
-import { RegisteredNominalConversion } from './ordinary-conversions.mts';
 import { Value } from '../value.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
+import { EntryContractImplied, type EntryPredicate } from './entry-predicate-contracts.mts';
+import { RegisteredNominalConversion } from './ordinary-conversions.mts';
 import { dependentWitnesses, directInferenceEvidence, directOverloadBindings } from './direct-overload-inference.mts';
 import { ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { joinTypes } from './logical-types.mts';

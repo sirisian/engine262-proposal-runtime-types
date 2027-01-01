@@ -29,13 +29,13 @@ import type { ArgumentValues } from './unify.mts';
 import { IsWrittenNumberArgument } from './result-dependencies.mts';
 import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, hasPlainNumericMember, isNumericValueType } from './literal-fit.mts';
 import { fixedResultBindings, directOverloadBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
-import { TupleStorageShapeOf } from './tuple-storage.mts';
+import { TupleStorageShapeOf, TupleStorageSatisfies, type TupleStorageShape } from './tuple-storage.mts';
 import { slotReceiving } from './sequence-assignment.mts';
 import type { RankedRun } from './counted-refinement.mts';
 import { PlanReferenceArguments, admitsMissingValue, type ArgumentPlacement } from './reference-rest.mts';
 import { BindNamedArguments, SameArgumentPlacement, EmptyReferenceRunsOf, PositionalReferenceRuns, ReferenceRunsAdmitted, type ArgumentItem } from './named-arguments.mts';
 import { AreDisjoint, ArrayWithMembers, ClassImplements, ClassValueFitsInterface, InterfaceExtends, IsAssignable, IsSubtype, SameType, SameTypeStructural } from './relations.mts';
-import { RuntimeTypeOf, ConstraintAdmits, IsConversionTargetContext, fitsNumericType, IsOfType, OrdinaryMemberEvidence, OrdinaryDataReadSupported } from './runtime.mts';
+import { RuntimeTypeOf, OrdinaryLibraryEvidence, ConstraintAdmits, IsConversionTargetContext, fitsNumericType, IsOfType, OrdinaryMemberEvidence, OrdinaryDataReadSupported } from './runtime.mts';
 
 /**
  * One parameter of a signature, as overload resolution reads it.
@@ -537,6 +537,7 @@ type NumericArgumentAdmission = (index: number, target: TypeRecord) => boolean |
  * only for evaluated arguments. Static payloads cannot confer literal syntax. */
 interface ArgumentEvidence {
   admits?: NumericArgumentAdmission;
+  established?: (index: number, target: TypeRecord) => boolean;
   literalAt?: (index: number) => boolean;
   /** An evaluated number that the call writes. It ranks as the Number that it is. */
   writtenAt?: (index: number) => boolean;
@@ -1286,14 +1287,14 @@ export function resolveOverloadByTypes(
           pendingComposite = true;
         });
     };
-    const row = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined,
+    const row = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, source?.established,
       conversionAdmits, describe, undefined, dependent, member,
       erased ? (i, target) => mentionsTypeParameter(target) && !AreDisjoint(valueTypes[i], target) : undefined);
     if (!row && checkResults && !dependent?.excluded) {
       // Retry the same placement, including names, rest distribution and
       // invariant positions. A union can also dispatch on a non-Composite
       // arm, here or at a sibling position. Never enumerate their product.
-      const alternative = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, undefined,
+      const alternative = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, source?.established,
         conversionAdmits, describe, undefined, dependent, member, (i, target, optional) => {
           const from = valueTypes[i];
           if (from.Kind === 'union') return from.Members.some((arm) =>
@@ -1718,18 +1719,28 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
     pending.push({ index, target });
     return true;
   };
-  // An evaluated string, Boolean or Symbol can establish a singleton tag
-  // without observing the Object supplied at a different parameter.
-  const singleton = construct ? (i: number, target: TypeRecord) => {
+  // Value evidence supplements the type reported by RuntimeTypeOf. In
+  // particular a tuple stamp survives erasure to any. An arbitrary array
+  // or Proxy supplies no such proof. Binding still validates the winner.
+  const established = (i: number, target: TypeRecord): boolean => {
     const value = referents[i];
-    if (value instanceof ObjectValue || value instanceof NumberValue) return false;
-    return target.Kind === 'literal' && SameValue(value, target.Value);
-  } : undefined;
+    if (value instanceof ObjectValue) {
+      if (target.Kind === 'nominal' && target.LibraryName) return OrdinaryLibraryEvidence(value, target.LibraryName);
+      if (target.Kind !== 'tuple') return false;
+      const actual = (value as { TypedTuple?: TupleStorageShape }).TypedTuple;
+      const wanted = TupleStorageShapeOf(target);
+      return !!actual && !!wanted && TupleStorageSatisfies(actual, wanted, (a, b) => SameType(a, b));
+    }
+    if (target.Kind !== 'literal' || !SameValue(value, target.Value)) return false;
+    // Equal payloads from another enum or numeric domain are not a tag.
+    const type = valueTypes[i];
+    return SameType(type.Kind === 'literal' ? type.Base : type, target.Base);
+  };
   function* place(signature: OverloadSignature, placement?: ConstructPlacement): PlainEvaluator<RankedSignature | null> {
     const dependent = applied?.get(signature);
     let ranked: RankedSignature | null;
     for (;;) {
-      ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission, singleton, conversionAdmits, undefined, placement, dependent,
+      ranked = signatureTiers(signature, args, valueTypes, (i, type) => admitted[i].get(type) === true, items, numericAdmission, established, conversionAdmits, undefined, placement, dependent,
         (i, target) => CompositeMembership(referents[i], target));
       if (!pending.length) break;
       for (const { index, target } of pending) {

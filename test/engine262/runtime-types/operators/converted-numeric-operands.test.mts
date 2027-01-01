@@ -8,7 +8,7 @@ test.each([
   "function unused(n:uint8,b:boolean){return n<b;}",
   "function unused(n:uint8,b:boolean){return n&b;}",
   "function f(n:uint8,b:boolean){return n-b;}f(1,true);",
-  // A String is a Number on this path as a Boolean is (Question AQ).
+  // A String is a Number on this path as a Boolean is.
   "function unused(n:uint8,s:string){return n*s;}",
   "function f(n:uint8,s:string){return n<<s;}f(1,\"2\");"
 ])('rejects a disproved contract: %s', (source) => {

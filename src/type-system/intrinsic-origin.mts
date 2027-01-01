@@ -476,7 +476,7 @@ export function AddWrittenNames(node: ParseNode, into: Set<string>): void {
 }
 
 /**
- * Question BD: whether _node_ reads an enumerator of an enum this source
+ * Whether _node_ reads an enumerator of an enum this source
  * declares, `E.A`, and so runs no code. An enumerator is a constant of the
  * program (#sec-enums): a non-writable, non-configurable data property of a
  * Type Object that admits no other property, so reading it consults no getter

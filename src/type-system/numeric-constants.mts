@@ -51,7 +51,7 @@ export function IntegerContextOperandValue(node: object): bigint | null | undefi
 }
 
 /**
- * Question BN: the exact value a numeric constant operand - a use of a `const`
+ * The exact value a numeric constant operand - a use of a `const`
  * bound to a constant expression, or arithmetic over constants - writes, for a
  * decimal, a rational or a `float128` beside it whose type is seen only when
  * the operand runs (`AdoptLiteralOperand`): the decimal its digits fold to,
@@ -74,7 +74,7 @@ export function ExactConstantOperandValue(node: object): ExactConstant | undefin
 }
 
 /**
- * Question AN, AN1: the integer a literal or a constant operand writes, where the
+ * The integer a literal or a constant operand writes, where the
  * checker saw it compared with an operand it knew to be of the `bigint` type, in
  * an equality or ordered comparison, a `case` label or the original
  * `Object.is`. The spec: "`bigint` takes a plain integer literal like any other

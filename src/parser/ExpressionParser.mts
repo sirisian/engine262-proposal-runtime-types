@@ -2968,8 +2968,8 @@ export abstract class ExpressionParser extends FunctionParser {
       node.Name = this.parseBindingIdentifier().name;
       node.TypeAnnotation = null;
       // Where a colon does NOT terminate the pattern, `let x: T` is complete as
-      // written. Where it DOES - a clause - the annotation is taken only if a
-      // second colon follows, which is the clause's own.
+      // written. In a clause, a guard or the clause's own colon must
+      // follow the type. Otherwise the first colon starts the body.
       if (this.test(Token.COLON)) {
         if (!colonTerminates) {
           this.next();
@@ -2984,7 +2984,7 @@ export abstract class ExpressionParser extends FunctionParser {
           } catch {
             annotation = null;
           }
-          if (annotation && this.test(Token.COLON)) {
+          if (annotation && (this.test(Token.COLON) || this.test(Token.IF))) {
             node.TypeAnnotation = annotation;
           } else {
             this.restoreLexerCheckpoint(cp);

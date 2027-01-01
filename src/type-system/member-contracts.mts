@@ -76,7 +76,7 @@ function sameParameterTypes(a: { Parameters: readonly { Type?: Known }[] }, b: {
 /**
  * The chain is nearest first; unknown types defer signature compatibility.
  *
- * #sec-abstract-classes with README "Methods and Inheritance" (Question BX):
+ * #sec-abstract-classes with README "Methods and Inheritance":
  * an abstract method's obligation is one per arm. An own arm with an abstract
  * arm's parameter types overrides it, and is refused where it does not accept
  * what the abstract arm accepts. An arm with other parameter types is an

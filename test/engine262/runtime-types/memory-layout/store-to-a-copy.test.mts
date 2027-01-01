@@ -64,7 +64,7 @@ test('a copy that is used is the program\'s own, and is untouched', () => {
 });
 
 /**
- * Question BW, BW2': a call, as a statement, of a method of the value class
+ * A call, as a statement, of a method of the value class
  * that does nothing but store to the value - its body reads its parameters,
  * its own bindings and fields of `this`, and stores to fields of `this`,
  * directly or through other such methods, on every path - is a store to the

@@ -192,7 +192,7 @@ export function* ApplyStringOrNumericBinaryOperator(lval: Value, opText: BinaryO
     const exponent = isTypedNumber(rval) ? rval.value : R(rval);
     // A Number is an exponent where it holds an integer; one that holds none
     // is a value of the exponent's kind out of the power's domain, a
-    // *RangeError* by RequireType's rule (Question AY), where an exponent of a
+    // *RangeError* by RequireType's rule, where an exponent of a
     // type not admitted, above, is a *TypeError*.
     if (typeof exponent === 'number' && !Number.isInteger(exponent)) {
       return Throw.RangeError('the exponent $1 is not an integer', rval);
@@ -220,7 +220,7 @@ export function* ApplyStringOrNumericBinaryOperator(lval: Value, opText: BinaryO
       const significand = rval.DecimalSignificand;
       const scale = rval.DecimalExponent;
       // A decimal holding no integer is out of the power's domain, a
-      // *RangeError*, as a Number holding none is below (Question AY).
+      // *RangeError*, as a Number holding none is below.
       if (rval.DecimalSpecial !== undefined || (scale < 0 && significand % 10n ** BigInt(-scale) !== 0n)) {
         return Throw.RangeError('the exponent $1 is not an integer', rval);
       }
@@ -447,7 +447,7 @@ export function* ApplyStringOrNumericBinaryOperator(lval: Value, opText: BinaryO
       }
       case '**': {
         // A rational exponent is admitted where it holds an integer, so one
-        // that holds none is a *RangeError* (Question AY).
+        // that holds none is a *RangeError*.
         if (rval.RationalDenominator !== 1n) {
           return Throw.RangeError('the exponent $1 is not an integer', rval);
         }

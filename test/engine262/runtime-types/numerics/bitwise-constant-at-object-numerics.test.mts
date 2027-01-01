@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError, expectThrown } from '../harness.mts';
 
 /**
- * Question BO: a decimal, a rational and a `float128` have no bitwise operator
+ * A decimal, a rational and a `float128` have no bitwise operator
  * and no shift, so one in a constant at such a type is computed as JavaScript
  * computes it, its operands having no contextual type, and its value is an
  * integer, which takes the type as a literal does. The arithmetic around it is

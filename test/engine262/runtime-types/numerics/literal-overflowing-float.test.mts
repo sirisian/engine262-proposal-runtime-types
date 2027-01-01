@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError, expectThrown, expectThrownKind } from '../harness.mts';
 
 /**
- * Question BJ: #sec-literalvalueintype makes a literal unrepresentable at a
+ * #sec-literalvalueintype makes a literal unrepresentable at a
  * binary float where "_v_ is an infinity and _mv_ is finite", and
  * #sec-arithmetic-never-promotes refuses a literal the other operand's type
  * cannot hold as an operand of an arithmetic or relational operator, finds it
@@ -125,7 +125,7 @@ test('a literal far past a float128\'s range is judged without its digits', () =
 });
 
 test('a literal with an exponent past every type is refused without its digits', () => {
-  // Question BM: a power of ten was written out first, and each of these
+  // A power of ten was written out first, and each of these
   // crashed the host after about 17 seconds: "Maximum BigInt size exceeded".
   for (const source of [
     'const q: rational64 = 1e999999999;',

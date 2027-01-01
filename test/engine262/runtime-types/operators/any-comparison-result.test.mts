@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, observeScript } from '../harness.mts';
 
 /**
- * Question AM, AM2: a comparison that may dispatch to a vector or to a declared operator has type
+ * A comparison that may dispatch to a vector or to a declared operator has type
  * `any` when an operand is `any`.
  *
  * A comparison of two vectors is a mask, and a class's `operator<` returns what it declares. The

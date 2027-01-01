@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown, observeScript } from '../harness.mts';
 
 /**
- * Question O, direction O1: a compile-time numeric constant is read in a test
+ * A compile-time numeric constant is read in a test
  * as the literal of its value (#sec-narrowing), so `if` and `case` agree and a
  * named constant behaves as if it were written in place. `case 200 + 100` over
  * a `uint8` was refused as a test that can never succeed while

@@ -3,7 +3,7 @@ import { evaluated, expectStaticTypeError, observeScript } from '../harness.mts'
 import { observeModuleGraph } from '../module-observer.mts';
 
 /**
- * Question AI, AI1: every spelling of a class behaves alike. A call on a typed class converts its
+ * Every spelling of a class behaves alike. A call on a typed class converts its
  * one argument, and a call with none or several is refused before running. That held for a
  * class declared in the module; a call through an import, a namespace or a type alias, and a
  * call on a class over a built-in, were judged only when they ran.

@@ -62,7 +62,7 @@ test('beside anything else the constant is the Number it was', () => {
   expect(evaluated('function f(r: float32) { return String(r === 7 / 2) + String(r * (7 / 2)); } f(3.5);')).toBe('true12.25');
   expect(evaluated('function f(r: rational64) { return r === 7 / 2; } const h: rational64 = 7 / 2; String(f(h));')).toBe('true');
   // Beside a `bigint` the constant is the integer it denotes, as it is beside any integer type
-  // (Question AN, AN1: `bigint-literal-comparison.test.mts`). Beside a BigInt that names no type,
+  // (`bigint-literal-comparison.test.mts`). Beside a BigInt that names no type,
   // it is compared as the language always has.
   expect(evaluated('function f(b: bigint) { return String(b < 7 / 2) + String(b === 6 / 2); } f(3n);')).toBe('falsetrue');
   expect(evaluated('function f(b) { return String(b < 7 / 2) + String(b === 6 / 2); } f(3n);')).toBe('truefalse');
@@ -139,7 +139,7 @@ test('and at a position of the type', () => {
   // A conversion converts: it truncates, and does not refuse.
   expect(evaluated('String(uint8(7.5 / 2)) + String((7.5 / 2) := uint8);')).toBe('33');
   // A position of another type is not an integer's. At a union the constant
-  // takes a member as the literal 3.75 would, and none takes it (Question BS):
+  // takes a member as the literal 3.75 would, and none takes it:
   // it was stored as the string "3.75", where the literal was refused.
   expect(evaluated('const f: float32 = 7.5 / 2; String(f);')).toBe('3.75');
   expect(observeScript('const u: uint8 | string = 7.5 / 2;')).toMatchObject(early);

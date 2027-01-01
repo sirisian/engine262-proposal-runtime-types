@@ -187,7 +187,7 @@ import {
   libraryConstructParameters, iteratorHelperType,
 } from './std-signatures.mts';
 import { ordinaryTypedMethod, declaredFamilyMethod, memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, callableOnReceiver, replacementMethodMismatch, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
-import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
+import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, isLaneType, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
 import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
 import { declaredConstraintOf, rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures, unknownType } from './records.mts';
@@ -449,6 +449,8 @@ interface NarrowingFact {
   negated: boolean;
   additional?: NarrowingFact[];
   verdict?: 'never-succeeds' | 'never-fails';
+  /** No value, including an untyped one, can produce this typeof tag. */
+  invalidTypeofTag?: boolean;
   display?: string;
   /** The test can have been answered by a hook that nothing here shows: it types the branches and proves nothing. */
   unproved?: boolean;
@@ -1310,7 +1312,7 @@ export function RationalContextLiteralDigits(node: object): { sig: bigint, exp: 
 }
 
 /**
- * Question BJ: whether the numeric literal `lit`, under its parentheses and
+ * Whether the numeric literal `lit`, under its parentheses and
  * sign, is one the binary float or complex type `t` rounds to an infinity, and
  * so no value of it (#sec-literalvalueintype). A complex holds it as its real
  * component, a bare one's being a binary64. `number` is the language's own
@@ -1527,7 +1529,7 @@ export function FoldedRationalOf(node: object): { num: bigint, den: bigint, type
 /**
  * The `float128` counterpart, for an integer constant only: a constant with a
  * bitwise operator or a shift at a `float128` type, which JavaScript computes
- * as an `int32` and binary128 holds exactly (Question AO, AO1). The evaluator
+ * as an `int32` and binary128 holds exactly. The evaluator
  * builds the value from the integer.
  */
 const foldedFloat128s = new WeakMap<object, { value: bigint, type: TypeRecord }>();
@@ -2285,6 +2287,15 @@ function ImportedBuilderNode(name: string): ParseNode | undefined {
 }
 
 // ---- helpers with no checker state ----------------------------------
+
+// Mutable storage receives a conditional's alternatives independently.
+// Preserve singleton evidence for calls, patterns and declared contracts.
+function storageType(t: TypeRecord): TypeRecord {
+  if (t.Kind === 'union' && t.Members.some((m) => m.Kind === 'literal')) {
+    return CanonicalizeType({ Kind: 'union', Members: t.Members.map(widen) });
+  }
+  return widen(t);
+}
 
 function widen(t: TypeRecord): TypeRecord {
   return t.Kind === 'literal' ? t.Base : WithoutFound(t);
@@ -3351,7 +3362,7 @@ function foldExactInteger(node: ParseNode | null | undefined, initializerOf: (na
 }
 
 /**
- * Question BO: the integer a bitwise operator or a shift over numeric
+ * The integer a bitwise operator or a shift over numeric
  * constants computes, as JavaScript computes it, or null.
  */
 type BitwiseConstantValue = (node: ParseNode) => bigint | null;
@@ -3439,7 +3450,7 @@ function fractionAsDecimal(num: bigint, den: bigint): { significand: bigint, exp
 }
 
 /**
- * Question BN: the fraction a constant expression denotes, through the named
+ * The fraction a constant expression denotes, through the named
  * constants it uses: `foldRationalConstant` with _initializerOf_ giving the
  * closed initializer of a named numeric constant. `/` is the exact quotient,
  * as a reader with no context to give reads it.
@@ -3844,7 +3855,7 @@ function foldRationalConstant(node: ParseNode, bitwise?: BitwiseConstantValue): 
     ExponentiationExpression?: ParseNode, UpdateExpression?: ParseNode, SourceText?: string,
   };
   // A rational has no bitwise operator; one over constants is the integer
-  // JavaScript computes (Question BO).
+  // JavaScript computes.
   if (isBitwiseConstantHead(e)) return integerAsRational(bitwise ? bitwise(e) : null);
   switch (e.type) {
     case 'NumericLiteral': {
@@ -3854,8 +3865,7 @@ function foldRationalConstant(node: ParseNode, bitwise?: BitwiseConstantValue): 
       // A rational literal is exact on its source digits, as a decimal one is:
       // `0.1` in a rational context is one tenth, not the double nearest it.
       const d = ParseDecimalDigits(e.SourceText.replace(/_/g, ''));
-      // An exponent past a million is declined rather than written out
-      // (Question BM): the literal is judged at its type alone.
+      // Above a million, use the literal's type without expanding the exponent.
       if (!d || Math.abs(d.exponent) > 1000000) {
         return null;
       }
@@ -3906,7 +3916,7 @@ function foldRationalConstant(node: ParseNode, bitwise?: BitwiseConstantValue): 
     }
     // A power with an integer exponent is exact, a negative one inverting
     // (rational.md), so `3 ** -1` at a rational is 1/3 and not the double's
-    // third (Question AS). A zero to a negative power declines, as a zero
+    // third. A zero to a negative power declines, as a zero
     // divisor does, and a large exponent is left to the run time.
     case 'ExponentiationExpression': {
       const l = fold(e.UpdateExpression!);
@@ -3951,7 +3961,7 @@ function foldDecimalStep(node: ParseNode, resolveConst?: (name: ConstantName) =>
     return [a.sig * 10n ** BigInt(a.exp - exp), b.sig * 10n ** BigInt(b.exp - exp), exp];
   };
   // A decimal has no bitwise operator; one over constants is the integer
-  // JavaScript computes, which a decimal holds exactly (Question BO).
+  // JavaScript computes, which a decimal holds exactly.
   if (isBitwiseConstantHead(e)) {
     const v = bitwise ? bitwise(e) : null;
     return v === null ? null : { sig: v, exp: 0 };
@@ -3984,7 +3994,7 @@ function foldDecimalStep(node: ParseNode, resolveConst?: (name: ConstantName) =>
       const l = fold(e.AdditiveExpression!);
       const r = fold(e.MultiplicativeExpression!);
       // Two exponents this far apart make a coefficient no decimal holds, and
-      // aligning them wrote it out (Question BM): `1e999999999 + 1` at a
+      // aligning them wrote it out: `1e999999999 + 1` at a
       // decimal crashed the host with "Maximum BigInt size exceeded".
       if (l === null || r === null || Math.abs(l.exp - r.exp) > 20000) {
         return null;
@@ -4045,7 +4055,7 @@ const OBJECT_PROTOTYPE_MEMBERS: ReadonlySet<string> = new Set(['constructor', 'h
   'toLocaleString', 'toString', 'valueOf', '__proto__', '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__']);
 /** The members %Enum.prototype% and %Type.prototype% give an enum's Type Object beside its enumerators (#sec-enums). */
 const ENUM_PROTOTYPE_MEMBERS: ReadonlySet<string> = new Set(['toString', 'keys', 'values', 'entries', 'underlying', 'parse', 'tryParse', 'approximate',
-  'bitLength', 'elementByteLength', 'byteLength', 'alignment', 'hasLayout', 'isPlainData', 'family', 'min', 'max', 'minPositive', 'epsilon']);
+  'bitLength', 'elementByteLength', 'byteLength', 'alignment', 'preferredLanes', 'hasLayout', 'isPlainData', 'family', 'min', 'max', 'minPositive', 'epsilon']);
 const enumInherits = (key: string | SymbolValue): boolean => (typeof key === 'string' ? ENUM_PROTOTYPE_MEMBERS.has(key) || OBJECT_PROTOTYPE_MEMBERS.has(key)
   : key === wellKnownSymbols.iterator || key === wellKnownSymbols.toStringTag || key === wellKnownSymbols.hasInstance);
 
@@ -4056,7 +4066,7 @@ function sealedWithDeclaredMembers(t: TypeRecord, overLibrary = false): boolean 
   while (current) {
     if (current.Kind !== 'nominal' || seen.has(current)) return false;
     seen.add(current);
-    // Question AP, AP2: a built-in base whose members the library lists
+    // A built-in base whose members the library lists
     // (`LibraryInstanceMembersOf`) gives its instances those and no others.
     if (current.LibraryName !== undefined) return overLibrary && sealed && LibraryInstanceMembersOf(current.LibraryName) !== undefined;
     const decl = current.Declaration as ParseNode.ClassDeclaration | ParseNode.ClassExpression | undefined;
@@ -5517,7 +5527,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * An enum's Type Object called with no argument, or with several: the call
    * converts one value to an enumerator, and with none it failed at run time
    * as "undefined is not assignable to int.<32>" (round 4, diagnostic
-   * identity), while `E(1, 2)` dropped the 2 (Question AT). A spread keeps the
+   * identity), while `E(1, 2)` dropped the 2. A spread keeps the
    * run time's count, which ignores the values it does not take.
    */
   const checkEnumConversionCall = (call: ParseNode.CallExpression): void => {
@@ -12770,7 +12780,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (!owner) return true;
     const constructors = classBodyOf(owner).filter((element) => element.type === 'MethodDefinition'
       && !(element as { static?: boolean }).static
-      && classElementKey((element as ParseNode.MethodDefinition).ClassElementName) === 'constructor');
+      && PropName(element) === 'constructor');
     if (constructors.length === 0) return false;
     const reaches = (node: unknown, seen: Set<object>): boolean => {
       if (!node || typeof node !== 'object' || seen.has(node)) return false;
@@ -12794,7 +12804,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     let parent = member.parent;
     while (parent && !/FunctionDeclaration|FunctionExpression|ArrowFunction|Method|ClassDeclaration|ClassExpression|OperatorDefinition/.test(parent.type)) parent = parent.parent;
     if (parent?.type !== 'MethodDefinition') return false;
-    if (classElementKey(parent.ClassElementName) !== 'constructor') return false;
+    if (parent.static || PropName(parent) !== 'constructor') return false;
     let owner = parent.parent;
     while (owner && owner.type !== 'ClassDeclaration' && owner.type !== 'ClassExpression') owner = owner.parent;
     if (!owner) return false;
@@ -12838,7 +12848,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const fixedLayoutProperty = (member: ParseNode.MemberExpression): { key: string, value: number } | undefined => {
     const base = patternExpression(member.MemberExpression)!;
     const key = memberKey(member);
-    if (typeof key !== 'string' || !['bitLength', 'byteLength', 'alignment'].includes(key)) return undefined;
+    if (typeof key !== 'string' || !['bitLength', 'byteLength', 'alignment', 'preferredLanes'].includes(key)) return undefined;
     let type = establishedTypeObjectTarget(base)
       ?? (base.type === 'IdentifierReference' ? lexicalClassType(base) : null);
     if (base.type === 'TypeOperatorExpression') type = resolveType(base.Type);
@@ -12851,6 +12861,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     if (!type || mentionsTypeParameter(type)) return undefined;
+    if (key === 'preferredLanes') return isLaneType(type) ? { key, value: 1 } : undefined;
     const declaration = classDeclarationOf(type) as ParseNode.ClassDeclaration | ParseNode.ClassExpression | undefined;
     if (declaration && firstUnreadableControl(declaration.Decorators)) return undefined;
     let layout = ReportedLayoutOf(type);
@@ -12958,7 +12969,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       noteStoreForCopyRule(lhs);
       const result = storeToResult(lhs);
       // A member's result is named with the class that declares the member:
-      // the refusal is of that declaration (Question D, D6).
+      // the refusal is of that declaration.
       if (result?.kind === 'call' && result.member) {
         reportType('rt-store-to-copy', expression, '$1 is a method of $2, which answers a copy of the value it returns, and nothing names this one, so the store is lost; bind the result, change it, and store it back',
           Value(result.member.name), Value(classNameForMessages(result.member.owner)));
@@ -12999,6 +13010,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return;
     }
     if (lhs?.type !== 'MemberExpression') return;
+    const base = patternExpression(lhs.MemberExpression);
+    if (base?.type === 'IdentifierReference') {
+      const parameter = typeParameterAt(base, base.name);
+      if (parameter?.IsVariadic && whereClauseWalkDepth === 0 && standsForValue(parameter)) {
+        reportType('rt-readonly-store', expression, '$1 is an immutable generic parameter', Value(base.name));
+        return;
+      }
+    }
     const layout = fixedLayoutProperty(lhs);
     if (layout && operator !== '??=' && (operator !== '&&=' || layout.value !== 0) && (operator !== '||=' || layout.value === 0)) {
       reportType('rt-readonly-layout', expression, '$1 is a fixed readonly type layout member', Value(layout.key));
@@ -13793,8 +13812,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const body = (declaration as { ClassTail?: { ClassBody?: readonly ParseNode[] | null } | null }).ClassTail?.ClassBody ?? [];
     for (const member of body) {
-      const keyNode = (member as { ClassElementName?: { type?: string, name?: string } }).ClassElementName;
-      const isConstructor = member.type === 'MethodDefinition' && keyNode?.type === 'IdentifierName' && keyNode.name === 'constructor';
+      const isConstructor = member.type === 'MethodDefinition' && !member.static && PropName(member) === 'constructor';
       const what = member.type === 'FieldDefinition' ? 'a field'
         : member.type === 'ClassStaticBlock' ? 'a static block'
           : isConstructor ? 'a constructor' : null;
@@ -14081,6 +14099,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           inspect(n.MethodSignature ?? n.TypeAnnotation, n.MethodSignature || n.Readonly ? polarity : 0);
           return;
         }
+        // Variance describes the interface of an existing instance.
+        // A constructor is invoked on the class, never through that interface.
+        if (n.type === 'MethodDefinition' && !n.static && PropName(n) === 'constructor') return;
         if (n.type === 'FieldDefinition') {
           inspect(n.TypeAnnotation, n.readonly ? polarity : 0);
           return;
@@ -15065,7 +15086,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * of every value typed as the base. TypeScript refuses both (2610, 2611).
    *
    * Judged as an inherited field redeclaration is, where the checker sees the
-   * chain (Question D, D6). A method is neither kind: a field over a method,
+   * chain. A method is neither kind: a field over a method,
    * which TypeScript accepts, and a method over a field are not this rule's.
    */
   const memberKindOf = (element: ParseNode): 'field' | 'accessor' | null => {
@@ -15304,7 +15325,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const baseProperties = baseObject?.Kind === 'object' ? baseObject.Properties : null;
     // An OVERRIDE wins, which is what the prototype chain does at run time - the
     // same rule and the same order the instance merge uses. An own method
-    // keeps the inherited arms it does not override (Question BX), and is
+    // keeps the inherited arms it does not override, and is
     // judged against them.
     const overrides: { key: string | SymbolValue, own: SignatureRecord, inherited: SignatureRecord }[] = [];
     const staticArms = withInheritedArms(node, Properties as never as readonly { key: string | SymbolValue, type: TypeRecord }[],
@@ -15634,7 +15655,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * adds its signatures to the set inherited from the base rather than hiding
    * them, so overload resolution on a derived instance considers both." An
    * arm whose parameter types are an inherited arm's overrides that arm; any
-   * other arm is an overload (Question BX).
+   * other arm is an overload.
    *
    * The checker hid the base's set: a class's own member replaced the
    * inherited member of its name, so the README's own sample was refused, and
@@ -15956,7 +15977,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   /**
-   * Question BX: the declaration rules a set that spans a class chain needs,
+   * The declaration rules a set that spans a class chain needs,
    * judged between each own arm of _property_ and each inherited arm _kept_
    * beside it, at the class _cls_.
    *
@@ -16447,7 +16468,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           continue;
         }
         if ((el as { protected?: boolean }).protected) protectedKeys.add(key);
-        if (key === 'constructor') {
+        if (!md.static && el.type === 'MethodDefinition' && PropName(el) === 'constructor') {
           // The constructor is the class's CONSTRUCT signature, not a member of
           // the instance shape: `c.constructor` is the class, and typing it as
           // a method taking the constructor's parameters would be wrong twice
@@ -17288,7 +17309,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (let p = (n as { parent?: object }).parent; p; p = (p as { parent?: object }).parent) {
       if (p === decl) {
         const fromOutside = visited.has(decl.TypeParameters) || visited.has(decl.ClassTail?.ClassHeritage);
-        return fromOutside ? null : classOverOwnParameters(decl as unknown as ParseNode);
+        // Reuse the specialization's existing nominal record, including the
+        // shell while its own method results are still being inferred.
+        return fromOutside ? null : classOverOwnParameters(decl as unknown as ParseNode, instance);
       }
       visited.add(p);
     }
@@ -17772,7 +17795,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const cls = node as ParseNode.ClassDeclaration;
     if (cls.Decorators?.length) return null;
     const constructor = classBodyOf(node).find((member) => member.type === 'MethodDefinition'
-      && !member.static && classElementKey(member.ClassElementName) === 'constructor') as ParseNode.MethodDefinition | undefined;
+      && !member.static && PropName(member) === 'constructor') as ParseNode.MethodDefinition | undefined;
     const list = constructor?.FunctionBody?.FunctionStatementList;
     const returns = constructorReturnExpressions(list);
     if (returns.length) {
@@ -17920,7 +17943,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (inherited && index >= 0) Properties[index] = inherited;
       }
     }
-    // Question BX: each own method keeps the inherited arms it does not
+    // Each own method keeps the inherited arms it does not
     // override, where the base is a class of the program.
     const instanceMethodKeys = ownMethodKeys(n, false, acc.methods, acc.fieldProperties);
     const inheritedMembers = baseStructure?.Kind === 'object' ? baseStructure.Properties : null;
@@ -18480,7 +18503,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
       }
     }
-    // Question BX: an own method with inherited arms beside it is judged
+    // An own method with inherited arms beside it is judged
     // against them, and published with them. The members an implemented
     // interface added after `withArms` was taken follow it, as they did.
     withArms.forEach((property, index) => {
@@ -18591,7 +18614,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       constructSignatures.set(n, construct);
     } else if (base?.Kind === 'nominal'
       && !(cls.ClassTail?.ClassBody ?? []).some((element) => element.type === 'MethodDefinition'
-        && classElementKey(element.ClassElementName) === 'constructor')) {
+        && PropName(element) === 'constructor')) {
       // The default derived constructor forwards its arguments to the base.
       const inherited = constructSignatures.get(chosen?.Declaration ?? base.Declaration as ParseNode);
       if (inherited?.length) {
@@ -19390,7 +19413,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const domain = valueParameterDomainOf(reference.name);
     if (domain) return domain;
     const parameter = typeParameterAt(reference, reference.name);
-    return parameter?.TypeParameterDomain && !parameter.IsVariadic && standsForValue(parameter) ? resolveType(parameter.TypeParameterDomain) : null;
+    // A pack in a constraint already has a domain supplied by the
+    // predicate checker. Its callback need not run for an empty pack.
+    if (parameter?.IsVariadic && whereClauseWalkDepth > 0) return null;
+    return parameter?.TypeParameterDomain && standsForValue(parameter) ? resolveType(parameter.TypeParameterDomain) : null;
   };
   /**
    * The type that a `:=` declaration takes from its initializer. An enumerator is a value of its enum and a declaration
@@ -19398,7 +19424,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const typedInitializerType = (expression: ParseNode): Known => {
     const type = staticType(expression);
-    if (type) return type;
+    if (type) return expression.type === 'ConditionalExpression' ? storageType(type) : type;
     const denoted = DenotedDeclaration(expression, keepsBinding);
     if (!denoted) {
       const target = typeObjectTarget(expression);
@@ -19737,13 +19763,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * `null` or `undefined`, read as closed sets, has a dead `default` where its
    * labels leave nothing.
    */
-  const ownedAtomsCovered = (n: ParseNode): boolean => {
+  const ownedAtomsCovered = (n: ParseNode, includeLiterals: boolean): boolean => {
     const disc = (n as { Expression?: ParseNode }).Expression;
     const t = disc ? staticType(disc) : null;
     if (!t || mentionsTypeParameter(t)) return false;
     const members = t.Kind === 'union' ? t.Members as TypeRecord[] : [t];
     const owned = (m: TypeRecord) => m.Kind === 'primitive' && ['boolean', 'null', 'undefined'].includes(m.Name as string);
-    if (!members.length || !members.every(owned)) return false;
+    if (!members.length || !members.every((m) => owned(m) || (includeLiterals && m.Kind === 'literal'))) return false;
     const block = (n as { CaseBlock?: { CaseClauses_a?: readonly ParseNode[] | null, CaseClauses_b?: readonly ParseNode[] | null } }).CaseBlock;
     let remaining: TypeRecord | typeof empty = t;
     for (const clause of [...(block?.CaseClauses_a ?? []), ...(block?.CaseClauses_b ?? [])]) {
@@ -19777,7 +19803,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const type = staticType(statement.Expression);
     // A value that a test or a store tells to be `null` or `undefined` is covered by the label for that.
     if (type && valueParts(type).every(isNullish)) return nullishCasesMissing(type, caseLabelsOf(statement)).length === 0;
-    return sealedCasesMissing(statement, type)?.length === 0;
+    return sealedCasesMissing(statement, type)?.length === 0 || ownedAtomsCovered(n, !statement.CaseBlock.DefaultClause);
   };
   /** The parts of a type, where a type parameter stands for its constraint and a refinement for the type that it refines. */
   const valueParts = (type: TypeRecord, seen: ReadonlySet<TypeRecord> = new Set()): readonly TypeRecord[] => partsOf(type).flatMap((part) => {
@@ -20205,14 +20231,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           ? candidate.parent : candidate;
         if (typeObjectTarget(application)) return true;
       }
-      if (candidate.type === 'MemberExpression' && ['bitLength', 'byteLength', 'alignment'].includes(String(memberKey(candidate)))
+      if (candidate.type === 'MemberExpression' && ['bitLength', 'byteLength', 'alignment', 'preferredLanes'].includes(String(memberKey(candidate)))
           && typeObjectTarget(candidate.MemberExpression)) return true;
       if (candidate.type === 'TypeArgumentsExpression' && typeObjectTarget(candidate)) return true;
       if (candidate.type === 'NewExpression' && typeObjectTarget(candidate.MemberExpression)) return true;
       if (candidate.type === 'UpdateExpression') {
         const target = patternExpression(candidate.LeftHandSideExpression ?? candidate.UnaryExpression ?? undefined);
         if (target?.type === 'MemberExpression' && typeObjectTarget(target.MemberExpression)
-            && ['bitLength', 'byteLength', 'alignment'].includes(String(memberKey(target)))) return true;
+            && ['bitLength', 'byteLength', 'alignment', 'preferredLanes'].includes(String(memberKey(target)))) return true;
       }
       if (candidate.type === 'MemberExpression' && candidate.MemberExpression.type === 'IdentifierReference'
           && candidate.MemberExpression.name === 'Reflect' && candidate.IdentifierName?.name === 'construct'
@@ -23988,7 +24014,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   /** Whether a class declares a conversion of one value to it that has a clause. */
   const convertsByClauses = (type: TypeRecord): boolean => (conversionMembers(type)?.body ?? []).some((member) => (
     (member as { WhereClauses?: readonly unknown[] | null }).WhereClauses?.length && entryFormals(member as ParseNode).length === 1
-    && (member.type === 'OperatorDefinition' ? !!member.Type : member.type === 'MethodDefinition' && !member.static && classElementKey(member.ClassElementName) === 'constructor')));
+    && (member.type === 'OperatorDefinition' ? !!member.Type : member.type === 'MethodDefinition' && !member.static && PropName(member) === 'constructor')));
   /** The type that the clauses of a refinement refine themselves, or `null` for a type that is none. */
   const directlyRefined = (t: TypeRecord): Known => (!refinementBaseOf(t) ? null : t.Kind === 'parameterized' ? t.Base : declaredStructureOf(t));
   /** The type of a value, each alternative that a refinement or a test of one leaves read at the type the refinement refines. */
@@ -25515,7 +25541,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    */
   const valueClassFieldTypes = new Map<ParseNode, ReadonlyMap<string, TypeRecord> | null>();
   const copyStoreRoots = new Map<ParseNode, TypeRecord>();
-  /** Question BW, BW2': the exact receiver type at a method call on a binding that holds a copy. */
+  /** The exact receiver type at a method call on a binding that holds a copy. */
   const copyCallRoots = new Map<ParseNode, TypeRecord>();
   const nodeField = <T,>(node: ParseNode | undefined, key: string): T | undefined => (node as unknown as Record<string, T | undefined> | undefined)?.[key];
 
@@ -25987,7 +26013,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   });
 
   /**
-   * Question AJ, AJ2: the class a literal fills at _target_: the class itself,
+   * The class a literal fills at _target_: the class itself,
    * or the one class of a union whose other members are `null` and
    * `undefined`; 'several' for a union of two classes, which names none.
    */
@@ -26000,7 +26026,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return others.length === 1 && classes.length === 1 ? classes[0] : undefined;
   };
   /**
-   * Question AJ, AJ2: a literal passes to the target's element. An object
+   * A literal passes to the target's element. An object
    * literal fills the class _target_ names (`filledClassOf`), and each element
    * of an array literal at an array or tuple type passes to its position's
    * type, so a literal means the same at every depth: a field, an element and
@@ -26047,7 +26073,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return filledAny;
   };
   /**
-   * Question AK, AK2: `JSON.parse.<C>` builds a class as an object literal
+   * `JSON.parse.<C>` builds a class as an object literal
    * converted to it is built, so where the class is one a literal does not
    * fill and it declares no conversion that could take an object, the parse
    * is refused before running, as the literal is. The class is _C_, or the one
@@ -26363,7 +26389,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   /**
-   * Question BW, BW2': whether a call of the method _name_ on a value of the
+   * Whether a call of the method _name_ on a value of the
    * value class _type_ does nothing but store to that value: the method's
    * body reads only its parameters, the bindings it declares and fields of
    * `this`, stores only to fields of `this` and to those bindings, and calls
@@ -27068,7 +27094,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         const user = top.parent;
         if (whole && path.length === 0 && asksOnlyPresence(use)) continue;
-        // Question BW, BW2': a call, as a statement, of a method that does
+        // A call, as a statement, of a method that does
         // nothing but store to the value is a store to the copy.
         const actual = copyCallRoots.get(top);
         if (whole && path.length === 1 && user?.type === 'CallExpression' && (user as ParseNode.CallExpression).CallExpression === top && actual) {
@@ -27795,7 +27821,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
 
   const foldDecimal = (node: ParseNode): Dec | null => foldDecimalConstant(node, constDecimalValue, bitwiseConstantValue);
   /**
-   * Question BK: whether a literal, a named constant or a constant expression
+   * Whether a literal, a named constant or a constant expression
    * is a value of the decimal, rational, binary float or complex type `t`,
    * from the digits its fold writes (literalHeldByDigits); undefined where it
    * does not fold exactly or `t` is another type.
@@ -27898,7 +27924,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       typeCreationMembers(operand, target);
       checkLiteralFill(unparenthesized(operand) as ParseNode.ObjectLiteral, target);
     } else if (target && target.Kind === 'union' && unparenthesized(operand).type === 'ObjectLiteral' && filledClassOf(target) !== undefined) {
-      // Question AJ, AJ2: the one class of a union with `null` or `undefined`
+      // The one class of a union with `null` or `undefined`
       // is filled, and a union of two classes is refused.
       const filled = filledClassOf(target)!;
       if (filled === 'several') {
@@ -27922,7 +27948,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (inner?.type === 'ArrayLiteral') {
         markCreationMembers(operand);
         typeCreationMembers(operand, target);
-        // Question AJ, AJ2: each element passes to its position's type, so an
+        // Each element passes to its position's type, so an
         // object literal element fills its position's class.
         if (checkCreationOperand(operand, target, 0)) return;
       }
@@ -28613,14 +28639,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * Whether a numeric constant expression is one a decimal or a `float128`
    * computes with its own operators: literals and named constants under `+`,
    * `-`, `*`, `/` and `%`, and `**` where _power_. A decimal's power takes an
-   * integer exponent (Question AS), and a fractional one is refused before
+   * integer exponent, and a fractional one is refused before
    * this is asked. A constant of `Math` is a Number and is not one.
    */
   const computesInType = (node: ParseNode | null | undefined, power: boolean, depth = 0): boolean => {
     if (!node || depth > 256) return false;
     const e = node as unknown as Record<string, ParseNode | undefined> & { type: string, name?: string, operator?: string, Imaginary?: boolean };
     const of = (n: ParseNode | null | undefined) => computesInType(n, power, depth + 1);
-    // A bitwise operator or a shift is an integer here (Question BO).
+    // A bitwise operator or a shift is an integer here.
     if (isBitwiseConstantHead(node)) return bitwiseConstantValue(node) !== null;
     switch (e.type) {
       case 'NumericLiteral': return !e.Imaginary;
@@ -28639,7 +28665,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const e = node as unknown as Record<string, ParseNode | undefined> & { type: string };
     const into = (n: ParseNode | null | undefined) => typeConstantOperands(n, type, depth + 1);
     // A bitwise operator or a shift is the integer JavaScript computes for it,
-    // which takes the type as a literal does (Question BO): `(6 | 1) / 2` at a
+    // which takes the type as a literal does: `(6 | 1) / 2` at a
     // `decimal64` is the decimal 7 divided by the decimal 2.
     if (isBitwiseConstantHead(node)) {
       const value = bitwiseConstantValue(node);
@@ -28683,7 +28709,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const literal = source ? integerLiteral(source) : undefined;
     const value = literal === undefined ? foldExactInteger(node, constClosedInitializer) : literal;
     if ((literal !== undefined || value !== null) && !integerContextOperands.has(node)) journalSet(integerContextOperands, node, value);
-    // Question BN: and its exact decimal and fraction, for a decimal, a
+    // And its exact decimal and fraction, for a decimal, a
     // rational or a `float128` the operand meets when it runs.
     if (!exactConstantOperands.has(node)) {
       let decimal = foldDecimal(node);
@@ -28761,8 +28787,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   /**
    * The power in a numeric constant expression whose exponent is no integer,
-   * or null. The operands of a bitwise operator or a shift are Numbers
-   * (Question BO), and are not searched.
+   * or null. Skip the Number operands of bitwise operators and shifts.
    */
   const fractionalPowerIn = (node: ParseNode): ParseNode | null => {
     let found: ParseNode | null = null;
@@ -28776,7 +28801,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return found;
   };
   /**
-   * Question BQ: the remainder in a numeric constant expression, outside the
+   * The remainder in a numeric constant expression, outside the
    * operands of a bitwise operator or a shift, or null. A rational has no
    * remainder (#table-family-operations), and a constant at one is computed
    * by its operators: `const q: rational64 = 7 % 4` was 3, the Number's
@@ -28843,7 +28868,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
   /**
-   * Question BO: the integer a bitwise operator or a shift over numeric
+   * The integer a bitwise operator or a shift over numeric
    * constants computes. A decimal, a rational and a `float128` have none of
    * these operators, so one in a constant at such a type is computed as
    * JavaScript computes it, its operands having no contextual type, and its
@@ -28859,7 +28884,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return value !== null && Number.isInteger(value) ? BigInt(value) : null;
   };
   /**
-   * Question BS: a numeric literal, or a numeric constant, at a union is
+   * A numeric literal, or a numeric constant, at a union is
    * adapted toward the member it fits (#sec-literal-propagation), by the order
    * SelectUnionMember gives a value, and then takes that member as it would
    * there alone. A member that holds the value it denotes exactly comes first,
@@ -28938,7 +28963,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return union;
   };
   /**
-   * Question BJ: a named constant or a constant expression beside a binary
+   * A named constant or a constant expression beside a binary
    * float, or a complex over one, that the type rounds to an infinity: the
    * value refused, or null. A constant bound to a literal is that literal,
    * read from its digits; any other constant is judged by its Number, which
@@ -29030,7 +29055,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return isIntegerValueType(base) ? base as TypeRecord : null;
   };
   /**
-   * Question O, O1: a compile-time numeric constant that is not a literal,
+   * A compile-time numeric constant that is not a literal,
    * read in a test as the literal of its value (#sec-narrowing). It is a
    * constant expression or a name of one, so `x === 200 + 100` is the test
    * `x === 300` is, as `case 200 + 100` already was, and a named constant is
@@ -29102,7 +29127,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
   };
   /**
-   * Question AN, AN1: beside an operand whose type is the `bigint` type, a
+   * Beside an operand whose type is the `bigint` type, a
    * literal or constant operand is the integer it denotes, where it denotes
    * one, and its `/` is an integer division where each of its literals is
    * written as an integer: `b === 3` is `b === 3n`, and `b < 7 / 2` is
@@ -30387,8 +30412,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           out.push(t as TypeRecord);
           return;
         }
-        // An arm that is ITSELF a composite is flattened, not dropped (the
-        // lesson): `({ x } | { y }) | { z }` denotes one three-arm union, and a
+        // Flatten a nested composite: `({ x } | { y }) | { z }` denotes one three-arm union, and a
         // filter that kept only object arms reported `x` as excess. `seen`
         // guards a recursive alias, as the other walks do.
         if (kind === 'union' || kind === 'intersection') {
@@ -30399,7 +30423,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       };
       const unionFreshArms: TypeRecord[] = [];
       if (shape && shape.Kind === 'union') {
-        collectFreshArms(shape, new Set(), unionFreshArms);
+        // A direct unconstrained object arm admits every key, just as
+        // it does on its own. An empty arm inside an intersection does
+        // not cancel the requirements of the other intersected types.
+        const open = shape.Members.some((m) => m.Kind === 'object' && !m.Properties.length
+          && !m.IndexSignatures.length && !m.Call && !m.Construct && !m.ConstructFamilies?.length);
+        if (!open) collectFreshArms(shape, new Set(), unionFreshArms);
       }
       const mergeableArms = intersectionArms.length > 0
         && intersectionArms.every((arm) => arm.Kind === 'object'
@@ -30693,7 +30722,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const text = (node as ParseNode.NumericLiteral).SourceText;
       if (typeof text === 'string') {
         const digits = ParseDecimalDigits(text.replace(/_/g, ''));
-        // Question BM: a power of ten past every width a rational is written
+        // A power of ten past every width a rational is written
         // at, 2**65536, is no part of any of its values, and is refused without
         // being written out: `const q: rational64 = 1e999999999` crashed the
         // host with "Maximum BigInt size exceeded". A `rational.<bigint>` holds
@@ -30769,7 +30798,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         return contextual;
       }
     }
-    // Question BJ, #sec-literalvalueintype: "If _v_ is an infinity and _mv_ is
+    // #sec-literalvalueintype: "If _v_ is an infinity and _mv_ is
     // finite, return ~unrepresentable~". A `float16` or a `float32` shows it in
     // the literal's Number, which the boundary refuses (`const y: float32 =
     // 1e39`); a `float64` does not, its Number being already the infinity, nor
@@ -30992,7 +31021,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // does: `7.5 * 2` is 15. One that is no integer of the type is refused
       // as `3.75` written there is; `let k: uint8 = 7.5 / 2` was a RangeError
       // when the declaration ran. A conversion's operand converts instead.
-      // At `bigint` the value is the expression's exact one (Question AN):
+      // At `bigint` the value is the expression's exact one:
       // `6.0 / 2` is 3n, as it is 3 at a `uint32`, where it was a TypeError
       // beside a `bigint` operand.
       if (foldedBigint && !conversionOperands.has(node)) {
@@ -31022,10 +31051,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
       }
     }
-    // Question AO, AO1: a decimal has neither bitwise operators nor a power
+    // A decimal has neither bitwise operators nor a power
     // with a fractional exponent. A bitwise operator or a shift in a constant
     // is computed as JavaScript computes it, and its integer is taken exactly
-    // by the folds below (`bitwiseConstantValue`, Question BO): `d * (6 | 1)`
+    // by the folds below (`bitwiseConstantValue`): `d * (6 | 1)`
     // is `d * 7`, as `const e: decimal64 = 6 | 1` is 7, and so at a `float128`
     // and at a rational. A power with a fractional exponent has no exact
     // value, and the double's digits would enter the decimal silently, so it
@@ -31097,7 +31126,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // the double sum. Beside an operand nothing converts, so `d * (7 / 2)` was
     // a TypeError and `d === 7 / 2` *false* for a `d` that is 3.5. Here its
     // literals take the type, and the type's own operators compute it.
-    // Question BR: and at a rational where the exact fold declines, which it
+    // And at a rational where the exact fold declines, which it
     // does for a zero divisor, a power past EXACT_FOLD_BITS and a literal past every
     // width: `const q: rational64 = 1e999999999 * 2` and `1 / 0` there were
     // Numbers, refused as Infinity when they ran, `q * (1 / 0)` a TypeError,
@@ -31130,7 +31159,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   // The callee views of an extractor's matcher call (#sec-match-patterns): the
   // call is of the head's `Symbol.customMatcher`, so a class head is not the
-  // callee of a conversion (Question AE) however it participates in types.
+  // callee of a conversion however it participates in types.
   const matcherCallees = new WeakSet<object>();
 
   // Retain creation syntax and typed leaves from the producing position.
@@ -31192,7 +31221,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * operand's type" - so `a <<= b` stores `a << b`, never `b`, and judging the
    * distance against the target refused a valid store. An exponent is a
    * count in the same way, and a literal one is taken as written, so
-   * `a **= 300` stores `a ** 300` (Question AQ). Every
+   * `a **= 300` stores `a ** 300`. Every
    * other arithmetic compound requires same-typed operands, so its right
    * operand is the fact the target is judged by, as before.
    */
@@ -31204,7 +31233,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       && (isIntegerValueType(erasedForJudgment(staticType(a.AssignmentExpression)))
         || writtenIntegerLiteral(a.AssignmentExpression))
       ? compoundBinaryType(a as unknown as ParseNode.AssignmentExpression) : staticTypeIn(a.AssignmentExpression, target)
-        // Question AV: an operator that stores its right operand as it is
+        // An operator that stores its right operand as it is
         // stores an enumerator read too, which no Static Type carries.
         ?? (['=', '||=', '&&=', '??='].includes(a.AssignmentOperator) ? enumeratorReceivedType(a.AssignmentExpression, target) : null));
 
@@ -31390,7 +31419,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return value === null || (value !== undefined && !fitsNumericType(value, base.Name, base.Arguments));
         };
         // A Boolean, *null*, *undefined* and, but for `+`, a String reach the
-        // operator as the Number ToNumeric makes of them (Question AQ), so an
+        // operator as the Number ToNumeric makes of them, so an
         // alternative of one beside a sized numeric type is judged as `number`
         // is: `n * x` for a `uint8` `n` and an `x: boolean | number` cannot run,
         // as neither `n * b` nor `n * m` can. A primitive block may define the
@@ -31419,7 +31448,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         else if (numericOperationUnavailable(operator, lj)) result = true;
         else if (!numeric(rj)) result = false;
         else if (numericOperationUnavailable(operator, rj)) result = true;
-        // A rational's or a decimal's exponent is an integer of any type (Question AS).
+        // A rational's or a decimal's exponent is an integer of any type.
         else if (operator === '**' && (baseName === 'rational' || (!!erasedLeft && decimalWidthOf(erasedLeft) !== undefined))
           && (isIntegerValueType(erasedRight) || ['number', 'bigint'].includes((erasedRight as { Name?: string } | null)?.Name ?? ''))) result = false;
         // A shift's distance and an integer's exponent are counts, which any
@@ -31570,7 +31599,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return true;
   };
   /**
-   * Question AP, AP2: the built-in members of a sealed class over a built-in
+   * The built-in members of a sealed class over a built-in
    * that a store cannot reach on every instance: a member no instance holds
    * as its own writable property, or one an instance holds only where its
    * constructor was given it. `e.name = "E"` and `e.message = "m"` for a typed
@@ -31617,7 +31646,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (let at: ParseNode | undefined = member.parent as ParseNode | undefined; at; at = at.parent as ParseNode | undefined) {
       if (at.type === 'ArrowFunction' || at.type === 'AsyncArrowFunction') continue;
       if (at.type === 'FieldDefinition') return !(at as { static?: boolean }).static;
-      if (at.type === 'MethodDefinition') return classElementKey((at as ParseNode.MethodDefinition).ClassElementName) === 'constructor';
+      if (at.type === 'MethodDefinition') return !at.static && PropName(at) === 'constructor';
       if (FUNCTION_LIKE.test(at.type) || at.type === 'ClassStaticBlock') return false;
     }
     return false;
@@ -31634,7 +31663,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * _named_: not as a field, a method or an accessor of the class or of a base. An index
    * operator answers for every key, so a class that declares one is not among them, and neither
    * is one with a computed name the checker cannot read, which may be the key. A built-in base
-   * the library lists declares what it lists (Question AP, AP2).
+   * the library lists declares what it lists.
    */
   const classesNotDeclaring = (written: Known, named: string | SymbolValue, access?: ParseNode.MemberExpression): TypeRecord[] => {
     const receiver = classWithoutFound(written, named);
@@ -33191,7 +33220,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (contributionAlternatives.has(type)) contributionAlternatives.set(result, contributionAlternatives.get(type)!);
     return result;
   };
-  const memberInference = new Map<ParseNode, Known>();
+  // Only the path through a receiver or a nested operand belongs to the
+  // query. In particular a callback body can be checked under other facts.
+  const chainInference = new Map<ParseNode, Known>();
+  const previousOperand = (node: ParseNode): ParseNode | undefined => {
+    switch (node.type) {
+      case 'MemberExpression': return node.MemberExpression;
+      case 'CallExpression': return node.CallExpression;
+      case 'AdditiveExpression': return node.AdditiveExpression;
+      case 'MultiplicativeExpression': return node.MultiplicativeExpression;
+      case 'CoalesceExpression': return node.CoalesceExpressionHead;
+      case 'NewExpression': return node.Arguments?.length === 1 && node.Arguments[0]?.type === 'NewExpression'
+        ? node.Arguments[0] : undefined;
+      default: return undefined;
+    }
+  };
   const writtenLiteralSignature = (node: FunctionLiteral): boolean => !!node.TypeAnnotation
     || ('ArrowParameters' in node ? node.ArrowParameters : node.FormalParameters).some((p) => !!p.TypeAnnotation);
   // The same initializer can be described under distinct factory, receiver or
@@ -33464,26 +33507,36 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const staticType = (node: ParseNode, atKnownInvocation = false): Known => {
-    if (memberInference.has(node)) return memberInference.get(node)!;
-    // Infer long ordinary dot chains from the receiver outward. The temporary
-    // answers belong to this one query and are discarded before any later
-    // control-flow/context change; there is no syntax-wide type cache.
-    if (node.type === 'MemberExpression' && memberInference.size === 0) {
-      const chain: ParseNode.MemberExpression[] = [];
-      let receiver: ParseNode = node;
-      while (receiver.type === 'MemberExpression' && receiver.IdentifierName && !receiver.Expression) {
-        chain.push(receiver); receiver = receiver.MemberExpression;
-      }
-      if (chain.length >= 64) {
-        try {
-          memberInference.set(receiver, staticType(receiver, atKnownInvocation));
-          for (const member of chain.reverse()) memberInference.set(member, staticType(member, atKnownInvocation));
-          return memberInference.get(node)!;
-        } finally {
-          memberInference.clear();
+    // Inference of a call can ask independently for its callee, receiver
+    // and arguments. Compute a long path once, from the inside out. No
+    // answers survive this query, even when it completes abruptly.
+    if (!atKnownInvocation && !expressionViewTypes.has(node)) {
+      if (chainInference.has(node)) return chainInference.get(node)!;
+      if (!chainInference.size && previousOperand(node)) {
+        const chain: ParseNode[] = [];
+        let part: ParseNode | undefined = node;
+        while (part && !expressionViewTypes.has(part)) {
+          const preceding = previousOperand(part);
+          if (!preceding) break;
+          chain.push(part);
+          part = preceding;
+        }
+        if (chain.length >= 3) {
+          try {
+            for (const step of chain.reverse()) {
+              const result = inferStep(step, false);
+              chainInference.set(step, result);
+            }
+            return chainInference.get(node)!;
+          } finally {
+            chainInference.clear();
+          }
         }
       }
     }
+    return inferStep(node, atKnownInvocation);
+  };
+  const inferStep = (node: ParseNode, atKnownInvocation: boolean): Known => {
     return withPatternScope(node, () => {
       let type = aggregateValue(withPartialStructure(inferStaticType(node, atKnownInvocation)));
       if ((!type || type.Kind === 'any') && (node.type === 'IdentifierReference' || node.type === 'MemberExpression'
@@ -34326,7 +34379,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           }
           anchored ||= elementAnchor;
           for (const type of positions ?? [t]) (tail ?? prefix).push({ type, anchored: elementAnchor });
-          const widened = widen(t);
+          const widened = el.type === 'ConditionalExpression' ? storageType(t) : widen(t);
           if (!members.some((m) => SameType(m, widened))) {
             members.push(widened);
           }
@@ -34377,7 +34430,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
 
       case 'CallExpression': {
-        // Question AE, AE1: a call on a typed class with one argument is the
+        // A call on a typed class with one argument is the
         // conversion `argument := C`, so it has the class's type, as `:=` does.
         const classConversion = classConversionTarget(node);
         if (classConversion) return classConversion === 'deferred' ? null : classConversion;
@@ -34534,7 +34587,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (globalName === 'structuredClone' && !shadowedByProgram(globalName)) {
             const args = (node as { Arguments?: readonly ParseNode[] }).Arguments ?? [];
             const cloned = args[0] ? staticType(args[0]) : null;
-            // The clone is a `T` only where it is one (Question AR, AR2): an
+            // The clone is a `T` only where it is one: an
             // instance of a class that is not typed comes back a plain object,
             // as HTML says, so where the argument's type holds such a class
             // anywhere the call's type is ~any~, and a program that names no
@@ -35606,7 +35659,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         if (target && target.type === 'IdentifierReference' && !application) {
           const targetName = (target as { name: string }).name;
-          // Question AI, AI1: `new` of a type alias of a class constructs the
+          // `new` of a type alias of a class constructs the
           // class, an application of a generic one included.
           const aliased = namedAlias(target) ? calleeClassType(target, null) : null;
           if (aliased) return fromConstructor(aliased);
@@ -36008,6 +36061,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // until it is, a literal operand cannot be judged for disjointness at
         // all.
         const strictOperator = (node as unknown as { operator?: string }).operator;
+        // These operators always produce a scalar Boolean on normal completion.
+        if (strictOperator === 'instanceof' || strictOperator === 'in'
+            || ((strictOperator === '==' || strictOperator === '!=') && operandTypes.some((t) => t && isNullish(t)))) {
+          return makePrimitive('boolean');
+        }
         // #sec-vector-comparisons: a comparison of two vectors "is overloaded
         // on its return type", and "left with no expected type the expression is
         // ambiguous among them and is a type error, so the result's type is
@@ -36207,7 +36265,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           || (t.Kind === 'primitive' && (t.Name === 'vector' || t.Name === 'Composite')))) {
           return null;
         }
-        // Question AM, AM2: a comparison that may dispatch to a vector or to a
+        // A comparison that may dispatch to a vector or to a
         // declared operator has the type of what it dispatches to, which an
         // `any` operand leaves unknown: `a < b` of two vectors is a mask, and a
         // class's `operator==` returns what it declares. So such a comparison is
@@ -36291,12 +36349,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (inner.type === 'MemberExpression') return isNumericConstantExpression(inner) ? n : null;
           if (inner.type !== 'IdentifierReference' || namesParameter(inner)) return null;
           const nm = inner.name;
-          // And one neither fold reads, `const K = 6 | 1` or `const K = 2 **
-          // 0.5`, which is its initializer here as every such constant is
-          // (Question BO): beside a `decimal64` it was a Number the checker let
-          // through and the run time refused, beside an `int64` the `int32` the
-          // shift computes where `a + (1 << 31)` is 2**31, and a power the
-          // inlined spelling refuses ran.
+          // Use the closed initializer even when neither fold handles it.
+          // Otherwise `const K = 6 | 1` or `const K = 2 ** 0.5` can give a
+          // different answer from writing the expression at the use site.
           return constExactValue(nm) !== null || constDecimalValue(nm) !== null || constClosedInitializer(nm) !== null ? n : null;
         };
         // The last expression of a comma is the operand (#sec-contextual-types,
@@ -36416,7 +36471,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // exponent beside it, since `**` is where BigInt has a throw
             // `int.<N>` lacks. Checked-only, as every rule on an existing type.
             // And at an integer type of this proposal, whose negative
-            // exponent throws as BigInt's does (Question AQ): the exponent is
+            // exponent throws as BigInt's does: the exponent is
             // a count, read as written, so the error names it rather than a
             // range it was never meant to fit.
             if (distance !== null && node.type === 'ExponentiationExpression' && distance < 0n) {
@@ -36578,7 +36633,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             };
             // A Boolean, *null*, *undefined* and, except under `+`, a String
             // are the Number ToNumeric makes of them, and the run time refuses
-            // that Number at each lane as it refuses one written (Question AQ).
+            // that Number at each lane as it refuses one written.
             const convertedToNumber = (t: Known): TypeRecord | null => {
               const at = erasedKeepingBrand(t);
               const base = at?.Kind === 'literal' ? (at as { Base?: TypeRecord }).Base : at;
@@ -36662,7 +36717,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             }
           } else if (isBigIntPeer(t) && errors.length === reported
               && (operandParticipates(leftNode) || operandParticipates(rightNode))) {
-            // Question AN: beside a `bigint`, a literal or named constant that
+            // Beside a `bigint`, a literal or named constant that
             // is no integer is refused as it is beside any integer type.
             // JavaScript's mix of a BigInt and a Number in arithmetic is a
             // TypeError every time; code that names no type keeps it.
@@ -36676,7 +36731,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               errors.push(completion.Value as ObjectValue);
             }
           } else if (errors.length === reported && literalOverflowsFloatAt(lit, t)) {
-            // Question BJ: a literal a binary float rounds to an infinity is
+            // A literal a binary float rounds to an infinity is
             // refused here as one an integer cannot hold is, and as `const y:
             // float32 = 1e39` is: `x * 1e39` beside a `float32` was Infinity.
             const completion = CreateTypeDiagnostic('rt-numeric-range', lit, diagnosticPhase, '$1 is not in the range of $2', Value(LiteralOperandText(lit, outerNegative)), Value(displayType(t))) as ThrowCompletion;
@@ -36697,11 +36752,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (leftLeafLiterals.length > 0 && reportProducedMismatch(leftNode, rightT, node, token, false)) return neverType;
         }
         // A count or an exponent known before running to hold no integer cannot
-        // be one (Question AU): `d ** 2.5` and `q ** 0.5` at a decimal or a
+        // be one: `d ** 2.5` and `q ** 0.5` at a decimal or a
         // rational base, `n ** 0.5` and `n << 0.5` at an integer one. The
         // message names the count, where a range it was never meant to fit was
         // named before, and the run time refuses the same value with a
-        // *RangeError* (Question AY). Judged before the literal is adopted, so
+        // *RangeError*. Judged before the literal is adopted, so
         // the left operand's range is not reported as well.
         if (lv && rightLit && token && ['<<', '>>', '>>>', '**'].includes(token)) {
           const base = erasedForJudgment(lv);
@@ -36743,7 +36798,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // exponent: `**` takes an integer exponent, not a rational.
             || (base.Kind === 'primitive' && base.Name === 'rational' && token !== '**')) adopt(rightLit, lv);
           else {
-            // Question BJ: a complex takes a real literal as its real
+            // A complex takes a real literal as its real
             // component, and one the component rounds to an infinity is no
             // value of it: `c * 1e39` beside a `complex64` was Infinity+0i.
             const refused = literalOverflowsFloatAt(rightLit, base) ? LiteralOperandText(rightLit) : constantOverflowsFloat(rightLit, base);
@@ -36759,8 +36814,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // propagates" - so `r + 0.5` is `r + 1/2`; it was left a Number,
             // and a rational with a Number operand is a TypeError. Here the
             // literal is the left operand, so in `2 ** q` it is the BASE, and
-            // a rational base takes it as a `uint8` or a decimal base does
-            // (Question BG): the exponent is the rational, judged as a count
+            // a rational base takes it as a `uint8` or a decimal base does.
+            // The exponent is the rational, judged as a count
             // when the power runs. Excluding `**` here made `2 ** q` a
             // TypeError where `rational64(2) ** q` was 8.
             || (base.Kind === 'primitive' && base.Name === 'rational')) adopt(leftLit, rv);
@@ -36771,7 +36826,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return rv;
         }
         // Rational exponentiation takes an integer exponent, not a rational,
-        // and so does a decimal's (Question AS): `d ** k` for an `int32` `k`.
+        // and so does a decimal's: `d ** k` for an `int32` `k`.
         if (token === '**' && erasedForJudgment(lv)?.Kind === 'primitive'
           && ((erasedForJudgment(lv) as { Name?: string }).Name === 'rational' || decimalWidthOf(erasedForJudgment(lv) as TypeRecord) !== undefined)
           && rv?.Kind === 'primitive' && ['int', 'uint', 'number', 'bigint'].includes(rv.Name)) return lv;
@@ -36822,7 +36877,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // A shift's distance is a count taken as written, not a value mixed
           // into the left operand: any integer type gives it, and the result
           // has the left operand's type, as at run time. An exponent is a
-          // count in the same way (Question AQ): `n ** k` for a `uint8` `n`
+          // count in the same way: `n ** k` for a `uint8` `n`
           // and an `int8` `k` ran and was refused here.
           if (token === '<<' || token === '>>' || token === '>>>' || token === '**') {
             const integer = (t: Known | undefined) => t?.Kind === 'primitive'
@@ -38292,7 +38347,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           || ((memberType as TypeRecord).Kind !== 'object' && IsAssignable(memberType as TypeRecord, wantedMember))
           || entersThroughBase(memberType, wantedMember) && isWrittenValue(prop.AssignmentExpression))
         ? wantedMember
-        : widen(memberType) as TypeRecord;
+        : prop.AssignmentExpression?.type === 'ConditionalExpression' ? storageType(memberType) : widen(memberType);
       // `readonly` is SET, not left absent. A Property Type Record has a
       // [[Readonly]] field (#sec-types-and-type-objects), and `relations.mts`'s exact-match
       // arm compares it with `===` - so a record omitting it would carry
@@ -38546,6 +38601,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return null;
   };
 
+  // #sec-narrowing. Structural objects can be callable. Neither callable
+  // objects nor ordinary instances can have a primitive tag. Keep a genuinely
+  // open parameter distinct from this two-tag domain.
+  const possibleTags = (type: TypeRecord): readonly string[] | null => {
+    const fixed = typeofTagOfType(type);
+    if (fixed !== null) return [fixed];
+    if (type.Kind === 'object' || (type.Kind === 'primitive' && type.Name === 'object')
+        || (type.Kind === 'nominal' && (isClassNominal(type) || type.Declaration?.type === 'InterfaceDeclaration')
+          && !refinementBaseOf(type))) return ['object', 'function'];
+    return null;
+  };
+  const tagsOfMembers = (members: readonly TypeRecord[]): string[] | null => {
+    const tags = new Set<string>();
+    for (const member of members) {
+      const possible = possibleTags(member);
+      if (!possible) return null;
+      for (const tag of possible) tags.add(tag);
+    }
+    return [...tags];
+  };
   const typeofStringToType = (s: string): TypeRecord | null => {
     switch (s) {
       case 'string': return makePrimitive('string');
@@ -38953,7 +39028,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       if (!['uint', 'int', 'float16', 'float32', 'float64'].includes(d.Name)) return undefined;
       // A `float64` holds the Number a literal it rounds to an infinity
-      // evaluates to, and not the literal (Question BJ).
+      // evaluates to, and not the literal.
       if (d.Name === 'float64' && digitsHeldAt(against, d) === false) continue;
       const integer = integerTestValue(against, d);
       if (integer !== undefined) {
@@ -39527,6 +39602,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const target = (read as ParseNode.IdentifierReference).name;
       const declaration = ResolveBindingDeclaration(read, target);
       if (!declaration || (declaration.kind !== 'let' && declaration.kind !== 'var' && declaration.kind !== 'const')) return null;
+      // Counter discovery precedes the walk of the loop. Resolve the
+      // actual binding, including shadowing, and read the same iteration
+      // contribution the loop will use. Do not infer the iterable from
+      // this comparison or project an element through a pattern.
+      if (declaration.node.type === 'ForDeclaration') {
+        const head = declaration.node.ForBinding;
+        if (head.BindingIdentifier?.name !== target || head.Ref) return null;
+        if (head.TypeAnnotation) return resolveType(head.TypeAnnotation.Type);
+        const loop = declaration.node.parent;
+        if (loop?.type !== 'ForOfStatement' || declaration.kind !== 'const') return null;
+        const source = patternExpression(loop.AssignmentExpression);
+        if (source?.type !== 'IdentifierReference' || source.name === name) return null;
+        const iterable = lookupDeclared(source.name);
+        if (iterable?.Kind !== 'array') return null;
+        const origin = ResolveBindingDeclaration(source, source.name);
+        // The same spelling in an inner block may name a different source.
+        const outer = ResolveBindingDeclaration(n, source.name);
+        if (!origin || origin.node !== outer?.node) return null;
+        return iteratedElementType(source, iterable);
+      }
       const list = (declaration.node as { BindingList?: readonly ParseNode[], VariableDeclarationList?: readonly ParseNode[] });
       const candidates = list.BindingList ?? list.VariableDeclarationList ?? [declaration.node];
       const found = candidates.find((b) => (b as { BindingIdentifier?: { name?: string } | null }).BindingIdentifier?.name === target) as
@@ -39551,7 +39646,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const errorMark = errors.length;
     speculate(() => {
       for (const operand of operands) {
-        const known = staticType(operand);
+        const read = unparenthesized(operand);
+        const loopBinding = read.type === 'IdentifierReference' && ResolveBindingDeclaration(read, read.name)?.node.type === 'ForDeclaration';
+        const known = loopBinding ? declaredBindingType(read) : staticType(operand);
         const type = deciding(operand, (known && known.Kind !== 'any' ? known : null) ?? declaredCallResult(operand) ?? declaredBindingType(operand));
         if (type && !decided.some((d) => SameType(d, type))) decided.push(type);
       }
@@ -39617,7 +39714,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         };
         continue;
       }
-      // Question AN, AN1: beside a `bigint`, a constant that denotes an integer
+      // Beside a `bigint`, a constant that denotes an integer
       // is that integer, so `Object.is(b, 3)` tests for 3n.
       const bigIntAdopted = bigIntOperandValue(constant, source, argument);
       if (bigIntAdopted !== null) {
@@ -39781,7 +39878,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   /**
-   * Question AV: the type a read of a declared enumerator is judged at where a
+   * The type a read of a declared enumerator is judged at where a
    * declared type receives it: an annotated binding's, a parameter's or a
    * field's initializer, an argument for a typed parameter, a returned or a
    * yielded value, a value stored by `=` or a logical assignment, and an
@@ -39803,7 +39900,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       || ((t.Kind === 'union' || t.Kind === 'intersection') && t.Members.some(refined));
     if (refined(target)) return null;
     const core = patternExpression(node);
-    // Question BF: an arm of a conditional is received as the conditional is,
+    // An arm of a conditional is received as the conditional is,
     // so `const b: boolean = c ? E.A : true` is judged as `c ? e : true` is
     // for an `e: E`: each arm typed under the test, as the conditional's own
     // type is (conditionalArmTypes), the enumerator read at the reading
@@ -40019,7 +40116,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (fact.unproved) return;
     if (!afterTypeEvaluation && fact.type?.Kind === 'parameterized') journalMembership(deferredGuardChecks, root, true);
     const { source } = branchTypes(fact);
-    if (source.Kind === 'any') return;
+    if (source.Kind === 'any' && !fact.invalidTypeofTag) return;
     if (scalarFactExcluded(fact)) {
       pushImpossibleTest(excludedByFact(fact).negated ? 'never-fails' : 'never-succeeds', fact.display ?? displayType(fact.type), site);
       return;
@@ -40170,8 +40267,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const written = staticType(operand);
     const t = written && written.Kind !== 'any' ? judgedType(proofDomain(narrowableName(operand) ?? NON_PATH, written)) : null;
     if (!t) return null;
-    const tags = (t.Kind === 'union' ? t.Members as TypeRecord[] : [t]).map((m) => typeofTagOfType(m));
-    return tags.every((tag) => tag !== null) ? [...new Set(tags as string[])] : null;
+    return tagsOfMembers(partsOf(t));
   };
   const allTypeofTags = ['undefined', 'object', 'boolean', 'number', 'bigint', 'string', 'symbol', 'function'];
   // #table-static-type-base: `typeof v` has the literal type of each tag its
@@ -40201,8 +40297,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (name === null || !source || source.Kind === 'any' || !dataValuePlace(x) || !dataValuePlace(y)) continue;
         const members = partsOf(unrefinedValue(proofDomain(name, source)));
         const yes = unionOf(members.filter((member) => {
-          const tag = typeofTagOfType(member);
-          return tag === null || tags.includes(tag);
+          const possible = possibleTags(member);
+          return !possible || possible.some((tag) => tags.includes(tag));
         }));
         const no = unionOf(members.filter((member) => tags.length !== 1 || typeofTagOfType(member) !== tags[0]));
         facts.push({ name, type: source, subjectType: source, negated,
@@ -40283,7 +40379,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return text && typeof text.stringValue === 'function' ? text.stringValue() : null;
   };
   const constantNumber = (node: ParseNode, against: Known = null): number | null => {
-    // Question O, O1: compared with an operand of a known type, a constant
+    // Compared with an operand of a known type, a constant
     // that is not a literal is the value the comparison reads, and a named
     // constant is its value as if written in place.
     if (against) {
@@ -40853,6 +40949,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       // true branch, which is what union subtraction can represent.
       if (ie.Type) {
         const written = isOperandType(ie);
+        // Membership tests the representation. Only typeof groups an
+        // ECMAScript Number with the fixed numeric domains.
+        if (written?.Kind === 'primitive' && isNumericValueType(written)) {
+          const from = testedType(ie.Expression);
+          if (from?.Kind === 'union' && from.Members.every((m) => m.Kind === 'primitive' && isNumericValueType(m))) {
+            const whenTrue = unionOf(from.Members.filter((m) => SameType(m, written)));
+            const whenFalse = unionOf(from.Members.filter((m) => !SameType(m, written)));
+            return { name: subject, type: written, patternSubject: ie.Expression, subjectType: from, negated, branches: { whenTrue, whenFalse } };
+          }
+        }
         return written ? { name: subject, type: written, patternSubject: ie.Expression, subjectType: testedType(ie.Expression), negated } : undefined;
       }
       if (!ie.Pattern) {
@@ -41001,8 +41107,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // whose `typeof` is k", and `typeof` reports "number" for every
           // numeric type. A tag no value has narrows to nothing, and a tag every
           // value of the subject has cannot fail (#sec-narrowfrom).
-          if (!['undefined', 'object', 'boolean', 'number', 'bigint', 'string', 'symbol', 'function'].includes(tag)) {
-            return { name: operandName, type: makePrimitive('undefined'), subjectType: operandType, negated: writtenNegated, verdict: writtenNegated ? 'never-fails' as const : 'never-succeeds' as const, display };
+          if (!allTypeofTags.includes(tag)) {
+            return { name: operandName, type: makePrimitive('undefined'), subjectType: operandType, invalidTypeofTag: true, negated: writtenNegated, verdict: writtenNegated ? 'never-fails' as const : 'never-succeeds' as const, display };
           }
           const current = (operandName !== NON_PATH ? lookup(operandName) : null) ?? operandType;
           // #sec-type-parameters: a bounded parameter is judged by its bound.
@@ -41013,8 +41119,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // Where every member's tag is fixed and none is _k_, the test can
           // never succeed.
           if (current && tagged && tagged.Kind !== 'any') {
-            const tags = (tagged.Kind === 'union' ? tagged.Members as TypeRecord[] : [tagged]).map((m) => typeofTagOfType(m));
-            if (tags.length && tags.every((known) => known !== null) && !tags.includes(tag)) {
+            const tags = tagsOfMembers(partsOf(tagged));
+            if (tags?.length && !tags.includes(tag)) {
               return { name: operandName, type: current, subjectType: operandType, negated: writtenNegated, verdict: writtenNegated ? 'never-fails' as const : 'never-succeeds' as const, display };
             }
           }
@@ -41031,13 +41137,21 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // every numeric type, not only `number`, in both branches.
           if (operandName !== null && tagged?.Kind === 'union') {
             const tags = tagged.Members.map((m) => typeofTagOfType(m as TypeRecord));
-            if (tags.some((x) => x === null) && tags.some((x) => x !== null && (x !== tag || (tag === 'function' && mentionsTypeParameter(tagged))))) {
-              // A member with no certain tag stays in both branches. The others are sorted.
-              const side = (keep: (known: string | null) => boolean): TypeRecord | typeof empty => {
-                const left = tagged.Members.filter((_, i) => keep(tags[i]));
+            if (tags.some((x) => x === null)) {
+              const side = (keep: (member: TypeRecord) => boolean): TypeRecord | typeof empty => {
+                const left = tagged.Members.filter(keep);
                 return left.length ? unionOf(left as TypeRecord[]) as TypeRecord : empty;
               };
-              return { name: operandName, type: current!, subjectType: operandType, negated: writtenNegated, branches: { whenTrue: side((known) => known === null || known === tag), whenFalse: side((known) => known !== tag) } };
+              const matching = side((member) => possibleTags(member)?.includes(tag) ?? true);
+              // An open parameter can still supply the tested scalar. Refine
+              // that read after removing the members with incompatible tags.
+              // The number tag spans several domains, object includes null,
+              // and function supplies no particular call signature.
+              const scalar = tag !== 'number' && tag !== 'object' ? typeofStringToType(tag) : null;
+              const whenTrue = matching !== empty && scalar && partsOf(matching).some((member) => member.Kind === 'parameter')
+                ? narrowToTested(matching, scalar) : matching;
+              const whenFalse = side((member) => typeofTagOfType(member) !== tag);
+              return { name: operandName, type: current!, subjectType: operandType, negated: writtenNegated, branches: { whenTrue, whenFalse } };
             }
             if (tags.every((x) => x !== null)) {
               const matching = tagged.Members.filter((_, i) => tags[i] === tag);
@@ -41064,7 +41178,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // together.
         const name = subjectOf(subject);
         // Two literals compared with each other are a constant expression, not
-        // a test of a value, and so are two constants (Question O, O1).
+        // a test of a value, and so are two constants.
         if (name === null || (name === NON_PATH && (isLiteralOperand(subject) || constantOperandCore(subject)))) {
           return undefined;
         }
@@ -41093,7 +41207,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const held = (name !== NON_PATH ? lookup(name) : null) ?? staticType(subject);
         const source = held && unrefinedValue(held);
         const named = singleValueOperandType(against, source);
-        // Question O, O1: a constant expression, or a name of one, is the
+        // A constant expression, or a name of one, is the
         // literal of its value here, as it is as a `case` label: `x === 200 +
         // 100` over a `uint8` is the test `x === 300` is, and can never
         // succeed. It was taken for no literal at all, so the `if` missed what
@@ -41153,7 +41267,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               return { name, type: lit as TypeRecord, subjectType: staticType(subject), negated: sense,
                 verdict: zero[0] !== sense ? 'never-fails' : 'never-succeeds', display: LiteralOperandText(against) };
             }
-            // Question BK: a literal the type cannot hold is equal to none of
+            // A literal the type cannot hold is equal to none of
             // its values, so the test can never succeed, as `x === 300` for a
             // `uint8` cannot; `if (d === 1e400)` was refused as out of range,
             // and over a `float128` it was a branch never taken.
@@ -41177,7 +41291,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             lit = left.length > 0 ? unionOf(left) as TypeRecord : read;
           }
           // A `float64` holds the Number a literal it rounds to an infinity
-          // evaluates to, and not the literal (Question BJ). A constant is
+          // evaluates to, and not the literal. A constant is
           // judged by its digits at every binary float, as a `case` label is,
           // and named by what it writes.
           if (lit?.Kind === 'literal' && lit.Value instanceof NumberValue && numericSource?.Kind === 'primitive'
@@ -41204,7 +41318,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             shown = displayType(lit);
             lit = { ...lit, Base: numericSource, Value: new TypedNumberValue(roundedInto(R(lit.Value), numericSource), numericSource as never) };
           }
-          // Question AN, AN1: beside a `bigint`, a literal that denotes an
+          // Beside a `bigint`, a literal that denotes an
           // integer is that integer, so `b === 3` tests for 3n.
           const bigIntAdopted = lit?.Kind === 'literal' && lit.Value instanceof NumberValue ? bigIntOperandValue(against, source, subject) : null;
           if (bigIntAdopted !== null) lit = bigIntLiteralType(bigIntAdopted);
@@ -42908,8 +43022,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const result = visitOptionalResult(producer.node, visit);
     if (producer.tagged) {
       const members = result.type?.Kind === 'union' ? result.type.Members : result.type ? [result.type] : [];
-      const tags = members.map(typeofTagOfType);
-      result.type = unionOf((tags.length && tags.every((tag) => tag !== null) ? tags : allTypeofTags)
+      const tags = tagsOfMembers(members);
+      result.type = unionOf((tags?.length ? tags : allTypeofTags)
         .map((tag) => ({ Kind: 'literal', Value: Value(tag!), Base: makePrimitive('string') }) as TypeRecord)) as Known;
       result.skippedType = { Kind: 'literal', Value: Value('undefined'), Base: makePrimitive('string') } as TypeRecord;
     }
@@ -47281,7 +47395,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (numeric !== null && positionType) {
           const at = narrowedBase ?? (integerOf ? makePrimitive('bigint') : positionType);
           // A rational and a complex take a literal as the other numeric types
-          // do (Question BA), and the run time converts it from its digits.
+          // do, and the run time converts it from its digits.
           const numericTypes = (at.Kind === 'union' ? at.Members : [at])
             .filter((type) => type.Kind === 'primitive' && isNumericOperandName(type.Name));
           if (numericTypes.length === 1) {
@@ -52128,7 +52242,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
   /**
    * Whether _type_ names, at any depth, an instance of a class that is not
-   * typed: a structured clone of one is a plain object (Question AR, AR2).
+   * typed: a structured clone of one is a plain object.
    * A class over a built-in that is not typed clones to the built-in, and
    * also loses its class.
    */
@@ -52160,7 +52274,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return undefined;
   };
   /**
-   * Question AE, direction AE1: a call on a TYPED class with one argument is the
+   * A call on a TYPED class with one argument is the
    * explicit conversion of the argument to the class. The spec writes "An
    * explicit conversion is written as a call on the type, `uint8(v)`, or with
    * the conversion operator after the value, `v := uint8`. The two are the same
@@ -52180,11 +52294,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
    * on its own name, whose constructor is the family's; an application of it
    * names one class, and is (_applied_).
    *
-   * Question AI, AI1: every spelling of the class converts as its name does: a
+   * Every spelling of the class converts as its name does: a
    * value alias, a type alias, an application of a generic class and an alias
    * of one, and an optional call (`classConversionCall`).
    *
-   * Question BV, BV2: and a class is called as a type is wherever its call
+   * And a class is called as a type is wherever its call
    * without `new` is refused, which is wherever it participates through its
    * typed members, declared operators, type parameters, class modifiers or
    * implemented interfaces (#sec-function-types), its own or a base's, a typed
@@ -52237,7 +52351,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   const classConversionTarget = (call: ParseNode, fact?: InvocationFact | null): TypeRecord | 'deferred' | undefined => {
     const callee = classConversionCallee(call);
     if (!callee || matcherCallees.has(callee)) return undefined;
-    // A type alias names its class as an annotation does (Question AI, AI1).
+    // A type alias names its class as an annotation does.
     // An optional chain's callee is a typed view of the expression it wraps.
     let node = patternExpression(callee);
     while (node?.type === 'ParenthesizedExpression') node = patternExpression((node as unknown as { Expression: ParseNode }).Expression);
@@ -52276,7 +52390,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   /**
    * The invocation fact of a callee that names a class through an import, a
    * namespace member or a type alias, which `invocationFact` does not follow
-   * (Question AI, AI1: every spelling of a class behaves alike). A call on one
+   * (every spelling of a class behaves alike). A call on one
    * was judged only when it ran: `V()`, `V(1, 2)` and `V({ x: "s" })` for an
    * imported `V`, `m.V()` through a namespace, and `W()` and `W(1, 2)` for
    * `type W = V`, where the same calls on `V` itself are refused before
@@ -52394,7 +52508,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // #sec-arithmetic-never-promotes: Boolean, nullish and String
         // ToNumeric outcomes are ordinary Numbers, not values of the sized
         // peer's type, so `n * s` for a `uint8` `n` and a `string` `s` is the
-        // TypeError `n * m` is for a Number `m` (Question AQ). `+` concatenates
+        // TypeError `n * m` is for a Number `m`. `+` concatenates
         // a String instead, and literal adoption has its own rule. A primitive
         // block can supply the operation instead of this built-in path.
         const ordinaryNumber = (name: string | null): boolean => name !== null
@@ -53330,6 +53444,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const pattern = formal as PatternNode;
       if (!pattern.BindingPattern) return;
       const entries = mapped.certainEntries.filter((entry) => entry.slot === index);
+      // A decorator receives the context at invocation. It is absent
+      // from the written list but does not destructure undefined.
+      if (decoratorCalls.has(call) && index === signature.Parameters.length - 1
+          && !signature.Parameters[index]?.Rest && !entries.length) return;
       if (formal.type === 'BindingRestElement') {
         if (mapped.spread) return;
         const list = { type: 'ArrayLiteral', ElementList: entries.map((entry) => entry.node), parent: site } as unknown as ParseNode.ArrayLiteral;
@@ -55606,12 +55724,26 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const dependentInputs = callee.Signatures.some((s) => s.TypeParameters?.length
         && s.Parameters.some((p) => p.Type.Kind !== 'parameter' && mentionsTypeParameter(p.Type)));
       const sources = namedItems?.map((item) => item.value) ?? supplied;
+      // A concrete implementation and its abstract declarations publish
+      // one positional input contract when every view agrees. Preserve
+      // separate views for distinct names, defaults or parameter types.
+      if (checkedAbstractGroup && !namedItems && supplied.some((a) => a.type === 'ArrayLiteral' || a.type === 'ObjectLiteral')
+          && !supplied.some((a) => a.type === 'AssignmentRestElement')) {
+        const bodies = callee.Signatures.filter((s) => !fixedAbstractMethod(s));
+        const body = bodies[0];
+        if (bodies.length === 1 && body.Parameters.length === supplied.length
+            && callee.Signatures.every((s) => !s.TypeParameters?.length && sameParameterTypes(s, body)
+              && s.Parameters.every((p) => !p.Ref && !p.Rest && !p.Optional && p.Initial === undefined)
+              && (s === body || body[ImplementedAbstractMethods]?.includes(fixedAbstractMethod(s)!)))) return body;
+      }
       const sourceTypes = sources.map((a) => {
         const t = callSourceType(a);
         if ((namedItems || checkedAbstractGroup || dependentInputs) && mentionsTypeParameter(t)) return null;
         return t;
       });
       const inputs = sources.map((source) => numericCallInput(commaFinalOperand(source)));
+      // A singleton can establish its own overload without changing the
+      // type used to rank ordinary parameters or localize a failed call.
       const argTypes = sourceTypes.map((t) => t?.Kind === 'literal' ? t.Base : t);
       const erased = argTypes.some((t) => t?.Kind === 'any' || (t?.Kind === 'reference' && t.Target.Kind === 'any'));
       // A fixed read stays fixed even at a fallback. When a selection
@@ -55741,6 +55873,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           candidates, types, context,
           undefined, undefined, namedItems, {
             admits: numericArgumentAdmits, literalAt, singletonAt, erased,
+            established: (i, target) => target.Kind === 'literal' && sourceTypes[i]?.Kind === 'literal' && SameType(sourceTypes[i]!, target),
             compositeAt: (i) => sources[i] && compositeInput(sources[i]),
           },
           (i, target) => {
@@ -56324,7 +56457,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (!evidence?.results?.length) checkedCallSignatures.set(c, sig as SignatureRecord);
       const chosen = sig;
       let effectiveBindings: ReadonlyMap<string, TypeRecord> | undefined;
-      const mapped = mapCallArguments(chosen.Parameters, supplied);
+      // A positional rest immediately before a fixed decorator context
+      // collects the written tail. Reserve the implicit context before
+      // assigning positions, including when the tail is empty.
+      const contextAfterRest = decoratorCalls.has(c) && chosen.Parameters.at(-2)?.Rest
+        && !chosen.Parameters.at(-1)?.Rest && supplied.every((arg) => arg.type !== 'NamedArgument' && arg.type !== 'AssignmentRestElement');
+      const mapped = mapCallArguments(contextAfterRest ? chosen.Parameters.slice(0, -1) : chosen.Parameters, supplied);
+      if (contextAfterRest) mapped.counts.push(0);
       if (chosen.IteratorFlattening) {
         const callback = mapped.certainEntries.find((entry) => entry.slot === 0)?.node;
         if (callback) checkFlatteningCallback(n, chosen, callback);
@@ -57105,7 +57244,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const denoted = establishedTypeObjectTarget(node);
     if (denoted && !mentionsTypeParameter(denoted) && denoted.Kind !== 'any') {
       // An array type constructs, as `new ([4].<uint8>)()` does, and an alias
-      // names it as it names a class (Question AI, AI1): `new A4()` for
+      // names it as it names a class: `new A4()` for
       // `type A4 = [4].<uint8>` was "this typed function is not a constructor".
       return { callable: true, constructible: denoted.Kind === 'array', typed: true };
     }
@@ -57675,8 +57814,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       //
       // Only the MESSAGE changes. Whether the call is refused is decided above
       // and is unchanged, so every case refused before is refused now.
-      // A typed class converts the one argument of a call on it (Question AE,
-      // AE1), so a call with none or several says that it is constructed with
+      // A typed class converts the one argument of a call on it, so a call with none or several says that it is constructed with
       // `new` and converts one value.
       const message = construct
         ? 'this typed function is not a constructor'
@@ -57791,7 +57929,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const call = { type: 'CallExpression', parent: chain, location: chain.location, CallExpression: view.expression, Arguments: chain.Arguments } as ParseNode.CallExpression;
         const neverReturns = !unreachable && establishedNeverCall(call);
         if (visit) {
-          // Question AI, AI1: an optional call on a typed class with one
+          // An optional call on a typed class with one
           // argument converts it, as the call does, and as `uint8?.(x)` does.
           const classConversion = unreachable ? undefined : classConversionTarget(call, invocation);
           if (classConversion) {
@@ -58578,7 +58716,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const t = raw ? erasedKeepingBrand(UnderlyingOf(raw)) : raw;
       const base = t?.Kind === 'parameterized' ? t.Base : t;
       if (!isIntegerValueType(base)) {
-        // Question BJ: a binary float holds every literal it does not round to
+        // A binary float holds every literal it does not round to
         // an infinity. A `float128` is judged where the comparison takes the
         // literal (adoptComparisonLiteral), and a complex has no order.
         const unheld = base && BinaryFloatWidthOf(base) !== 128 ? literals.find((lit) => literalOverflowsFloatAt(lit, base as TypeRecord)) : undefined;
@@ -59222,9 +59360,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       return;
     }
     if (!Array.isArray(node)) recordConstantUse(node as ParseNode);
-    // And a bitwise operator or a shift, which an integer reads from its
-    // Number and a decimal, a rational and a `float128` from its record
-    // (Question BO).
+    // For bitwise operators and shifts, integer contexts use the Number
+    // result. Decimal, rational and float128 contexts use the recorded value.
     if (!Array.isArray(node) && (['AdditiveExpression', 'MultiplicativeExpression', 'ExponentiationExpression'].includes((node as ParseNode).type)
         || isBitwiseConstantHead(node as ParseNode))
         && isNumericConstantExpression(node as ParseNode)) {
@@ -60108,11 +60245,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // case for every atom, the base included where it is instantiable,
           // can never be taken.
           reportType('rt-unreachable-default', (node as ParseNode), 'every case of $1 is covered, so the default can never be taken', Value(displayType(staticType(expression) as TypeRecord)));
-        } else if ((n.CaseBlock as { DefaultClause?: ParseNode | null }).DefaultClause && byProof(() => ownedAtomsCovered(n))) {
-          // #sec-narrowfrom: `boolean`, `null` and `undefined` are closed sets the
-          // language owns, so a `default` past labels for all of them can never
-          // be taken. A written union of literal types stays outside.
-          reportType('rt-unreachable-default', (node as ParseNode), 'every case of $1 is covered, so the default can never be taken', Value(displayType(staticType(expression) as TypeRecord)));
         }
         // Whether a label can match is judged by what is proved of the discriminant.
         const resumeFacts = setUnprovedAside();
@@ -60182,13 +60314,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             tested.push(tag);
             if (!left || left.Kind === 'any' || mentionsTypeParameter(left)) continue;
             const members = left.Kind === 'union' ? left.Members as TypeRecord[] : [left];
-            const tags = members.map((member) => typeofTagOfType(member));
-            if (tags.some((t) => t === null)) continue;
+            const tags = tagsOfMembers(members);
+            if (!tags) continue;
             if (!tags.includes(tag)) {
               pushImpossibleTest('never-succeeds', display, (node as ParseNode));
               continue;
             }
-            const rest = members.filter((_, i) => tags[i] !== tag);
+            const rest = members.filter((member) => typeofTagOfType(member) !== tag);
             left = rest.length ? CanonicalizeType({ Kind: 'union', Members: rest }) : neverType;
           }
         }
@@ -60213,7 +60345,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           ];
           for (const clause of literalClauses) {
             const label = (clause as { Expression?: ParseNode }).Expression;
-            // Question AN, AN1: beside a `bigint`, a label that denotes an
+            // Beside a `bigint`, a label that denotes an
             // integer is that integer, as in the `v === e` row it is.
             if (label) recordBigIntBeside(label, subject, expression);
             const adopted = label ? bigIntOperandValue(label, subject, expression) : null;
@@ -60262,7 +60394,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 if (decimalWidth !== undefined) continue;
               }
             }
-            // Question AN, AN1: beside a `bigint`, a label that denotes an
+            // Beside a `bigint`, a label that denotes an
             // integer is that integer, so `case 3:` is `case 3n:` and is judged
             // as that label is below.
             recordBigIntBeside(label, subject as Known, expression);
@@ -60299,7 +60431,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 continue;
               }
               // And over a decimal, a rational, a binary float or a complex,
-              // by the exact value it folds to (Question BK): `case 1e400 * 1`
+              // by the exact value it folds to: `case 1e400 * 1`
               // over a `decimal64` took no case silently.
               if (!peer && subject && subject.Kind !== 'union' && isNumericConstantExpression(label)
                   && digitsHeldAt(label, subject as TypeRecord) === false) {
@@ -60374,7 +60506,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // A decimal discriminant holds the label at the exact value its
             // source text denotes, its exponent included (#sec-literalvalueintype),
             // so `case 1.0` over a `decimal128` is judged by that value.
-            // Question BK: so does a rational, a binary float and a complex,
+            // So does a rational, a binary float and a complex,
             // and a label none of them holds can never succeed, as one an
             // integer cannot hold: `case 1e30` over a `rational64` took no
             // case silently, and a label is named by what it writes, where
@@ -61086,7 +61218,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           else if (isNarrowedName(name)) weaken(name);
         }
         checkTypedParseTarget(n as ParseNode.CallExpression);
-        // Question AE, AE1: a call on a typed class with one argument is the
+        // A call on a typed class with one argument is the
         // explicit conversion `argument := C` (#sec-explicit-conversion), so its
         // argument is checked as the operand of `:=` is, and the call is not
         // refused as an invocation of a class constructor without `new`.
@@ -61191,10 +61323,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               && argNodes.length !== laneCount && argNodes.length !== 1) {
             reportType('rt-vector-argument', n as ParseNode, '$1 lanes were supplied where $2 are wanted, or one value to fill every lane', Value(String(argNodes.length)), Value(String(laneCount)));
           }
-          // A conversion takes the values its type's conversion takes
-          // (Question AT): one for a numeric type, and one or two for a
-          // rational, its numerator and denominator, and for a complex, its
-          // real and imaginary parts; a vector's count is judged above. A
+          // A numeric conversion takes one value. Rational and complex
+          // conversions can also take a denominator or an imaginary part,
+          // respectively. A vector's count is checked above. A
           // call with more dropped the rest in silence, `uint8(a, b)` being
           // `uint8(a)`, where the call and `:=` are one operation and `:=`
           // has one operand. A spread keeps the run time's count, and the run
@@ -62664,7 +62795,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         // Attach each reachable contract to the body that overrides or implements its call view.
         // A constructor overrides nothing: `super` calls the inherited one with arguments of its own.
         for (const member of ownMembers) {
-          if (member.kind === 'field' || !member.Declaration || member.key === 'constructor' && !member.static) continue;
+          if (member.kind === 'field' || !member.Declaration || !member.static && PropName(member.Declaration) === 'constructor') continue;
           for (const obligation of inheritedMembers) {
             if (!obligation.Declaration || !replacesContract(member, obligation)) continue;
             // The entry condition of a partial's member is judged with its group.
@@ -62719,13 +62850,37 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             // Keep each member's ordinary walk/flow bookkeeping, in receiver
             // order, without nesting hundreds of walk/walkNode host frames.
             walk(receiver);
-            for (const member of chain.reverse()) {
-              flattenedMemberBases.add(member);
-              try {
-                walk(member);
-              } finally {
-                flattenedMemberBases.delete(member);
+            // The next ordinary dot checks this receiver again (including
+            // protected access). Carry only its immediately preceding answer
+            // while walking this one straight path. Do not cross a change of
+            // narrowing, a capture, a contextual view or an operator call.
+            let previous: ParseNode.MemberExpression | undefined;
+            let carry = receiver.type === 'IdentifierReference' && !chainInference.size
+              && !holdsFacts() && !capturedPlaces.size && !expressionViewTypes.has(receiver);
+            try {
+              for (const member of chain.reverse()) {
+                flattenedMemberBases.add(member);
+                try {
+                  walk(member);
+                } finally {
+                  flattenedMemberBases.delete(member);
+                }
+                if (carry) {
+                  carry = !holdsFacts() && !capturedPlaces.size
+                    && !expressionViewTypes.has(member) && !selectedOperatorCalls.has(member);
+                  if (carry) {
+                    const result = staticType(member);
+                    if (previous) chainInference.delete(previous);
+                    chainInference.set(member, result);
+                    previous = member;
+                  } else if (previous) {
+                    chainInference.delete(previous);
+                    previous = undefined;
+                  }
+                }
               }
+            } finally {
+              if (previous) chainInference.delete(previous);
             }
             flattened = true;
           }
@@ -62917,7 +63072,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const fn = ReferenceFunction(write);
     if (origin.constructorOwner && fn?.type === 'MethodDefinition'
-        && classElementKey(fn.ClassElementName) === 'constructor') {
+        && PropName(fn) === 'constructor') {
       let owner = fn.parent;
       while (owner && owner.type !== 'ClassDeclaration' && owner.type !== 'ClassExpression') owner = owner.parent;
       if (owner === origin.constructorOwner) return;
@@ -62959,7 +63114,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     } else if (comparisonContextual.has(node)) {
       continue;
     } else if (IsMaskReductionReceiver(node as ParseNode)) {
-      // Question AF, AF2: the receiver of `all`, `any` or `select`, which every
+      // The receiver of `all`, `any` or `select`, which every
       // form answers alike, is the wide mask.
       continue;
     }

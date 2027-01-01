@@ -1,5 +1,5 @@
 /**
- * Question AP, AP2: the members a built-in constructor gives the instances of
+ * The members a built-in constructor gives the instances of
  * a class that extends it (#sec-library-instance-members).
  *
  * A typed class's instances are sealed, so a store to a member no declaration

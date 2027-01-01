@@ -38,6 +38,9 @@ test('typeof, is, instanceof and truth sort the alternatives', () => {
   expect(f('[].<T> | string', "if (typeof x === 'string') return x.length; return x[0];", '[7]', "'abc'")).toBe('7,3');
   expect(f('[].<T> | string', 'return x is string ? x.length : x[0];', '[7]', "'abc'")).toBe('7,3');
   expect(f('T | string', "if (typeof x === 'string') return x.length; const y: T = x; return y;", '7', "'abc'")).toBe('7,3');
+  expect(f('T | string | undefined', "if (typeof x !== 'string') { const y: T | undefined = x; return y; } return x.length;", '7', "'abc'", 'undefined')).toBe('7,3,');
+  expect(f('T | Date | string', "if ('string' === typeof x) return x.length; return 0;", '7', "'abc'", 'new Date(0)')).toBe('0,3,0');
+  expect(rule("function f<T: type>(x: T | number): number { if (typeof x === 'number') return x; return 1; }")).toBe('rt-assignability');
   expect(f('T | (() => T)', "if (typeof x === 'function') return 0; const y: T = x; return y;", '7', '() => 7')).toBe('7,0');
   expect(f('string | (() => T)', "if (typeof x === 'function') return x(); return x.length;", "'abc'", '() => 7')).toBe('3,7');
   expect(f('Node.<T> | string', 'if (x instanceof Node) return x.value; return x.length;', "'abc'", 'new Node.<uint8>(7)')).toBe('3,7');

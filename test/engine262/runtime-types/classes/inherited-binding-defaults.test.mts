@@ -145,6 +145,6 @@ test('a saved method sees a late partial in either publication order', async () 
   };
   for (const order of [['child','plugin','use'],['plugin','child','use']]) {
     const steps=await observeModuleSequence(sources,order);
-    expect(steps.map(s=>s.status)).toEqual(order.map(()=>'fulfilled'));
+    expect(steps.map((s)=>s.status)).toEqual(order.map(()=>'fulfilled'));
   }
 });

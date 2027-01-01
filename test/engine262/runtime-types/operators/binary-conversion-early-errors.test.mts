@@ -189,7 +189,7 @@ test.each([
     "typed const alias",
     "function f(x:symbol){const s=x;s*2;}"
   ],
-  // A String is a Number on this path, as a Boolean is (Question AQ).
+  // A String is a Number on this path, as a Boolean is.
   [
     "typed string coercion",
     "function f(x:uint8,y:string){x*y;}"

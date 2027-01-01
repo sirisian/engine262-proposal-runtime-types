@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown, expectThrownKind, observeScript } from '../harness.mts';
 
 /**
- * Question BV, direction BV2. #sec-explicit-conversion: `T(v)` and `v := T` are
+ * Direction BV2. #sec-explicit-conversion: `T(v)` and `v := T` are
  * one operation for every type. AE1 made a call on a TYPED class, one with a
  * typed field or declared `value`, the conversion of its one argument. Every
  * other class whose call without `new` is refused, one that "participates

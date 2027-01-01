@@ -1,8 +1,7 @@
 import { expect, test } from 'vitest';
 import { expectStaticTypeError, ok } from '../harness.mts';
 
-// Early errors found in round 4 of the early-error review: tests that can never
-// go both ways (#sec-narrowfrom) on shapes the round 1-3 fixes did not reach.
+// Shape tests with only one possible outcome (#sec-narrowfrom).
 
 // -- literal patterns on a literal subject ----------------------------------------
 // #sec-match-exhaustiveness: a literal union has no atoms, but the NarrowFrom

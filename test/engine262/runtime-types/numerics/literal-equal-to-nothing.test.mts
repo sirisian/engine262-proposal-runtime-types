@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError, expectThrown } from '../harness.mts';
 
 /**
- * Question BK: a literal the other operand's type cannot hold is "equal to
+ * A literal the other operand's type cannot hold is "equal to
  * nothing as an operand of an equality, a `case` label, and an argument of
  * `Object.is`" (#sec-arithmetic-never-promotes), and a test that can never
  * succeed is refused where it decides a branch (#sec-narrowfrom). An integer

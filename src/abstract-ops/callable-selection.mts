@@ -929,7 +929,9 @@ function standaloneInputs(list: ParseNode.TypeParameters, ordered: readonly (Typ
     if ((pattern as { IsSpread?: boolean }).IsSpread || (pattern.type === 'CaptureBinding' && pattern.IsVariadic)) {
       const end = inputs.length - (kinds.length - position - 1);
       const run = pattern.type === 'CaptureBinding' && frame.get(pattern.BindingIdentifier.name);
-      if (run && run.Kind === 'tuple') run.Elements.forEach((e, i) => { inputs[index + i] = e.Type; });
+      if (run && run.Kind === 'tuple') run.Elements.forEach((e, i) => {
+        inputs[index + i] = e.Type;
+      });
       index = end;
     } else {
       if (pattern.type === 'CaptureBinding') inputs[index] = frame.get(pattern.BindingIdentifier.name);
@@ -954,7 +956,9 @@ export function* SelectExplicitCase(
  * the child admits a new call. A genuine ambiguity or abrupt gate propagates. */
 export function* SelectInheritedCase(methods: readonly Value[], inputs: readonly TypeRecord[], items: readonly ArgumentItem<Value>[]): PlainEvaluator<CaseChoice | undefined> {
   const members = methods.map((fn) => ({ fn, declaration: (fn as unknown as { ECMAScriptCode: { parent: Declaration } }).ECMAScriptCode.parent }));
-  return yield* selectCaseForCall(members, [], 'inherited method', function* () { return items; }, classFrameOfMethod(methods[0]), inputs, true);
+  return yield* selectCaseForCall(members, [], 'inherited method', function* () {
+    return items;
+  }, classFrameOfMethod(methods[0]), inputs, true);
 }
 
 function* selectCaseForCall(

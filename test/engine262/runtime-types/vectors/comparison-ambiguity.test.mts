@@ -104,7 +104,7 @@ test.each(['===', '!=='])('discarded disjoint strict equality is an operator err
 });
 
 /**
- * Question AF, direction AF2. operatoroverloading.md's `Vector4` writes
+ * Operatoroverloading.md's `Vector4` writes
  * `return (this.v == rhs.v).all();`, which was refused as ambiguous. `all`,
  * `any` and `select` are members of both masks, each giving the same type and
  * value on either, and of neither all-ones vector, so the form cannot change

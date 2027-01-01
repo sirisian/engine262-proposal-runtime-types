@@ -127,5 +127,5 @@ test('the active generator keeps the obligations it had when the call began', as
       if(r!=="TypeError"||early.next().value!==9||f!==d.m.<10>)throw Error(String(r));`,
   };
   const steps = await observeModuleSequence(modules, ['child','plugin','use']);
-  expect(steps.map(step => step.status)).toEqual(['fulfilled','fulfilled','fulfilled']);
+  expect(steps.map((step) => step.status)).toEqual(['fulfilled','fulfilled','fulfilled']);
 });

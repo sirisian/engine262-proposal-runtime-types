@@ -40,7 +40,7 @@ test('a class written in JavaScript is not a conversion callee', () => {
   expectThrown('class C { constructor(a) {} } C(1);', 'cannot be invoked without');
   // Annotated only on its constructor's parameter, the class is not typed
   // (#sec-typed-classes), and it participates in the typed-source judgments
-  // (#sec-function-types), so it is called as a type is (Question BV, BV2): the
+  // (#sec-function-types), so it is called as a type is: the
   // call converts through its constructor, as `1 := C` does
   // (class-call-participation.test.mts).
   expect(evaluated('class C { a: number; constructor(a: uint32) { this.a = Number(a); } } String(C(1).a);')).toBe('1');

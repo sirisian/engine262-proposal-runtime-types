@@ -982,7 +982,7 @@ function* maybeSealTypedInstance(F: FunctionObject, newTarget: FunctionObject | 
 }
 
 /**
- * Question AL, AL2 (spec sec-typed-storage): an instance of a class with a
+ * AL2 (spec sec-typed-storage): an instance of a class with a
  * typed field is sealed as `Object.seal` seals it, SetIntegrityLevel(_O_,
  * ~sealed~): it is made non-extensible and each own property non-configurable.
  * So `Object.isSealed` answers *true*, as the README's "As if Object.seal was

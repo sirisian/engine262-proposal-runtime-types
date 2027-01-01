@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, observeScript } from '../harness.mts';
 
 /**
- * Question AO, AO1: a constant beside a decimal that uses an operator the decimal does not have.
+ * A constant beside a decimal that uses an operator the decimal does not have.
  *
  * A constant at a decimal type is computed in the type's own arithmetic ("No part of the expression
  * is computed as a Number and converted"), and a decimal has neither bitwise operators nor a power

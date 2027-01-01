@@ -16,8 +16,7 @@ test('an operator judges an enumerator as a value of its enum', () => {
   expectStaticTypeError(`${E}E.A < 300;`);
   expectStaticTypeError(`${E}function f(n: uint16) { return E.A * n; }`);
   expectStaticTypeError(`${E}function f(s: string) { return E.A * s; }`);
-  // A declared type judges the read before running too (Question AV;
-  // enumerator-at-declared-type).
+  // A declared type judges the read before running too (see enumerator-at-declared-type).
   expectStaticTypeError(`${E}const b: boolean = E.A;`);
 });
 

@@ -472,7 +472,7 @@ test('the three consequences of sharing, each refused', () => {
   // A B-typed parameter took an A value.
   expectThrown(`${S}function f(v: B) { return "took"; } f(A.X);`);
   // A switch over B selected on one. Passed directly, the enumerator is
-  // refused before running (Question AV), so it reaches `f` untyped here.
+  // refused before running, so it reaches `f` untyped here.
   expectStaticTypeError(`${S}function f(b: B) { return b; } f(A.X);`);
   expect(evaluated(`${S}function f(b: B) { switch (b) { case B.Y: return "y"; } return "none"; } function g(v) { return f(v); } `
     + 'let r = "no"; try { r = g(A.X); } catch (e) { r = "refused"; } r;')).toBe('refused');

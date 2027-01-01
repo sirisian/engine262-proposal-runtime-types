@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError } from '../harness.mts';
 
 /**
- * Question AT: a call on a type takes the values the type's conversion takes.
+ * A call on a type takes the values the type's conversion takes.
  * A call on a type and `:=` are one operation (#sec-explicit-conversion), and
  * `:=` has one operand, so `uint8(a, b)` dropped `b` in silence, where a
  * vector's lane count, an array type's construction and a typed class's call

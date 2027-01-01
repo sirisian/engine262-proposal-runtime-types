@@ -152,7 +152,7 @@ test('an implementation must have a signature the declaration accepts', () => {
   expect(errorMessage(`${G} class L extends G { m(): string { return "s"; } }`))
     .toMatch(/signature the declaration does not accept|changes the return type/);
   // An arm with other parameter types is an overload beside the abstract one,
-  // which it leaves unimplemented (Question BX).
+  // which it leaves unimplemented.
   expect(errorMessage(`${G} class N extends G { m(a: uint8): uint8 { return a; } }`))
     .toMatch(/does not implement it/);
   // `uint8` is NOT a narrower `number` in this design: the numeric families are

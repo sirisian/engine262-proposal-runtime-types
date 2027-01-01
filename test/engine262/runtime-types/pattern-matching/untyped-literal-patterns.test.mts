@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated } from '../harness.mts';
 
 /**
- * Question BB: a literal pattern whose position the checker gave no type takes
+ * A literal pattern whose position the checker gave no type takes
  * the subject's numeric type when the clause runs, as a `case` label takes the
  * discriminant's (#sec-arithmetic-never-promotes), so `match` and `switch`
  * agree over a value whose type only the run time knows. The literal stayed a
@@ -10,7 +10,7 @@ import { evaluated } from '../harness.mts';
  * `when [1, let x]` missed a `[uint8, uint8]`, whose elements a pattern reads
  * through iteration, which gives no position type.
  *
- * Question BH: a bare `0` is the sameValueZero comparison within the type, so
+ * A bare `0` is the sameValueZero comparison within the type, so
  * it matches both zeros of a `float32` as of a Number.
  */
 

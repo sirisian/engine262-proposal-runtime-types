@@ -1,5 +1,5 @@
 import {
-  Value, Descriptor, PrivateName, UndefinedValue, JSStringValue, type PropertyKeyValue, ObjectValue, BooleanValue,
+  Value, wellKnownSymbols, Descriptor, PrivateName, UndefinedValue, JSStringValue, type PropertyKeyValue, ObjectValue, BooleanValue,
 } from '../value.mts';
 import {
   Q, X,
@@ -327,23 +327,14 @@ function* MethodDefinitionEvaluation_AsyncMethod(AsyncMethod: ParseNode.AsyncMet
   }
 }
 
-/** https://tc39.es/ecma262/#sec-generator-function-definitions-runtime-semantics-propertydefinitionevaluation */
-//   GeneratorMethod :
-//     `*` ClassElementName `(` UniqueFormalParameters `)` `{` GeneratorBody `}`
-function MethodDefinitionEvaluation_GeneratorMethod(GeneratorMethod: ParseNode.GeneratorMethod, object: ObjectValue, enumerable: BooleanValue): PlainEvaluator<PrivateElementRecord | void>
-function MethodDefinitionEvaluation_GeneratorMethod(GeneratorMethod: ParseNode.GeneratorMethod, object: ObjectValue): PlainEvaluator<ClassElementDefinitionRecord>
-function* MethodDefinitionEvaluation_GeneratorMethod(GeneratorMethod: ParseNode.GeneratorMethod, object: ObjectValue, enumerable?: BooleanValue): PlainEvaluator<ClassElementDefinitionRecord | PrivateElementRecord | void> {
-  const { ClassElementName, UniqueFormalParameters, GeneratorBody } = GeneratorMethod;
-  // 1. Let propKey be the result of evaluating ClassElementName.
-  let propKey = yield* Evaluate_PropertyName(ClassElementName);
-  propKey = Q(propKey);
-  evaluatedMethodKeys.set(GeneratorMethod, propKey);
+function createGeneratorMethod(method: ParseNode.GeneratorMethod | ParseNode.OperatorDefinition, object: ObjectValue,
+  propKey: PropertyKeyValue | PrivateName, UniqueFormalParameters: ParseNode.UniqueFormalParameters, GeneratorBody: ParseNode.GeneratorBody) {
   // 3. Let scope be the LexicalEnvironment of the running execution context.
   const scope = surroundingAgent.runningExecutionContext.LexicalEnvironment;
   // 4. Let privateScope be the running execution context's PrivateEnvironment.
   const privateScope = surroundingAgent.runningExecutionContext.PrivateEnvironment;
   // 5. Let sourceText be the source text matched by GeneratorMethod.
-  const sourceText = sourceTextMatchedBy(GeneratorMethod);
+  const sourceText = sourceTextMatchedBy(method);
   // 6. Let closure be ! OrdinaryFunctionCreate(%GeneratorFunction.prototype%, sourceText, UniqueFormalParameters, AsyncBody, non-lexical-this, scope, privateScope).
   const closure = X(OrdinaryFunctionCreate(surroundingAgent.intrinsic('%GeneratorFunction.prototype%'), sourceText, UniqueFormalParameters, GeneratorBody, 'non-lexical-this', scope, privateScope));
   // 7. Perform ! MakeMethod(closure, object).
@@ -359,6 +350,32 @@ function* MethodDefinitionEvaluation_GeneratorMethod(GeneratorMethod: ParseNode.
     Enumerable: Value.false,
     Configurable: Value.false,
   })));
+  return closure;
+}
+
+/**
+ * Keep the original body and its parent so that yields cross the
+ * operator's declared element boundary.
+ * https://sirisian.github.io/proposal-runtime-types/#sec-operator-declarations
+ */
+export function* DefineIterationOperator(method: ParseNode.OperatorDefinition, object: ObjectValue): PlainEvaluator<void> {
+  const key = wellKnownSymbols.iterator;
+  const closure = createGeneratorMethod(method, object, key, [], method.GeneratorBody!);
+  Q(yield* DefineMethodProperty(key, object, closure, Value.false));
+}
+
+/** https://tc39.es/ecma262/#sec-generator-function-definitions-runtime-semantics-propertydefinitionevaluation */
+//   GeneratorMethod :
+//     `*` ClassElementName `(` UniqueFormalParameters `)` `{` GeneratorBody `}`
+function MethodDefinitionEvaluation_GeneratorMethod(GeneratorMethod: ParseNode.GeneratorMethod, object: ObjectValue, enumerable: BooleanValue): PlainEvaluator<PrivateElementRecord | void>
+function MethodDefinitionEvaluation_GeneratorMethod(GeneratorMethod: ParseNode.GeneratorMethod, object: ObjectValue): PlainEvaluator<ClassElementDefinitionRecord>
+function* MethodDefinitionEvaluation_GeneratorMethod(GeneratorMethod: ParseNode.GeneratorMethod, object: ObjectValue, enumerable?: BooleanValue): PlainEvaluator<ClassElementDefinitionRecord | PrivateElementRecord | void> {
+  const { ClassElementName, UniqueFormalParameters, GeneratorBody } = GeneratorMethod;
+  // 1. Let propKey be the result of evaluating ClassElementName.
+  let propKey = yield* Evaluate_PropertyName(ClassElementName);
+  propKey = Q(propKey);
+  evaluatedMethodKeys.set(GeneratorMethod, propKey);
+  const closure = createGeneratorMethod(GeneratorMethod, object, propKey, UniqueFormalParameters, GeneratorBody);
   if (enumerable) {
     // 11. Return ? DefineMethodProperty(propKey, object, closure, enumerable).
     return Q(yield* DefineMethodProperty(propKey, object, closure, enumerable));

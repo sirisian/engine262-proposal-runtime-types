@@ -56,6 +56,9 @@ import { bootstrapPrototype } from './bootstrap.mts';
 import { isBooleanObject } from './Boolean.mts';
 import { isBigIntObject } from './BigInt.mts';
 import { CompositeFromShape } from './Composite.mts';
+import { isComplexObject } from './Complex.mts';
+import { DecimalToString, isDecimalObject } from './Decimal.mts';
+import { isRationalObject } from './Rational.mts';
 import {
   surroundingAgent,
   Assert,
@@ -881,7 +884,7 @@ function* CoerceJSON(value: Value, t: TypeRecord, path: string, source: JSONPars
         }
         return jsonTypeError(path, t, value);
       }
-      // Question AK, AK2: a class is built from the parsed object by the
+      // A class is built from the parsed object by the
       // literal's rule (`FillClassFromParsedObject`), each member coerced at
       // its field's type as any member of a parsed object is. Read against
       // the class's structure, a parse made a plain object the class's
@@ -974,13 +977,24 @@ function* SerializeJSONProperty(state: State, key: JSStringValue, holder: Object
     }
     return Value('null');
   }
-  // proposal-runtime-types: a typed number serializes as its numeric value.
+  // #sec-typed-json-numbers. Serialize the result of the hooks directly.
+  // A sized integer can have more significant bits than a Number.
   if (isTypedNumber(value)) {
+    if (typeof value.value === 'bigint') return Value(value.value.toString());
     const n = unwrapToNumber(value);
     if (n.isFinite()) {
       return X(ToString(n));
     }
     return Value('null');
+  }
+  if (isDecimalObject(value)) {
+    if (value.DecimalSpecial !== undefined) return Value('null');
+    // Expanding 0e+2 to 000 would not produce a JSON number.
+    if (value.DecimalSignificand === 0n && value.DecimalExponent > 0) return Value('0');
+    return Value(DecimalToString(value));
+  }
+  if (value.type === 'Vector' || isComplexObject(value) || isRationalObject(value)) {
+    return Throw.TypeError('this numeric type needs an explicit JSON representation');
   }
   if (value instanceof BigIntValue) {
     return Throw.TypeError('Cannot serialize a BigInt to JSON');

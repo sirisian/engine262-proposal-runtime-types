@@ -100,7 +100,7 @@ test('a class is left to the seal where a member may exist that no declaration n
   accepted('dynamic class B { v: uint8 = 0; } class C extends B { w: uint8 = 1; } function f(c: C) { c.nope = 1; }');
   accepted('class PA extends Array { status: uint16 = 0; } function f(e: PA) { e.statis = 1; }');
   // A built-in base the library lists is read: Error declares `message`, which an instance holds
-  // as its own only where its constructor was given one, and no `statis` (Question AP, AP2).
+  // as its own only where its constructor was given one, and no `statis`.
   expect(observeScript('class PE extends Error { status: uint16 = 0; } function f(e: PE) { e.statis = 1; }')).toMatchObject(refused);
   expect(observeScript("class PE extends Error { status: uint16 = 0; } function f(e: PE) { e.message = 'm'; }")).toMatchObject(refused);
   accepted("class PE extends Error { status: uint16 = 0; message: string = ''; } function f(e: PE) { e.message = 'm'; e.status = 1; }");

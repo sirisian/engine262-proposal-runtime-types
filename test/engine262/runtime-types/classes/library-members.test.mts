@@ -3,7 +3,7 @@ import { LIBRARY_INSTANCE_MEMBERS } from '../../../../src/type-system/library-me
 import { evaluated, expectThrown, observeScript } from '../harness.mts';
 
 /**
- * Question AP, direction AP2: a built-in base contributes the members its
+ * A built-in base contributes the members its
  * library type has, and a store or a call to a member that neither the class
  * chain nor the built-in declares is refused before running, as it is for a
  * class whose chain the program wrote (#sec-library-instance-members). It was

@@ -1,9 +1,9 @@
 import type { EnvironmentRecord } from '../execution-context/Environment.mts';
 import type { Realm } from '../execution-context/Realm.mts';
-import { HasIntrinsicAssignability } from './where-predicates.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ObjectValue, Value, type SymbolValue } from '../value.mts';
 import { ContractApplications, EnableInheritedMethod, InheritMethodContracts, HasInheritedCaseGroup, SetInheritedCaseGroup } from '../abstract-ops/runtime-types.mts';
+import { HasIntrinsicAssignability } from './where-predicates.mts';
 import { DirectWhereDeclarationsOf, InheritedWhereDeclarationsOf } from './check.mts';
 import { ContractClauses, ContractTypeParameters } from './predicate-implication.mts';
 import { DescribeEntryContract, EntryContractImplied, UnrestrictedMethodEntry, type EntryPredicate, type PredicateContext } from './entry-predicate-contracts.mts';
@@ -61,7 +61,9 @@ function familyMethodArms(member: MemberContract, evaluatedPartial = false): Arm
     ? member.type.Signatures : null;
 }
 
-function selector(arm: SignatureRecord) { return MethodSelector(arm[MethodContractDeclaration]); }
+function selector(arm: SignatureRecord) {
+  return MethodSelector(arm[MethodContractDeclaration]);
+}
 
 function disjoint(a: SignatureRecord, b: SignatureRecord): boolean {
   const x = selector(a), y = selector(b);
@@ -265,7 +267,10 @@ function checkEntryChange(family: Family, side: Side, key: Key, own: EntryArm[],
     let coverage = arm.stated ? undefined : parent?.coverage;
     const domain = parent && !arm.stated && selector(parent.signature);
     if (domain && !MethodSelectorCovers(domain, selector(arm.signature))) coverage = [domain, ...coverage ?? []];
-    if (install) { arm.effective = effective; arm.coverage = coverage; }
+    if (install) {
+      arm.effective = effective;
+      arm.coverage = coverage;
+    }
     return { signature: arm.signature, effective, coverage };
   };
   if (!preservesClassEntries(own, inherited)) return false;
@@ -293,7 +298,10 @@ function checkEntryChange(family: Family, side: Side, key: Key, own: EntryArm[],
     const passing: EntryView[] = [];
     for (const parent of incoming) {
       const arm = slot.entries?.find((a) => sameParameterTypes(a.signature, parent.signature));
-      if (!arm) { passing.push(parent); continue; }
+      if (!arm) {
+        passing.push(parent);
+        continue;
+      }
       const view = project(arm, parent);
       if (!view) return false;
       // A stated contract is already the one this arm's descendants saw.

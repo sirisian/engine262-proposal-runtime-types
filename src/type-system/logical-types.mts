@@ -83,7 +83,7 @@ export const falsyPartOf = (t: TypeRecord): TypeRecord | typeof empty => {
           kept.push({ Kind: 'literal', Value: Value.false, Base: m } as TypeRecord);
           break;
         }
-        if (name === 'symbol' || name === 'type') {
+        if (name === 'symbol' || name === 'type' || name === 'vector' || name === 'Composite') {
           break;
         }
         // A numeric, string, or bigint member: `0`, `''`, `0n`, and NaN are

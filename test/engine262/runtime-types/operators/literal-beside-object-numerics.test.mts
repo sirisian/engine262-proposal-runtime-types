@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrownKind } from '../harness.mts';
 
 /**
- * Question BA: a numeric literal takes the type of a rational, a complex and a
+ * A numeric literal takes the type of a rational, a complex and a
  * `float128` beside it, as it takes every other numeric type's
  * (#sec-literalvalueintype has a row for each): in a pattern, at the
  * pattern's position; and in arithmetic, a comparison, an equality, a `case`
@@ -69,7 +69,7 @@ test('a literal type in a type pattern takes a rational, a complex or a bigint m
 });
 
 test('a literal base takes a rational exponent\'s type, as a decimal one\'s', () => {
-  // Question BG: the checker took the literal in `2 ** q` for an exponent,
+  // The checker took the literal in `2 ** q` for an exponent,
   // and a rational's exponent is a count, so it stayed a Number.
   expect(evaluated('function f(q: rational64) { return 2 ** q; } String(f(3));')).toBe('8');
   expect(evaluated('function f(q) { return 2 ** q; } String(f(rational64(3)));')).toBe('8');

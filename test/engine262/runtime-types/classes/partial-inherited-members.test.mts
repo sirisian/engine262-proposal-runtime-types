@@ -77,7 +77,7 @@ for (const side of ['instance', 'static']) {
         let high;try{high=view.m.<10>(0);}catch(e){high=e.name;}
         if(old===view.m.<4> || old.call(view,0)!==5 || view.m.<4>(0)!==9 || high!=="TypeError" || state.s!=="PBP")throw Error(state.s);`,
     }, ['before', 'plugin', 'after']);
-    expect(results.map(step => [step.status,step.bodyEntries])).toEqual([
+    expect(results.map((step) => [step.status,step.bodyEntries])).toEqual([
       ['fulfilled',['lib','before']], ['fulfilled',['plugin']], ['fulfilled',['after']],
     ]);
   });

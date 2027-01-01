@@ -54,8 +54,12 @@ export function NamedCallArguments(items: readonly ArgumentItem<Value>[]): Argum
 
 type CasePlacement = { items: readonly ArgumentItem<Value>[], groups: readonly (readonly number[])[] };
 const casePlacements = new WeakMap<Arguments, CasePlacement>();
-export function SetCasePlacement(args: Arguments, placement: CasePlacement): void { casePlacements.set(args, placement); }
-export function CasePlacementOf(args: Arguments) { return casePlacements.get(args); }
+export function SetCasePlacement(args: Arguments, placement: CasePlacement): void {
+  casePlacements.set(args, placement);
+}
+export function CasePlacementOf(args: Arguments) {
+  return casePlacements.get(args);
+}
 
 export function NamedCallItemsOf(args: Arguments) {
   return argumentItems.get(args);

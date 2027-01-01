@@ -2,10 +2,9 @@ import { expect, test } from 'vitest';
 import { evaluated, expectEarlyError, observeScript } from '../harness.mts';
 
 /**
- * Round 4 of the early-error survey: a test of an enumerator read decided
- * before closed evaluation (#sec-enums, #sec-narrowfrom, Q7); void through a
- * pattern, a
- * conditional and an object-literal value (#sec-void-type); BigInt zero
+ * A test of an enumerator read decided
+ * before closed evaluation (#sec-enums, #sec-narrowfrom); void through a
+ * pattern, a conditional and an object-literal value (#sec-void-type); BigInt zero
  * divisors and negative exponents (#sec-integer-operations); a constructor
  * declaring type parameters (#sec-type-parameters-static-semantics-early-errors);
  * and the implicit ToNumber stage of the Math functions
@@ -17,7 +16,7 @@ const refused = (source: string, rule: string): void => {
 };
 
 test('a test of an enumerator read is decided before the body', () => {
-  // Round 4, Q7, as narrowed: only a TEST of the read is decided. Typing the
+  // Only a test of the read is decided. Typing the
   // read as its literal everywhere broke enumerator comparisons and callable
   // and generic enumerators (enums-and-interfaces), so a comparison runs and
   // coverage is whatever the flow narrowing makes it.

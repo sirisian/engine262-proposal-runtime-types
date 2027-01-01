@@ -365,7 +365,7 @@ test('a subclass instance carries what it inherits', () => {
   expectStatic('value class A { x: uint8 = 1; } value class B extends A {} value class C extends B {} function nc(c: C) { c.x = 300; }');
   expectStatic('function nc(b: B) { b.x = 300; } class B extends A { } value class A { x: uint8 = 1; }');
   // A method with other parameter types ADDS an overload to the inherited set
-  // rather than hiding it (README "Methods and Inheritance", Question BX), so
+  // rather than hiding it (README "Methods and Inheritance"), so
   // `b.m(7)` takes the base's arm, and a value neither arm accepts is refused.
   expect(evaluated('class A { m(v: uint8) {} } class B extends A { m(v: string) {} } function nc(b: B) { b.m("s"); b.m(7); } "ok";')).toBe('ok');
   expectStatic('class A { m(v: uint8) {} } class B extends A { m(v: string) {} } function nc(b: B) { b.m(300); }');
@@ -513,7 +513,7 @@ test('the relational operators take the same rule as the arithmetic ones', () =>
   expect(evaluated('String(1 < (2 := uint8));')).toBe('true');
   expect(evaluated('String(1 < 2) + "/" + String(1n < 2n) + "/" + String(1n < 2) + "/" + String("a" < "b");')).toBe('true/true/true/true');
   // A String operand reaches the comparison as the Number ToNumeric makes of
-  // it, and is refused as that Number is (Question AQ): before running where
+  // it, and is refused as that Number is: before running where
   // it is known, and when run where it is not. `+` keeps concatenating.
   expect(thrownKind('(1 := uint8) < "2";')).toBe('StaticTypeError');
   expect(thrownKind('function s() { return "2"; } (1 := uint8) < s();')).toBe('TypeError');
@@ -1559,6 +1559,6 @@ test('what stays as it was', () => {
   expect(ran('let a: uint8 = 200; a = a * 2;')).toBe(true);
   // An untyped binding is untouched.
   expect(ran('let a = 0; a += "s";')).toBe(true);
-  // A `string` target is left to design question A, as `=` leaves it.
+  // A `string` target follows the ordinary assignment rule.
   expect(ran('let s: string = ""; let n: uint8 = 1; s = s + n;')).toBe(true);
 });

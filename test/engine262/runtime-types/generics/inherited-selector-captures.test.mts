@@ -96,5 +96,5 @@ test('separate modules keep selector bindings for interleaved generator calls', 
       try{high=b.next().value;}catch(e){high=e.name;}if(a.next().value!==9||high!=="TypeError")throw Error(String(high));`,
   };
   const outcomes = await observeModuleSequence(sources, ['child','use']);
-  expect(outcomes.map(s => s.status)).toEqual(['fulfilled','fulfilled']);
+  expect(outcomes.map((s) => s.status)).toEqual(['fulfilled','fulfilled']);
 });

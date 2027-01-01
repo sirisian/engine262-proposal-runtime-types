@@ -1,9 +1,8 @@
 import { expect, test } from 'vitest';
 import { expectStaticTypeError, ok } from '../harness.mts';
 
-// Early errors found in round 5 of the early-error review: narrowing facts the
-// spec says hold (#sec-narrowing), which make a later test one that can never
-// succeed or never fail (#sec-narrowfrom).
+// Narrowing facts (#sec-narrowing) that decide the result of a later test
+// before it runs (#sec-narrowfrom).
 
 // -- case bodies -----------------------------------------------------------------
 test.each([

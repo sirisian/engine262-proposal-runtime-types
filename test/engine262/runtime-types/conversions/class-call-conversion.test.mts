@@ -3,7 +3,7 @@ import { evaluated, observeScript, expectThrownKind } from '../harness.mts';
 import { observeModuleGraph } from '../module-observer.mts';
 
 /**
- * Question AE, direction AE1. #sec-explicit-conversion: "An explicit conversion
+ * Direction AE1. #sec-explicit-conversion: "An explicit conversion
  * is written as a call on the type, `uint8(v)`, or with the conversion operator
  * after the value, `v := uint8`. The two are the same operation." The README
  * casts a class the same way, `MyType(5)` and `BinaryNode({ ... })`. A call on a
@@ -87,7 +87,7 @@ test('a call with no argument or several is still refused, and says what convert
       message: 'a typed class constructor cannot be invoked without new, except with one argument, which it converts',
     });
   }
-  // A tagged template is not the conversion. An optional call is (Question AI, AI1):
+  // A tagged template is not the conversion. An optional call is:
   // `class-call-spellings.test.mts`.
   expect(outcome(`${V} V\`a\`;`)).toMatchObject({ bodyEntered: false, rule: 'rt-declared-call' });
 });
@@ -95,13 +95,12 @@ test('a call with no argument or several is still refused, and says what convert
 test('a class written in JavaScript, or a generic class\'s own name, keeps the call refused', () => {
   // A class that uses none of the proposal's syntax keeps JavaScript's TypeError.
   expectThrownKind('class C { } C(1);', 'TypeError');
-  // A class annotated only on a method or a static field is called as a type is
-  // (Question BV, BV2), so `C(1)` is `1 := C`, which it declares no conversion
-  // for: `class-call-participation.test.mts`.
+  // Even a method or static field annotation makes `C(1)` a conversion
+  // like `1 := C`. Neither class below declares that conversion.
   expect(outcome('class C { m(): uint8 { return 1; } } C(1);')).toMatchObject({ bodyEntered: false, rule: 'rt-explicit-conversion' });
   expect(outcome('class S { static n: uint8 = 0; } S(1);')).toMatchObject({ bodyEntered: false, rule: 'rt-explicit-conversion' });
   // A generic class's constructor is the family's. An application of it names one class, and a
-  // call on it converts (Question AI, AI1), here through the constructor as `1 := Box.<uint8>` does.
+  // call on it converts, here through the constructor as `1 := Box.<uint8>` does.
   expect(outcome('class Box<T: type> { v: T; constructor(v: T) { this.v = v; } } Box(1);')).toMatchObject({ bodyEntered: false, rule: 'rt-declared-call' });
   expect(evaluated('class Box<T: type> { v: T; constructor(v: T) { this.v = v; } } String(Box.<uint8>(1).v);')).toBe('1');
   expectThrownKind('class Box<T: type> { v: T; } const f: any = Box; f({ v: 1 });', 'TypeError');
@@ -131,7 +130,7 @@ test('a class imported from a module converts by a call', async () => {
   expect(result).toMatchObject({ status: 'fulfilled', bodyEntries: ['dep', 'main'] });
   expect(result.errorClass).toBeUndefined();
   // A call with no argument is refused before running, as it is for a class
-  // declared in the module (Question AI, AI1: every spelling of a class alike).
+  // declared in the module (every spelling of a class alike).
   const refused = await observeModuleGraph({
     dep: 'export class V { x: uint8 = 0; }',
     main: 'import { V } from "dep"; V();',

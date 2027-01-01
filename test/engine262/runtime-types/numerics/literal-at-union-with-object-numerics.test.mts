@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown } from '../harness.mts';
 
 /**
- * Question BS: "An untyped numeric literal at a union is adapted toward the
+ * "An untyped numeric literal at a union is adapted toward the
  * member it FITS, by the rule SelectUnionMember applies to a value"
  * (#sec-literal-propagation), and "Where no member accepts the value the
  * literal is refused, as it is at a single type". A literal at a union with a

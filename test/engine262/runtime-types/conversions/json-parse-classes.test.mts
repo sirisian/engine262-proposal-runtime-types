@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown, observeScript } from '../harness.mts';
 
 /**
- * Question AK, AK2: `JSON.parse.<C>` builds a class by the rule an object literal converted to it
+ * `JSON.parse.<C>` builds a class by the rule an object literal converted to it
  * follows (#sec-object-literal-conversion).
  *
  * The engine built a class from JSON only where the class declares a conversion from the parsed

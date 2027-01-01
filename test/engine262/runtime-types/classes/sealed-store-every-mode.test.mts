@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown } from '../harness.mts';
 
 /**
- * Question AP, AP4: a store the seal refuses on a typed instance is a TypeError in every mode.
+ * A store the seal refuses on a typed instance is a TypeError in every mode.
  *
  * An instance of a typed class is sealed when it is constructed (#sec-typed-classes), and a store
  * that would add a property its class does not declare cannot succeed. Where the checker sees the

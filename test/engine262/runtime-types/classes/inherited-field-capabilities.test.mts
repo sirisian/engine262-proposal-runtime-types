@@ -22,7 +22,7 @@ test("accepts override method field good", () => {
   expect(ok("class B{m():uint8{return 1;}} class D extends B{m:()=>uint8=()=>1;} let b:B=new D();String(b.m());")).toBe(true);
 });
 
-// Question D, D6: a field may not replace an inherited accessor, whatever its
+// A field may not replace an inherited accessor, whatever its
 // type, as the README's accessors section says and TypeScript refuses (2610):
 // a value typed as the base is read through what the base declares. These
 // three were accepted where the field's type fitted (2026-09-28).

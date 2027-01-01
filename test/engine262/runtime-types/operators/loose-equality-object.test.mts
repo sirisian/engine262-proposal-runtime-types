@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated } from '../harness.mts';
 
 /**
- * Question AX: `==` between a numeric value of this proposal and an Object
+ * `==` between a numeric value of this proposal and an Object
  * converts the Object by ToPrimitive and compares again, as `3 == obj` does
  * (#sec-equality-and-comparison: typed values compare "by the loose-equality
  * algorithm they already use"). IsLooselyEqual's Object step did not see a

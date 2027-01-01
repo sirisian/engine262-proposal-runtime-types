@@ -87,5 +87,5 @@ test('the checker\'s bindings are checked at the run time, and reach every kind'
   expect(evaluated(`${keys}${pluck}let user = { name: "n" }; \`\${Reflect.typeOf(pluck(user, "name")) === type "name"}\`;`)).toBe('true');
   expectThrown(`${keys}${pluck}let user = { name: "n" }; pluck(user, "missing");`, 'is not assignable to');
   // A VALUE pack is still bound as a value in the body.
-  expect(evaluated('function j<...Ps: [].<string>>(sep: string, ...parts: Ps): uint64 { return Ps.length; } `${j("-", "a", "b")}`;')).toBe('2');
+  expect(evaluated('function j<...Ps: [].<string>>(sep: string, ...parts: Ps): uint64 { return uint64(Ps.length); } `${j("-", "a", "b")}`;')).toBe('2');
 });

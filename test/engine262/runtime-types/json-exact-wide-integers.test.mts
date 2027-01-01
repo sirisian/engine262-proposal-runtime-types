@@ -157,3 +157,31 @@ test('the integer range check still reports what it always did', () => {
   expectThrownKind("JSON.parse.<uint8>('1.5');", 'TypeError');
   expectThrownKind('JSON.parse.<uint8>(\'"5"\');', 'TypeError');
 });
+
+test.each([
+  ['uint64', '9007199254740993'],
+  ['uint64', '18446744073709551615'],
+  ['int64', '-9223372036854775808'],
+  ['uint.<128>', '340282366920938463463374607431768211455'],
+])('stringify retains every digit of %s %s inside objects and arrays', (type, token) => {
+  expect(evaluated(`const n = ${parse(type, token)}; JSON.stringify({ n, items: [n] });`))
+    .toBe(`{"n":${token},"items":[${token}]}`);
+});
+
+test('stringify serializes the result of the hooks and leaves ordinary BigInt alone', () => {
+  expect(evaluated(`JSON.stringify({ toJSON() { return ${parse('uint64', '9007199254740993')}; } });`)).toBe('9007199254740993');
+  expect(evaluated(`JSON.stringify(${parse('uint64', '9007199254740993')}, (k, v) => 'override');`)).toBe('"override"');
+  expectThrownKind('JSON.stringify(10n);', 'TypeError');
+});
+
+test('decimal JSON tokens retain fractional digits and are valid for zero and non-finite values', () => {
+  expect(evaluated(`
+    JSON.stringify([decimal128.parse("12345678901234567890123456789.12340"),
+      decimal64.parse("-0.0100"), decimal32.parse("0e2"), NaN := decimal64]);
+  `)).toBe('[12345678901234567890123456789.12340,-0.0100,0,null]');
+});
+
+test.each(['rational64(3, 4)', 'complex128(2, 3)', 'float32x4(1, 2, 3, 4)'])('stringify needs an encoding for %s', (value) => {
+  expectThrownKind(`JSON.stringify(${value});`, 'TypeError');
+  expect(evaluated(`JSON.stringify(${value}, () => 'custom');`)).toBe('"custom"');
+});

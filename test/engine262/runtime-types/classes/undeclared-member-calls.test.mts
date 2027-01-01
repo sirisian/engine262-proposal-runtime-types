@@ -96,7 +96,7 @@ test('not judged where a member may exist that no declaration names', () => {
   expect(evaluated('value class G extends [4].<uint8> { } const g = new G(); String(g.join(""));')).toBe('0000');
 });
 
-test('a built-in base the library lists contributes its members, and no others (Question AP, AP2)', () => {
+test('a built-in base the library lists contributes its members, and no others', () => {
   // It was left to the call, which called *undefined* when it ran.
   expect(observeScript('class E extends Error { code: uint8 = 0; } const e = new E("m"); e.go();')).toMatchObject(refused);
   expect(evaluated('class E extends Error { code: uint8 = 0; } const e = new E("m"); e.toString();')).toBe('Error: m');

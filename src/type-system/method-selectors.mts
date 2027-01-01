@@ -26,7 +26,10 @@ function unwrap(node: ParseNode): ParseNode {
   const seen = new Set<ParseNode>();
   while (!seen.has(node)) {
     seen.add(node);
-    if (node.type === 'ParenthesizedType') { node = node.Type; continue; }
+    if (node.type === 'ParenthesizedType') {
+      node = node.Type;
+      continue;
+    }
     if (node.type !== 'TypeReference' || node.TypeArguments || node.TypeName.MemberNames.length) break;
     const ref = node.TypeName.IdentifierReference;
     const alias = ResolveBindingDeclaration(ref, ref.name)?.node;

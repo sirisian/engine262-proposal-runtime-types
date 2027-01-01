@@ -468,7 +468,7 @@ export function* SoAGather(storage: SoAStorage, index: number): ValueEvaluator {
   // The gathered value carries its field types, so a store into it is checked
   // exactly as one into a constructed instance is - even though the write is
   // then lost, which is what makes the copy semantics visible rather than
-  // silent. It is sealed as a copy of the instance is (Question AL, AL2).
+  // silent. It is sealed as a copy of the instance is.
   (instance as { TypedProperties?: Map<unknown, { TypeRecord: TypeRecord }> }).TypedProperties = typed;
   if ((ctor as { SealInstances?: boolean }).SealInstances) {
     Q(yield* SealTypedInstance(instance));

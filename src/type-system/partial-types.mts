@@ -1,7 +1,7 @@
-import { DescribeEntryContract } from './entry-predicate-contracts.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { Value } from '../value.mts';
 import { surroundingAgent } from '../execution-context/Agent.mts';
+import { DescribeEntryContract } from './entry-predicate-contracts.mts';
 import { CallableGroupHostFor, FixedValuePatternResolver, SelectorDefaultOf } from './component-patterns.mts';
 import { MatchSpecializationList, SpecializationPatternError } from './specialization-patterns.mts';
 import { IsSubtype, SameType } from './relations.mts';

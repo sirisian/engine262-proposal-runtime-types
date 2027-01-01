@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError, observeScript, ok } from '../harness.mts';
 
 /**
- * Question BX: overloads across a class chain. README "Methods and
+ * Overloads across a class chain. README "Methods and
  * Inheritance": "Methods overload by signature like functions. A derived class
  * adds its signatures to the set inherited from the base rather than hiding
  * them, so overload resolution on a derived instance considers both, and

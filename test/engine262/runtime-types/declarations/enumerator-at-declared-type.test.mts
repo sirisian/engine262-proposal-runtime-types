@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError, expectThrown } from '../harness.mts';
 
 /**
- * Question AV: a read of a declared enumerator is judged where a declared type
+ * A read of a declared enumerator is judged where a declared type
  * receives it, as a value of its enum is. The read keeps no Static Type (round
  * 4, Q7), so no judgment against a declared type saw it: `const b: boolean =
  * E.A` was a TypeError only when it ran, where `const b: boolean = e` for an
@@ -69,7 +69,6 @@ test('the read keeps no Static Type of its own', () => {
 });
 
 test('an arm of a conditional is received as the conditional is', () => {
-  // Question BF.
   expectStaticTypeError(`${E}function f(c: boolean) { const b: boolean = c ? E.A : true; return b; }`);
   expectStaticTypeError(`${E}function f(c: boolean): boolean { return c ? true : E.A; }`);
   expectStaticTypeError(`${E}function g(b: boolean) { return b; } function f(c: boolean) { return g(c ? E.A : true); }`);
@@ -77,14 +76,14 @@ test('an arm of a conditional is received as the conditional is', () => {
 });
 
 test('a message names the enumerator, as the program does', () => {
-  // Question BE: a literal over an enum printed as its value.
+  // A literal over an enum printed as its value.
   expectThrown(`${E}const b: boolean = E.A;`, '"E.A" is not assignable to "boolean"');
   expectThrown(`${E}let x: E.A = E.B;`, '"E.B" is not assignable to "E.A"');
   expectThrown('enum S : string { A = "a" } const n: number = S.A;', '"S.A" is not assignable to "number"');
 });
 
 test('a push of an enumerator is judged where a push of a literal is', () => {
-  // Question BD: reading an enumerator runs no code, so it no longer stands
+  // Reading an enumerator runs no code, so it no longer stands
   // down the proof that `a.push` is the intrinsic.
   expectStaticTypeError(`${E}const a: [].<boolean> = []; a.push(E.A);`);
   expectStaticTypeError(`${E}const n = E.A; const a: [].<boolean> = []; a.push(1);`);

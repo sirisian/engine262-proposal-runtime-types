@@ -72,8 +72,9 @@ describe('a read of a member the enum does not have', () => {
 
   test('every member a Type Object of an enum inherits can be read', () => {
     const keys = evaluated(`${color} const names = []; for (let o = Object.getPrototypeOf(Color); o; o = Object.getPrototypeOf(o)) names.push(...Object.getOwnPropertyNames(o)); [...new Set(names)].join();`).split(',');
-    expect(keys).toEqual(expect.arrayContaining(['toString', 'keys', 'underlying', 'byteLength', 'hasOwnProperty', 'constructor']));
+    expect(keys).toEqual(expect.arrayContaining(['toString', 'keys', 'underlying', 'byteLength', 'preferredLanes', 'hasOwnProperty', 'constructor']));
     for (const key of keys) expect(observeScript(`${color} function f(): any { return Color.${key}; }`), key).toMatchObject({ completion: { Type: 'normal' } });
+    expect(evaluated(`${color} String(Color.preferredLanes);`)).toBe('undefined');
     expect(evaluated(`${color} typeof Color[Symbol.iterator] + typeof Color[Symbol.hasInstance] + Color[Symbol.toStringTag];`)).toBe('functionfunctionEnum');
   });
 });

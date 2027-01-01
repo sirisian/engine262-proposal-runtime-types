@@ -290,7 +290,7 @@ export function typedBinary(op: BinOp, x: Value, y: Value, literals?: { left: bo
   // value of the count's kind outside the operation's domain, and a
   // *RangeError*, as a negative count is. RequireType states the rule: a
   // value that survives no conversion is a question of range, one of another
-  // type a question of type (Question AY). It was the TypeError of two types
+  // type a question of type. It was the TypeError of two types
   // that do not mix, which a Number holding an integer does as a count.
   if (countOperator && x instanceof TypedNumberValue && count instanceof NumberValue && !(count instanceof TypedNumberValue)
       && written === undefined && !Number.isInteger(payload(count))) {
@@ -628,7 +628,7 @@ function complexComponentWidth(peer: Value): 16 | 32 | 64 | 128 | undefined {
 }
 
 /**
- * Question BN: what a literal or a constant operand writes, exactly: a literal
+ * What a literal or a constant operand writes, exactly: a literal
  * its digits, and a named constant or arithmetic over constants the decimal
  * and the fraction the checker folded it to (`ExactConstantOperandValue`),
  * under the operand's parentheses and sign. Undefined for any other operand.
@@ -773,7 +773,7 @@ export function UnheldLiteralOperand(x: Value, y: Value, literals: { left: boole
 }
 
 export function AdoptLiteralOperand(x: Value, y: Value, literals: { left: boolean, right: boolean, leftNode?: ParseNode, rightNode?: ParseNode }): { left: Value, right: Value } | undefined {
-  // Question AN, AN1: beside a BigInt the checker knew to be of the `bigint`
+  // Beside a BigInt the checker knew to be of the `bigint`
   // type, a literal or a constant that writes an integer is that integer, as it
   // is in arithmetic (`BigIntComparisonOperandValue`). The record exists only
   // where the type was known, so `3n === 3` in code that names no type keeps
@@ -797,7 +797,7 @@ export function AdoptLiteralOperand(x: Value, y: Value, literals: { left: boolea
     if (!isDecimalObject(peer) || !(literalOnRight ? literals.right : literals.left) || !node) continue;
     const other = literalOnRight ? y : x;
     if (!(other instanceof NumberValue)) return undefined;
-    // Question BN: and a named constant or arithmetic over constants at the
+    // And a named constant or arithmetic over constants at the
     // decimal it folds to, as where the checker knew the decimal.
     // Its coefficient and its exponent both, as #sec-literalvalueintype reads
     // a literal: `12345679` has eight digits, which no `decimal32` holds, and
@@ -808,7 +808,7 @@ export function AdoptLiteralOperand(x: Value, y: Value, literals: { left: boolea
     const adopted = CreateDecimalValue(decimal.significand, decimal.exponent, peer.DecimalWidth, surroundingAgent.currentRealmRecord, (peer as { TypeRecord?: unknown }).TypeRecord);
     return literalOnRight ? { left: x, right: adopted } : { left: adopted, right: y };
   }
-  // Question BA: a rational, a `float128` and a complex peer take the literal
+  // A rational, a `float128` and a complex peer take the literal
   // as a decimal one does, at the value its source text denotes in the peer's
   // type (#sec-literalvalueintype): the exact fraction, the binary128 nearest
   // it, and the real axis. They were not peers at all, so `case 1` in a
@@ -829,7 +829,7 @@ export function AdoptLiteralOperand(x: Value, y: Value, literals: { left: boolea
       if (width !== undefined && LiteralOverflowsBinaryFloat(node, width)) return undefined;
       adopted = CreateComplexValue(other.numberValue(), 0, peer.ComplexComponent, realm, (peer as { ComplexTypeRecord?: unknown }).ComplexTypeRecord); // eslint-disable-line @engine262/mathematical-value -- the stored payload is the Number, as a complex literal's real part is
     } else {
-      // Question BN: a named constant or arithmetic over constants too, at the
+      // A named constant or arithmetic over constants too, at the
       // fraction it folds to.
       const exact = operandExact(node);
       if (!exact) return undefined;

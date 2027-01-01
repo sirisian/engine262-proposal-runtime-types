@@ -4140,6 +4140,31 @@ const intrinsicPrototypes: Readonly<Record<string, keyof Intrinsics | undefined>
   AsyncIteratorHelper: '%AsyncIteratorPrototype%',
 };
 
+// Overload ranking may read an ordinary prototype link but must not
+// invoke a trap, getter or iterator for a losing candidate. Restrict this
+// evidence to library types whose membership is a prototype test alone.
+// Stamped collections, ranges and views require additional checks.
+const prototypeOnly = new Set([
+  'Date', 'Error', 'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'AggregateError',
+  'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'WeakRef', 'Generator', 'AsyncGenerator',
+]);
+
+export function OrdinaryLibraryEvidence(value: ObjectValue, name: string): boolean {
+  if (!prototypeOnly.has(name)) return false;
+  const key = intrinsicPrototypes[name] ?? `%${name}.prototype%` as keyof Intrinsics;
+  const expected = surroundingAgent.currentRealmRecord.Intrinsics[key];
+  const seen = new Set<ObjectValue>();
+  let current = value;
+  while (!seen.has(current) && current.GetPrototypeOf === ObjectValue.prototype.GetPrototypeOf) {
+    seen.add(current);
+    const parent = (current as { Prototype?: Value }).Prototype;
+    if (!(parent instanceof ObjectValue)) return false;
+    if (parent === expected) return true;
+    current = parent;
+  }
+  return false;
+}
+
 function RuntimeTypeOf2(value: Value, seen: Set<ObjectValue>): TypeRecord {
   if (value instanceof ObjectValue) {
     return directObjectType(value) ?? structuralTypeOf(value, seen);
@@ -4808,7 +4833,7 @@ export function* DefaultValueOf(t: TypeRecord): PlainEvaluator<Value | undefined
       if (declaredReadonly.size > 0) {
         (instance as { ReadonlyFields?: Map<unknown, unknown> }).ReadonlyFields = declaredReadonly;
       }
-      // Sealed as a constructed instance is (Question AL, AL2).
+      // Sealed as a constructed instance is.
       if ((constructor as { SealInstances?: boolean }).SealInstances) {
         Q(yield* SetIntegrityLevel(instance, 'sealed'));
       } else {
@@ -7712,12 +7737,11 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       // `Promise` is the same nominal with no arguments, so it reflects as the
       // base of an applied `Promise.<T>` and compares equal to it only when both
       // are unapplied.
-      // The arguments go through toNumericArgument for the same reason the
-      // builtins do: a numeric type argument - an SoA's Length, as an array's
-      // extent - arrives as a ~literal~ record wrapping a Number, and every
-      // consumer wants the number. Without this an \ carried a
-      // literal where its layout rule expected 4 and reported no layout at all.
-      const library = sourceClass || !intrinsicAvailable ? null : libraryTypeRecord(name, argRecords.map(toNumericArgument));
+      // A number in a type position is a literal Type Record, including
+      // Generator.<1> and Promise.<0>. Only the length of SoA is a value
+      // parameter here. Widths and range bounds were bound above.
+      const library = sourceClass || !intrinsicAvailable ? null : libraryTypeRecord(name,
+        name === 'SoA' ? argRecords.map((a, i) => i === 1 ? toNumericArgument(a) : a) : argRecords);
       if (library) {
         return library;
       }

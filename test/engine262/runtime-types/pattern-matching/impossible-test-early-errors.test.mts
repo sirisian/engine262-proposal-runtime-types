@@ -40,13 +40,14 @@ test.each([
   "const x: uint8 = 1; if (typeof x === 'number') {}",
   "const x: uint8 = 1; if (typeof x !== 'number') {}",
   "const x: uint8 = 1; if (typeof x === 'strng') {}",
+  "const x: any = 1; if (typeof x === 'strng') {} if (typeof x === 'number') {} 'ok';",
   "const x: int64 = 1; if (typeof x === 'number') {}",
   "const b: bigint = 1n; if (typeof b === 'bigint') {}",
 ])('a typeof test that cannot go both ways is refused: %s', expectStaticTypeError);
 
 test.each([
   "function readX(): uint8 | string { return 1; } const x: uint8 | string = readX(); let r = 0; if (typeof x === 'number') { r = 1; } String(r);",
-  "const x: any = 1; if (typeof x === 'strng') {} if (typeof x === 'number') {} 'ok';",
+  "const x: any = 1; if (typeof x === 'string') {} if (typeof x === 'number') {} 'ok';",
 ])('a typeof test that can go both ways is accepted: %s', (source) => expect(ok(source)).toBe(true));
 
 // -- v.p === e on a union ------------------------------------------------------

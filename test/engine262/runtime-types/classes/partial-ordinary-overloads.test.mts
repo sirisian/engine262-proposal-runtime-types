@@ -123,7 +123,7 @@ for (const side of ['instance', 'static']) {
       use: `import {v,saved} from "read"; if(saved===v.read || saved.call(v,1)!==5 || v.read(2)!==6 || v.read("x")!=="x!") throw Error();`,
     };
     const steps = await observeModuleSequence(modules, ['read','plugin','use']);
-    expect(steps.map(step => [step.status,step.bodyEntries])).toEqual([
+    expect(steps.map((step) => [step.status,step.bodyEntries])).toEqual([
       ['fulfilled',['lib','bridge','read']], ['fulfilled',['plugin']], ['fulfilled',['use']],
     ]);
   });

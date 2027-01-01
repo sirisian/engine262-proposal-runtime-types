@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown, expectThrownKind } from '../harness.mts';
 
 /**
- * Question BN: beside a decimal, a rational or a `float128` whose type is seen
+ * Beside a decimal, a rational or a `float128` whose type is seen
  * only when the expression runs, a named constant or arithmetic over constants
  * takes the type as a literal does (#sec-arithmetic-never-promotes: "its value
  * takes the type then, as a literal's does, or a RangeError is thrown where the
@@ -24,8 +24,7 @@ test('a constant takes the type of the value beside it', () => {
   expect(evaluated(U('float128(0)', 'a + 1 / 3'))).toBe('0.3333333333333333333333333333333333');
   expect(evaluated('const K = 1 + 2; function f(a) { return a * K; } String(f(decimal64(2))) + " " + String(f(rational64(2))) + " " + String(f(float128(2)));')).toBe('6 6 6');
   expect(evaluated(U('decimal64(1)', 'a * -(1 + 2)'))).toBe('-3');
-  // A bitwise operator is JavaScript's, and its integer is taken exactly
-  // (Question BO).
+  // Use the exact integer result of JavaScript's bitwise operator.
   expect(evaluated(U('decimal64(2)', 'a * (6 | 1)'))).toBe('14');
   expect(evaluated(U('rational64(2)', 'a * ((6 | 1) / 2)'))).toBe('7');
   expect(evaluated(U('float128(1)', 'a * (-1 >>> 0)'))).toBe('4294967295');

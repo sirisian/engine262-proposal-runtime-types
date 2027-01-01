@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError, expectThrown, expectThrownKind } from '../harness.mts';
 
 /**
- * Question AS, AS1: a decimal power takes an integer exponent and is the exact power rounded once.
+ * A decimal power takes an integer exponent and is the exact power rounded once.
  *
  * The family table gives a decimal `exponentiate`, decimal.md lists `**`, and the run time had
  * none: `d ** 2` was "this operator is not defined for a decimal". A constant at a decimal or a
@@ -39,7 +39,7 @@ test('the exponent may be of any integer type, a BigInt, or a Number or decimal 
   expect(evaluated('function f(d: decimal64, k: decimal64) { return d ** k; } String(f(2, 3));')).toBe('8');
   expect(evaluated('let d: decimal64 = 3; d **= 2; String(d);')).toBe('9');
   // One that is no integer has no exact power to round: a value of an admitted
-  // kind out of the power's domain, a RangeError (Question AY), where an
+  // kind out of the power's domain, a RangeError, where an
   // exponent of a type not admitted is a type error.
   for (const call of ['function f(d: decimal64, k: number) { return d ** k; } f(2, 0.5);',
     'function f(d: decimal64, k: decimal64) { return d ** k; } f(2, 0.5);',
@@ -81,7 +81,7 @@ test('a fractional power in a constant is refused at a rational, as at a decimal
 });
 
 test('an exponent known to hold no integer is refused before running', () => {
-  // Question AU: at a decimal or a rational base as at an integer one, a
+  // At a decimal or a rational base as at an integer one, a
   // literal, a constant or a constant expression that is no integer.
   for (const source of ['function f(d: decimal64) { return d ** 2.5; }', 'function f(d: decimal64) { return d ** (1 / 2); }',
     'const K = 2.5; function f(d: decimal64) { return d ** K; }', 'function f(d: decimal64) { d **= 2.5; return d; }',

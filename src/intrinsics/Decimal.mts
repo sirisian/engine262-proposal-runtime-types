@@ -402,7 +402,7 @@ export function decimalRemainder(x: DecimalObject, y: DecimalObject): { parts: D
 }
 
 /**
- * A decimal to an integer power (Question AS, AS1): the exact power rounded
+ * A decimal to an integer power: the exact power rounded
  * once to the width, a negative exponent giving the reciprocal of the power,
  * rounded once. decimal.md gives a decimal `**`, and the family table gives it
  * `exponentiate`; it had none, so `d ** 2` was a TypeError. Java's

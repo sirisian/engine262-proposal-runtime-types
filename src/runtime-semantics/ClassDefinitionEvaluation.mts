@@ -67,7 +67,7 @@ import {
 import { ArgumentListEvaluation } from './ArgumentListEvaluation.mts';
 import { HasClassCases, MaterializeSpecialization, GenericClassDeclarationOf, SpecializationForConstruction, DefaultSpecializationOf, ClassTypeEnvironmentOf, RegisterClassTypeEnvironment, LexicalClassFamily, ResolveConstructorOperand, RuntimeClassBaseOf } from './RuntimeTypesDeclarations.mts';
 import { Evaluate_PropertyName } from './PropertyName.mts';
-import { TakeEvaluatedMethodKey, StagePartialMethod } from './MethodDefinitionEvaluation.mts';
+import { TakeEvaluatedMethodKey, StagePartialMethod, DefineIterationOperator } from './MethodDefinitionEvaluation.mts';
 import {
   surroundingAgent,
   OrdinaryFunctionCreate,
@@ -982,6 +982,8 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   // 19. Perform CreateMethodProperty(proto, "constructor", F).
   X(CreateMethodProperty(proto, Value('constructor'), F));
   // 20. If ClassBody is not present, let elements be a new empty List.
+  // Untyped iteration uses the first declaration on this class.
+  let iterationDefined = false;
   let elements: ParseNode.ClassElement[];
   if (!ClassBody) {
     elements = [];
@@ -1060,6 +1062,11 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
     const staticElements: (ClassElementDefinitionRecord | ClassStaticBlockDefinitionRecord)[] = [];
     // 25. For each ClassElement e of elements, do
     for (const e of elements) {
+      if (e.type === 'OperatorDefinition' && e.OperatorGenerator && e.GeneratorBody) {
+        if (!iterationDefined) Q(yield* DefineIterationOperator(e, e.static ? F : proto));
+        iterationDefined = true;
+        continue;
+      }
       if (e.type === 'OperatorDefinition' || e.type === 'AbstractMethodDefinition') {
         // proposal-runtime-types: named operators with bodies register in the
         // class operator table; abstract methods have no runtime behaviour.
@@ -1349,6 +1356,11 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
         }
         continue;
       }
+      if (e.type === 'OperatorDefinition' && e.OperatorGenerator && e.GeneratorBody) {
+        if (!iterationDefined) Q(yield* DefineIterationOperator(e, e.static ? F : proto));
+        iterationDefined = true;
+        continue;
+      }
       if (e.type === 'OperatorDefinition' || e.type === 'AbstractMethodDefinition') {
         // An AbstractMethodDefinition
         // is intercepted here and never reaches ClassElementEvaluation, which is
@@ -1607,7 +1619,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
       // TypeError.
       (F as { TypedClass?: boolean }).TypedClass = hasTypedInstanceField || isValue
         || (constructorParent as { TypedClass?: boolean } | undefined | null)?.TypedClass === true;
-      // Question BV, BV2: a class is called as a type is wherever it participates
+      // A class is called as a type is wherever it participates
       // in the typed-source judgments (#sec-function-types), through its typed
       // members, declared operators, type parameters, class modifiers or
       // implemented interfaces, or through a base that does. A typed class

@@ -12,9 +12,9 @@ import {
   callSiteToErrorStack,
 } from '../utils/stack.mts';
 import { type CallSite, CallFrame } from '../utils/stack.mts';
+import { OrdinaryDataValue } from '../type-system/runtime.mts';
 import { bootstrapConstructor } from './bootstrap.mts';
 import { surroundingAgent } from '#self';
-import { OrdinaryDataValue } from '../type-system/runtime.mts';
 import {
   DefinePropertyOrThrow,
   OrdinaryCreateFromConstructor,

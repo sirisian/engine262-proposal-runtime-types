@@ -39,6 +39,13 @@ export function* Evaluate_EqualityExpression(node: ParseNode.EqualityExpression)
   // 4. Let rval be ? GetValue(rref).
   let rval = Q(yield* GetValue(rref));
   const rightRead = ReadLiteralOperand(RelationalExpression as ParseNode);
+  // #sec-equality-and-comparison. Absence is a scalar test even if the
+  // present operand has a class operator or would produce a vector mask.
+  if (surroundingAgent.feature('runtime-types') && (operator === '==' || operator === '!=')
+      && (lval === Value.null || lval === Value.undefined || rval === Value.null || rval === Value.undefined)) {
+    const equal = Q(yield* IsLooselyEqual(rval, lval));
+    return Value((operator === '==') === equal);
+  }
   if (surroundingAgent.feature('runtime-types')) {
     const adopted = AdoptLiteralOperand(lval, rval, {
       left: leftRead.literal,
@@ -118,7 +125,7 @@ export function* Evaluate_EqualityExpression(node: ParseNode.EqualityExpression)
       lval = decayed.left;
       rval = decayed.right;
     }
-    // Question BK: a literal the operand beside it cannot hold is equal to
+    // A literal the operand beside it cannot hold is equal to
     // none of its values (#sec-arithmetic-never-promotes), loosely as
     // strictly. Its Number is another value, and `d == 1e400` for a decimal
     // infinity compared the Number's infinity with it and was *true*.

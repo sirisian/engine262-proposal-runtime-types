@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown, observeScript } from '../harness.mts';
 
 /**
- * Question AI, AI1: a call on a typed class with one argument converts the argument whatever spells
+ * A call on a typed class with one argument converts the argument whatever spells
  * the class, and `new` of an alias of a class constructs the class.
  *
  * AE1 made `V(x)` the conversion `x := V`. The same type spelled another way behaved otherwise:

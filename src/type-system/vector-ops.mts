@@ -605,7 +605,7 @@ function* allOnesLaneValue(laneType: TypeRecord): PlainEvaluator<Value> {
 }
 
 /**
- * Question AF, direction AF2: whether the comparison _node_ is, under any
+ * Whether the comparison _node_ is, under any
  * parentheses, the receiver of a call of `all`, `any` or `select`. Both masks
  * have these members and give each the same type and value, and the compared
  * vector type has none of them unless it is itself a mask, whose all-ones lanes
@@ -660,7 +660,7 @@ export function* vectorComparison(
   // (contextualTypeFor) and passed in; read off the stack from here it was
   // whatever enclosing position had pushed, which is the leaky reading the
   // position-precise stack replaced.
-  // Question AF, AF2: the receiver of `all`, `any` or `select` is the wide mask,
+  // The receiver of `all`, `any` or `select` is the wide mask,
   // which every form agrees with there (IsMaskReductionReceiver).
   let widen: TypeRecord | undefined;
   if (!expected && reduction) {

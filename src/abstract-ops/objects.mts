@@ -606,7 +606,7 @@ export function* OrdinarySetWithOwnDescriptor(O: ObjectValue, P: PropertyKeyValu
     const created = Q(yield* Receiver.DefineOwnProperty(P, Descriptor({
       Value: V, Writable: Value.true, Enumerable: Value.true, Configurable: Value.true,
     }), choices, admission));
-    // proposal-runtime-types #sec-typed-classes (Question AP, AP4): an instance
+    // proposal-runtime-types #sec-typed-classes: an instance
     // of a typed class is sealed when it is constructed, and a store the seal
     // refuses - one that would add a property the class does not declare - is
     // a TypeError in every mode, as a store to a frozen typed instance is,

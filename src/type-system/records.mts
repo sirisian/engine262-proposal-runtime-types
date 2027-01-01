@@ -960,7 +960,7 @@ export function validateVectorType(t: TypeRecord): string | null {
  * A lane type is an integer type, a binary floating-point type, or a vector type
  * (spec sec-vector-types).
  */
-function isLaneType(t: TypeRecord): boolean {
+export function isLaneType(t: TypeRecord): boolean {
   // A parameterization of a lane type is a lane type: `vector.<float32.<{ m: 1 }>, 3>`
   // is a vector of meters, with the representation of `vector.<float32, 3>`,
   // since a parameterization has exactly the representation of its base.
@@ -1550,7 +1550,7 @@ export function builtinTypeRecord(name: string, args: readonly (TypeRecord | num
   // `boolean2` and `boolean4` name the compact masks of the two- and four-lane
   // comparisons, one bit per lane (#sec-vector-comparisons), which
   // #sec-vector-masks already calls `boolean4`; with `boolean8` and the wider
-  // names they give every shorthand vector's compact mask a name (Question AH).
+  // names they give every shorthand vector's compact mask a name.
   const bitVector = /^boolean(2|4|8|16|32|64)$/.exec(name);
   if (bitVector) {
     return makePrimitive('vector', [makePrimitive('uint', [1]), Number(bitVector[1])]);
@@ -1963,7 +1963,7 @@ export function displayType(t: TypeRecord, seen: readonly TypeRecord[] = []): st
       // available description.
       const v = (t as { Value?: { stringValue?(): string } }).Value;
       // A literal over an enum is an enumerator, and reads as the program
-      // names it (Question BE): `E.A` rather than its value, which printed
+      // names it: `E.A` rather than its value, which printed
       // `"1" is not assignable to "boolean"` for `const b: boolean = E.A`
       // where `e: E` printed `"E"`. TypeScript prints `E.A` for the same type.
       const enumBase = t.Base as { Kind?: string, EnumMembers?: readonly unknown[], Declaration?: { type?: string, EnumMemberList?: readonly { IdentifierName: { name: string } }[] } } | undefined;

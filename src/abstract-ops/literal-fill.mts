@@ -114,7 +114,7 @@ export function* ConvertOperandValue(operand: ParseNode, value: Value, t: TypeRe
 }
 
 /**
- * Question AJ, AJ2: the class a literal converted to _t_ fills. A class fills
+ * The class a literal converted to _t_ fills. A class fills
  * itself. Of a union, the one class among members that are otherwise `null`
  * and `undefined` fills, as Swift promotes a value to an optional: `{ x: 1 } :=
  * (V | null)` is a `V`. A union of two classes names no one class a literal
@@ -137,7 +137,7 @@ function ElementTypeAt(t: TypeRecord, index: number): TypeRecord | undefined {
 }
 
 /**
- * Question AJ, AJ2: what a literal operand fills at _t_, or undefined where it
+ * What a literal operand fills at _t_, or undefined where it
  * fills nothing and converts as any value does. An object literal fills the
  * class _t_ names (`FilledClassOf`). An array literal at an array or a tuple
  * type passes each of its elements to its position's type, so `[{ x: 1 }] :=
@@ -393,7 +393,7 @@ function* initializeChain(F: FunctionObject, newTarget: FunctionObject): PlainEv
 }
 
 /**
- * Question AK, AK2: `JSON.parse.<C>` builds a class by the literal's rule
+ * `JSON.parse.<C>` builds a class by the literal's rule
  * (#sec-object-literal-conversion), the two ways to make an instance from named
  * fields agreeing. A class with no constructor in its chain, and a value class,
  * is filled from the parsed object: each key names a field and its value

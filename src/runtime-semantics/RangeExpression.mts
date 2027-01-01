@@ -82,14 +82,14 @@ export function* Evaluate_RangeExpression(node: ParseNode.RangeExpression): Valu
   }
   if (start !== undefined && end !== undefined
       && (start instanceof BigIntValue) !== (end instanceof BigIntValue)) {
-    return Throw.TypeError('a range endpoint must be ordered: a number, a bigint, or a type declaring operator<');
+    return Throw.TypeError('range endpoints must be ordered with one another');
   }
   // Both endpoints of ONE element type: comparing across two would ask
   // `operator<` a question its declaration does not answer.
   if (start !== undefined && end !== undefined
       && (start instanceof ObjectValue) !== (end instanceof ObjectValue)
       && !(exactNumericValue(start) && exactNumericValue(end))) {
-    return Throw.TypeError('a range endpoint must be ordered: a number, a bigint, or a type declaring operator<');
+    return Throw.TypeError('range endpoints must be ordered with one another');
   }
   // A String endpoint is ordered only with another String.
   if (start !== undefined && end !== undefined && (start instanceof JSStringValue) !== (end instanceof JSStringValue)) {

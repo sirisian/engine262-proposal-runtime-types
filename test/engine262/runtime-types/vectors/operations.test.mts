@@ -132,7 +132,7 @@ test('the compact mask and non-masks are unchanged', () => {
  *
  * A four-lane compact mask is `vector.<boolean1, 4>`, which `boolean4` names:
  * `boolean2` and `boolean4` join `boolean8` and the wider names so that every
- * shorthand vector's compact mask has one (Question AH). The README's example
+ * shorthand vector's compact mask has one. The README's example
  * wrote `boolean8` for a four-lane comparison, and eight lanes are not four.
  */
 test('a comparison yields the compared vector type with all-ones lanes', () => {

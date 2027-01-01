@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, observeScript } from '../harness.mts';
 
 /**
- * Question AJ, AJ2: an object literal passes to the target's element.
+ * An object literal passes to the target's element.
  *
  * A literal filled a class where `:=` named the class and at a field of a class type. Everywhere
  * else it converted as a plain object, and failed when run: `[{ x: 1 }] := [].<V>`, an element of

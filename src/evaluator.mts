@@ -397,7 +397,7 @@ function* EvaluateNode(node: ParseNode): Evaluator<unknown> {
         return IntegerConstantValue(foldedShift);
       }
       // At a decimal, a rational or a `float128`, the integer the checker
-      // computed (Question AO, AO1).
+      // computed.
       const foldedDecShift = FoldedDecimalOf(node);
       if (foldedDecShift !== undefined) {
         return CreateDecimalValue(foldedDecShift.sig, foldedDecShift.exp, foldedDecShift.width, surroundingAgent.currentRealmRecord, foldedDecShift.type);

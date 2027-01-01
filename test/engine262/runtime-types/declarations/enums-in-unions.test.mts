@@ -41,8 +41,12 @@ test('a switch over the member that tells a union apart has to cover the kinds o
   expect(evaluated(`${Kind}function f(s: Shape): uint8 { const { kind } = s; switch (kind) { case Kind.Circle: return 1; case Kind.Square: return 2; } } String(f({ kind: Kind.Square, side: 5 }));`)).toBe('2');
   expectStaticTypeError(`${Kind}function f(s: Shape): uint8 { switch (s.kind) { case Kind.Circle: return s.r; } return 0; }`);
   expectStaticTypeError(`${Kind}function f(s: Shape): uint8 { switch (s.kind) { case Kind.Circle: return s.r; case Kind.Square: return s.side; case Kind.Blob: return 0; } }`);
-  // A union of literals of another type is no closed set for a `switch`.
-  expectEarlyError("type Tagged = { k: 'a' } | { k: 'b' }; function f(t: Tagged): uint8 { switch (t.k) { case 'a': return 1; case 'b': return 2; } }", 'SyntaxError');
+  // A complete literal switch closes the return path, but a partial
+  // switch with a separate return remains legal.
+  const tagged = "type Tagged = { k: 'a' } | { k: 'b' }; ";
+  expect(evaluated(tagged + "function f(t: Tagged): uint8 { switch (t.k) { case 'a': return 1; case 'b': return 2; } } String(f({k: 'b'}));")).toBe('2');
+  expectEarlyError(tagged + "function f(t: Tagged): uint8 { switch (t.k) { case 'a': return 1; } }", 'SyntaxError');
+  expect(evaluated(tagged + "function f(t: Tagged): uint8 { switch (t.k) { case 'a': return 1; } return 0; } String(f({k: 'b'}));")).toBe('0');
 });
 
 test('`null` and `undefined` beside an enum are cases of a `switch`', () => {

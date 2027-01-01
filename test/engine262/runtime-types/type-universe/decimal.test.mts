@@ -185,9 +185,9 @@ test('a decimal mixes with no other TYPE, but a literal is not another type', ()
   // operator refuses it when it runs (#sec-checked-code).
   expectThrown(`const product: decimal128 = ${D('1.0')} * uint8(2); "ok";`, 'do not mix');
   expectThrownKind(`${D('1.0')} * uint8(2);`, 'TypeError');
-  // A power takes an integer exponent (Question AS), which a decimal holding
+  // A power takes an integer exponent, which a decimal holding
   // one gives, and is refused where the exponent is no integer, a RangeError,
-  // as for a Number exponent holding none (Question AY). This one is the RUN
+  // as for a Number exponent holding none. This one is the RUN
   // TIME's: both operands are decimals, so nothing about the types is wrong
   // and there is no determinable error to raise early.
   expect(evaluated(`(${D('1.0')} ** ${D('2.0')}).toString();`)).toBe('1.00');

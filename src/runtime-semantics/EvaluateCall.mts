@@ -58,12 +58,11 @@ function AdoptSameValueLiteral(a: Value, b: Value, nodes: ParseNode.Arguments): 
 }
 
 /**
- * The class a call converts its one argument to, where _func_ denotes a class
- * called as a type is (#sec-explicit-conversion): a constructor of a class that
- * participates in the typed-source judgments, a typed class among them
- * (Question BV, BV2), a specialization of a generic one, or a Type Object whose
- * type is one of those (Question AI, AI1). A generic class's own constructor is
- * the family's, and denotes no class a value can be converted to.
+ * A converting call targets a participating class, a specialization
+ * of a generic class, or the class denoted by a Type Object
+ * in a type position. The generic constructor itself denotes the family
+ * and supplies no concrete conversion target.
+ * https://sirisian.github.io/proposal-runtime-types/#sec-explicit-conversion
  */
 function TypedClassConversionTarget(func: ObjectValue): TypeRecord | undefined {
   if ((func as { IsClassConstructor?: Value }).IsClassConstructor === Value.true) {
@@ -135,9 +134,9 @@ export function* EvaluateCall(func: Value, ref: ReferenceRecord | Value, args: P
     // a. Let thisValue be undefined.
     thisValue = Value.undefined;
   }
-  // Question AE, AE1: a call on a typed class with one argument is the explicit
+  // A call on a typed class with one argument is the explicit
   // conversion of the argument to the class, `argument := C`, and is evaluated
-  // as that is (#sec-explicit-conversion). Question AI, AI1: whatever spells the
+  // as that is (#sec-explicit-conversion). Whatever spells the
   // class - its name or a value alias of it, a type alias, an application of a
   // generic class or an alias of one - and in an optional call. A call with no
   // argument, with several, with a spread or a named argument, and a tagged

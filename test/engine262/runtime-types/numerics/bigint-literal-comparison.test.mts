@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown, observeScript } from '../harness.mts';
 
 /**
- * Question AN, AN1: a literal or constant beside an operand of the `bigint` type takes that type in
+ * A literal or constant beside an operand of the `bigint` type takes that type in
  * a comparison as it does in arithmetic.
  *
  * The specification says "`bigint` takes a plain integer literal like any other numeric type", and

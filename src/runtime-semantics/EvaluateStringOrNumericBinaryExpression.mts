@@ -220,7 +220,7 @@ export function* EvaluateStringOrNumericBinaryExpression(leftOperand: ParseNode.
   // 4. Let rval be ? GetValue(rref).
   let rval = Q(yield* GetValue(rref));
   const rightRead = ReadLiteralOperand(rightOperand as ParseNode);
-  // Question BJ: a literal the operand beside it cannot hold is a RangeError
+  // A literal the operand beside it cannot hold is a RangeError
   // when the expression runs, where the checker did not know that operand's
   // type (#sec-arithmetic-never-promotes), as it is beside a `uint8` or a
   // `float32`. Beside a decimal, a rational, a `float128` or a complex it fell
@@ -249,7 +249,7 @@ export function* EvaluateStringOrNumericBinaryExpression(leftOperand: ParseNode.
       rval = adopted.right;
     }
   }
-  // Question BA: beside a decimal, a rational or a `float128` the checker did
+  // Beside a decimal, a rational or a `float128` the checker did
   // not know, a literal operand is that type's value of its digits when the
   // expression runs, as it is beside a typed integer and a complex, and as the
   // checker reads it where the type is known (#sec-arithmetic-never-promotes).

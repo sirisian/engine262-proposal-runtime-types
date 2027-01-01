@@ -1163,7 +1163,7 @@ export function* CopyValueTypeInstance(value: ObjectValue, t: TypeRecord, useTar
   // type cannot hold. Caught by the zero-filled-defaults test, which asserts
   // `Object.isExtensible(d[0])` is *false* for an element of a `[2].<A>`; the
   // SoA gather already did the same for the same reason. Sealed as
-  // `Object.seal` seals, as a constructed instance is (Question AL, AL2).
+  // `Object.seal` seals, as a constructed instance is.
   if ((copy as { ConstructedBy?: readonly { SealInstances?: boolean }[] }).ConstructedBy?.some((c) => c.SealInstances)) {
     Q(yield* SealTypedInstance(copy));
   } else {
@@ -3974,7 +3974,10 @@ export function HasOwnClassConversion(prototype: ObjectValue): boolean {
 }
 
 export function LookupClassOperator(value: Value, opText: string): Value | null {
-  let proto: unknown = (value as { Prototype?: unknown }).Prototype;
+  // Static operators live on the constructor itself. An instance starts
+  // at its prototype, even when the instance is itself a class prototype.
+  let proto: unknown = (value as { IsClassConstructor?: Value }).IsClassConstructor === Value.true
+    ? value : (value as { Prototype?: unknown }).Prototype;
   while (proto && proto instanceof Object && !(proto as { type?: string, constructor: unknown } instanceof Array)) {
     const table = classOperatorTables.get(proto as object);
     const fn = table?.get(opText);

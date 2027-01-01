@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError, expectThrown, expectThrownKind } from '../harness.mts';
 
 /**
- * Question AQ: an operand that ToNumeric converts, and what a count may be.
+ * An operand that ToNumeric converts, and what a count may be.
  *
  * A String, a Boolean, *null*, *undefined*, a Symbol and an Object reach an operator beside a
  * typed number as the value ToNumeric makes of them (#sec-tonumeric-revised), and every step
@@ -106,7 +106,7 @@ test('a count is any value whose Number is an integer when run', () => {
   expect(evaluated(`${F}v ** n; } String(f(uint8(3), true)) + " " + String(f(uint8(3), false));`)).toBe('3 1');
   expect(evaluated(`${F}v << n; } String(Reflect.typeOf(f(uint8(3), true)));`)).toBe('uint.<8>');
   // One whose Number is no integer is a value of a count's kind out of the
-  // operation's domain, a RangeError, as a negative count is (Question AY).
+  // operation's domain, a RangeError, as a negative count is.
   for (const count of ['undefined', '2.5', 'NaN', 'Infinity', '"2.5"']) {
     expectThrownKind(`${F}v << n; } f(uint8(3), ${count});`, 'RangeError');
     expectThrownKind(`${F}v ** n; } f(uint8(3), ${count});`, 'RangeError');

@@ -2,11 +2,11 @@ import { expect, test } from 'vitest';
 import { evaluated, expectStaticTypeError } from '../harness.mts';
 
 /**
- * Question BQ: a rational has no remainder (#table-family-operations), and a
+ * A rational has no remainder (#table-family-operations), and a
  * constant at a rational type is computed by the type's own operators, so a
  * `%` in it is the type error `q % 4` is. `const q: rational64 = 7 % 4` was 3,
  * the Number's remainder converted, and `q * (7 % 4)` a TypeError when it ran.
- * The operands of a bitwise operator are Numbers (Question BO), so a `%` or a
+ * The operands of a bitwise operator are Numbers, so a `%` or a
  * fractional power among them is the Number's.
  */
 

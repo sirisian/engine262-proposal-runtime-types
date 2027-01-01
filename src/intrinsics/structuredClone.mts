@@ -53,7 +53,7 @@ import {
  * one name would be a larger change than this signature is worth. An embedder
  * that has `DOMException` should raise the specified error.
  *
- * Question AR, AR2: an instance of a TYPED class clones to an instance of its
+ * An instance of a TYPED class clones to an instance of its
  * class, as serialization.md states ("a typed class instance clones to an
  * instance of the same class with the same layout"): its fields are cloned by
  * this algorithm, its private fields are copied, no constructor runs, and it is

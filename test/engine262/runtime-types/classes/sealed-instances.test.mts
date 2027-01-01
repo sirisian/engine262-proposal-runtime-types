@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown } from '../harness.mts';
 
 /**
- * Question AL, AL2: an instance of a class with a typed field is sealed as `Object.seal` seals it.
+ * An instance of a class with a typed field is sealed as `Object.seal` seals it.
  *
  * The README says a typed instance is sealed "As if Object.seal was called on it". The engine made
  * it non-extensible and left its fields configurable, so `Object.isSealed` answered *false*, and

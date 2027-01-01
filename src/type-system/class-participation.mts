@@ -30,7 +30,7 @@ export function TypedInvocationSignature(node: ParseNode): boolean {
  * operators, type parameters, class modifiers, or implemented interfaces". It
  * reads the declaration alone; what a class inherits is its base's to say.
  *
- * Question BV, BV2: such a class is called as a type is, so a call on it with
+ * Such a class is called as a type is, so a call on it with
  * one argument is the explicit conversion of that argument to it
  * (#sec-explicit-conversion). No class written in JavaScript has any of these,
  * so no call of one that ran changes meaning.

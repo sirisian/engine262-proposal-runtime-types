@@ -19,7 +19,7 @@ test('a String operand beside a typed number is refused as its Number is, except
   for (const source of [`${Z}z * s; } f(3, "2");`, `${Z}z - s; } f(3, "");`, `${Z}s * z; } f(3, "2");`]) {
     expectThrown(source, 'a value of the "string" type and a "uint.<32>" are different numeric types and do not mix');
   }
-  // Written beside a typed number, it is refused before running (Question AQ).
+  // Written beside a typed number, it is refused before running.
   expectStaticTypeError('function f(z: uint32) { return z * "2"; } f(3);');
   expect(evaluated(`${Z}z + s; } f(3, "x");`)).toBe('3x');
   expect(evaluated('function f(z: uint32) { return z * 2; } String(f(3));')).toBe('6');
@@ -30,7 +30,7 @@ test('a String count is a count, as a Number is', () => {
   expect(evaluated(`${C}<< n; } String(f(uint8(255), "2")) + " " + String(f(uint8(255), 2));`)).toBe('252 252');
   expect(evaluated(`${C}<< n; } String(Reflect.typeOf(f(uint8(255), "2")));`)).toBe('uint.<8>');
   expect(evaluated(`${C}** n; } String(f(uint64(9007199254740993n), "1"));`)).toBe('9007199254740993');
-  // A count that is no integer is a RangeError, as the Number is (Question AY),
+  // A count that is no integer is a RangeError, as the Number is,
   // and a String on the left is refused.
   expectThrown(`${C}** n; } f(uint8(3), "0.5");`, 'the exponent 0.5 is not an integer');
   expectThrown(`${C}** n; } f(uint8(3), 0.5);`, 'the exponent 0.5 is not an integer');

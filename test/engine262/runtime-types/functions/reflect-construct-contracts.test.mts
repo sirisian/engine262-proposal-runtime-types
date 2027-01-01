@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
-import { JSStringValue } from '#self';
 import { evaluated, expectStaticTypeError, ok, evaluatedSequence, observeScript } from '../harness.mts';
+import { JSStringValue } from '#self';
 
 test.each([
   "class C{constructor(x:uint8){}}Reflect.construct(C,[\"s\"]);",

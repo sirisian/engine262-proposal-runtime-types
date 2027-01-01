@@ -2,7 +2,7 @@ import { expect, test } from 'vitest';
 import { evaluated, expectThrown, expectThrownKind } from '../harness.mts';
 
 /**
- * Question BR: a constant at a rational type is computed by the type's own
+ * A constant at a rational type is computed by the type's own
  * operators, each literal taking the type, where the exact fold declines it:
  * for a zero divisor, a power past 4096 and a literal past every width. Each
  * was left a Number: `const q: rational64 = 1e999999999 * 2` and `1 / 0` there

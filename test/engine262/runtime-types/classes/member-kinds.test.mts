@@ -11,7 +11,7 @@ import { evaluated, expectStaticTypeError, expectThrown, observeScript } from '.
  * said: the base's field is an own property of every instance and shadows the
  * subclass's accessor on the prototype, so `get a()` over a field `a` was never
  * called, and a field over a getter left the base's getter unreachable on a
- * value of the subclass. Question D, D6: the same holds of a class held by
+ * value of the subclass. The same holds of a class held by
  * reference, where what the base declares of a member must hold for every
  * value typed as the base, and the rule is judged for every class the checker
  * sees the chain of, as TypeScript judges it (2610, 2611).

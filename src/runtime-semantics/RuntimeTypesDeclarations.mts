@@ -1395,7 +1395,7 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
       const position = PatternLiteralTypeOf(P);
       if (position) literal = Q(yield* CheckedConvertValue(literal, position));
       else {
-        // Question BB: where the checker gave the position no type, a numeric
+        // Where the checker gave the position no type, a numeric
         // literal takes the subject's numeric type when the clause runs, as a
         // `case` label takes the discriminant's (#sec-arithmetic-never-promotes),
         // so `when 1` over an untyped `uint8` 1 matches it as `case 1` does.
@@ -1406,7 +1406,7 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
       // The BARE-ZERO step: a bare `0` matches both zeros of the position's
       // type, while an explicit `+0` or `-0` distinguishes them. It is the
       // sameValueZero comparison within the type (#sec-patternmatches), which
-      // a `float32` and a decimal zero take too (Question BH): read only for a
+      // a `float32` and a decimal zero take too: read only for a
       // plain Number, `when 0` missed a `float32` -0. `BareZero` says only
       // that no sign was written, so the literal must be a zero as well; any
       // other literal is compared within its cohort, `when 1.50` missing a
@@ -2088,7 +2088,7 @@ export function* ResolveConstructorOperand(value: Value): PlainEvaluator<Value> 
 /**
  * The constructor of the array type _record_, as `[4].<uint8>` written in
  * expression position evaluates to it. An alias of the type constructs
- * through it too (Question AI, AI1).
+ * through it too.
  */
 export function ArrayTypeConstructorOf(record: TypeRecord & { Kind: 'array' }): ObjectValue {
   const element = record.Element;

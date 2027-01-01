@@ -194,3 +194,28 @@ test('a reflection object REPORTS its context, and a hand-made one does not', ()
   // not change.
   expect(evaluated('String({ kind: "ClassField" } is Reflect.ClassField);')).toBe('true');
 });
+
+test('a decorator receives the destructured context after the written arguments', () => {
+  expect(evaluated(`
+    let seen = '';
+    function note(text: string, { name }: Reflect.ClassField) { seen = text + name; }
+    class A { @note('field ') v: uint8 = 1; }
+    seen;
+  `)).toBe('field v');
+  expectStaticTypeError(`
+    function note(text: string, { metadata }: Reflect.ClassField) {}
+    note('missing');
+  `);
+});
+
+test('a positional rest before the context receives every written argument', () => {
+  const tag = `
+    let seen = '';
+    function tag(...names: [].<string>, context: Reflect.ClassField) {
+      seen = names.join() + ':' + context.name;
+    }
+  `;
+  expect(evaluated(tag + "class A { @tag('a', 'b') v: uint8 = 1; } seen;")).toBe('a,b:v');
+  expect(evaluated(tag + "class A { @tag() v: uint8 = 1; } seen;")).toBe(':v');
+  expectStaticTypeError(tag + "class A { @tag('a', 3) v: uint8 = 1; }");
+});

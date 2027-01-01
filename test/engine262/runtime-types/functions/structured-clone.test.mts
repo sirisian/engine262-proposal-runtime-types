@@ -59,7 +59,7 @@ test('the SIGNATURE is an identity, not a fixed result', () => {
 });
 
 /**
- * Question AR, AR2: a typed class instance keeps its class; anything else follows HTML, and the
+ * A typed class instance keeps its class; anything else follows HTML, and the
  * call's type is `T` only where the clone is a `T`.
  */
 

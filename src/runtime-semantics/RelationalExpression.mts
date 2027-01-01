@@ -143,7 +143,7 @@ export function* Evaluate_RelationalExpression(expr: ParseNode.RelationalExpress
   let rval = Q(yield* GetValue(rref));
   const rightRead = ReadLiteralOperand(ShiftExpression as ParseNode);
   if (surroundingAgent.feature('runtime-types') && ['<', '>', '<=', '>='].includes(operator)) {
-    // Question BJ: a literal the operand beside it cannot hold is a RangeError,
+    // A literal the operand beside it cannot hold is a RangeError,
     // as in arithmetic; only an equality finds it equal to nothing. A complex
     // has no order, which is the error it reports.
     const unheld = isComplexObject(lval) || isComplexObject(rval) ? undefined : UnheldLiteralOperand(lval, rval, {
