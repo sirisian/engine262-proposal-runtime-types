@@ -56,7 +56,7 @@ import { BinaryFloatWidthOf, wrapToType } from '../type-system/arithmetic.mts';
 import { isFloatTypeName, isIntegerTypeName } from '../type-system/numeric-signatures.mts';
 import { CreateRationalValue, isRationalObject, ToRational } from '../intrinsics/Rational.mts';
 import { fitsNumericType, IsOfType, RuntimeTypeOf, TypeNodeToTypeRecord, TypeNodeToTypeRecordInContext, TypeParameterBindingsFor, InferGenericBindings, pushTypeParameterFrame, popTypeParameterFrame } from '../type-system/runtime.mts';
-import { unifyTypeParameters, mentionsParameterNamed, substituteParametersNamed } from '../type-system/unify.mts';
+import { resultInferenceTarget, unifyTypeParameters, mentionsParameterNamed, substituteParametersNamed } from '../type-system/unify.mts';
 import { containsComputedType } from '../type-system/runtime.mts';
 import { BindCallArgumentItems } from '../runtime-semantics/ArgumentListEvaluation.mts';
 import { TakeBodyContext, TakePendingCalleeContext, SetPendingCalleeContext, IsConversionTargetContext } from '../type-system/runtime.mts';
@@ -6003,7 +6003,7 @@ function* contextualCallSeeds(
   if (!shape || !mentionsParameterNamed(shape, names)) {
     return seeds;
   }
-  unifyTypeParameters([{ Type: shape }], [callContext], names, seeds);
+  unifyTypeParameters([{ Type: shape }], [resultInferenceTarget(shape, callContext)], names, seeds);
   for (const [name, record] of [...seeds]) {
     if (record.Kind === 'parameter' || record.Kind === 'any') {
       seeds.delete(name);

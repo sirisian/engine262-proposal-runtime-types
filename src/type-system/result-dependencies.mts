@@ -178,6 +178,16 @@ export function CaptureArrayInput(node: ParseNode, result: { Value: Value }): vo
   const source = ArrayNumericSourceOf(node);
   if (source) arrayInputs.set(result, source);
 }
+// Argument evaluation can establish a receiving view before the binder
+// admits the object. Keep it on this occurrence only, including name placement.
+const freshArguments = new WeakMap<object, TypeRecord>();
+export function CaptureFreshArgument(result: object, target: TypeRecord): void {
+  freshArguments.set(result, target);
+}
+export function FreshArgumentOf(args: readonly Value[], index: number): TypeRecord | undefined {
+  const result = ArgumentResultOf(args, index);
+  return result && freshArguments.get(result);
+}
 // A number that is written as an argument has the type of the values beside it
 // (#sec-numbers-beside-values), also where only the call shows which they are.
 const writtenNumbers = new WeakSet<object>();
@@ -216,7 +226,7 @@ const parameterResults = new WeakMap<object, { value: Value | undefined, result:
 
 export function RetainArgumentResult(args: readonly (Value | undefined)[], index: number, result: object | undefined): void {
   const value = args[index];
-  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result) && !literalArguments.has(result) && !arrayInputs.has(result) && !writtenNumbers.has(result))) return;
+  if (!value || !result || (!ConstructionSelectionsOf(result)?.length && !constructViews.has(result) && !literalArguments.has(result) && !arrayInputs.has(result) && !writtenNumbers.has(result) && !freshArguments.has(result))) return;
   let entries = argumentResults.get(args);
   if (!entries) argumentResults.set(args, entries = new Map());
   entries.set(index, { value, result });
@@ -783,6 +793,7 @@ export function RetainCheckedResult(completion: object | undefined, type: TypeRe
   if (!completion) return;
   constructionSelections.delete(completion);
   literalArguments.delete(completion);
+  freshArguments.delete(completion);
   arrayInputs.delete(completion);
   if (constructGroups(type)) constructViews.set(completion, type);
   else constructViews.delete(completion);
@@ -802,6 +813,9 @@ export function TransferResultDependency<T extends object>(from: object, to: T, 
   else arrayInputs.delete(to);
   if (construction && writtenNumbers.has(from)) writtenNumbers.add(to);
   else writtenNumbers.delete(to);
+  const fresh = construction && freshArguments.get(from);
+  if (fresh) freshArguments.set(to, fresh);
+  else freshArguments.delete(to);
   const args = construction && literalArguments.get(from);
   if (args) literalArguments.set(to, args);
   else literalArguments.delete(to);

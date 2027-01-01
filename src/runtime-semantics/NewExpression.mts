@@ -7,11 +7,12 @@ import { SetPendingSoATypeArguments } from '../intrinsics/SoA.mts';
 import { SetPendingThreadLocalTypeArguments } from '../intrinsics/Synchronization.mts';
 import { SetPendingPromiseTypes } from '../type-system/promise-contracts.mts';
 import { Q, EnsureCompletion, NormalCompletion } from '../completion.mts';
-import { ConstructViewOfResult, RetainCheckedResult } from '../type-system/result-dependencies.mts';
+import { CaptureFreshArgument, ConstructViewOfResult, RetainCheckedResult } from '../type-system/result-dependencies.mts';
 import { TransferTypeResultContext } from '../type-system/type-result-context.mts';
-import { AbstractCallSignaturesOf, ConstructOperandView, ComputedConstructionOf, InferredConstructionOf, TargetTypedNewType } from '../type-system/check.mts';
-import { InstantiateCheckedBindings } from '../type-system/checked-bindings.mts';
+import { AbstractCallSignaturesOf, FreshArgumentDestination, ConstructOperandView, ComputedConstructionOf, InferredConstructionOf, TargetTypedNewType } from '../type-system/check.mts';
+import { InstantiateCheckedBindings, InstantiateInferredType } from '../type-system/checked-bindings.mts';
 import { GetTypeObject } from '../type-system/intern.mts';
+import { CollectionSeedContext } from '../type-system/argument-construction.mts';
 import { libraryConstructParameters } from '../type-system/std-signatures.mts';
 import { displayType, mentionsTypeParameter } from '../type-system/records.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
@@ -61,7 +62,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
   Assert(args === undefined || isArray(args));
   // The construction's own position, read before its arguments push theirs
   // (#sec-constructing-a-generic-class).
-  const constructionContext = surroundingAgent.feature('runtime-types') ? contextualTypeFor(newExpression) : undefined;
+  let constructionContext = surroundingAgent.feature('runtime-types') ? contextualTypeFor(newExpression) : undefined;
   // 3. Let ref be the result of evaluating constructExpr.
   // Refused BEFORE the callee is evaluated. `Span` is deliberately not a global
   // binding, so evaluating it first raises `"Span" is not defined` and the
@@ -91,6 +92,18 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
   // 4. Let constructor be ? GetValue(ref).
   let constructor = Q(yield* GetValue(ref as never));
   if (surroundingAgent.feature('runtime-types')) constructor = Q(yield* ResolveConstructorOperand(constructor));
+  // #sec-literal-overload-ranking. The constructor operand is now
+  // captured. A replacement returning an actual Map has no such evidence.
+  let fresh: TypeRecord | undefined;
+  if (newExpression && surroundingAgent.feature('runtime-types')) {
+    const target = FreshArgumentDestination(newExpression);
+    const family = target?.Kind === 'nominal' ? target.LibraryName : undefined;
+    if (target && (family === 'Map' || family === 'Set' || family === 'WeakMap' || family === 'WeakSet')
+        && constructor === surroundingAgent.currentRealmRecord.Intrinsics[`%${family}%`]) {
+      fresh = InstantiateInferredType(target, surroundingAgent.runningExecutionContext.LexicalEnvironment);
+      constructionContext ??= fresh;
+    }
+  }
   let appliedLibraryTypes: readonly TypeRecord[] | undefined;
   let appliedLibraryName: string | undefined;
   if (surroundingAgent.feature('runtime-types') && constructExpr.type === 'TypeArgumentsExpression') {
@@ -152,7 +165,14 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     // supply context to every argument or to an enclosing construction.
     let contexts: ReadonlyMap<object, TypeRecord> = new Map();
     if (surroundingAgent.feature('runtime-types') && constructor instanceof ObjectValue) {
-      if (libraryParameters) {
+      const family = appliedLibraryName ?? (constructionContext?.Kind === 'nominal' ? constructionContext.LibraryName : undefined);
+      const types = appliedLibraryTypes ?? (constructionContext?.Kind === 'nominal' ? constructionContext.Arguments : undefined);
+      if (args.length && types && (family === 'Set' || family === 'Map' || family === 'WeakSet' || family === 'WeakMap')
+          && constructor === surroundingAgent.currentRealmRecord.Intrinsics[`%${family}%`]
+          && args[0].type !== 'AssignmentRestElement' && args[0].type !== 'NamedArgument') {
+        const seed = CollectionSeedContext(args[0], types, family === 'Map' || family === 'WeakMap');
+        if (seed) contexts = new Map([[args[0], seed]]);
+      } else if (libraryParameters) {
         contexts = ArgumentContexts(args, libraryParameters);
       } else {
         const types = Q(yield* soleSignatureParameterTypes(constructor));
@@ -378,6 +398,7 @@ function* EvaluateNew(constructExpr: ParseNode.LeftHandSideExpression, args: und
     }
   }
   const result = TransferTypeResultContext(completion, NormalCompletion(constructed));
+  if (fresh) CaptureFreshArgument(result, fresh);
   if (resultContract) return yield* CheckConstructResult(result, resultContract);
   const description = newExpression && ComputedConstructionOf(newExpression);
   if (description && actualConstructor instanceof ObjectValue) {

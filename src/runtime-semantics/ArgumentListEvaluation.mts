@@ -12,14 +12,15 @@ import { registerTemplateArgument } from '../type-system/template-argument.mts';
 import { TemplateStrings } from '../static-semantics/all.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { admitsMissingValue } from '../type-system/reference-rest.mts';
-import { CheckedNumberCallView, type CallNumericInputs, type NumberSources } from '../type-system/check.mts';
+import { InstantiateInferredType } from '../type-system/checked-bindings.mts';
+import { FreshArgumentDestination, CheckedNumberCallView, type CallNumericInputs, type NumberSources } from '../type-system/check.mts';
 import { DeferredLiteralValue } from '../static-semantics/NumericValue.mts';
 import { PrepareNamedArguments, CompleteNamedArguments, PositionalReferenceRuns, ReferenceRunsAdmitted, SetEmptyReferenceRuns, EmptyReferenceRunsOf, type ArgumentItem } from '../type-system/named-arguments.mts';
 import { NamedCallArguments, NamedCallItemsOf, SetNamedParameterCounts, BuiltinNamedParametersOf } from '../abstract-ops/named-call.mts';
 import { assignArguments, resolveOverloadChecked, type NumericEvidence, type NumericInputs, type CheckedNumberView } from '../type-system/overloads.mts';
 import { AssignRuntimeArguments } from '../abstract-ops/argument-distribution.mts';
 import { RuntimeTypeOf, SpecializedFunctionSignatureOf, pushContextualType, popContextualType } from '../type-system/runtime.mts';
-import { ArraySpreadInputs, CaptureArrayInput, CaptureWrittenNumber, EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
+import { CaptureFreshArgument, ArraySpreadInputs, CaptureArrayInput, CaptureWrittenNumber, EvaluateResultValue, RetainArgumentResult, TransferResultDependency, SpreadConstructionOf, CaptureSpreadDataResult } from '../type-system/result-dependencies.mts';
 import { anyType, type SignatureRecord, type TypeRecord } from '../type-system/records.mts';
 export { ArgumentContexts } from '../type-system/argument-construction.mts';
 import { BeginIteratorConstruction, CompleteIteratorConstruction, EndIteratorConstruction } from '../type-system/iteration-construction.mts';
@@ -377,12 +378,16 @@ export function signaturesInView(declaredType: unknown): readonly SignatureRecor
 
 
 function* EvaluateArgument(node: ParseNode.AssignmentExpressionOrHigher, contexts?: ReadonlyMap<object, TypeRecord>) {
-  // Callers that already establish a context keep their ordinary behaviour.
-  // An explicit map owns every argument position, including absent entries.
-  if (contexts === undefined) return yield* EvaluateResultValue(node);
-  pushContextualType(contexts.get(node) ?? null, node);
+  // A collection construction records its own occurrence after the
+  // constructor identity check in EvaluateNew.
+  const template = node.type === 'NewExpression' ? undefined : FreshArgumentDestination(node);
+  const fresh = template && InstantiateInferredType(template, surroundingAgent.runningExecutionContext.LexicalEnvironment);
+  if (!fresh && contexts === undefined) return yield* EvaluateResultValue(node);
+  pushContextualType(contexts?.get(node) ?? fresh ?? null, node);
   try {
-    return yield* EvaluateResultValue(node);
+    const result = EnsureCompletion(yield* EvaluateResultValue(node));
+    if (fresh && result.Type === 'normal' && result.Value instanceof ObjectValue) CaptureFreshArgument(result, fresh);
+    return result;
   } finally {
     popContextualType();
   }
@@ -520,7 +525,9 @@ export function* TrySelectCallView(views: readonly SignatureRecord[], items: rea
     },
   } : undefined;
   const checkedView = numericEvidence && { numericEvidence };
-  return yield* resolveOverloadChecked(candidates, items.map((item) => item.value), context, items, source, { construct, checkedView });
+  const values = items.map((item) => item.value);
+  items.forEach((item, i) => RetainArgumentResult(values, i, item));
+  return yield* resolveOverloadChecked(candidates, values, context, items, source, { construct, checkedView });
 }
 
 /** Bind once-evaluated named contributions or reference forwarding occurrences. */

@@ -285,6 +285,14 @@ export function elementReceivedAt(collected: TypeRecord | null | undefined, posi
 export const IsMissing = (type: TypeRecord): boolean => (type.Kind === 'union' ? type.Members : [type])
   .every((member) => member.Kind === 'primitive' && (member.Name === 'null' || member.Name === 'undefined'));
 
+/** A missing alternative cannot supply arguments to a nominal result. Keep
+ * the entire destination for a direct T and for a result that can be absent. */
+export function resultInferenceTarget(result: TypeRecord, wanted: TypeRecord): TypeRecord {
+  if (result.Kind !== 'nominal' || wanted.Kind !== 'union') return wanted;
+  const present = wanted.Members.filter((part) => !IsMissing(part));
+  return present.length === 1 && present[0].Kind === 'nominal' && appliesTheSame(result, present[0]) ? present[0] : wanted;
+}
+
 /** Whether a type has a Composite in it. A direct argument gives the key its type (#sec-contextual-composite-creation). */
 const hasComposite = (t: TypeRecord): boolean => (t.Kind === 'primitive' ? t.Name === 'Composite'
   : t.Kind === 'array' ? hasComposite(t.Element) : t.Kind === 'union' && t.Members.some(hasComposite));

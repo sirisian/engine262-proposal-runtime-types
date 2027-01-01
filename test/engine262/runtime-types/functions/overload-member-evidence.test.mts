@@ -50,3 +50,35 @@ test('trying a library overload does not query the prototype of a Proxy', () => 
     String(hits);
   `)).toBe('0');
 });
+
+test.each([
+  ['string', '"r"', '"w"'],
+  ['number', '3', '4'],
+  ['boolean', 'true', 'false'],
+])('the exact singleton beats its %s base in either order', (base, tag, other) => {
+  const specific = `function f(x:${tag}):string{return "tag";}`;
+  const general = `function f(x:${base}):string{return "base";}`;
+  for (const group of [specific + general, general + specific]) {
+    expect(evaluated(group + `f(${tag}) + f(${other});`)).toBe('tagbase');
+    expect(evaluated(group + `const erased:any=${tag}; f(erased);`)).toBe('tag');
+    expect(evaluated(group + `const known:${tag}=${tag}; f(known);`)).toBe('tag');
+  }
+});
+
+test('different singleton preferences at two positions do not break the tie', () => {
+  expectStaticTypeError(`
+    function f(x:"a",y:string):string{return "left";}
+    function f(x:string,y:"b"):string{return "right";}
+    f("a","b");
+  `);
+});
+
+test('a tuple and an open object are distinct, while identical storage declarations collide', () => {
+  const row = 'function f(x:[uint8,string]):string{return "row";}';
+  const other = 'function f(x:object):string{return "object";}';
+  for (const pair of [row + other, other + row]) {
+    expect(evaluated(pair + 'f([1,"a"]);')).toBe('row');
+  }
+  expectStaticTypeError(row + row);
+  expectStaticTypeError('function f(x:[].<uint8>){} function f(x:[].<uint8>){}');
+});

@@ -1,5 +1,6 @@
 import { CheckPartialFamilyMethod, HasPartialFamilyComparison, PublishPartialFamilyMethods } from '../type-system/partial-method-families.mts';
 import { admitNumericPattern } from '../type-system/literal-fit.mts';
+import { IsCollectionPosition } from '../type-system/argument-construction.mts';
 import { SourceWhereType, lookupTypeParameter } from '../type-system/runtime.mts';
 import { CollectOpenApplications, GuardOpenApplications, RetainParameterDomain, type OpenApplication, type RetainedApplication } from '../type-system/open-applications.mts';
 import { RegisterFunctionTypeParameterScope, copyTypeParameterFrame, bindTypeParameter, implicitFalseDefaultMatches } from '../type-system/runtime.mts';
@@ -3421,7 +3422,7 @@ export function GenericClassDeclarationOf(ctor: Value): ParseNode.ClassDeclarati
  * first, `T` is `uint8` and the literal takes it, exactly as `new Box.<uint8>(1)`.
  *
  * The context seeds only an instantiation of the constructed declaration (or a
- * union one of whose members is); an `any` argument is the family wildcard and
+ * union exactly one of whose members is); an `any` argument is the family wildcard and
  * seeds nothing in its position; a parameter record is not yet a type. An
  * interface, a supertype, or a structural type contributes nothing - this
  * proposal's inference is positional.
@@ -3439,7 +3440,8 @@ export function contextualBindingsFor(
   if (contextual.Kind === 'nominal' && contextual.Declaration === declaration) {
     candidate = contextual;
   } else if (contextual.Kind === 'union') {
-    candidate = contextual.Members.find((m) => m.Kind === 'nominal' && m.Declaration === declaration);
+    const matches = contextual.Members.filter((m) => m.Kind === 'nominal' && m.Declaration === declaration);
+    if (matches.length === 1) [candidate] = matches;
   }
   if (!candidate || candidate.Kind !== 'nominal') {
     return undefined;
@@ -3489,8 +3491,12 @@ export function* SpecializationForConstruction(
   // The contextual type is the CONSTRUCTION's own position, handed in by
   // EvaluateNew or the target-typed form (TakePendingCalleeContext); a
   // `Reflect.construct` has none. Read before the scope below changes.
-  const positioned = contextualBindingsFor(declaration, params, TakePendingCalleeContext(), ClassFamilyIdentityOf(ctor));
-  const preBound = found?.size ? new Map([...positioned ?? [], ...found]) : positioned;
+  const context = TakePendingCalleeContext();
+  const positioned = contextualBindingsFor(declaration, params, context, ClassFamilyIdentityOf(ctor));
+  // A guarded intrinsic position can close an argument only at evaluation.
+  // Retain inferred inputs at wildcard positions and for unrelated families.
+  const preBound = found?.size ? IsCollectionPosition(context)
+    ? new Map([...found, ...positioned ?? []]) : new Map([...positioned ?? [], ...found]) : positioned;
   if (preBound && preBound !== positioned) MarkFoundFrame(preBound, 'checker');
   const family = ClassFamilyOf(ctor);
   const captured = classTypeContexts.get(family);

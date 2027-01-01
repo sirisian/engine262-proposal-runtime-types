@@ -26,7 +26,7 @@ import { CompositeMembership, HasCompositeSingleton, MayMatchComposite, Possible
 import { compositeShapeOf, AbstractMethodDeclaration, ImplementedAbstractMethods, MethodContractDeclaration, anyType, declaredConstraintOf, mentionsTypeParameter, parameterArgumentType, propertyKeyValue, substituteFreeTypeParameters } from './records.mts';
 import { bindTypeParametersFromArguments } from './type-parameters.mts';
 import type { ArgumentValues } from './unify.mts';
-import { IsWrittenNumberArgument } from './result-dependencies.mts';
+import { IsWrittenNumberArgument, FreshArgumentOf } from './result-dependencies.mts';
 import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, hasPlainNumericMember, isNumericValueType } from './literal-fit.mts';
 import { fixedResultBindings, directOverloadBindings, directResultBindings, excludedBySpecialization, nominalClass, scalarConstraint } from './direct-overload-inference.mts';
 import { TupleStorageShapeOf, TupleStorageSatisfies, type TupleStorageShape } from './tuple-storage.mts';
@@ -349,6 +349,7 @@ function establishedNumericDomain(type: TypeRecord): TypeRecord {
 // alone cannot establish that it supplies a particular member or class.
 const opaqueObjectArgument: TypeRecord = { Kind: 'any' };
 const objectCategory: TypeRecord = { Kind: 'object', Properties: [], IndexSignatures: [] };
+export const uncontextualizedArgument: TypeRecord = { Kind: 'object', Properties: [], IndexSignatures: [] };
 
 function runtimeArgumentType(value: Value): TypeRecord {
   const type = templateArgumentTypeOf(value) ?? RuntimeTypeOf(value);
@@ -379,6 +380,9 @@ function acceptsOpaqueObject(target: TypeRecord): boolean {
  * which is the distinction literal-overload-ranking draws.
  */
 function argumentTier(argType: TypeRecord, paramType: TypeRecord, describe?: DescribeStructure): Tier | null {
+  if (argType === uncontextualizedArgument && paramType.Kind !== 'any' && paramType.Kind !== 'parameter') {
+    return acceptsOpaqueObject(paramType) ? Tier.Assignable : null;
+  }
   if (argType === opaqueObjectArgument) return acceptsOpaqueObject(paramType) ? argumentTier(objectCategory, paramType) : null;
   const domain = establishedNumericDomain(argType);
   if (domain !== argType && (argType.Kind !== 'union' || paramType.Kind === 'primitive')
@@ -537,6 +541,7 @@ type NumericArgumentAdmission = (index: number, target: TypeRecord) => boolean |
  * only for evaluated arguments. Static payloads cannot confer literal syntax. */
 interface ArgumentEvidence {
   admits?: NumericArgumentAdmission;
+  contextual?: (index: number, target: TypeRecord) => boolean | undefined;
   established?: (index: number, target: TypeRecord) => boolean;
   literalAt?: (index: number) => boolean;
   /** An evaluated number that the call writes. It ranks as the Number that it is. */
@@ -812,12 +817,17 @@ function signatureTiers(sig: OverloadSignature, argTypes: readonly TypeRecord[],
   establishedMember?: (i: number, target: TypeRecord) => boolean, conversionAdmits?: DeclaredConversionAdmission,
   describe?: DescribeStructure, construct?: ConstructPlacement, dependent?: ReturnType<typeof dependentCallSignature>,
   frozenMember?: (index: number, target: TypeRecord) => boolean,
-  possibleValue?: (index: number, target: TypeRecord, optional?: boolean) => boolean): RankedSignature | null {
+  possibleValue?: (index: number, target: TypeRecord, optional?: boolean) => boolean,
+  contextual?: ArgumentEvidence['contextual']): RankedSignature | null {
   if (dependent?.excluded) return null;
   const tierAt = (i: number, target: TypeRecord, ref: boolean, optional?: boolean) => {
     if (!ref && argTypes[i].Kind !== 'reference' && establishedMember?.(i, target)) return Tier.Exact;
     const tier = receivingTier(argTypes[i], valueTypes[i], target, ref, optional, describe);
     if (ref || target.Kind === 'reference') return tier;
+    if (contextual && argTypes[i].Kind !== 'reference' && tier !== Tier.Exact) {
+      const fits = contextual(i, target);
+      if (fits !== undefined) return fits ? Tier.Literal : null;
+    }
     if (tier === null && compositeShapeOf(valueTypes[i]) && frozenMember?.(i, target)) {
       return compositeShapeOf(target) ? Tier.Exact : Tier.StructuralNominal;
     }
@@ -1197,6 +1207,13 @@ function compareWrittenPositions(a: RankedSignature, b: RankedSignature): number
   for (let i = 0; i < a.receivers.length; i += 1) {
     const ap = a.receivers[i]?.parameter, bp = b.receivers[i]?.parameter;
     if (!ap || !bp) continue;
+    // #sec-resolveoverload. Widening a scalar retains its value evidence.
+    // When both matches are exact, prefer the written singleton to its base.
+    if (a.tiers[i] === Tier.Exact && b.tiers[i] === Tier.Exact && a.indices[i] === b.indices[i]
+        && !a.receivers[i].byReference && !b.receivers[i].byReference) {
+      if (ap.Type.Kind === 'literal' && bp.Type.Kind !== 'literal' && SameType(ap.Type.Base, bp.Type)) aBetter = true;
+      if (bp.Type.Kind === 'literal' && ap.Type.Kind !== 'literal' && SameType(bp.Type.Base, ap.Type)) bBetter = true;
+    }
     if (ap.Rest !== bp.Rest) {
       if (ap.Rest) bBetter = true;
       else aBetter = true;
@@ -1289,7 +1306,7 @@ export function resolveOverloadByTypes(
     };
     const row = signatureTiers(sig, argTypes, valueTypes, referenceAdmits, items, source?.admits, source?.established,
       conversionAdmits, describe, undefined, dependent, member,
-      erased ? (i, target) => mentionsTypeParameter(target) && !AreDisjoint(valueTypes[i], target) : undefined);
+      erased ? (i, target) => mentionsTypeParameter(target) && !AreDisjoint(valueTypes[i], target) : undefined, source?.contextual);
     if (!row && checkResults && !dependent?.excluded) {
       // Retry the same placement, including names, rest distribution and
       // invariant positions. A union can also dispatch on a non-Composite
@@ -1305,7 +1322,7 @@ export function resolveOverloadByTypes(
           // Membership already failed. If removing explicit data would
           // restore it, that payload independently refutes this candidate.
           return MayMatchComposite(from, target) && !(compositeAt(i) && PossibleCompositeMembership(from, target));
-        });
+        }, source?.contextual);
       if (alternative) (possible ??= []).push(rankDirectBinding(alternative, valueTypes, source) ?? alternative);
     }
     if (compositeAt && row && (pendingComposite || dependent?.pending)
@@ -1555,7 +1572,13 @@ export function* resolveOverloadChecked(signatures: readonly OverloadSignature[]
   for (const value of values) {
     const borrowed = value instanceof ReferenceValue;
     const referent = borrowed ? Q(yield* GetValue(value.Location)) : value;
-    const type = runtimeArgumentType(referent);
+    // #sec-literal-overload-ranking. The source owns this receiving view.
+    // An untyped callback would otherwise look exact at every signature.
+    // The ordinary binder still checks the actual value at the selected type.
+    const fresh = FreshArgumentOf(values, args.length);
+    const actual = runtimeArgumentType(referent);
+    const type = fresh && (fresh.Kind !== 'nominal' || (actual.Kind === 'nominal' && actual.LibraryName === fresh.LibraryName))
+      ? fresh : actual;
     referents.push(referent);
     valueTypes.push(type);
     args.push(borrowed ? { Kind: 'reference', Target: DeclaredReferenceLocationType(value.Location) ?? type } : type);

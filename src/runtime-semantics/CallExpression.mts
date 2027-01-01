@@ -10,7 +10,9 @@ import { Evaluate, type PlainEvaluator, type ValueEvaluator } from '../evaluator
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { ObjectValue as ObjectValueClass } from '../value.mts';
 import { CompositeArgumentContexts } from '../type-system/argument-construction.mts';
-import { CompositeCreationOf } from '../type-system/check.mts';
+import { resultInferenceTarget, unifyTypeParameters } from '../type-system/unify.mts';
+import { CheckedCallResult, CompositeCreationOf } from '../type-system/check.mts';
+import { IsCollectionPosition } from '../type-system/argument-construction.mts';
 import { contextualTypeFor, currentTypeParameterFrame, instantiateTypeInFrame, RuntimeTypeOf, BindTypeArgumentsInto, BindTypeParameterTyped } from '../type-system/runtime.mts';
 import type { ArgumentItem } from '../type-system/named-arguments.mts';
 import { CaseGroupMembers, ExplicitOrdinaryOverload, SelectExplicitCase, WithSelectedInvocation } from '../abstract-ops/callable-selection.mts';
@@ -1281,7 +1283,22 @@ export function* Evaluate_CallExpression(CallExpression: ParseNode.CallExpressio
   // Explicit arguments win where both exist; value inference remains the rule
   // for a call no checker reached.
   if (explicitFrame === undefined && surroundingAgent.feature('runtime-types')) {
-    const stamped = CheckedTypeArguments(CallExpression);
+    let stamped = CheckedTypeArguments(CallExpression);
+    if (stamped?.size) {
+      const position = contextualTypeFor(CallExpression);
+      const shape = position && IsCollectionPosition(position) && CheckedCallResult(CallExpression);
+      if (shape && position) {
+        // Reopen just the bindings that the captured intrinsic can supply.
+        // Other inputs can carry information absent from the value, such
+        // as a declared optional key of an otherwise empty object.
+        const seeds = new Map<string, TypeRecord>();
+        unifyTypeParameters([{ Type: shape }], [resultInferenceTarget(shape, position)], new Set(stamped.keys()), seeds);
+        if (seeds.size) stamped = new Map([...stamped].filter(([key]) => {
+          const seed = seeds.get(key);
+          return !seed || seed.Kind === 'any' || seed.Kind === 'parameter';
+        }));
+      }
+    }
     if (stamped && stamped.size > 0) {
       explicitFrame = InstantiateCheckedBindings(stamped, surroundingAgent.runningExecutionContext.LexicalEnvironment);
       // Hoisted function declarations capture this frame during declaration

@@ -3,6 +3,27 @@ import { anyType, type ParameterRecord, type TypeRecord } from './records.mts';
 import { PrepareNamedArguments, type ArgumentItem } from './named-arguments.mts';
 import { TupleStorageShapeOf, TupleStorageTypeAt } from './tuple-storage.mts';
 
+const collectionPositions = new WeakSet<TypeRecord>();
+export function IsCollectionPosition(type?: TypeRecord | null): boolean {
+  return !!type && collectionPositions.has(type);
+}
+
+// #sec-collection-construction. This describes positions during evaluation,
+// never a required length, a storage type or permission to skip admission.
+export function CollectionSeedContext(source: ParseNode, types: readonly (TypeRecord | number)[], map: boolean): TypeRecord | undefined {
+  while (source.type === 'ParenthesizedExpression' || source.type === 'CommaOperator') {
+    source = source.type === 'ParenthesizedExpression' ? source.Expression : source.ExpressionList.at(-1)!;
+  }
+  if (source.type !== 'ArrayLiteral' || !types.length || types.some((t) => typeof t === 'number')) return undefined;
+  const args = (types as readonly TypeRecord[]).map((type) => {
+    const position = { ...type };
+    if (position.Kind !== 'any') collectionPositions.add(position);
+    return position;
+  });
+  const element: TypeRecord = map ? { Kind: 'tuple', Elements: args.map((Type) => ({ Type, Rest: false, Initial: 'none' })) } : args[0];
+  return { Kind: 'array', Element: element, Extent: 'dynamic' };
+}
+
 /** A finite fresh source supplies potential indices without running iteration. */
 export function FreshArraySpreadSource(argument: ParseNode): ParseNode.ArrayLiteral | undefined {
   if (argument.type !== 'AssignmentRestElement') return undefined;

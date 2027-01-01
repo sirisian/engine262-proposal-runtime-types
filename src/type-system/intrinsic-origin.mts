@@ -152,6 +152,20 @@ export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode:
       }
     }
   }
+  // A direct call has not invoked its body while evaluating an argument.
+  // Other reads of the same function can still make its body reachable.
+  // Repetition or re-entry would let an earlier invocation run first.
+  const laterCalls = new Set<ParseNode>();
+  if (at?.type === 'NewExpression' && !atInsideFunction && at.MemberExpression.type === 'IdentifierReference'
+      && ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(at.MemberExpression.name)) {
+    for (let node = at.parent; node; node = node.parent) {
+      if (/^(For|While|DoWhile)/.test(node.type)) {
+        laterCalls.clear();
+        break;
+      }
+      if (node.type === 'CallExpression' && node.CallExpression.type === 'IdentifierReference') laterCalls.add(node);
+    }
+  }
   const reachable = new Set<ParseNode>(atPlacement?.declarations ?? []);
   // A captured Type Object precedes later statements/declarators in the same
   // sequential list. Their annotations can themselves consume that value.
@@ -189,6 +203,7 @@ export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode:
       grew = false;
       for (const node of nodes) {
         if (node.type !== 'IdentifierReference' || node.parent?.type === 'TypeName' || !counts(node)) continue;
+        if (node.parent?.type === 'CallExpression' && node.parent.CallExpression === node && laterCalls.has(node.parent)) continue;
         for (const declaration of functionDeclarations.get(node.name) ?? []) {
           if (!reachable.has(declaration)) {
             reachable.add(declaration);
@@ -382,7 +397,7 @@ export function intrinsicSourceIsStable(root: ParseNode, realm: Realm, safeNode:
         && !definitions.has(node.name) && intrinsicData(realm.GlobalObject, Value(node.name)) === undefined) return false;
     if (['ImportCall', 'TaggedTemplateExpression', 'OptionalExpression', 'SuperCall'].includes(node.type)
         || (node as { Decorators?: unknown[] }).Decorators?.length) return false;
-    if (node.type === 'CallExpression' && !callTarget(node.CallExpression)) return false;
+    if (node.type === 'CallExpression' && !laterCalls.has(node) && !callTarget(node.CallExpression)) return false;
     if (node.type === 'NewExpression' && !callTarget(node.MemberExpression)) return false;
     if (node.type === 'MemberExpression') {
       const base = unwrap(node.MemberExpression);

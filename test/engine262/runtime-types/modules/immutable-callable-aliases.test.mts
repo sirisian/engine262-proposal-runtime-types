@@ -32,9 +32,16 @@ for (const source of ['const raw:any=x=>x;', 'let raw=x=>x;', 'var raw=x=>x;', '
   });
 }
 
-test('the requested type belongs to the destination while the ordinary original remains gradual', async () => {
-  const main = imported + 'const raw=x=>new Dog();const f:=raw;function dormant(){const s:string=raw(1);}if(f!==raw||!(f(1,2) instanceof Dog))throw Error();';
+test('a published result leaves ordinary JavaScript argument passing and identity intact', async () => {
+  const main = imported + 'const raw=x=>new Dog();const f:=raw;if(f!==raw||!(raw(1,2) instanceof Dog)||!(f(1,2) instanceof Dog))throw Error();';
   expect((await observeModuleGraph({ family, main })).status).toBe('fulfilled');
+});
+
+test.each(['x=>new Dog()', 'function(x){return new Dog();}'])('a checked call consumes the known result of %s', async (fn) => {
+  const main = imported + `const raw=${fn};function dormant(){const s:string=raw(1);}`;
+  expect(await observeModuleGraph({ family, main })).toMatchObject({
+    bodyEntries: [], errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-return-contract' },
+  });
 });
 
 test('preparing a callable does not initialize its value', async () => {
