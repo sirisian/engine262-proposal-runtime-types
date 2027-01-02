@@ -47119,7 +47119,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const declared = !lone && atom.Kind === 'tuple' && atom.Elements.every((position) => !position.Rest && !position.DeclaredDefault && !(position as { Optional?: boolean }).Optional)
           ? atom.Elements.map((position) => position.Type) : undefined;
         const positions = declared ?? StaticIterationContribution(atom, structureOf).positions;
-        return !!positions && positions.length === pattern.Elements.length
+        return !!positions && !pattern.Rest?.TypeAnnotation
+          && (pattern.Rest ? positions.length >= pattern.Elements.length : positions.length === pattern.Elements.length)
           && pattern.Elements.every((element, index) => !element || structuralPatternCovers(element, positions[index]));
       }
       // #sec-match-exhaustiveness: an object pattern covers a composite atom
@@ -47243,7 +47244,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (cannotBeObject(member)) return true;
       if (pattern.type !== 'MatchArrayPattern') return false;
       const { positions } = StaticIterationContribution(member, structureOf);
-      return !!positions && positions.length !== pattern.Elements.length;
+      return !!positions && (pattern.Rest ? positions.length < pattern.Elements.length : positions.length !== pattern.Elements.length);
     });
   };
 
@@ -47417,6 +47418,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         declareMatchPatternBindings(pattern.Rest ?? null, null, true);
       } else {
         pattern.Elements.forEach((element) => declareMatchPatternBindings(element, null, true));
+        declareMatchPatternBindings(pattern.Rest ?? null, null, true);
       }
       return neverType;
     }
@@ -47679,7 +47681,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           return pattern.Properties.map(({ Key }) => (shape?.Kind === 'object' ? shape.Properties.find((property) => property.key === Key)?.type ?? null : null));
         });
         const left = (count: number) => members.filter((held) => leavesMember(held.slice(0, count), (type, index) => patternBranches(type, pattern.Properties[index]!.Pattern)?.match === empty));
-        pattern.Properties.forEach(({ Pattern }, index) => {
+        pattern.Properties.forEach(({ Key, Pattern }, index) => {
+          if (typeof Key !== 'string') walk(Key.ComputedPropertyName);
           // What a property binds is of whatever type the value has there, and
           // can be read before the properties after it are matched. One that
           // binds nothing only decides with them, and a literal in it takes the
@@ -47702,6 +47705,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // What a built-in is taken to give types a name. It calls no pattern impossible.
           if (!type && el?.type === 'MatchBindingPattern' && !el.TypeAnnotation) declareKnown(el.Name, known.positions ? known.positions[index] ?? null : known.element, null);
         });
+        if (pattern.Rest) {
+          const suffix = contribution.positions?.slice(pattern.Elements.length);
+          const element = suffix?.length ? CanonicalizeType({ Kind: 'union', Members: suffix }) : contribution.element;
+          declareMatchPatternBindings(pattern.Rest, element ? arrayOfElement(element) : null, true);
+        }
         break;
       }
       case 'MatchExtractorPattern': {

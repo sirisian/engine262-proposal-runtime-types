@@ -212,6 +212,15 @@ test('class fields and methods take annotations, setters excluded', () => {
   expectParseError('class D { set s(v): uint8 {} }');
 });
 
+test('arrow and pattern lookahead works without a running execution context', () => {
+  for (const source of ['([1, 2]);', '({ a: 1 });', 'async ({ a: 1 });', 'async < 3;', 'async < x > (0);']) {
+    expect(firstStatement(source)).toMatchObject({ type: 'ExpressionStatement' });
+  }
+  expect(firstStatement('x is (string or number);')).toMatchObject({ Expression: { Pattern: { type: 'MatchOrPattern' } } });
+  expect(firstStatement('x is (1 | 2);')).toMatchObject({ Expression: { Type: { type: 'ParenthesizedType' } } });
+  expect(firstStatement('x is Ns.Some(let n);')).toMatchObject({ Expression: { Pattern: { type: 'MatchExtractorPattern' } } });
+});
+
 test('object literal methods take return annotations', () => {
   const stmt = firstStatement('({ m(): uint8 { return 1; } });');
   expect(collect(stmt, 'MethodDefinition')[0]).toMatchObject({ TypeAnnotation: { type: 'TypeAnnotation' } });

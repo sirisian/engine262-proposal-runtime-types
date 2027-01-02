@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectEarlyError, expectErrorFlagOff, expectStaticTypeError } from '../harness.mts';
+import { evaluated, expectEarlyError, expectErrorFlagOff, expectStaticTypeError, expectThrownKind, settledAfterJobs } from '../harness.mts';
 
 /** #sec-type-annotations: each parameter of an arrow function takes what a parameter of any other function takes. */
 const each = ['', 'async '];
@@ -53,4 +53,44 @@ test('what no parameter can be is a syntax error', () => {
   }
   for (const source of ['({ a: 1 }: { a: uint8 });', '([1]: [uint8]);', 'f({ a: 1 }: { a: uint8 });', 'async ({ a }: { a: uint8 });', '1 + async ({ a }: { a: uint8 }) => a;', 'const f = ({ a, a }: { a: uint8 }) => a;',
     'const f = ({ a }: { a: uint8 }) => { let a; };', "'use strict'; const f = ({ eval }: { eval: uint8 }) => 1;"]) expectEarlyError(source, 'SyntaxError');
+});
+
+test('generic arrows infer and specialize their own type parameters', () => {
+  const id = 'const id = <T: type>(x: T): T => x; ';
+  expect(evaluated(id + 'String(id("text")) + ":" + String(id.<uint8>(7));')).toBe('text:7');
+  expect(evaluated('const f = <T: type>(x: T) => x; String(f.<string>("ok"));')).toBe('ok');
+  expect(settledAfterJobs('const f = async <T: type>(x: T): Promise.<T> => x; '
+    + 'f.<uint8>(7).then(x => globalThis.settled = x);')).toBe('7');
+  expectStaticTypeError(id + 'id.<uint8>("bad");');
+  expectStaticTypeError(id + 'const wrong: string = id(5);');
+  expectEarlyError('const f = <T: type>({ (T: uint8) }) => T;', 'SyntaxError');
+  expectEarlyError('const f = <uint8>(x) => x;', 'SyntaxError');
+  expectEarlyError('const f = <T: type> x => x;', 'SyntaxError');
+  expectEarlyError('const f = async <T: type>(x: T): T => x;', 'SyntaxError');
+  expect(evaluated('const getType = <T: type>(): type => T; String(getType.<uint8>() === uint8);')).toBe('true');
+  expect(evaluated('const o = { n: 7, m() { return <T: type>(x: T): T => this.n; } }; String(o.m().<number>(1));')).toBe('7');
+  expect(evaluated('const f = <T: type>({ (a: T) }): T => a; String(f.<uint8>({ a: 2 }));')).toBe('2');
+  expectErrorFlagOff(id);
+  expectEarlyError('const f = <T: type, T: type>(x: T) => x;', 'SyntaxError');
+  expect(evaluated('let async = 1; String(async < 2) + String(async < 2 > (0));')).toBe('truetrue');
+});
+
+test('grouped arrow results leave the enclosing arrow intact', () => {
+  expect(evaluated('const f = (x: uint8): (uint8 | null) => x; String(f(3));')).toBe('3');
+  expect(evaluated('const f = (x: uint8): (s: string) => string => s => s; f(1)("ok");')).toBe('ok');
+});
+
+test('arrow binding patterns accept member annotations at any depth', () => {
+  expect(evaluated('const f = ({ (a: uint8) }, [b: uint8]) => a + b; String(f({ a: 2 }, [3]));')).toBe('5');
+  expect(evaluated('const f = (x, { a: [b: uint8] }) => b; String(f(0, { a: [4] }));')).toBe('4');
+  expect(settledAfterJobs('const f = async ([a: uint8]) => a; f([3]).then(x => globalThis.settled = x);')).toBe('3');
+  expectThrownKind('let xs: any = [300]; const f = ([n: uint8]) => n; f(xs);', 'RangeError');
+  expect(evaluated('let o = { a: 1 }; const write = ({ (ref a) }) => { a = 9; }; write(o); String(o.a);')).toBe('9');
+  expectEarlyError('const f = ({ (ref a?) }) => a;', 'SyntaxError');
+  expectStaticTypeError('const f = ([a: uint8]) => { let s: string = a; };');
+  for (const prefix of each) {
+    expectEarlyError(`const f = ${prefix}([a: uint8], a) => a;`, 'SyntaxError');
+    expectErrorFlagOff(`const f = ${prefix}([a: uint8]) => a;`);
+  }
+  expect(evaluated('let a = 1; String(([a, a + 1])[1]);')).toBe('2');
 });

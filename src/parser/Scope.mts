@@ -272,6 +272,14 @@ export class Scope {
     this.parser = parser;
   }
 
+  /** Syntax lookahead needs the enclosing grammar flags, without publishing any bindings. */
+  forLookahead(parser: Parser): Scope {
+    const scope = new Scope(parser);
+    scope.flags = this.flags;
+    scope.privateScope = this.privateScope;
+    return scope;
+  }
+
   hasReturn() {
     return (this.flags & Flag.return) !== 0;
   }

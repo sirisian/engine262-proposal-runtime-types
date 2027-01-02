@@ -241,3 +241,16 @@ test('a re-declared abstract member is governed by the nearest declaration', () 
   expect(errorMessage('abstract class A { m(): uint8; } abstract class B extends A { m(): string { return "s"; } } '
     + 'class C extends B { }')).toMatch(/"B" implements an inherited "m"|changes the return type/);
 });
+
+test('explicit abstract accessors impose the same getter and setter obligations', () => {
+  const base = 'abstract class A { abstract get area(): number; abstract set area(v: number); } ';
+  expect(evaluated(base + 'class B extends A { n = 0; get area(): number { return this.n; } set area(v: number) { this.n = v; } } '
+    + 'const b = new B(); b.area = 4; String(b.area);')).toBe('4');
+  expectThrown(base + 'class B extends A { get area(): number { return 0; } }');
+  expectThrown(base + 'class B extends A { set area(v: number) {} }');
+  expectThrown('abstract class A { abstract get value(): number; } class B extends A { get value(): string { return "abc"; } }');
+  expectThrown('abstract class A { abstract set value(v: number); } class B extends A { set value(v: string) {} }');
+  expectThrown('abstract class A { abstract get area(): number { return 1; } }');
+  expectThrown('class A { abstract set area(v: number); }');
+  expect(evaluated('abstract class A { abstract get(): number; } class B extends A { get() { return 3; } } String(new B().get());')).toBe('3');
+});

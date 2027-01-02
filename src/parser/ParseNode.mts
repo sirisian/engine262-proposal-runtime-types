@@ -219,7 +219,7 @@ export namespace ParseNode {
 
     // proposal-runtime-types
     readonly TypeAnnotation?: TypeAnnotation;
-    readonly Arguments: readonly (ArgumentListElement | BindingRestElement | SingleNameBinding)[];
+    readonly Arguments: readonly (ArgumentListElement | BindingRestElement | BindingElementLike)[];
     readonly arrowInfo?: ArrowInfo;
   }
 
@@ -1964,6 +1964,7 @@ export namespace ParseNode {
   //  ArrowParameters [no LineTerminator here] `=>` ConciseBody
   export interface ArrowFunction extends BaseParseNode {
     readonly type: 'ArrowFunction';
+    readonly TypeParameters?: TypeParameters | null;
 
     // proposal-runtime-types
     readonly TypeAnnotation?: TypeAnnotation;
@@ -2019,6 +2020,7 @@ export namespace ParseNode {
   //   `async` ArrowFormalParameters
   export interface AsyncArrowFunction extends BaseParseNode {
     readonly type: 'AsyncArrowFunction';
+    readonly TypeParameters?: TypeParameters | null;
 
     // proposal-runtime-types
     readonly TypeAnnotation?: TypeAnnotation;
@@ -3128,6 +3130,7 @@ export namespace ParseNode {
   /** A literal, compared by MatchConstant with the bare-zero rule. */
   export interface MatchLiteralPattern extends BaseParseNode {
     readonly type: 'MatchLiteralPattern';
+    readonly Template?: boolean;
     readonly Literal: ParseNode;
     /** Whether the source wrote a bare `0` rather than `+0` or `-0`. */
     readonly BareZero: boolean;
@@ -3157,13 +3160,14 @@ export namespace ParseNode {
   }
   export interface MatchProperty extends BaseParseNode {
     readonly type: 'MatchProperty';
-    readonly Key: string;
+    readonly Key: string | PropertyName;
     readonly Pattern: MatchPattern;
   }
   /** `[p1, p2, ...]`: matched through ITERATION, not an array test. */
   export interface MatchArrayPattern extends BaseParseNode {
     readonly type: 'MatchArrayPattern';
     readonly Elements: readonly MatchPattern[];
+    readonly Rest?: MatchBindingPattern | null;
   }
   /** A range literal, matched by containment. */
   export interface MatchRangePattern extends BaseParseNode {

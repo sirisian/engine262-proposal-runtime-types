@@ -14,6 +14,7 @@ export enum FunctionKind {
 
 interface ArrowParameterConversions {
   // proposal-runtime-types
+  'BindingElement': ParseNode.BindingElement;
   'SingleNameBinding': ParseNode.SingleNameBinding;
   'IdentifierReference': ParseNode.SingleNameBinding;
   'BindingRestElement': ParseNode.BindingRestElement;
@@ -324,6 +325,7 @@ export abstract class FunctionParser extends IdentifierParser {
         return this.finishNode(SingleNameBinding, 'SingleNameBinding');
       }
       case 'BindingRestElement':
+      case 'BindingElement':
         this.scope.declare(node, 'parameter');
         return node;
       case 'SingleNameBinding':
@@ -480,6 +482,7 @@ export abstract class FunctionParser extends IdentifierParser {
       variable: true,
       variableFunctions: true,
     }, () => {
+      if (node.TypeParameters) this.scope.declareTypeParameters(node.TypeParameters);
       node.ArrowParameters = this.scope.with({
         parameters: true,
       }, () => Arguments.map((p) => this.convertArrowParameter(p)));

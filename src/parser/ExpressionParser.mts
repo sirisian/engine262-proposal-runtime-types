@@ -314,6 +314,10 @@ export abstract class ExpressionParser extends FunctionParser {
         if (pattern.Rest) merge(pattern.Rest);
         break;
       case 'MatchArrayPattern':
+        pattern.Elements.forEach(merge);
+        if (pattern.Rest) merge(pattern.Rest);
+        break;
+      case 'MatchJuxtapositionPattern': merge(pattern.Shape); break;
       case 'MatchExtractorPattern': pattern.Elements.forEach(merge); break;
       default: break;
     }
@@ -436,6 +440,8 @@ export abstract class ExpressionParser extends FunctionParser {
     strict: boolean;
     json: boolean;
   };
+
+  protected abstract syntaxAhead(test: (probe: this) => boolean): boolean;
 
   abstract parseBindingPattern(): ParseNode.BindingPattern;
 
@@ -690,6 +696,18 @@ export abstract class ExpressionParser extends FunctionParser {
   // LogicalAssignmentOperator : one of
   //   &&= ||= ??=
   parseAssignmentExpression(): ParseNode.AssignmentExpressionOrHigher {
+    if (surroundingAgent.feature('runtime-types')) {
+      if (this.test(Token.LT)) return this.parseGenericArrow(false);
+      // `async < x` can begin a comparison. Require the complete head.
+      if (this.test('async') && this.testAhead(Token.LT) && !this.peekAhead().hadLineTerminatorBefore
+          && this.syntaxAhead((probe) => {
+            probe.next();
+            probe.parseTypeParameters(false, 'expression');
+            return probe.test(Token.LPAREN)
+              && probe.parseCoverParenthesizedExpressionAndArrowParameterList().type === 'CoverParenthesizedExpressionAndArrowParameterList';
+          })) return this.parseGenericArrow(true);
+    }
+
     if (this.test(Token.YIELD) && this.scope.hasYield()) {
       return this.parseYieldExpression();
     }
@@ -789,6 +807,17 @@ export abstract class ExpressionParser extends FunctionParser {
       default:
         return left;
     }
+  }
+
+  /** #sec-typed-arrow-functions: reuse the ordinary arrow's lexical scope and binding checks. */
+  private parseGenericArrow(async: boolean): ParseNode.ArrowFunction | ParseNode.AsyncArrowFunction {
+    const node = this.startNode<ParseNode.ArrowFunction | ParseNode.AsyncArrowFunction>();
+    if (async) this.next();
+    node.TypeParameters = this.parseTypeParameters(false, 'expression');
+    const head = this.parseCoverParenthesizedExpressionAndArrowParameterList(async);
+    if (head.type !== 'CoverParenthesizedExpressionAndArrowParameterList') this.unexpected();
+    if (head.TypeAnnotation) node.TypeAnnotation = head.TypeAnnotation;
+    return this.parseArrowFunction(node, head, async ? FunctionKind.ASYNC : FunctionKind.NORMAL);
   }
 
   validateAssignmentTarget(node: ParseNode) {
@@ -1224,18 +1253,7 @@ export abstract class ExpressionParser extends FunctionParser {
           const node: ParseNode.Unfinished<ParseNode.IsExpression> = this.startNode(result);
           node.Expression = result;
           this.next();
-          // proposal-runtime-types `sec-is-pattern`: the right operand is
-          // "widened from |Type| to |MatchPattern|, OF WHICH A |Type| IS ONE
-          // FORM, so every existing `is` keeps its parse and its meaning". The
-          // pattern forms that a |Type| cannot be are tried first; anything else
-          // falls through to `parseType` UNCHANGED, which is what keeps that
-          // promise literal rather than approximate.
-          // "Every existing `is` keeps its PARSE and its meaning" - and a
-          // parse-shape test reads `Type` off this node, which IS the parse. So
-          // a BARE type pattern is unwrapped back onto `Type` and only a
-          // genuinely non-type pattern populates `Pattern`. Wrapping every type
-          // in a `MatchTypePattern` preserved the meaning and changed the shape,
-          // which is half the promise.
+          // #sec-is-pattern: retain a type operand on the existing Type path.
           const parsed = this.parseMatchPattern();
           if (parsed.type === 'MatchTypePattern') {
             node.Type = parsed.Type;
@@ -2308,7 +2326,7 @@ export abstract class ExpressionParser extends FunctionParser {
     const typedArrow = couldBeArrow && surroundingAgent.feature('runtime-types');
     while (true) {
       const node = this.startNode<ParseNode.AssignmentRestElement>();
-      const parameter = typedArrow ? this.tryParseAsyncArrowParameter() : null;
+      const parameter = typedArrow ? this.arrowBindingParameter() ?? this.tryParseAsyncArrowParameter() : null;
       if (parameter) {
         arrowOnly = true;
         Arguments.push(parameter as unknown as ParseNode.ArgumentListElement);
@@ -2918,17 +2936,8 @@ export abstract class ExpressionParser extends FunctionParser {
    * which silently dropped the operator: `1 is uint8 or number` threw and
    * `"s" is not uint8` answered *false*.
    */
-  /**
-   * `colonTerminates` says whether a `:` ENDS this pattern rather than
-   * belonging to it.
-   *
-   * In a `match` CLAUSE it does - `when P:` - so an annotated binding needs a
-   * SECOND colon to be told from the clause's. In `is` position, and in an
-   * object pattern's member position, it does NOT, so `let x: T` is complete as
-   * written. The rule genuinely differs by position, and speculating on a
-   * second colon at each site got two of the three wrong; passing the context
-   * down settles all of them at once.
-   */
+  // At clause level the colon may start the body. Nested patterns use it
+  // only to annotate a binding.
   parseMatchPattern(colonTerminates = false): ParseNode.MatchPattern {
     let left = this.parseMatchUnaryPattern(colonTerminates);
     while (this.test('and')) {
@@ -3000,10 +3009,31 @@ export abstract class ExpressionParser extends FunctionParser {
       this.next();
       return this.finishNode(node, 'MatchWildcardPattern');
     }
+    // Parentheses group patterns. A type that continues outside the
+    // parentheses (a function, union or indexed access) keeps its grammar.
+    if (this.test(Token.LPAREN) && !this.syntaxAhead((probe) => probe.parseType().type !== 'ParenthesizedType')) {
+      const group = this.startNode<ParseNode.ParenthesizedType>();
+      this.next();
+      const inner = this.parseMatchPattern();
+      this.expect(Token.RPAREN);
+      if (inner.type !== 'MatchTypePattern') return inner;
+      group.Type = inner.Type;
+      const type = this.finishNode(group, 'ParenthesizedType');
+      const pattern = this.startNode<ParseNode.MatchTypePattern>(type);
+      pattern.Type = type;
+      return this.finishNode(pattern, 'MatchTypePattern');
+    }
+    // In a pattern, a literal followed by | starts a type union. Do this
+    // before parsing a range, whose expression grammar includes bitwise OR.
     const t = this.peek();
-    if (t.type === Token.NUMBER || t.type === Token.BIGINT || t.type === Token.STRING
-        || t.type === Token.TRUE || t.type === Token.FALSE || t.type === Token.NULL
-        || t.type === Token.ADD || t.type === Token.SUB
+    const literalType = t.type === Token.NUMBER || t.type === Token.BIGINT || t.type === Token.STRING
+      || t.type === Token.TRUE || t.type === Token.FALSE || t.type === Token.NULL;
+    if ((literalType && this.testAhead(Token.BIT_OR)) || (t.type === Token.SUB && this.peekAhead(2).type === Token.BIT_OR)) {
+      const union = this.startNode<ParseNode.MatchTypePattern>();
+      union.Type = this.parseType();
+      return this.finishNode(union, 'MatchTypePattern');
+    }
+    if (literalType || t.type === Token.TEMPLATE || t.type === Token.ADD || t.type === Token.SUB
         || t.type === Token.DOT_DOT || t.type === Token.DOT_DOT_LT || t.type === Token.DOT_DOT_EQ) {
       const node = this.startNode<ParseNode.MatchLiteralPattern>();
       // A BARE `0` matches both zeros of the position's type; an explicit `+0`
@@ -3030,7 +3060,15 @@ export abstract class ExpressionParser extends FunctionParser {
       if (!this.validMatchLiteral(literal)) {
         this.addEarlyError(() => Throw.SyntaxError('a literal pattern cannot contain this expression; use an interpolation'), literal);
       }
-      node.Literal = literal;
+      // Use the same literal node for coverage, narrowing and evaluation.
+      if (literal.type === 'TemplateLiteral' && literal.ExpressionList.length === 0) {
+        const string = this.startNode<ParseNode.StringLiteral>(literal);
+        node.Template = true;
+        string.value = TV(literal.TemplateSpanList[0]!)!;
+        node.Literal = this.finishNode(string, 'StringLiteral');
+      } else {
+        node.Literal = literal;
+      }
       return this.finishNode(node, 'MatchLiteralPattern');
     }
     // `${expr}`: evaluate and compare - "the escape hatch from every cleverer
@@ -3085,10 +3123,7 @@ export abstract class ExpressionParser extends FunctionParser {
     // because both begin with a name; they cannot both succeed, the token after
     // the head deciding which.
     //
-    // Only the BRACED form. `MatchNamePattern ArrayMatchPattern` is ambiguous
-    // with an |IndexedAccessType| after a name - `P [x]` reads as an index into
-    // `P` - and the clause's overlap rule does not settle it, since there the
-    // two readings do NOT agree. Left unclaimed rather than half-decided.
+    // A bracketed shape requires pattern-only syntax to distinguish it from an indexed access type.
     if (this.test(Token.IDENTIFIER)) {
       const named = this.tryParseNamedRangePattern();
       if (named) {
@@ -3125,9 +3160,10 @@ export abstract class ExpressionParser extends FunctionParser {
    */
   static matchPatternNeedsPatternPath(p: ParseNode.MatchPattern): boolean {
     switch (p.type) {
-      case 'MatchTypePattern':
+      case 'MatchTypePattern': return false;
       case 'MatchLiteralPattern':
-        return false;
+        // A no-substitution template is a pattern even in a nested position.
+        return p.Template === true;
       default:
         return true;
     }
@@ -3457,30 +3493,29 @@ export abstract class ExpressionParser extends FunctionParser {
     const savedEarlyErrors = new Set(this.earlyErrors);
     const checkpoint = this.getLexerCheckpoint();
     const node = this.startNode<ParseNode.MatchExtractorPattern>();
-    // The head is a BARE IdentifierReference, not the full |MatchNamePattern|.
-    //
-    // #sec-match-patterns gives the production three forms - an identifier
-    // reference, `MatchNamePattern . IdentifierName`, and `MatchNamePattern
-    // TypeArguments` - and a round of this work admitted all three, so that a
-    // matcher reached through a namespace object could be written.
-    //
-    // That is a real gap and this is not the fix for it. A qualified head is
-    // INDISTINGUISHABLE here from a type query: `v is Reflect.typeOf(s)` has a
-    // qualified callee and one argument that reads as a |MatchNamePattern|,
-    // exactly as `v is Ns.Some(let a)` does, and this speculation runs before
-    // the fall-through to `parseType`. Admitting it made every
-    // `Reflect.typeOf(x)` in an `is` position parse as an extractor and fail
-    // with "has no custom matcher", which
-    // `reflection/type-programming.test.mts` pins.
-    //
-    // The clause says a |MatchNamePattern| and a |Type| "overlap where a name
-    // is both; the name form is preferred, and THE TWO READINGS AGREE wherever
-    // both exist". Here they do not agree, so the overlap rule does not settle
-    // it and a disambiguation the clause does not state would have to be
-    // invented. Left to the specification; the gap is recorded rather than
-    // half-closed.
-    const head = this.parseIdentifierReference();
-    if (!this.test(Token.LPAREN)) {
+    let head: ParseNode.MemberExpressionOrHigher = this.parseIdentifierReference();
+    while (this.test(Token.PERIOD) || this.test(Token.PERIOD_LT)) {
+      if (this.eat(Token.PERIOD)) {
+        const member: ParseNode.Unfinished<ParseNode.MemberExpression> = this.startNode(head);
+        member.MemberExpression = head;
+        member.IdentifierName = this.parseIdentifierName();
+        member.PrivateIdentifier = null;
+        member.Expression = null;
+        head = this.finishNode(member, 'MemberExpression');
+      } else {
+        const applied: ParseNode.Unfinished<ParseNode.TypeArgumentsExpression> = this.startNode(head);
+        applied.Expression = head;
+        applied.TypeArguments = this.parseTypeArguments();
+        head = this.finishNode(applied, 'TypeArgumentsExpression');
+      }
+    }
+    // #sec-match-patterns: preserve computed types such as Reflect.typeOf(x)
+    // when a qualified or specialized head takes ordinary arguments. A
+    // wildcard or pattern-only argument selects the extractor production.
+    if (!this.test(Token.LPAREN) || (head.type !== 'IdentifierReference'
+        && this.syntaxAhead((probe) => probe.parseArguments().Arguments.every((arg) => (
+          arg.type !== 'IdentifierReference' || arg.name !== '_'
+        ))))) {
       this.restoreLexerCheckpoint(checkpoint);
       this.earlyErrors = savedEarlyErrors;
       return null;
@@ -3488,8 +3523,7 @@ export abstract class ExpressionParser extends FunctionParser {
     this.expect(Token.LPAREN);
     const Elements: ParseNode.MatchPattern[] = [];
     while (!this.test(Token.RPAREN)) {
-      // A rest element is not a pattern form yet, and a speculation must
-      // DECLINE rather than let a nested parse throw past its restore.
+      // Extractor arguments have no rest binding.
       if (this.test(Token.ELLIPSIS)) {
         this.restoreLexerCheckpoint(checkpoint);
         this.earlyErrors = savedEarlyErrors;
@@ -3524,12 +3558,16 @@ export abstract class ExpressionParser extends FunctionParser {
     let sawNonType = false;
     this.expect(Token.LBRACK);
     while (!this.test(Token.RBRACK)) {
-      // A REST element belongs to a |Type| here: patterns do not carry one yet,
-      // and a nested parse that THROWS rather than declining would escape the
-      // speculation entirely - the checkpoint is only restored on the paths
-      // this function takes, not on an exception from inside it. Declining
-      // early is what keeps `[number, ...[].<string>]` a tuple type.
+      // A rest type stays with the tuple grammar. A binding consumes the suffix.
       if (this.test(Token.ELLIPSIS)) {
+        if (this.testAhead('let') || this.testAhead(Token.CONST)) {
+          this.next();
+          const rest = this.parseMatchUnaryPattern();
+          if (rest.type !== 'MatchBindingPattern') this.unexpected();
+          node.Rest = rest;
+          sawNonType = true;
+          break;
+        }
         this.restoreLexerCheckpoint(checkpoint);
         this.earlyErrors = savedEarlyErrors;
         return null;
@@ -3605,14 +3643,14 @@ export abstract class ExpressionParser extends FunctionParser {
       // MatchProperty, and patternmatching.md's opening example uses it, but the
       // parser only accepted `key: pattern` and so refused the design's own
       // headline form.
-      if (this.test('let') || this.test(Token.CONST)) {
+      if ((this.test('let') || this.test(Token.CONST)) && !this.testAhead(Token.COLON)) {
         const binding = this.parseMatchPattern();
-        if ((binding as ParseNode).type !== 'MatchBindingPattern') {
+        if (binding.type !== 'MatchBindingPattern') {
           this.restoreLexerCheckpoint(checkpoint);
           this.earlyErrors = savedEarlyErrors;
           return null;
         }
-        prop.Key = (binding as unknown as { Name: string }).Name;
+        prop.Key = binding.Name;
         prop.Pattern = binding;
         sawNonType = true;
         Properties.push(this.finishNode(prop, 'MatchProperty'));
@@ -3621,12 +3659,16 @@ export abstract class ExpressionParser extends FunctionParser {
         }
         continue;
       }
-      if (!this.test(Token.IDENTIFIER) && !this.test(Token.STRING)) {
+      // An index signature belongs to an object type.
+      if (!this.tokenIsPropertyName(this.peek().type) || this.test(Token.PRIVATE_IDENTIFIER)
+          || (this.test(Token.LBRACK) && this.peekAhead().type === Token.IDENTIFIER && this.peekAhead(2).type === Token.COLON)) {
         this.restoreLexerCheckpoint(checkpoint);
         this.earlyErrors = savedEarlyErrors;
         return null;
       }
-      prop.Key = this.parseIdentifierName().name;
+      const key = this.parsePropertyName();
+      prop.Key = key.type === 'PropertyName' ? key : key.type === 'IdentifierName' ? key.name : String(key.value);
+      if (key.type === 'PropertyName') sawNonType = true;
       if (!this.eat(Token.COLON)) {
         this.restoreLexerCheckpoint(checkpoint);
         this.earlyErrors = savedEarlyErrors;
@@ -3812,6 +3854,8 @@ export abstract class ExpressionParser extends FunctionParser {
 
   // ClassElement :
   //   `abstract` ClassElementName `(` UniqueFormalParameters `)` TypeAnnotation? `;`
+  //   `abstract` `get` ClassElementName `(` `)` TypeAnnotation? `;`
+  //   `abstract` `set` ClassElementName `(` PropertySetParameterList `)` `;`
   /**
    * Shared by both spellings of an abstract
    * member, so `abstract m(): T;` and `m(): T;` fail identically in a class that
@@ -3837,6 +3881,14 @@ export abstract class ExpressionParser extends FunctionParser {
     const node = this.startNode<ParseNode.AbstractMethodDefinition>();
     this.requireAbstractClass();
     this.expect('abstract');
+    if ((this.test('get') || this.test('set')) && this.tokenIsPropertyName(this.peekAhead().type)) {
+      const member = this.parseBracketedDefinition('class element');
+      if (member.type !== 'AbstractMethodDefinition' || !member.Accessor) {
+        this.raise(Throw.SyntaxError('an abstract accessor must have no body'), member);
+      }
+      Object.assign(member.location, { start: node.location.start, startIndex: node.location.startIndex });
+      return member;
+    }
     node.static = false;
     node.ClassElementName = this.parseClassElementName();
     // Round 5 follow-up, Q10: an abstract method written with the keyword
@@ -4000,6 +4052,30 @@ export abstract class ExpressionParser extends FunctionParser {
     return this.finishNode(node, 'RegularExpressionLiteral');
   }
 
+  private readonly arrowBindingStarts = new Map<number, boolean>();
+
+  /** #sec-typed-destructuring. An annotated member can also start a typed
+   * own property. Refine only parameters of a complete arrow head. */
+  private arrowBindingParameter(): ParseNode.BindingElementLike | null {
+    if (!this.test(Token.LBRACE) && !this.test(Token.LBRACK)) return null;
+    const start = this.peek().startIndex;
+    if (!this.arrowBindingStarts.has(start)) {
+      const starts: number[] = [];
+      const arrow = this.syntaxAhead((probe) => {
+        do {
+          if (probe.test(Token.LBRACE) || probe.test(Token.LBRACK)) starts.push(probe.peek().startIndex);
+          if (probe.test(Token.ELLIPSIS)) probe.parseBindingRestElement();
+          else probe.parseFormalParameter();
+        } while (probe.eat(Token.COMMA) && !probe.test(Token.RPAREN));
+        if (!probe.eat(Token.RPAREN)) return false;
+        if (probe.test(Token.COLON)) probe.tryParseArrowReturnTypeAnnotation();
+        return probe.test(Token.ARROW) && !probe.peek().hadLineTerminatorBefore;
+      });
+      for (const position of starts) this.arrowBindingStarts.set(position, arrow);
+    }
+    return this.arrowBindingStarts.get(start) ? this.parseBindingElement() : null;
+  }
+
   // CoverParenthesizedExpressionAndArrowParameterList :
   //   `(` Expression `)`
   //   `(` Expression `,` `)`
@@ -4090,7 +4166,7 @@ export abstract class ExpressionParser extends FunctionParser {
     return onlyType ? this.tryParseAnnotatedArrowParameter() : null;
   }
 
-  parseCoverParenthesizedExpressionAndArrowParameterList(): ParseNode.CoverParenthesizedExpressionAndArrowParameterList | ParseNode.ParenthesizedExpression {
+  parseCoverParenthesizedExpressionAndArrowParameterList(async = false): ParseNode.CoverParenthesizedExpressionAndArrowParameterList | ParseNode.ParenthesizedExpression {
     const node = this.startNode<ParseNode.CoverParenthesizedExpressionAndArrowParameterList | ParseNode.ParenthesizedExpression>();
     const commaOp = this.startNode<ParseNode.CommaOperator>();
     this.expect(Token.LPAREN);
@@ -4113,10 +4189,10 @@ export abstract class ExpressionParser extends FunctionParser {
       return this.finishNode(node, 'CoverParenthesizedExpressionAndArrowParameterList');
     }
 
-    this.scope.pushArrowInfo();
+    this.scope.pushArrowInfo(async);
     this.scope.pushAssignmentInfo('arrow');
 
-    const expressions: (ParseNode.ArgumentListElement | ParseNode.BindingRestElement | ParseNode.SingleNameBinding)[] = [];
+    const expressions: (ParseNode.ArgumentListElement | ParseNode.BindingRestElement | ParseNode.BindingElementLike)[] = [];
     let arrowOnly = false;
     let rparenAfterComma;
     while (true) {
@@ -4158,14 +4234,15 @@ export abstract class ExpressionParser extends FunctionParser {
         this.expect(Token.RPAREN);
         break;
       }
-      let annotatedParameter: ParseNode.SingleNameBinding | null = null;
+      let annotatedParameter: ParseNode.BindingElementLike | null = surroundingAgent.feature('runtime-types')
+        ? this.arrowBindingParameter() : null;
       // proposal-runtime-types #sec-reference-syntax: `(ref a) => {}` - a ref
       // parameter inside the parenthesized cover, which is how the design's
       // `zip(a, b, (ref x, ref y) => { ... })` callbacks are written. The
       // claim is the one every ref site uses, a name on the same line; it
       // makes the cover arrow-only, which is additive because `(ref a` has no
       // expression reading. `(ref)` and `(ref, x)` keep the identifier.
-      if (surroundingAgent.feature('runtime-types')
+      if (!annotatedParameter && surroundingAgent.feature('runtime-types')
           && this.test('ref')
           && (this.peekAhead().type === Token.IDENTIFIER
             || this.peekAhead().type === Token.YIELD
@@ -4189,7 +4266,7 @@ export abstract class ExpressionParser extends FunctionParser {
         refParameter.Initializer = null;
         refParameter.Ref = true;
         annotatedParameter = this.finishNode(refParameter, 'SingleNameBinding');
-      } else if (surroundingAgent.feature('runtime-types')
+      } else if (!annotatedParameter && surroundingAgent.feature('runtime-types')
           && this.test(Token.IDENTIFIER)
           && (this.testAhead(Token.COLON) || this.testAhead(Token.CONDITIONAL))) {
         annotatedParameter = this.tryParseAnnotatedArrowParameter();

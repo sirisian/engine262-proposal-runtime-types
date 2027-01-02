@@ -86,9 +86,11 @@ import { markBuiltinFunctionAsConstructor } from '../abstract-ops/function-opera
 import { DefaultValueOf } from '../type-system/runtime.mts';
 import { anyType, ArgumentWeight, GROWING_APPLICATION_LIMIT } from '../type-system/records.mts';
 import { ConvertValue, AssociateClassType, CompleteClassType, LookupClassType, ClassRecordConstructor, ToIndexType } from '../abstract-ops/runtime-types.mts';
-import { JSStringValue as JSStringValueClass } from '../value.mts';
+import { JSStringValue as JSStringValueClass, type PropertyKeyValue, UndefinedValue } from '../value.mts';
+import { IsComposite } from '../intrinsics/Composite.mts';
+import { type IteratorRecord, GetIteratorFromMethod, IteratorCloseAll, IteratorStepValue } from '../abstract-ops/iterator-operations.mts';
 import {
-  SameValue, SameValueZero, HasProperty, Get, Call, IsCallable, IteratorToList, GetIterator,
+  SameValue, SameValueZero, HasProperty, Get, Call, IsCallable, IteratorToList, GetIterator, IsArray,
   GetMethod, LengthOfArrayLike, ToBoolean, ArrayCreate, CreateBuiltinFunction,
   GetPrototypeFromConstructor,
 } from '../abstract-ops/all.mts';
@@ -1071,7 +1073,10 @@ export function* Evaluate_IsExpression(node: ParseNode.IsExpression): ValueEvalu
     }
     context.LexicalEnvironment = env;
     try {
-      const matched = Q(yield* PatternMatches(Pattern, value));
+      const cache = NewMatchCache();
+      const result = EnsureCompletion(yield* PatternMatches(Pattern, value, cache));
+      context.LexicalEnvironment = outer;
+      const matched = Q(yield* IteratorCloseAll(openMatchIterators(cache), result));
       if (matched && names.size) {
         (context.PatternEnvironments ??= new Map()).set(node, env);
       }
@@ -1124,6 +1129,14 @@ export function* Evaluate_MatchExpression(node: ParseNode.MatchExpression): Valu
   const subjectRef = Q(yield* Evaluate(node.Expression as never));
   const subject = Q(yield* GetValue(subjectRef as never));
   const cache = NewMatchCache();
+  const context = surroundingAgent.runningExecutionContext;
+  const outer = context.LexicalEnvironment;
+  const result = EnsureCompletion(yield* EvaluateMatchClauses(node, subject, cache));
+  context.LexicalEnvironment = outer;
+  return Q(yield* IteratorCloseAll(openMatchIterators(cache), result));
+}
+
+function* EvaluateMatchClauses(node: ParseNode.MatchExpression, subject: Value, cache: MatchCacheRecord): ValueEvaluator {
   // `match all` collects instead of returning: every clause is tried, every one
   // that matches contributes its arm's value, and the result is an Array in arm
   // order. An abrupt completion still propagates, which is what makes a
@@ -1244,9 +1257,49 @@ export function* Evaluate_MatchExpression(node: ParseNode.MatchExpression): Valu
   return Throw.TypeError('$1 matched no clause of this match', subject);
 }
 
+type MatchRead = { Present: boolean, Value: Value };
+
+function matchKey(key: PropertyKeyValue): string | SymbolValue {
+  return key instanceof SymbolValue ? key : key.stringValue();
+}
+
+/** #sec-match-structural. Index by object and property key so copying a
+ * large rest object does not scan all previously copied keys per member. */
+function* matchPropertyRead(cache: MatchCacheRecord, subject: ObjectValue, key: PropertyKeyValue, own = false): PlainEvaluator<MatchRead> {
+  let reads = cache.Reads.get(subject);
+  if (!reads) {
+    reads = new Map();
+    cache.Reads.set(subject, reads);
+  }
+  const id = matchKey(key);
+  const prior = reads.get(id);
+  if (prior) return prior;
+  let present = own;
+  if (!own) present = Q(yield* HasProperty(subject, key)) === Value.true;
+  let value: Value = Value.undefined;
+  if (present) value = Q(yield* Get(subject, key));
+  const read = { Present: present, Value: value };
+  reads.set(id, read);
+  return read;
+}
+
+function* openMatchIterators(cache: MatchCacheRecord): Generator<IteratorRecord> {
+  for (const { Iterator } of cache.Iterations.values()) {
+    if (Iterator?.Done === Value.false) yield Iterator;
+  }
+}
+
+function* matchIteratorFill(iterator: IteratorRecord, elements: Value[], need: number): PlainEvaluator<void> {
+  while (iterator.Done === Value.false && elements.length < need) {
+    const next = Q(yield* IteratorStepValue(iterator));
+    if (next === 'done') break;
+    elements.push(next);
+  }
+}
+
 export interface MatchCacheRecord {
-  readonly Reads: { Object: Value, Key: string, Present: boolean, Value: Value }[];
-  readonly Iterations: { Object: Value, Elements: Value[], Done: boolean }[];
+  readonly Reads: Map<ObjectValue, Map<string | SymbolValue, MatchRead>>;
+  readonly Iterations: Map<ObjectValue, { Elements: Value[], Iterator: IteratorRecord | null }>;
 }
 
 /**
@@ -1260,7 +1313,7 @@ export interface MatchCacheRecord {
  * would give different arms different values of one member.
  */
 export function NewMatchCache(): MatchCacheRecord {
-  return { Reads: [], Iterations: [] };
+  return { Reads: new Map(), Iterations: new Map() };
 }
 
 /**
@@ -1347,7 +1400,7 @@ function* MatchTypeSubject(pattern: ParseNode.MatchExtendsPattern, subject: Valu
   return true;
 }
 
-export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache: MatchCacheRecord = NewMatchCache()): PlainEvaluator<boolean> {
+export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache: MatchCacheRecord): PlainEvaluator<boolean> {
   switch (P.type) {
     case 'MatchOrPattern': {
       const env = surroundingAgent.runningExecutionContext.LexicalEnvironment;
@@ -1437,86 +1490,64 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
       if (!(subject instanceof ObjectValue)) {
         return false;
       }
+      const named = P.Rest ? new Set<string | SymbolValue>() : null;
       for (const prop of P.Properties) {
-        let read = cache.Reads.find((r) => r.Object === subject && r.Key === prop.Key);
-        if (!read) {
-          // ONE cached touch per key: a HasProperty and at most one Get,
-          // however many patterns name it, so a getter runs once and every
-          // pattern of one match sees the same value.
-          const present = Q(yield* HasProperty(subject, Value(prop.Key)));
-          const value = present === Value.true ? Q(yield* Get(subject, Value(prop.Key))) : Value.undefined;
-          read = { Object: subject, Key: prop.Key, Present: present === Value.true, Value: value };
-          cache.Reads.push(read);
+        let key: PropertyKeyValue;
+        if (typeof prop.Key === 'string') key = Value(prop.Key);
+        else {
+          const computed = Q(yield* Evaluate_PropertyName(prop.Key));
+          Assert(computed instanceof SymbolValue || computed instanceof JSStringValueClass);
+          key = computed;
         }
-        if (!read.Present) {
-          return false;
-        }
-        if (!Q(yield* PatternMatches(prop.Pattern, read.Value, cache))) {
-          return false;
-        }
+        named?.add(matchKey(key));
+        const read = Q(yield* matchPropertyRead(cache, subject, key));
+        if (!read.Present) return false;
+        if (!Q(yield* PatternMatches(prop.Pattern, read.Value, cache))) return false;
       }
-      // "The rest binding, where present, collects the REMAINING own enumerable
-      // members" - remaining meaning those the pattern did not name, which is
-      // why the named keys are excluded rather than the read ones: a key read
-      // through the cache by an EARLIER pattern is still a member this one did
-      // not name.
-      const rest = (P as { Rest?: ParseNode.MatchBindingPattern | null }).Rest;
-      if (rest) {
-        const named = new Set(P.Properties.map((prop) => prop.Key));
+      if (P.Rest) {
         const remaining = OrdinaryObjectCreate(surroundingAgent.currentRealmRecord.Intrinsics['%Object.prototype%']);
         const keys = Q(yield* subject.OwnPropertyKeys());
         for (const key of keys) {
-          if (!(key instanceof JSStringValueClass) || named.has((key as JSStringValueClass).stringValue())) {
-            continue;
-          }
-          const desc = Q(yield* subject.GetOwnProperty(key as never));
-          if (desc !== Value.undefined && (desc as { Enumerable?: unknown }).Enumerable === Value.true) {
-            X(CreateDataProperty(remaining, key, Q(yield* Get(subject, key))));
-          }
+          if (named?.has(matchKey(key))) continue;
+          const desc = Q(yield* subject.GetOwnProperty(key));
+          if (desc instanceof UndefinedValue || desc.Enumerable !== Value.true) continue;
+          // Rest excludes this pattern's keys and reuses earlier reads, even
+          // when a different spelling produced the same property key.
+          const read = Q(yield* matchPropertyRead(cache, subject, key, true));
+          if (read.Present) X(CreateDataProperty(remaining, key, read.Value));
         }
-        if (!Q(yield* PatternMatches(rest, remaining, cache))) {
-          return false;
-        }
+        return Q(yield* PatternMatches(P.Rest, remaining, cache));
       }
       return true;
     }
     case 'MatchArrayPattern': {
-      // `sec-match-array`: matched "through ITERATION rather than through an
-      // array test, which is what reaches every array-shaped value of this
-      // proposal - a `[N].<T>` need not be an Array exotic object, a tuple
-      // composite is iterable by kind rather than by prototype, and a typed
-      // view answers no array predicate". A pattern that meant `Array.isArray`
-      // would match the one shape that needed it least.
-      let memo = cache.Iterations.find((it) => it.Object === subject);
+      if (!(subject instanceof ObjectValue)) return false;
+      let memo = cache.Iterations.get(subject);
       if (!memo) {
-        memo = { Object: subject, Elements: [], Done: false };
-        cache.Iterations.push(memo);
-      }
-      // Elements are pulled AS PATTERNS NEED THEM and memoized per subject, so
-      // alternatives over array patterns of different lengths pull each element
-      // once between them.
-      const need = P.Elements.length + 1;
-      if (!memo.Done && memo.Elements.length < need) {
-        const iter = EnsureCompletion(yield* GetIterator(subject, 'sync'));
-        if (iter.Type !== 'normal') {
-          return false;
+        let iterator: IteratorRecord | null;
+        if (IsComposite(subject) && IsArray(subject) === Value.true) {
+          iterator = Q(yield* GetIterator(subject, 'sync'));
+        } else {
+          const method = Q(yield* GetMethod(subject, wellKnownSymbols.iterator));
+          if (method instanceof UndefinedValue) iterator = null;
+          else iterator = Q(yield* GetIteratorFromMethod(subject, method));
         }
-        const iterated = EnsureCompletion(yield* IteratorToList(iter.Value as never));
-        if (iterated.Type !== 'normal') {
-          return false;
-        }
-        memo.Elements = iterated.Value as Value[];
-        memo.Done = true;
+        memo = { Elements: [], Iterator: iterator };
+        cache.Iterations.set(subject, memo);
       }
-      // Without a rest element the iterator must be EXHAUSTED at the pattern's
-      // length: `[let a, let b]` matches exactly two.
-      if (memo.Elements.length !== P.Elements.length) {
-        return false;
+      const { Iterator, Elements } = memo;
+      if (!Iterator) return false;
+      // Exact length needs one lookahead. A rest binding only needs the
+      // prefix until every one of its sub-patterns has succeeded.
+      const n = P.Elements.length;
+      Q(yield* matchIteratorFill(Iterator, Elements, P.Rest ? n : n + 1));
+      if (Elements.length < n || (!P.Rest && (Elements.length !== n || Iterator.Done === Value.false))) return false;
+      for (let i = 0; i < n; i += 1) {
+        if (!Q(yield* PatternMatches(P.Elements[i]!, Elements[i]!, cache))) return false;
       }
-      for (let i = 0; i < P.Elements.length; i += 1) {
-        if (!Q(yield* PatternMatches(P.Elements[i]!, memo.Elements[i]!, cache))) {
-          return false;
-        }
+      if (P.Rest) {
+        Q(yield* matchIteratorFill(Iterator, Elements, Infinity));
+        return Q(yield* PatternMatches(P.Rest, X(CreateArrayFromList(Elements.slice(n))), cache));
       }
       return true;
     }
@@ -1672,13 +1703,7 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
         const structural = StructuralMemberTypes(asType.Value as TypeRecord);
         if (structural && subject instanceof ObjectValue) {
           for (const member of structural) {
-            let read = cache.Reads.find((r) => r.Object === subject && r.Key === member.key);
-            if (!read) {
-              const present = Q(yield* HasProperty(subject, Value(member.key)));
-              const value = present === Value.true ? Q(yield* Get(subject, Value(member.key))) : Value.undefined;
-              read = { Object: subject, Key: member.key, Present: present === Value.true, Value: value };
-              cache.Reads.push(read);
-            }
+            const read = Q(yield* matchPropertyRead(cache, subject, Value(member.key)));
             if (!read.Present) {
               return false;
             }

@@ -6,7 +6,10 @@ import type {
 import { Scope } from './Scope.mts';
 import { PrescanPreprocessorNames } from './PrescanDecoratorModes.mts';
 import type { StrictRange } from './TypedStrictness.mts';
-import { surroundingAgent, type Feature } from '#self';
+import { surroundingAgent, type Feature, isErrorObject, ObjectValue } from '#self';
+
+// Failed lookahead can occur while using Parser without a running Realm.
+const noMatch = Symbol('no matching production');
 
 export interface ParserOptions {
   /** Parse old proposal type members when migrating their source. */
@@ -103,6 +106,30 @@ export class Parser extends LanguageParser {
       json,
       allowAllPrivateNames,
     };
+  }
+
+  // A failed cover can leave an unfinished function scope, pending errors
+  // and type-name uses. Share immutable source and lexer position only.
+  protected syntaxAhead(test: (probe: this) => boolean): boolean {
+    const probe: this = Object.create(this);
+    Object.assign(probe, {
+      state: { ...this.state, typeNameReferences: [] },
+      scope: this.scope.forLookahead(probe),
+      earlyErrors: new Set(),
+      peekAheadTokens: [...this.peekAheadTokens],
+      tokenLog: [],
+      constructorReturns: null,
+      unexpected(): never {
+        throw noMatch;
+      },
+    });
+    try {
+      return probe.scope.with({ lexical: true, variable: true }, () => test(probe));
+    } catch (error) {
+      if (error === noMatch) return false;
+      if (!(error instanceof ObjectValue) || !isErrorObject(error)) throw error;
+      return false;
+    }
   }
 
   isStrictMode(position = this.peekToken?.startIndex ?? this.position) {
