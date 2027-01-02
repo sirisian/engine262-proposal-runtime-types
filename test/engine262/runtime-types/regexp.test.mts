@@ -11,12 +11,8 @@ import { evaluated, run, expectThrown, runFlagOff, ok, expectStaticTypeError } f
  * arguments, so a literal whose inferred shape differs is a type error, while a bare `RegExp` accepts any
  * literal as the raw supertype of its parameterizations.
  *
- * The typed match-result surface is only partly specified (#sec-coverage-of-the-design-documents) and is not
- * exercised here, each part needing a facility another extension supplies: the Flags argument and the
- * flag-dependent shapes (the `d`-flag `indices`, the `g`-flag `match` overload); the typed exec result and
- * group-name access checking on it; the capture types threaded through the String methods; `RegExp.template`;
- * string narrowing by pattern; the dynamic `new RegExp` construction assertion; and the custom matcher symbols.
- * The untyped regexp runtime is unchanged and is covered below.
+ * #sec-matchregexp covers captures in attached object patterns. These tests
+ * exercise literal inference and the separate, ordinary RegExp methods.
  */
 
 // -- capture count is inferred and checked (invariant RegExp.<C, G>) -----------

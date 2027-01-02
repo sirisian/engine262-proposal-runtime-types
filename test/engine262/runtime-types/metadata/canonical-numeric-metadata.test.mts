@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectThrown } from '../harness.mts';
+import { evaluated, expectEarlyError, expectStaticTypeError, expectThrown } from '../harness.mts';
 
 test.each(['int32', 'int64', 'uint64', 'float32', 'float64', 'float128', 'rational64', 'decimal128'])('all metadata origins agree for %s', (field) => {
   expect(evaluated(`type D = { n: ${field} }; meta D { default = { n: 0 };
@@ -69,4 +69,28 @@ test('integral rational metadata uses the ordinary rational display', () => {
   expect(evaluated(`type Dim={ratio:rational64};meta Dim {default={ratio:1};subtype(a,b){return true;}}
     type T=float64.<{ratio:10}>;
     String(T)+'/'+String(rational64(10));`)).toBe('float64.<{ ratio: 10 }>/10');
+});
+
+const scale = `type Unit = { m: int32, ratio: rational64 };
+  meta Unit {
+    default = { m: 0, ratio: 1 };
+    subtype(a, b) { return a.m === b.m; }
+    conversionFactor(a, b) { return a.ratio / b.ratio; }
+  }`;
+
+test('a rational literal and a complete metadata builder intern the same scale', () => {
+  expect(evaluated(`${scale}
+    type Cm = float32.<{ m: 1, ratio: 0.01 }>;
+    function cm(): Unit { return { m: 1, ratio: rational64(1, 100) }; }
+    type Built = float32.<cm()>;
+    function unit(): Unit { return { m: 1, ratio: rational64(1000, 3600) }; }
+    type Fraction = float32.<unit()>;
+    [Cm === Built, Cm === Reflect.makeType(Reflect.getReflection(Cm)), String(Cm), String(Fraction)].join("|");`))
+    .toBe('true|true|float32.<{ m: 1, ratio: 1/100 }>|float32.<{ m: 1, ratio: 5/18 }>');
+});
+
+test('literal fields have no arithmetic syntax and a closed builder must be valid', () => {
+  expectEarlyError(`${scale} type Cm = float32.<{ m: 1, ratio: 1/100 }>;`, 'SyntaxError');
+  expectStaticTypeError(`${scale} function bad(): Unit { return { m: 1, ratio: rational64(1, 0) }; }
+    type Invalid = float32.<bad()>;`);
 });

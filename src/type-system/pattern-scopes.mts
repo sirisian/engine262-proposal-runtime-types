@@ -19,6 +19,7 @@ export function PatternBindingNames(pattern: ParseNode.MatchPattern | null): Pat
       ...PatternBindingNames(pattern.Rest ?? null)];
     case 'MatchArrayPattern': return [...pattern.Elements.flatMap(PatternBindingNames),
       ...PatternBindingNames(pattern.Rest ?? null)];
+    case 'MatchRegExpPattern': return PatternBindingNames(pattern.Shape);
     case 'MatchExtractorPattern': return pattern.Elements.flatMap(PatternBindingNames);
     // A juxtaposition binds whatever its SHAPE binds; the head is a type and
     // binds nothing. Without this the bindings were never declared and

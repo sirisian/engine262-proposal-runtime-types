@@ -56,3 +56,18 @@ test('async next rejects a bad dynamic argument and remains resumable', () => {
     run();
   `)).toBe('TypeError:2');
 });
+
+test('an object can offer independent sync and async generator methods', () => {
+  expect(settledAfterJobs(`
+    const source = {
+      *[Symbol.iterator]() { yield 1; },
+      async *[Symbol.asyncIterator]() { yield 2; }
+    };
+    async function consume() {
+      const items = [...source];
+      for await (const item of source) items.push(item);
+      globalThis.settled = items.join();
+    }
+    consume();
+  `)).toBe('1,2');
+});

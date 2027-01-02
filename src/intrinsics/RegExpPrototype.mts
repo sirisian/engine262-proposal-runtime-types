@@ -87,7 +87,6 @@ export function* RegExpBuiltinExec(R: RegExpObject, S: JSStringValue): ValueEval
   const flags = R.OriginalFlags.stringValue();
   const global = flags.includes('g');
   const sticky = flags.includes('y');
-  const hasIndices = flags.includes('d');
   if (!global && !sticky) {
     lastIndex = 0;
   }
@@ -145,6 +144,25 @@ export function* RegExpBuiltinExec(R: RegExpObject, S: JSStringValue): ValueEval
   if (global || sticky) {
     Q(yield* Set(R, Value('lastIndex'), F(e), Value.true));
   }
+  return CreateRegExpMatchResult(R, S, r, lastIndex, e);
+}
+
+/** #sec-matchregexp. Match a string from the start without consulting
+ * exec or lastIndex. A membership test needs no result object. */
+export function MatchEntireString(R: RegExpObject, S: JSStringValue, capture: boolean): boolean | OrdinaryObject {
+  const flags = R.OriginalFlags.stringValue();
+  const text = S.stringValue();
+  const input = RegExpState.createRegExpMatchingSource(flags.includes('u') || flags.includes('v') ? Array.from(text) : text.split(''), text);
+  const matched = R.RegExpMatcher(input, 0, true);
+  if (matched === 'failure') return false;
+  return capture ? CreateRegExpMatchResult(R, S, matched, 0, text.length) : true;
+}
+
+function CreateRegExpMatchResult(R: RegExpObject, S: JSStringValue, r: RegExpState, lastIndex: number, e: number): OrdinaryObject {
+  const flags = R.OriginalFlags.stringValue();
+  const fullUnicode = flags.includes('u') || flags.includes('v');
+  const hasIndices = flags.includes('d');
+  const input = r.input;
   // Let n be the number of elements in r's captures List.
   // Note: this list is used as 1-indexed, so the 0th element is a hole and do not count as "the number of elements"
   const n = Math.max(0, r.captures.length - 1);

@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, ok, expectThrown } from '../harness.mts';
+import { evaluated, ok, expectEarlyError, expectStaticTypeError, expectThrown } from '../harness.mts';
 import {
   Agent, ManagedRealm, Parser, setSurroundingAgent,
 } from '#self';
@@ -259,4 +259,24 @@ test('a destructured binding may carry a type annotation', () => {
   // type) is refused at the declaration.
   expect(ok(`${Point} function g(...{ a }: [].<Point>) { return a; }`)).toBe(true);
   expect(ok(`${Point} function g(...{ a }: Point) { return a; }`)).toBe(false);
+});
+
+test.each([
+  'let { a, b } := { a: 1, b: 2 };',
+  'interface Pair [string, uint32]',
+  'const a = [1]; const row = { (a: [].<uint8>) };',
+  'inline function f() { return 0; }',
+  'const source = { *operator...() { yield 1; } };',
+  'class Source { async *operator...() { yield 1; } }',
+])('reject unsupported declaration and member forms: %s', (source) => expectEarlyError(source, 'SyntaxError'));
+
+test('a binding pattern reads an overload result after the typed destination selects it', () => {
+  const overloads = `type Pair = [string, uint32];
+    function read(): [string] { return ["short"]; }
+    function read(): Pair { return ["pair", 2]; }`;
+  expectStaticTypeError(`${overloads} const [name] = read();`);
+  expect(evaluated(`${overloads} const p: Pair = read(); const [name, count] = p;
+    const { (a: uint8), (b: uint32) } = { a: 1, b: count };
+    const bytes = [1, 2]; const row = { (bytes: [].<uint8>): bytes };
+    [name, a, b, Reflect.typeOf(row.bytes[0]) === uint8].join();`)).toBe('pair,1,2,true');
 });

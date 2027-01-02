@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectThrown } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrown, observeScript } from '../harness.mts';
 
 const dimensions = `type Dim = { m: int32, ratio: rational64 };
   meta Dim { default = { m: 0, ratio: 1 }; subtype(a: Dim, b: Dim): boolean { return a.m === b.m; } }
@@ -91,4 +91,48 @@ test('independent bodyless vector portions merge into every lane', () => {
     const v=vector.<M,2>(a,b);const result:any=v+v;
     type Expected=float32.<{m:2,ratio:1,lo:4}>;
     String(result)+'/'+String(Reflect.typeOf(result.x)===Expected)+'/'+String(Reflect.typeOf(result)===vector.<Expected,2>);`)).toBe('(4, 6)/true/true');
+});
+
+const divisor = `type Bounds = { nonZero: boolean };
+  meta Bounds {
+    default = { nonZero: false };
+    subtype(a, b) { return a.nonZero || !b.nonZero; }
+    validate(value, b) { return !b.nonZero || Number(value) !== 0; }
+  }
+  type Divisor = int32.<{ nonZero: true }>;`;
+const divide = 'function scale(x: int32, by: Divisor): int32 { return x / by; }';
+const operations = `primitive int32 {
+  operator /(by: Divisor): int32;
+  operator %(by: Divisor): int32;
+}`;
+
+test('a matching bodyless definition admits an integer pair even with a plain result', () => {
+  expect(evaluated(`${divisor} ${operations} ${divide}
+    const by: Divisor = 3 := Divisor;
+    const x: int32 = 10;
+    function dynamic(a: any, b: any) { return a / b; }
+    [scale(x, by), dynamic(x, by), x % by, Reflect.typeOf(x / by) === int32,
+      scale(-2147483648, Divisor(-1)), scale(-10, by)].join();`)).toBe('3,3,1,true,-2147483648,-3');
+  expectStaticTypeError(`${divisor} ${operations} function f(x: int32, d: Divisor) { const v: string = x / d; }`);
+});
+
+test('the contract is checked before division, including calls through any', () => {
+  const library = `${divisor} ${operations} ${divide}`;
+  const invalid = { bodyEntered: true, errorClass: 'TypeError' };
+  expect(observeScript(`${library} scale(10, Divisor(0));`)).toMatchObject(invalid);
+  expect(observeScript(`${library} function call(x: any) { return scale(10, x); } call(0);`)).toMatchObject(invalid);
+  expectStaticTypeError(`${library} const x: int32 = 10, zero: int32 = 0; x / zero;`);
+  expect(observeScript(`${library} function plain(x: int32, y: int32) { return x / y; } plain(10, 0);`))
+    .toMatchObject({ bodyEntered: true, errorClass: 'RangeError' });
+});
+
+test('no implicit metadata erasure, width change or permission for other operations', () => {
+  expectStaticTypeError(`${divisor} ${divide}`);
+  expect(observeScript(`${divisor} const x: any = 10 := int32; const d: any = Divisor(3); x / d;`))
+    .toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  expectStaticTypeError(`${divisor} ${operations} function f(x: int32, d: Divisor) { return x * d; }`);
+  expectStaticTypeError(`${divisor} primitive int16 { operator /(by: Divisor): int16; }
+    function f(x: int16, by: Divisor) { return x / by; }`);
+  expect(evaluated(`${divisor} function f(x: int32, d: Divisor) { return x / int32(d); }
+    String(f(10, Divisor(3)));`)).toBe('3');
 });

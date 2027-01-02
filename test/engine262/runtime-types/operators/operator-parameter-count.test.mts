@@ -15,6 +15,8 @@ test.each([
   'class C { operator +(a: C, b: C, c: C): C { return a; } }',
   'class C { operator *(): C { return this; } }',
   'class C { operator <(a: C, b: C): boolean { return true; } }',
+  'class C { operator ++(nothing) { return this; } }',
+  'class C { operator --(nothing) { return this; } }',
   'class C { operator !(o: C): boolean { return true; } }',
   'class C { operator +(...o: [].<C>): C { return this; } }',
   'class C { operator +=(): C { return this; } }',
@@ -26,4 +28,8 @@ test('each admitted form parses and applies', () => {
   expect(evaluated('class C { operator -(): C { return this; } } const c = new C(); String((-c) instanceof C);')).toBe('true');
   expect(evaluated('class C { static operator +(b: C): C { return b; } } "ok";')).toBe('ok');
   expect(evaluated('class C { operator ++(): C { return this; } operator +=(o: C): C { return this; } } "ok";')).toBe('ok');
+});
+
+test.each(['!=', '&&', '||'])('%s has no independent declaration', (op) => {
+  expectEarlyError(`class C { operator ${op}(rhs: C) { return false; } }`, 'SyntaxError');
 });

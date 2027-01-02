@@ -168,7 +168,7 @@ import { BindNamedArguments, type ArgumentItem } from './named-arguments.mts';
 import { SequenceAssignment } from './sequence-assignment.mts';
 import { invalidTupleRest } from './tuple-rests.mts';
 import { isFloatTypeName, isIntegerTypeName, numericLibraryRows } from './numeric-signatures.mts';
-import { inferRegExpLiteralType } from './regexp-inference.mts';
+import { inferRegExpLiteralType, RegExpResultShape } from './regexp-inference.mts';
 import { Atoms, AtomsOfType } from './Atoms.mts';
 import { PossibleCompositeMembership, type CompositeInput } from './composite-membership.mts';
 import { admitNumericPattern, bigIntNumericFit, scalarContribution, decimalWidthOf, eraseMetadata, hasPlainNumericMember, isNumericValueType, literalFitsNumericType, keyAdmittedBy, propertyContract, validIndexDomain } from './literal-fit.mts';
@@ -37058,13 +37058,6 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (declared !== undefined) {
               return declared;
             }
-            // A bodyless definition for the pair - a Dimensions `*` over two
-            // dimensions - is its meaning too, as is a definition with a body
-            // whose operand names the operator's own parameter.
-            const contributed = bodylessResult(token, lv, rv, true, node);
-            if (contributed !== undefined) {
-              return contributed;
-            }
           }
           // A shift's distance is a count taken as written, not a value mixed
           // into the left operand: any integer type gives it, and the result
@@ -39381,7 +39374,8 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   };
 
   const scalarPatternVerdict = (pattern: ParseNode.MatchPattern): boolean => {
-    if (pattern.type === 'MatchLiteralPattern' || pattern.type === 'MatchRangePattern' || pattern.type === 'MatchRegExpPattern') return true;
+    if (pattern.type === 'MatchRegExpPattern') return !pattern.Shape;
+    if (pattern.type === 'MatchLiteralPattern' || pattern.type === 'MatchRangePattern') return true;
     if (pattern.type === 'MatchNotPattern') return scalarPatternVerdict(pattern.Operand);
     return (pattern.type === 'MatchAndPattern' || pattern.type === 'MatchOrPattern')
       && scalarPatternVerdict(pattern.Left) && scalarPatternVerdict(pattern.Right);
@@ -47429,6 +47423,38 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       if (integer) journalSet(bigIntComparisonOperands, integer.core, integer.own);
     }
   };
+  // #sec-matchregexp. Only the fresh result and its capture records have
+  // this closed set of keys. Ordinary object patterns keep width subtyping.
+  const checkCaptureKeys = (pattern: ParseNode.MatchPattern | ParseNode.Type, shape: ObjectRecord): void => {
+    const check = (key: PropertyTypeRecord['key'] | undefined, sub: ParseNode.MatchPattern | ParseNode.Type, site: ParseNode) => {
+      if (key === undefined) return;
+      const member = shape.Properties.find((p) => p.key === key);
+      if (!member) {
+        reportType('rt-pattern-domain', site, 'the regular expression result has no field $1', typeof key === 'string' ? Value(key) : key);
+      } else if (member.type.Kind === 'object') checkCaptureKeys(sub, member.type);
+    };
+    switch (pattern.type) {
+      case 'MatchObjectPattern':
+        for (const prop of pattern.Properties) {
+          check(typeof prop.Key === 'string' ? prop.Key : memberKeyOf(prop.Key), prop.Pattern, prop);
+        }
+        break;
+      case 'MatchAndPattern': case 'MatchOrPattern':
+        checkCaptureKeys(pattern.Left, shape);
+        checkCaptureKeys(pattern.Right, shape);
+        break;
+      case 'MatchNotPattern': checkCaptureKeys(pattern.Operand, shape); break;
+      case 'MatchTypePattern': case 'ParenthesizedType': checkCaptureKeys(pattern.Type, shape); break;
+      case 'ObjectType':
+        for (const prop of pattern.TypeMemberList) {
+          if (prop.type === 'TypeMember' && prop.PropertyName && prop.TypeAnnotation) {
+            check(memberKeyOf(prop.PropertyName), prop.TypeAnnotation.Type, prop);
+          }
+        }
+        break;
+      default: break;
+    }
+  };
   const declareMatchPatternBindings = (pattern: ParseNode.MatchPattern | null, positionType: Known = null, subPattern = false): Known => {
     if (!pattern) return positionType;
     const read = positionType && unrefinedValue(positionType);
@@ -47639,6 +47665,14 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         }
         break;
       }
+      case 'MatchRegExpPattern': {
+        if (pattern.Shape) {
+          const shape = RegExpResultShape(pattern.RegExp);
+          if (shape) checkCaptureKeys(pattern.Shape, shape);
+          declareMatchPatternBindings(pattern.Shape, shape, true);
+        }
+        return narrow(makePrimitive('string'), subPattern);
+      }
       // A juxtaposition's SHAPE is checked against the HEAD's type, not the
       // subject's: the head has already excluded everything that is not of it,
       // so a binding in the shape is typed from the head. That is what makes
@@ -47704,7 +47738,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'MatchObjectPattern': {
         const members = (positionType ? partsOf(refinedType(positionType)) : []).filter((member) => !cannotBeObject(member)).map((member) => {
           const shape = compositeObjectShape(member) ?? structureOf(refinedReceiver(member));
-          return pattern.Properties.map(({ Key }) => (shape?.Kind === 'object' ? shape.Properties.find((property) => property.key === Key)?.type ?? null : null));
+          return pattern.Properties.map(({ Key }) => {
+            const key = typeof Key === 'string' ? Key : memberKeyOf(Key);
+            return shape?.Kind === 'object' ? shape.Properties.find((property) => property.key === key)?.type ?? null : null;
+          });
         });
         const left = (count: number) => members.filter((held) => leavesMember(held.slice(0, count), (type, index) => patternBranches(type, pattern.Properties[index]!.Pattern)?.match === empty));
         pattern.Properties.forEach(({ Key, Pattern }, index) => {
@@ -58698,6 +58735,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (typeof firstArgument === 'number') levels.push(`${base.Name}${firstArgument}`);
     levels.push(base.Name);
     const found: TypeRecord[] = [];
+    let admittedIntegerPair = false;
     const bodies: TypeRecord[] = [];
     const bodyCandidates: { parameter: TypeRecord | null, fixed: boolean, result: () => TypeRecord | null, level: string }[] = [];
     const operandNodes = site ? arithmeticOperands(site) : [];
@@ -58827,6 +58865,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         if (!returns) unknownContribution = true;
         if (returns && typeof returns === 'object' && (returns.Kind === 'parameterized' || (returns.Kind === 'primitive' && returns.Name === 'vector'))) {
           found.push(returns);
+        } else if (returns && isIntegerTypeName(base.Name) && SameType(returns, base)
+          && SameType(base, right.Kind === 'parameterized' ? right.Base : right)
+          && ['+', '-', '*', '/', '%', '**', '&', '|', '^', '<<', '>>', '>>>'].includes(op)) {
+          // A bodyless definition can admit an operand even when its own
+          // result has no metadata. It cannot change the primitive operation
+          // or override another definition's contribution.
+          admittedIntegerPair = true;
         }
       }
     }
@@ -58869,7 +58914,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       return base;
     }
-    if (found.length === 0) return undefined;
+    if (found.length === 0) return admittedIntegerPair ? base : undefined;
     // A receiver carrying metadata no contribution claims takes that meta
     // type's DEFAULT in the result ("each meta type contributing its default
     // where no matching definition mentions it"), and the contributed type

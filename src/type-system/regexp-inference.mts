@@ -1,7 +1,7 @@
 import type { ParseNode } from '../parser/ParseNode.mts';
 import { RegExpParser, type RegExpParserContext } from '../parser/RegExpParser.mts';
 import {
-  type TypeRecord, makePrimitive, libraryTypeRecord,
+  type ObjectRecord, type PropertyTypeRecord, type TypeRecord, makePrimitive, libraryTypeRecord,
 } from './records.mts';
 
 /**
@@ -14,10 +14,8 @@ import {
  * not taken, is typed `string | undefined`; a capture entered by every matching
  * path is `string`. The analysis is syntactic and reads only the pattern.
  *
- * The Flags argument of the design's `RegExp.<Captures, Groups, Flags>` and the
- * flag-dependent result shapes (the `d`-flag `indices`, the `g`-flag `match`
- * overload) are deferred with the rest of the typed match-result surface, so the
- * inferred type carries the two arguments the common annotation forms use.
+ * #sec-typed-regular-expressions uses two arguments. #sec-matchregexp
+ * can read the flags directly from the literal for its result pattern.
  */
 
 type CaptureInfo = { readonly name: string | undefined, readonly optional: boolean };
@@ -170,4 +168,36 @@ export function inferRegExpLiteralType(body: string, flags: string): TypeRecord 
   const groupsObject: TypeRecord = { Kind: 'object', Properties: properties, IndexSignatures: [] };
 
   return libraryTypeRecord('RegExp', [capturesTuple, groupsObject]);
+}
+
+/** #sec-matchregexp. The expression matcher produces the ordinary exec
+ * fields. This projection describes reads in the attached object pattern. */
+export function RegExpResultShape(literal: ParseNode.RegularExpressionLiteral): ObjectRecord | null {
+  const rx = inferRegExpLiteralType(literal.RegularExpressionBody, literal.RegularExpressionFlags);
+  if (rx?.Kind !== 'nominal') return null;
+  const [captures, groups] = rx.Arguments;
+  if (typeof captures !== 'object' || captures.Kind !== 'tuple'
+      || typeof groups !== 'object' || groups.Kind !== 'object') return null;
+  const field = (key: string, type: TypeRecord): PropertyTypeRecord => ({ key, type, readonly: false, optional: false });
+  const record = (Properties: PropertyTypeRecord[]): ObjectRecord => ({ Kind: 'object', Properties, IndexSignatures: [] });
+  const number = makePrimitive('number');
+  const pair: TypeRecord = {
+    Kind: 'tuple', Elements: [0, 1].map(() => ({ Type: number, Rest: false, Initial: 'none' as const })),
+  };
+  const entry = (type: TypeRecord, indices: boolean): TypeRecord => {
+    if (!indices) return type;
+    return type.Kind === 'union' ? { Kind: 'union', Members: [pair, undefinedType] } : pair;
+  };
+  const fields = (indices: boolean) => {
+    const named = groups.Properties.map((p) => field(String(p.key), entry(p.type, indices)));
+    return [
+      field('0', entry(stringType, indices)),
+      ...captures.Elements.map((slot, i) => field(String(i + 1), entry(slot.Type, indices))),
+      field('length', number),
+      field('groups', named.length ? record(named) : undefinedType),
+    ];
+  };
+  const result = [...fields(false), field('input', stringType), field('index', number)];
+  if (literal.RegularExpressionFlags.includes('d')) result.push(field('indices', record(fields(true))));
+  return record(result);
 }

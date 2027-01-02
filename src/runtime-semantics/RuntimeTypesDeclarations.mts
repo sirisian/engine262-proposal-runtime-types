@@ -1,3 +1,5 @@
+import { isRegExpObject } from '../intrinsics/RegExp.mts';
+import { MatchEntireString } from '../intrinsics/RegExpPrototype.mts';
 import { PromiseAggregateOf } from '../intrinsics/Promise.mts';
 import { promiseAggregateResult } from '../type-system/std-signatures.mts';
 import { CheckPartialFamilyMethod, HasPartialFamilyComparison, PublishPartialFamilyMethods } from '../type-system/partial-method-families.mts';
@@ -32,7 +34,7 @@ import { RequiredModuleInputFailure } from '../type-system/required-module-input
 import { IsGenericBuiltin } from '../type-system/generic-builtins.mts';
 import { BigIntValue, NumberValue, ObjectValue, SymbolValue, Value, isTypedNumber, wellKnownSymbols, Descriptor } from '../value.mts';
 import { ConvertOperandValue } from '../abstract-ops/literal-fill.mts';
-import { DefinePropertyOrThrow, GetV } from '../abstract-ops/all.mts';
+import { DefinePropertyOrThrow } from '../abstract-ops/all.mts';
 import { SelfThisTypeRecord, DirectWhereDeclarationsOf, InterfaceOfSignature, InheritedResultDeclarationsOf, InheritedWhereDeclarationsOf, PatternLiteralTypeOf, ConditionalPartialConflictsOf, PublishedConstructSignaturesOf, PublishedClassTypeOf, PublishedClassObjectTypeOf, DeclaredClassContractOf, DeclaredClassFieldTypeOf, DeferredConversionLiteral, SelectedByConversion } from '../type-system/check.mts';
 import { AdoptLiteralOperand } from '../type-system/arithmetic.mts';
 import { DeferredLiteralValue, SelectedIntegerConversion } from '../static-semantics/NumericValue.mts';
@@ -73,7 +75,7 @@ import { beginResolvingAlias, endResolvingAlias, tieAliasKnot, recordResolvedAli
 import { FirstInvalidAliasCycle } from '../type-system/layout.mts';
 import { OriginOfNode, RecordTypeOrigin, RecordDeclaredMemberOrigins } from '../type-system/provenance.mts';
 import { BindTypeParameterTyped, toNumericArgument,
-  SubstituteTypeArguments, GenericAliasDeclarationShape, ApplyGenericTypeDeclaration, IsOfType, TypeNodeToTypeRecord, evaluateTypeInitializer, spreadElementsOf,
+  SubstituteTypeArguments, GenericAliasDeclarationShape, ApplyGenericTypeDeclaration, IsOfType, ResolvePatternType, TypeNodeToTypeRecord, evaluateTypeInitializer, spreadElementsOf,
   pushTypeParameterFrame, popTypeParameterFrame, ResolveTypeName, functionRecordFromSignature, operationSlotsFromMembers, RegisterSpecializedFunctionType, ResolveWrittenTypeArgument } from '../type-system/runtime.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame, NewTypeParameterEnvironment, BindPartialClassSelf, BindTypeArgumentsInto, MetadataObjectFromType, publishedReturnTypeOfFunction, WithClassInterfaceChecks } from '../type-system/runtime.mts';
 import { CallableCaptureAtDomain, MarkFoundFrame, MetadataCaptureView, RuntimeTypeOf, InferGenericBindings, TypeParameterValue, TakePendingCalleeContext, contextualTypeFor, ConversionTargetContext, pushContextualType, popContextualType } from '../type-system/runtime.mts';
@@ -94,7 +96,6 @@ import {
   GetMethod, LengthOfArrayLike, ToBoolean, ArrayCreate, CreateBuiltinFunction,
   GetPrototypeFromConstructor,
 } from '../abstract-ops/all.mts';
-import { R as MathematicalValue } from "../abstract-ops/all.mjs";
 import { ThrowCompletion } from '../completion.mts';
 import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity, ResolveInitializedBinding } from '../execution-context/Environment.mts';
 import { intrinsicDeclarationName } from '../type-system/records.mts';
@@ -1050,12 +1051,12 @@ export function* Evaluate_RuntimeTypesBindingDeclaration(node: ParseNode.TypeAli
   return undefined;
 }
 
-/**
- * proposal-runtime-types
- * Evaluation of the expression forms: `is` is the IsOfType membership test,
- * `:=` applies the conversion rule, and `type` produces the interned Type
- * Object.
- */
+/** #sec-patternmatches. Regular expression names use the literal matcher. */
+function testRegExpName(type: ParseNode.Type, record: TypeRecord, subject: Value): boolean | undefined {
+  if (type.type !== 'TypeReference' || type.TypeArguments || record.Kind !== 'literal' || !isRegExpObject(record.Value)) return undefined;
+  return subject instanceof JSStringValueClass && MatchEntireString(record.Value, subject, false) === true;
+}
+
 export function* Evaluate_IsExpression(node: ParseNode.IsExpression): ValueEvaluator {
   const { Expression, Type, Pattern } = node;
   const ref = Q(yield* Evaluate(Expression));
@@ -1085,7 +1086,9 @@ export function* Evaluate_IsExpression(node: ParseNode.IsExpression): ValueEvalu
       context.LexicalEnvironment = outer;
     }
   }
-  const record = Q(yield* TypeNodeToTypeRecord(Type!));
+  const record = Q(yield* ResolvePatternType(Type!));
+  const matched = testRegExpName(Type!, record, value);
+  if (matched !== undefined) return matched ? Value.true : Value.false;
   const result = Q(yield* IsOfType(value, record));
   return result ? Value.true : Value.false;
 }
@@ -1569,30 +1572,12 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
       return answer === Value.true;
     }
     case 'MatchRegExpPattern': {
-      // `sec-matchregexp`: it matches the ENTIRE subject - "the whole-string
-      // discipline this proposal uses everywhere a pattern constrains a
-      // string" - so a search is spelled by writing the pattern as one.
-      if (!(subject instanceof JSStringValueClass)) {
-        return false;
-      }
-      const ref = Q(yield* Evaluate(P.RegExp as never));
-      const re = Q(yield* GetValue(ref as never));
-      if (!(re instanceof ObjectValue)) {
-        return false;
-      }
-      const exec = Q(yield* Get(re, Value('exec')));
-      if (!IsCallable(exec)) {
-        return false;
-      }
-      const result = Q(yield* Call(exec, re, [subject]));
-      if (!(result instanceof ObjectValue)) {
-        return false;
-      }
-      const matched = Q(yield* Get(result, Value('0')));
-      const index = Q(yield* Get(result, Value('index')));
-      return matched instanceof JSStringValueClass
-        && index instanceof NumberValue && MathematicalValue(index) === 0
-        && matched.stringValue().length === subject.stringValue().length;
+      if (!(subject instanceof JSStringValueClass)) return false;
+      const re = Q(yield* GetValue(Q(yield* Evaluate(P.RegExp))));
+      Assert(isRegExpObject(re));
+      const result = MatchEntireString(re, subject, P.Shape !== null);
+      if (typeof result === 'boolean') return result;
+      return Q(yield* PatternMatches(P.Shape!, result, cache));
     }
     case 'MatchExtractorPattern': {
       // `sec-patternmatches`, the `MatchNamePattern ( MatchPatternList? )`
@@ -1680,8 +1665,10 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
       // uses. Reached here because a bare name parses as a |Type|; the type
       // path answers first where the name denotes one, which is what makes
       // `when Circle:` and `when Count.Zero:` read as the tests they are.
-      const asType = EnsureCompletion(yield* TypeNodeToTypeRecord(P.Type));
+      const asType = EnsureCompletion(yield* ResolvePatternType(P.Type));
       if (asType.Type === 'normal') {
+        const matched = testRegExpName(P.Type, asType.Value as TypeRecord, subject);
+        if (matched !== undefined) return matched;
         // QUESTION-match-cache-type-path.md: a STRUCTURAL object type is matched
         // MEMBER BY MEMBER THROUGH THE CACHE rather than by `IsOfType` on the
         // whole.
@@ -1720,18 +1707,14 @@ export function* PatternMatches(P: ParseNode.MatchPattern, subject: Value, cache
       // a membership test - the form `Composite` uses - and "a matcher that
       // returns an object there is a TypeError, as parentheses on a boolean
       // matcher are, so the two protocols cannot be confused silently".
-      // The name is spelled as a |TypeReference|, which is not an expression:
-      // evaluate the identifier and read each member name off the value.
-      const reference = P.Type as ParseNode.Type;
-      const spelled = reference.type === 'TypeReference' && !reference.TypeArguments ? reference.TypeName : undefined;
-      const nameRef = EnsureCompletion(yield* Evaluate((spelled ? spelled.IdentifierReference : P.Type) as never));
-      if (nameRef.Type !== 'normal') {
+      // Qualified resolution has already read the members, including getters.
+      // An abrupt read must propagate without a second evaluation.
+      const reference = P.Type;
+      if (reference.type !== 'TypeReference' || reference.TypeArguments || reference.TypeName.MemberNames.length) {
         return Q(asType);
       }
-      let named = Q(yield* GetValue(nameRef.Value as never));
-      for (const member of spelled?.MemberNames ?? []) {
-        named = Q(yield* GetV(named, Value(member.name)));
-      }
+      const nameRef = Q(yield* Evaluate(reference.TypeName.IdentifierReference));
+      const named = Q(yield* GetValue(nameRef));
       if (named instanceof ObjectValue) {
         const nameMatcher = Q(yield* GetMethod(named, wellKnownSymbols.customMatcher));
         if (nameMatcher !== Value.undefined) {

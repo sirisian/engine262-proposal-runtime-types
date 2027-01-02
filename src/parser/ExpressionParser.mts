@@ -317,6 +317,7 @@ export abstract class ExpressionParser extends FunctionParser {
         pattern.Elements.forEach(merge);
         if (pattern.Rest) merge(pattern.Rest);
         break;
+      case 'MatchRegExpPattern': if (pattern.Shape) merge(pattern.Shape); break;
       case 'MatchJuxtapositionPattern': merge(pattern.Shape); break;
       case 'MatchExtractorPattern': pattern.Elements.forEach(merge); break;
       default: break;
@@ -3104,13 +3105,13 @@ export abstract class ExpressionParser extends FunctionParser {
       this.expect(Token.RBRACE);
       return this.finishNode(node, 'MatchInterpolationPattern');
     }
-    // A REGULAR EXPRESSION pattern. A |Type| is never written this way, so no
-    // speculation is needed - and it matches the ENTIRE subject, "the
-    // whole-string discipline this proposal uses everywhere a pattern
-    // constrains a string".
+    // #sec-matchregexp. The shape describes the match result. A block
+    // starting on a new line after an `is` expression remains a statement.
     if (this.test(Token.DIV) || this.test(Token.ASSIGN_DIV)) {
       const node = this.startNode<ParseNode.MatchRegExpPattern>();
-      node.RegExp = this.parsePrimaryExpression();
+      node.RegExp = this.parseRegularExpressionLiteral();
+      node.Shape = this.test(Token.LBRACE) && !this.peek().hadLineTerminatorBefore
+        ? this.tryParseMatchObjectPattern(false) : null;
       return this.finishNode(node, 'MatchRegExpPattern');
     }
     // An ARRAY pattern, under the same rule as objects below: taken only where

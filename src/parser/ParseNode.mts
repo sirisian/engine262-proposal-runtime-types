@@ -3205,7 +3205,8 @@ export namespace ParseNode {
   /** A regular expression literal, matched against the ENTIRE subject. */
   export interface MatchRegExpPattern extends BaseParseNode {
     readonly type: 'MatchRegExpPattern';
-    readonly RegExp: ParseNode;
+    readonly RegExp: RegularExpressionLiteral;
+    readonly Shape: MatchObjectPattern | null;
   }
 
   // RelationalExpression :

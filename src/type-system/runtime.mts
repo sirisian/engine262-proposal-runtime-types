@@ -7105,7 +7105,13 @@ export function TypeNodeToTypeRecord(node: ParseNode.Type, asDeclaration?: boole
   return CallEvaluator(TypeNodeToTypeRecordScoped(node, asDeclaration));
 }
 
-function* TypeNodeToTypeRecordScoped(node: ParseNode.Type, asDeclaration?: boolean): PlainEvaluator<TypeRecord> {
+/** #sec-patternmatches. Resolve names with normal type precedence, retaining
+ * a RegExp value for the pattern operation without reading the binding twice. */
+export function ResolvePatternType(node: ParseNode.Type): PlainEvaluator<TypeRecord> {
+  return CallEvaluator(TypeNodeToTypeRecordScoped(node, undefined, true));
+}
+
+function* TypeNodeToTypeRecordScoped(node: ParseNode.Type, asDeclaration?: boolean, pattern = false): PlainEvaluator<TypeRecord> {
   // #sec-value-classes: the bound a value class implies for a type parameter that a field's type
   // mentions. It is the type `value` itself and not the name, so no binding called `value` in
   // scope of the class can stand in for it.
@@ -7125,7 +7131,7 @@ function* TypeNodeToTypeRecordScoped(node: ParseNode.Type, asDeclaration?: boole
       || node.parent?.type === 'TypeOperatorExpression') path.region = {};
   path.nodes.push(node);
   try {
-    return yield* TypeNodeToTypeRecordBody(node, asDeclaration);
+    return yield* TypeNodeToTypeRecordBody(node, asDeclaration, pattern);
   } finally {
     path.nodes.pop();
     path.region = region;
@@ -7133,14 +7139,14 @@ function* TypeNodeToTypeRecordScoped(node: ParseNode.Type, asDeclaration?: boole
   }
 }
 
-function* TypeNodeToTypeRecordBody(node: ParseNode.Type, asDeclaration?: boolean): PlainEvaluator<TypeRecord> {
+function* TypeNodeToTypeRecordBody(node: ParseNode.Type, asDeclaration?: boolean, pattern = false): PlainEvaluator<TypeRecord> {
   const parent = node.parent;
   asDeclaration ??= isHigherKindedArgument(node, (name) => declarationNamed(node, name) ?? undefined)
     || parent?.type === 'TypeParameter' && parent.TypeParameterDefault === node && (parent.Arity ?? 0) > 0;
   // An executable type computation cannot be discharged by an enclosing
   // structural constraint cycle, including one reached through an alias.
   if (node.type === 'ComputedType') interfaceConstraintComputation = {};
-  let type = Q(yield* TypeNodeToTypeRecordUnchecked(node, asDeclaration));
+  let type = Q(yield* TypeNodeToTypeRecordUnchecked(node, asDeclaration, pattern));
   if (type.Kind === 'nominal') {
     let conflict: ReturnType<typeof Throw.TypeError> | undefined;
     type = MergePartialStructures(type, RuntimePartialContributions(type.DeclarationIdentity ?? type.Declaration), (key, unproved) => {
@@ -7154,7 +7160,7 @@ function* TypeNodeToTypeRecordBody(node: ParseNode.Type, asDeclaration?: boolean
   return { ...type, Metadata: Q(yield* CheckMetadataRecord(type.Metadata, type.Base)) };
 }
 
-function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boolean): PlainEvaluator<TypeRecord> {
+function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boolean, pattern = false): PlainEvaluator<TypeRecord> {
   // #sec-matchspecializationpattern: expose the constructor without applying
   // defaults or materializing a specialization merely to inspect a pattern.
   if ((node as ParseNode).type === 'TypeName') {
@@ -8213,6 +8219,9 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
       const iteration = protocolInterfaceRecord(name, argRecords);
       if (iteration) {
         return iteration;
+      }
+      if (pattern && !node.TypeArguments && value instanceof ObjectValue && 'RegExpMatcher' in value) {
+        return { Kind: 'literal', Value: value, Base: RuntimeTypeOf(value) };
       }
       return Throw.TypeError('$1 is not a type', Value(name));
     }

@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown, observeScript } from '../harness.mts';
+import { evaluated, expectThrown, expectThrownKind, observeScript } from '../harness.mts';
 
 /**
  * An object literal converted to a class (#sec-object-literal-conversion).
@@ -190,4 +190,13 @@ test('what is not an object literal converts as it did, and an annotation does n
   expectThrown(`${V}const v: V = { x: 1 };`, 'write "{ ... } := V" to construct one from its fields');
   // A class over a built-in is made by that built-in's constructor.
   expectThrown('class L extends Array { n: uint8 = 0; } const l = { n: 1 } := L;', '"Array" in its chain is not a class definition');
+});
+
+test('a named composite needs an explicit projection into a fresh class literal', () => {
+  const source = `value class Vector2 { x: float32; y: float32; }
+    const v = { x: 3, y: 4 } := Vector2;
+    const key = Composite(v);`;
+  expectThrownKind(`${source} const bad = key := Vector2;`, 'TypeError');
+  expect(evaluated(`${source} const w = { x: key.x, y: key.y } := Vector2;
+    [w.x, w.y, Reflect.typeOf(w) === Vector2].join();`)).toBe('3,4,true');
 });

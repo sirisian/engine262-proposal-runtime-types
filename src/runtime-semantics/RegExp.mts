@@ -50,7 +50,7 @@ class MatchState {
 export { MatchState as RegExpState };
 
 type MatcherResult = MatchState | 'failure';
-export type RegExpMatcher = (input: RegExpMatchingSource, index: number) => MatcherResult;
+export type RegExpMatcher = (input: RegExpMatchingSource, index: number, requireEnd?: boolean) => MatcherResult;
 
 // Note: A strict spec implementation cannot pass test262 because of stack overflow. We use generator to lift all calls to the top level.
 type NonSpecFlattenedRegExpMatchingProcess = Generator<() => NonSpecFlattenedRegExpMatchingProcess, MatcherResult, MatcherResult>;
@@ -389,10 +389,12 @@ interface Range {
 export function CompilePattern(pattern: ParseNode.RegExp.Pattern, rer: RegExpRecord): RegExpMatcher {
   const m = CompileSubPattern(pattern.Disjunction, rer, Direction.Forward);
   annotateMatcher(m, pattern.Disjunction);
-  return (input, index) => {
+  return (input, index, requireEnd = false) => {
     Assert(index >= 0 && index <= input.length);
     const c: MatcherContinuation = function* MatchSuccess(y: MatchState) {
-      return y;
+      // #sec-matchregexp. A prefix must let the matcher backtrack, including
+      // to a longer alternative or a longer match of a lazy quantifier.
+      return requireEnd && y.endIndex !== input.length ? 'failure' : y;
     };
     // Let cap be a List of rer.[[CapturingGroupsCount]] undefined values, indexed 1 through rer.[[CapturingGroupsCount]].
     const cap = [];

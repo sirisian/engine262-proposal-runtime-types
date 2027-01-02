@@ -130,7 +130,6 @@ test('THE SPECULATION DECLINES what a type can express', () => {
 });
 
 test('structural bindings use governed positions', () => {
-  const bindings = (source: string): string => evaluated(`try { eval(${JSON.stringify(source)}); "ACCEPTED"; } catch (e) { e.constructor.name; }`);
   // #sec-is-pattern: a binding is visible only in a governed position.
   expect(evaluated('function anyv(v) { return v; } String((anyv(1) is let x) && true);')).toBe('true');
   // A REST BINDING works in `is` position: it "collects the
@@ -142,7 +141,5 @@ test('structural bindings use governed positions', () => {
   // A PLAIN binding in a member position does work; the rest binding needs the
   // run-after-the-fixed-elements rule as well.
   expect(evaluated('String(match ({ a: 7 }) { when { a: let v }: v; default: 0; });')).toBe('7');
-  // And a regexp's typed match result is not yet available to a juxtaposed
-  // object pattern, which is where the capture types would flow into bindings.
-  expect(bindings('"a1" is /(?<d>\\d)/ { d: _ };')).toBe('SyntaxError');
+  expect(evaluated(String.raw`let out; if ("a1" is /a(?<d>\d)/ { groups: { let d } }) { out = d; } out;`)).toBe('1');
 });
