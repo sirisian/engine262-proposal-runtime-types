@@ -222,3 +222,31 @@ test('classes and aliases of another module', async () => {
     expect(await run(lib, `${setup} let v: ${K} = 300;`)).toBe('StaticTypeError');
   }
 });
+
+test('a missing qualified type member is distinct from an unknown member or a singleton', () => {
+  expectStaticTypeError('function f(b: Reflect.ClassFeild) {}');
+  expectStaticTypeError('class Box {} const shapes = {Box}; function f(b: shapes.Bix) {}');
+  expect(evaluated('function f(b: Reflect.ClassField) {} "ok";')).toBe('ok');
+  expect(evaluated('class Box {} const shapes={Box}; function f(b:shapes.Box){} f(new Box());"ok";')).toBe('ok');
+  expect(evaluated('const limits={top:42}; function f(n:limits.top){} f(42);"ok";')).toBe('ok');
+  expect(evaluated('const shapes={}; function f(b:shapes.Bix){} shapes.Bix=class Box{}; f(new shapes.Bix());"ok";')).toBe('ok');
+  expect(evaluated('Reflect.ClassFeild=class Box{}; function f(t:Reflect.ClassFeild){} f(new Reflect.ClassFeild());"ok";')).toBe('ok');
+  expect(evaluated('const shapes={get Bix(){throw 42;}}; function f(t:shapes.Bix){} "ok";')).toBe('ok');
+});
+
+test('qualified module type names fail at a missing or ambiguous export', async () => {
+  const source = {
+    dep: 'export class Box{} export const n=3;',
+    mid: 'export * as shapes from "dep";',
+    ext: 'export class Box{}',
+    both: 'export * from "dep";export * from "ext";',
+  };
+  for (const [module, path] of [['dep', 'Bix'], ['mid', 'shapes.Bix'], ['mid', 'wrong.Box'], ['both', 'Box']]) {
+    const main = `import * as ns from "${module}"; function f(v: ns.${path}) {}`;
+    const result = await observeModuleGraph({ ...source, main });
+    expect(result, path).toMatchObject({ status: 'rejected', errorClass: 'StaticTypeError', diagnostic: { rule: 'rt-type-required' } });
+    expect(result.bodyEntries).not.toContain('main');
+  }
+  const main = 'import * as ns from "mid"; function f(v:ns.shapes.Box){} f(new ns.shapes.Box());';
+  expect(await observeModuleGraph({ ...source, main })).toMatchObject({ status: 'fulfilled' });
+});

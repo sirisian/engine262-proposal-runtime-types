@@ -617,3 +617,14 @@ test('a replaced global never declaration retains its normal edge', () => {
   expect(evaluated('function stop():never{throw 0;}function f(x:uint8|string){if(x is uint8)stop();return x is uint8;}'
     + '(0,eval)("stop=function(){};");String(f(uint8(1)));')).toBe('true');
 });
+
+test('strict comparisons recognize a proved Number constant without literal adoption', () => {
+  expectStaticTypeError('function f(d:float64){if(d===Number.MAX_VALUE)return 1;}');
+  expectStaticTypeError('function f(d:float64){return Number.EPSILON!==d;}');
+  expect(evaluated('function f(d:float64){return d===1;} String(f(1));')).toBe('true');
+  expect(evaluated('function f(d:float64){return d===float64(Number.MAX_VALUE);} String(f(float64(Number.MAX_VALUE)));')).toBe('true');
+  expect(evaluated('function f(d:float64, Number:any){return d===Number.MAX_VALUE;} String(f(1,{MAX_VALUE:float64(1)}));')).toBe('true');
+  expect(evaluatedSequence(['globalThis.Number={MAX_VALUE:float64(1)};',
+    'function f(d:float64){return d===Number.MAX_VALUE;} String(f(1));'])).toBe('true');
+  expect(evaluated('function f(d:float64){return d===Number.MAX_VALUE;} globalThis.Number={MAX_VALUE:float64(1)}; String(f(1));')).toBe('true');
+});

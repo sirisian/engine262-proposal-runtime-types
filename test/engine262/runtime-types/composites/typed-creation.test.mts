@@ -53,8 +53,8 @@ test('an optional member\'s default is filled AT CREATION', () => {
 });
 
 test('a required absence and an undeclared property throw', () => {
-  expect(outcome('interface I { x: uint8 } Composite.<I>({});')).toBe('TypeError');
-  expect(outcome('interface I { x: uint8 } Composite.<I>({ x: 1, y: 2 });')).toBe('TypeError');
+  expect(outcome('interface I { x: uint8 } Composite.<I>({});')).toBe('StaticTypeError');
+  expect(outcome('interface I { x: uint8 } Composite.<I>({ x: 1, y: 2 });')).toBe('StaticTypeError');
   expect(outcome('interface I { x: uint8 } Composite.<I>(1);')).toBe('TypeError');
 });
 
@@ -62,5 +62,6 @@ test('the TUPLE half of typed creation', () => {
   expect(evaluated('type T = [uint8, uint8]; String(Reflect.typeOf(Composite.<T>([1, 2])[0]) === (type uint8));')).toBe('true');
   expect(evaluated('type T = [uint8, uint8]; String(Composite.<T>([1, 2]) === Composite([uint8(1), uint8(2)]));')).toBe('true');
   // A required POSITION absent throws, as a required member does.
-  expect(outcome('type T = [uint8, uint8]; Composite.<T>([1]);')).toBe('TypeError');
+  expect(outcome('type T = [uint8, uint8]; Composite.<T>([1]);')).toBe('StaticTypeError');
+  expect(outcome('type T = [uint8, uint8]; const input:any=[1]; Composite.<T>(input);')).toBe('TypeError');
 });

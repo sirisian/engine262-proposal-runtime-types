@@ -51,7 +51,8 @@ test('typed tuple creation converts each position', () => {
   expect(evaluated('type T = [uint8, uint8]; String(Composite.<T>([1, 2]) === Composite([1, 2]));')).toBe('false');
   // A required POSITION absent is the tuple's version of a required member
   // absent.
-  expect(outcome('type T = [uint8, uint8]; Composite.<T>([1]);')).toBe('TypeError');
+  expect(outcome('type T = [uint8, uint8]; Composite.<T>([1]);')).toBe('StaticTypeError');
+  expect(outcome('type T = [uint8, uint8]; const input:any=[1]; Composite.<T>(input);')).toBe('TypeError');
 });
 
 test('a tuple composite ITERATES BY KIND, with no Symbol.iterator', () => {

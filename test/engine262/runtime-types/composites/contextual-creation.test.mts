@@ -173,9 +173,12 @@ test('source checks and the frozen result retain their separate failure phases',
     .toMatchObject({ bodyEntered: false, diagnostic: { code: 'RT_ASSIGNABILITY' } });
   expect(observeScript(`${small} const k: K = ${create}; k.x = 8;`))
     .toMatchObject({ bodyEntered: false, diagnostic: { code: 'RT_READONLY_STORE' } });
-  for (const source of ['{}', '{x: 1, z: 2}', '{x: "bad"}', 'null']) {
-    expect(observeScript(`${small} const k: K = Composite(${source});`)).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+  for (const source of ['{}', '{x: 1, z: 2}', '{x: "bad"}']) {
+    expectStaticTypeError(`${small} const k: K = Composite(${source});`);
+    expect(observeScript(`${small} const input:any=${source}; const k: K = Composite(input);`))
+      .toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
   }
+  expect(observeScript(`${small} const k: K = Composite(null);`)).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
 });
 
 test('a written application through a lexical alias still supplies its own shape', () => {

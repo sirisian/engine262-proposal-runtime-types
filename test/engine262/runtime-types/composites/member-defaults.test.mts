@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated } from '../harness.mts';
+import { evaluated, expectStaticTypeError } from '../harness.mts';
 
 /**
  * #sec-object-types: a member's |Initializer| is its DECLARED DEFAULT, and "a
@@ -51,7 +51,8 @@ test('the default is converted to the member type, and is not limited to numbers
 test('a required member is still required, default or not', () => {
   // The clause is explicit that a default does not make a member optional: it
   // is "a type error if a |TypeMember|'s |Initializer| appears without `?`".
-  expect(evaluated(`${S} let threw = 'no'; try { Composite.<S>({}); } catch (e) { threw = e.constructor.name; } threw;`)).toBe('TypeError');
+  expectStaticTypeError(`${S} Composite.<S>({});`);
+  expect(evaluated(`${S} const input:any={}; let threw = 'no'; try { Composite.<S>(input); } catch (e) { threw = e.constructor.name; } threw;`)).toBe('TypeError');
 });
 
 test('the default survives reflection and a builder that rebuilds the type', () => {

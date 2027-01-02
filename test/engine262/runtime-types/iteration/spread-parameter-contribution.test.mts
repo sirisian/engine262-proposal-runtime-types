@@ -1,21 +1,34 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectStaticTypeError, observeScript } from '../harness.mts';
+import { evaluated, evaluatedSequence, expectStaticTypeError, observeScript, ok } from '../harness.mts';
 
 // #sec-static-iteration-contribution, #sec-spread-argument-contexts.
-// Even a fresh Array can have a replacement iterator. Its element
-// initializers can receive contexts but cannot prove a negative call.
-test('a fresh array is checked against its actual contributions', () => {
+test('ordinary dense iteration can establish a bad position or a missing argument', () => {
   for (const source of [
     'function f(a: uint8) {} f(...["x"]);',
     'function f(a: uint8, b: uint8) {} f(...["x", "y"]);',
+    'function f(a: uint8, b: uint8) {} f(...[1]);',
+    'function f(a: uint8) {} f(...[]);',
+    'function f(a: uint8, b: uint8) {} f(1, ...["x"]);',
+    'function f(...a: [].<uint8>) {} f(...["x"]);',
     'class C { constructor(a: uint8) {} } new C(...["x"]);',
-    'class B { constructor(a: uint8) {} } class D extends B { constructor() { super(...["x"]); } } new D();',
   ]) {
-    expect(observeScript(source)).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
+    expect(observeScript(source)).toMatchObject({ bodyEntered: false, diagnostic: { rule: 'rt-call-argument' } });
   }
+  expect(ok('function f(a:uint8=9){} f(...[]);')).toBe(true);
+  expect(evaluated('function f(a:uint8){return a;} String(f(...[2n]));')).toBe('2');
+  expect(evaluated('function f(a:decimal64){return a;} String(f(...[0.1]));')).toBe('0.1');
+  expectStaticTypeError('function f(a:uint8){} f(...[300n]);');
+  expect(ok('function f(a:uint8){} f(...[1,2]);')).toBe(true);
+  expect(ok('function f(a:uint8,b:uint8){} f(...[1],...[2]);')).toBe(true);
+});
+
+test('actual iteration determines contributions when the iterator or positions can vary', () => {
+  expect(observeScript('function f(a:uint8){} f(...[,]);')).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
   const declaration = 'class B { constructor(a:uint8) {} } class D extends B { constructor() { super(...["x"]); } }';
   expect(evaluated(declaration + '"unused";')).toBe('unused');
+  expect(observeScript(declaration + 'new D();')).toMatchObject({ bodyEntered: true, errorClass: 'TypeError' });
   const hook = 'Array.prototype[Symbol.iterator]=function*(){yield uint8(7);};';
+  expect(evaluatedSequence([hook, 'function f(a:uint8){return String(a);} f(...["x"]);'])).toBe('7');
   expect(evaluated(hook + 'function f(a:uint8){return String(a);}f(...["x"]);')).toBe('7');
   expectStaticTypeError('function f(a:uint8){} f(...Composite.<[string]>(["x"]));');
   expectStaticTypeError('function f(a:uint8){}function g(s:{[Symbol.iterator]:()=>Generator.<string,void,void>}){f(...s);}');

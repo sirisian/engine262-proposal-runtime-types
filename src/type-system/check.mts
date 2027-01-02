@@ -36,7 +36,7 @@ import { DeclarativeEnvironmentRecord, RefBindingHolder, ResolveInitializedBindi
 import { ContainsUsing } from '../static-semantics/ContainsUsing.mts';
 import { IsAwaitUsingDeclaration } from '../static-semantics/IsAwaitUsingDeclaration.mts';
 import { ContractClauses, ContractPartsOf, ContractTypeParameters, DescribePredicates, PredicatesImplied } from './predicate-implication.mts';
-import { ConstructContractOf } from './runtime.mts';
+import { ConstructContractOf, OrdinaryMemberEvidence } from './runtime.mts';
 import { SameContractSubject } from './contract-patterns.mts';
 import { OrdinaryConstructors, OwnOrdinaryConversions } from './ordinary-conversions.mts';
 import { OrdinaryClassPrototype } from './nominal-prototype.mts';
@@ -12326,8 +12326,47 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       : only?.type === 'ReturnStatement' ? only.Expression : null;
     return result && unparenthesized(result).type === 'NewExpression' ? readonlyConstruction(result) : null;
   };
-  const requireValueAssignable = (source: Known, target: Known, at: ParseNode = root, expression: ParseNode = at) => {
+  const requireValueAssignable = (source: Known, target: Known, at: ParseNode = root, expression: ParseNode = at, awaitResult = false): void => {
     if (!source && target) source = immediateConstructedResult(expression);
+    if ((!source || source.Kind === 'any') && target && target.Kind !== 'any' && target.Kind !== 'void'
+        && expression !== root && !expressionViewTypes.has(expression)) {
+      // A gradual result can hide a known alternative. Check only producers
+      // of this value, under their own guards, at the receiving boundary.
+      const value = commaFinalOperand(expression);
+      const checkArm = (arm: ParseNode): void => {
+        if (!flowLive) return;
+        const own = receivedTypeIn(arm, target);
+        requireValueAssignable(awaitResult ? awaitedType(own) : own, target, arm, arm, awaitResult);
+      };
+      if (value.type === 'ConditionalExpression') {
+        conditionalArmTypes(value.ShortCircuitExpression,
+          () => checkArm(value.AssignmentExpression_a), () => checkArm(value.AssignmentExpression_b));
+        return;
+      }
+      if (value.type === 'LogicalANDExpression' || value.type === 'LogicalORExpression' || value.type === 'CoalesceExpression') {
+        const [left, right] = logicalOperandsOf(value);
+        const first = receivedTypeIn(left, target);
+        if (first) {
+          const kept = shortCircuitPartOf(value, first);
+          // The whole left expression need not fit. Only the projected
+          // part reaches this boundary, including for nested conditionals.
+          if (kept !== empty && kept.Kind !== 'any') requireValueAssignable(awaitResult ? awaitedType(kept) : kept, target, left);
+        }
+        const checkRight = () => checkArm(right);
+        const skip = () => undefined;
+        if (value.type === 'LogicalORExpression') conditionalArmTypes(left, skip, checkRight);
+        else conditionalArmTypes(left, checkRight, skip, value.type === 'CoalesceExpression');
+        return;
+      }
+      // Spreads can hide the properties, but cannot change the category
+      // of the object created by the literal. Await may instead assimilate it.
+      if (!awaitResult && value.type === 'ObjectLiteral' && !value.Decorators?.length
+          && value.PropertyDefinitionList.some((p) => p.type === 'PropertyDefinition' && !p.PropertyName)
+          && ordinaryObjectArgumentFails(target)) {
+        report(makePrimitive('object'), target, value);
+        return;
+      }
+    }
     if (source && target) {
       if (compositeShapeOf(source) && !IsAssignable(source, target)
           && PossibleCompositeMembership(source, target, compositeInput(expression))) return;
@@ -14878,8 +14917,45 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     return undefined;
   };
+  // #sec-type-names. Absence, a present undefined value and an unknown
+  // lookup are distinct. Never call an accessor or a proxy to tell them apart.
+  let stableTypeMembers: boolean | undefined;
+  const checkTypeMember = (name: ParseNode.TypeName): void => {
+    if (hasDirectEval || frames.some((frame) => frame.dynamicBindings) || foreignDeclaration(name)) return;
+    const id = name.IdentifierReference;
+    const key = name.MemberNames[0];
+    const binding = ResolveBindingDeclaration(id, id.name);
+    const realm = surroundingAgent.currentRealmRecord;
+    let parent: ObjectValue;
+    if (!binding && id.name === 'Reflect' && !shadowedByProgram(id.name)
+        && globalBindingMutations.globalDataIs(id, id.name, realm.Intrinsics['%Reflect%'])
+        && !globalBindingMutations.affects(id)) {
+      parent = realm.Intrinsics['%Reflect%'];
+    } else if (binding?.kind === 'const' && binding.node.type === 'LexicalBinding'
+        && !binding.node.TypeAnnotation && !binding.node.Ref && binding.node.BindingIdentifier) {
+      const literal = patternExpression(binding.initializer ?? undefined);
+      if (literal?.type !== 'ObjectLiteral' || literal.Decorators?.length) return;
+      for (const item of literal.PropertyDefinitionList) {
+        if (item.type === 'IdentifierReference') {
+          if (item.name === key.name) return;
+        } else {
+          if (item.type !== 'PropertyDefinition' || !item.PropertyName
+              || item.PropertyName.type === 'PropertyName' || item.TypeAnnotation) return;
+          const field = memberKeyOf(item.PropertyName);
+          if (typeof field !== 'string' || field === '__proto__' || field === key.name) return;
+        }
+      }
+      parent = realm.Intrinsics['%Object.prototype%'];
+    } else return;
+    if (OrdinaryMemberEvidence(parent, Value(key.name)) !== 'missing') return;
+    // The binding can be constant while the object remains extensible.
+    // A write or an unknown effect anywhere can precede a later activation.
+    stableTypeMembers ??= intrinsicSourceIsStable(root, realm);
+    if (stableTypeMembers) reportType('rt-type-required', key, '$1 has no type member $2', Value(id.name), Value(key.name));
+  };
+
   /** A qualified annotation names the export's declaration, not an equal Type Object. */
-  const namespaceTypeDeclaration = (name: ParseNode.TypeName): {
+  const namespaceTypeDeclaration = (name: ParseNode.TypeName, diagnose = false): {
     declaration: ParseNode, published?: ReturnType<typeof PublishedClassDenotation>,
   } | undefined => {
     if (!name.MemberNames.length) return undefined;
@@ -14887,7 +14963,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     for (const [index, part] of name.MemberNames.entries()) {
       if (!namespace) return undefined;
       const resolution = namespace.ResolveExport(Value(part.name));
-      if (!resolution || resolution === 'ambiguous') return undefined;
+      if (!resolution || resolution === 'ambiguous') {
+        if (diagnose) reportType('rt-type-required', part, resolution === 'ambiguous'
+          ? 'the namespace export $1 is ambiguous' : 'the namespace has no export $1', Value(part.name));
+        return undefined;
+      }
       if (index + 1 < name.MemberNames.length) {
         namespace = resolution.BindingName === 'namespace' || resolution.BindingName === 'deferred-namespace'
           ? resolution.Module : undefined;
@@ -20815,6 +20895,51 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return at?.Kind === 'primitive' && ['symbol', 'null', 'undefined'].includes(at.Name);
   };
 
+  // #sec-ordered-element-types compares real numeric widths together.
+  // Unknown alternatives may supply an ordering, including an operator<.
+  const rangeOrders = (type: Known): string[] => {
+    const at = erasedKeepingBrand(type);
+    if (at?.Kind === 'union' && at.Members.length) return at.Members.flatMap(rangeOrders);
+    if (at?.Kind === 'array' || at?.Kind === 'tuple') return [];
+    if (at?.Kind === 'primitive') {
+      if (at.Name === 'string' || at.Name === 'bigint') return [at.Name];
+      if (['symbol', 'null', 'undefined', 'boolean', 'complex'].includes(at.Name)) return [];
+      if (isNumericOperandName(at.Name)) return ['real'];
+    }
+    return ['unknown'];
+  };
+  const walkRange = (range: ParseNode.RangeExpression): void => {
+    const context = contextualCallTypes.get(range);
+    const contextual = context?.Kind === 'nominal' && isRangeFamilyName(context.LibraryName);
+    let participates = false;
+    const endpoint = (node: ParseNode | null): string[] | undefined => {
+      if (!node) return undefined;
+      // Snapshot before walking the next endpoint, which can change the
+      // flow type of the first. A receiving range can convert its literals.
+      const type = staticType(node);
+      const typed = operandParticipates(node);
+      participates ||= typed;
+      let orders: string[] | undefined;
+      if (knownRange(type)) reportType('rt-range-value', range, 'a range endpoint must be an ordered value, not a range');
+      else if (typed && invalidRangeEndpoint(type)) {
+        reportType('rt-range-value', range, 'a present Symbol or nullish range endpoint has no ordering');
+      } else if (typed && booleanRangeEndpoint(type)) {
+        reportType('rt-range-value', range, 'a Boolean is not a range element type');
+      } else if (!contextual) orders = rangeOrders(type);
+      walk(node);
+      return orders;
+    };
+    const left = endpoint(range.RangeStart);
+    const right = endpoint(range.RangeEnd);
+    if (!participates) return;
+    if (left?.length === 0 || right?.length === 0) {
+      reportType('rt-range-value', range, 'a range endpoint must be an ordered element');
+    } else if (left && right && !left.includes('unknown') && !right.includes('unknown')
+        && !left.some((order) => right.includes(order))) {
+      reportType('rt-range-value', range, 'range endpoints must be ordered with one another');
+    }
+  };
+
   const knownObject = (type: Known): boolean => everyProtocolAlternative(type, (arm) =>
     ['object', 'array', 'tuple', 'function', 'nominal'].includes(arm.Kind)
       || (arm.Kind === 'primitive' && ['object', 'type', 'Composite'].includes(arm.Name)));
@@ -21931,7 +22056,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (type.Kind !== 'nominal' || type.EnumMembers !== undefined || (type as { LibraryName?: string }).LibraryName !== undefined) return 'unknown';
     const declaration = (type as { Declaration?: ParseNode }).Declaration;
     if (!declaration || declaration.type !== 'ClassDeclaration') return 'unknown';
-    if ((type as { Arguments?: readonly unknown[] }).Arguments?.length) return 'unknown';
+    // An application may select a different body. A closed, unspecialized
+    // reference class needs no substitution to establish its lack of a default.
+    if (type.Arguments.length && (mentionsTypeParameter(type) || classCasesOf(declaration).length
+        || declaration.Decorators?.length)) return 'unknown';
     const hasDeclaredZero = classBodyOf(declaration).some((e) => e.type === 'FieldDefinition'
       && (e as { static?: boolean }).static
       && (e as unknown as { ClassElementName?: { name?: string } }).ClassElementName?.name === 'default');
@@ -21939,6 +22067,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // A typed class that is not a value type class is held by reference, and a reference has no
     // default (#sec-default-values); so has a `sealed` or an `abstract` class.
     if (IsReferenceClass(type as TypeRecord)) return 'none';
+    if (type.Arguments.length) return 'unknown';
     let verdict: DefaultVerdict = 'has';
     // #sec-typed-classes: "A class is typed when at least one of its public or
     // private fields, declared or inherited, carries a type annotation", and
@@ -22498,7 +22627,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         const lexicalBinding = ResolveBindingDeclaration(node.TypeName.IdentifierReference, intrinsicName);
         const parameterInScope = typeParameterInScope(intrinsicName)
           && (!lexicalBinding || lexicalBinding.kind === 'type-parameter');
-        const inNamespace = namespaceTypeDeclaration(node.TypeName);
+        const inNamespace = namespaceTypeDeclaration(node.TypeName, true);
         // What the name denotes through a copy or a member (#sec-denoted-declarations).
         const denoted = !inNamespace && !parameterInScope && (lexicalBinding?.kind === 'const' || node.TypeName.MemberNames.length > 0)
           ? DenotedDeclaration(node.TypeName, keepsBinding) : undefined;
@@ -22610,6 +22739,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (parameterInScope) {
               return null;
             }
+            checkTypeMember(node.TypeName);
             // A QUALIFIED name - `Reflect.Block`. This answered null
             // unconditionally, and a null type is treated as no constraint, so
             // every annotation naming one was silently never compared:
@@ -22868,7 +22998,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           // unclaimed-key rule of #sec-metadata-decomposition as a
           // primitive's do - they reached only the run time before. A
           // primitive or alias base keeps its other spellings (a base-form
-          // meta type's leaf, `uint8.<7>`; the ranges extension's bounds), but
+          // meta type's leaf, `uint8.<7>`, for example), but
           // an argument that denotes a plain TYPE is never a metadata value:
           // `uint8.<uint8>` was accepted as though it named something.
           {
@@ -22891,6 +23021,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
               }
               const only = args.length === 1 && typeof args[0] !== 'number' ? args[0] as TypeRecord : null;
               const open = !!only && (only.Kind === 'any' || only.Kind === 'parameter' || only.Kind === 'deferred' || mentionsTypeParameter(only));
+              if (only?.Kind === 'range') {
+                reportType('rt-unclaimed-metadata', node, 'a range needs a declared metadata key such as bounds');
+                return null;
+              }
               if (nominalBase && !open) {
                 if (!only || only.Kind !== 'object') {
                   reportType('rt-unclaimed-metadata', node, '$1', Value(`\`${baseName}\` declares no type parameters, so its \`.<...>\` is one metadata record written as an object type, such as \`${baseName}.<{ brand: 'B' }>\``));
@@ -36207,7 +36341,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         };
         if ((strictOperator === '===' || strictOperator === '!==')
             && operandTypes.length === 2 && operandTypes[0] && operandTypes[1]
-            && operandNodes.every((operand) => operandParticipates(operand))
+            && operandNodes.every((operand) => operandParticipates(operand) || intrinsicNumberConstant(operand))
             && !namesLiteral(0) && !namesLiteral(1)
             && apart(operandTypes[0], operandTypes[1])
             && (!factsWithoutProof || byProof(() => apart(staticType(operandNodes[0]), staticType(operandNodes[1]))))) {
@@ -37389,7 +37523,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           requireValueAssignable(staticType(member), expected.type, member);
         } else if (member.type === 'PropertyDefinition') {
           contextualThisOwners.set(member.AssignmentExpression, target);
-          requireValueAssignable(receivedTypeIn(member.AssignmentExpression, expected.type), expected.type, node);
+          requireValueAssignable(receivedTypeIn(member.AssignmentExpression, expected.type), expected.type, node, member.AssignmentExpression);
         }
       }
       if (fresh && !expected && key !== undefined) {
@@ -42981,6 +43115,19 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     const affects = (written: string): boolean => (!prefixesOnly && written === name) || name.startsWith(`${written}.`);
     return [...flowWrites(node)].some(affects)
       || (containsCall(node) && capturedMutationNames().some(affects));
+  };
+
+  // #sec-narrowing. Number's fixed constants are Numbers, not literal
+  // names. Prove the receiver without reading a getter or a replacement.
+  const intrinsicNumberConstant = (operand: ParseNode): boolean => {
+    const member = contextualResultOperand(operand);
+    if (member.type !== 'MemberExpression' || !member.IdentifierName
+        || !FIXED_STATIC_PROPERTIES[`Number.${member.IdentifierName.name}`]) return false;
+    const base = member.MemberExpression;
+    return base.type === 'IdentifierReference' && base.name === 'Number' && !hasDirectEval
+      && !frames.some((frame) => frame.dynamicBindings) && !shadowedByProgram(base.name)
+      && globalBindingMutations.globalDataIs(base, base.name, surroundingAgent.currentRealmRecord.Intrinsics['%Number%'])
+      && !globalBindingMutations.affects(base);
   };
 
   // Strict equality shares value domains only for a proved built-in operation.
@@ -54399,7 +54546,13 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     }
     const operation = provenLibraryBoundaries.get(call);
     if (!operation) return;
-    if (operation.kind === 'prototype') {
+    if (operation.kind === 'bigIntConversion') {
+      const arg = operation.operand;
+      if (operandParticipates(arg) && everyProtocolAlternative(staticType(arg),
+        (arm) => arm.Kind === 'primitive' && isNumericValueTypeName(arm.Name))) {
+        reportType('rt-builtin-argument', arg, 'BigInt cannot convert a typed numeric value directly. Use bigint(value) for an explicit conversion');
+      }
+    } else if (operation.kind === 'prototype') {
       if (operandParticipates(operation.operand) && everyProtocolAlternative(staticType(operation.operand),
         (type) => knownNonObject(type) && !SameType(type, makePrimitive('null')))) {
         reportType('rt-builtin-argument', call, 'an intrinsic prototype argument must be an Object or null');
@@ -54606,6 +54759,47 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     } else return undefined;
     return fields;
   };
+  // #sec-buildcompositefromshape. Read only own data written in the
+  // literal. The last definition wins. Construction converts each value
+  // explicitly, so an out-of-range literal can still be a valid input.
+  const checkCompositeLiteral = (source: ParseNode, target: TypeRecord): void => {
+    const input = patternExpression(source);
+    if (!input || mentionsTypeParameter(target) || (input.type === 'ObjectLiteral' && input.Decorators?.length)) return;
+    const shape = compositeShapeOf(target) ?? target;
+    if (input.type === 'ObjectLiteral' && shape.Kind === 'object') {
+      const fields = compositeFieldMap(input);
+      if (!fields) return;
+      for (const property of shape.Properties) {
+        if (!property.optional && typeof property.key === 'string' && !fields.has(property.key)) {
+          reportType('rt-assignability', input, 'missing required composite member $1', Value(property.key));
+          return;
+        }
+      }
+      for (const [key, expression] of fields) {
+        const property = propertyContract(shape, key);
+        if (property) checkCompositeLiteral(expression, property.type);
+        else if (!shape.IndexSignatures.length) reportType('rt-assignability', expression, 'undeclared composite member $1', Value(key));
+      }
+    } else if (input.type === 'ArrayLiteral' && (shape.Kind === 'array' || shape.Kind === 'tuple')) {
+      const items = input.ElementList;
+      if (items.some((element) => element.type === 'SpreadElement' || element.type === 'Elision')) return;
+      const tuple = TupleStorageShapeOf(shape);
+      const length = tuple ? TupleLengthRange(tuple) : null;
+      if (length ? items.length < length.min || items.length > length.max
+        : shape.Kind === 'array' && typeof shape.Extent === 'number' && items.length !== shape.Extent) {
+        reportType('rt-assignability', input, 'the source length is not admitted by the composite shape');
+        return;
+      }
+      if (tuple?.ScalarRuns) return;
+      for (const [index, expression] of items.entries()) {
+        const element = shape.Kind === 'array' ? shape.Element : tuple && TupleStorageTypeAt(tuple, index, items.length);
+        if (element) checkCompositeLiteral(expression, element);
+      }
+    } else if (shape.Kind === 'primitive' && ['StringLiteral', 'BooleanLiteral', 'NullLiteral', 'NumericLiteral'].includes(input.type)) {
+      requireExplicitConversion(staticType(input), shape, input);
+    }
+  };
+
   const compositeFields = (node?: ParseNode): CompositeInput | undefined => {
     const fields = compositeFieldMap(node);
     if (!fields) return undefined;
@@ -56175,6 +56369,52 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     return view as ParseNode.CallExpression;
   };
 
+  // #sec-static-iteration-contribution. The ordinary iterator visits each
+  // own position of a fresh dense array. Use that assumption only to reject
+  // an impossible call, never to select a route or elide a runtime check.
+  const checkFreshSpread = (call: ParseNode, args: readonly ParseNode[], signature: SignatureRecord,
+    contexts: ReadonlyMap<object, TypeRecord>): void => {
+    if (signature.TypeParameters?.length || signature.Parameters.some((p) => p.Ref || mentionsTypeParameter(p.Type))
+        || hasDirectEval || judgingProof) return;
+    // A declared contract applies even if the call itself uses only
+    // ordinary ECMAScript syntax (#sec-checked-code).
+    const declaration = declarationOfSignature(signature);
+    if (!inCheckedCode() && !(declaration && IsCheckedCode(declaration))) return;
+    for (let parent = call.parent; parent; parent = parent.parent) {
+      if (/Function|Arrow|Method|Class/.test(parent.type)) return;
+    }
+    const values: ParseNode[] = [];
+    const spreads = new Set<ParseNode>();
+    for (const arg of args) {
+      if (arg.type === 'NamedArgument') return;
+      if (arg.type !== 'AssignmentRestElement') values.push(arg);
+      else {
+        const literal = FreshArraySpreadSource(arg);
+        if (!literal) return;
+        spreads.add(arg);
+        for (const element of literal.ElementList) values.push(element);
+      }
+    }
+    // Holes consult the prototype. Conversions and arbitrary expressions
+    // can replace the iterator even while the array is being constructed.
+    if (!values.every((entry) => ['NumericLiteral', 'StringLiteral', 'BooleanLiteral', 'NullLiteral', 'BigIntLiteral'].includes(entry.type))) return;
+    const realm = surroundingAgent.currentRealmRecord;
+    if (!IterationIsOriginal(realm) || replacesOfArrays(IteratorKey) || replacesOfArrays('next')
+        || !intrinsicSourceIsStable(root, realm, (node) => spreads.has(node), call)) return;
+    factsWithoutProof = true;
+    const parameters = signature.Parameters.map((p) => p.DeclaredDefault ? { ...p, Optional: true } : p);
+    const inputs = values.map((entry) => {
+      // Preserve the same exact literal admission as a direct argument,
+      // including a BigInt literal entering a narrower integer domain.
+      if (entry.type !== 'NumericLiteral') return staticType(entry);
+      const context = contexts.get(entry);
+      return context ? argumentStaticType(entry, context) : null;
+    });
+    if (protocolArgumentsFail(parameters, inputs)) {
+      reportType('rt-call-argument', call, 'the spread arguments do not satisfy the required parameter contracts');
+    }
+  };
+
   // A single trailing positional spread may supply zero or more elements.
   // At a fixed parameter, omission and a supplied element can both fail, so
   // exact count is unnecessary. Other layouts and unknown contributions defer.
@@ -56508,6 +56748,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     // leaving spread routing and admission on the existing checking path.
     if (callee.Signatures.length === 1 && c.Arguments.some(FreshArraySpreadSource)) {
       const contexts = ArgumentContexts(c.Arguments, callee.Signatures[0].Parameters);
+      if (!decoratorCalls.has(c)) checkFreshSpread(n, c.Arguments, callee.Signatures[0], contexts);
       const operands = new Set(c.Arguments.filter(FreshArraySpreadSource).map((arg) => (arg as ParseNode.AssignmentRestElement).AssignmentExpression));
       for (const [source, context] of contexts) {
         if (!operands.has(source as ParseNode.AssignmentExpressionOrHigher) && (source as ParseNode).type !== 'Elision') {
@@ -57655,7 +57896,17 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
       return true;
     };
-    if (!intrinsicOrigin(node.MemberExpression, name)) return;
+    if (!intrinsicOrigin(node.MemberExpression, name)) {
+      // A context can supply the arguments of the same intrinsic. It cannot
+      // change the collection's internal slots (#sec-collection-construction).
+      if (!inferenceDepth && inCheckedCode() && node.MemberExpression.type !== 'TypeArgumentsExpression') {
+        const actual = libraryConstructorOrigin(node.MemberExpression);
+        if (actual && actual !== name && ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(actual)) {
+          reportType('rt-assignability', node, '$1 is not assignable to $2', Value(actual), Value(displayType(target)));
+        }
+      }
+      return;
+    }
     const args = node.Arguments ?? [];
     if (args.some((arg) => arg.type === 'AssignmentRestElement' || arg.type === 'NamedArgument')) return;
     const seed = patternExpression(args[0]);
@@ -59650,18 +59901,9 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
         walk(n.AssignmentExpression);
         return;
       }
-      case 'RangeExpression': {
-        for (const endpoint of [n.RangeStart, n.RangeEnd]) {
-          if (endpoint && knownRange(staticType(endpoint))) reportType('rt-range-value', (node as ParseNode), 'a range endpoint must be an ordered value, not a range');
-          else if (endpoint && operandParticipates(endpoint) && invalidRangeEndpoint(staticType(endpoint))) {
-            reportType('rt-range-value', (node as ParseNode), 'a present Symbol or nullish range endpoint has no ordering');
-          } else if (endpoint && operandParticipates(endpoint) && booleanRangeEndpoint(staticType(endpoint))) {
-            reportType('rt-range-value', (node as ParseNode), 'a Boolean is not a range element type');
-          }
-          walk(endpoint);
-        }
+      case 'RangeExpression':
+        walkRange(node as ParseNode.RangeExpression);
         return;
-      }
       case 'ThrowStatement':
         validateDiscardedExpression(n.Expression);
         walk(n.Expression);
@@ -61542,6 +61784,11 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
             if (source) {
               requireExplicitConversion(staticType(source), conversionTarget, source);
               typeCreationMembers(source, conversionTarget, true);
+              const calleeNode = patternExpression(c.CallExpression);
+              if (source === c.Arguments?.[0] && calleeNode && conversionTarget
+                  && compositeCallee(calleeNode.type === 'TypeArgumentsExpression' ? calleeNode.Expression : calleeNode)) {
+                checkCompositeLiteral(source, conversionTarget);
+              }
             }
           } else if (vectorLanes) {
             checkCallArguments(c, vectorLanes, n);
@@ -62409,7 +62656,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           const contextualVoid = (context as { Kind?: string } | null)?.Kind === 'void'
             && returnContextIsContextual[returnContextIsContextual.length - 1] === true;
           if (!voidAdmitsUndefined && !contextualVoid) {
-            requireValueAssignable(returned ?? enumeratorReceivedType(expr, context), context, expr);
+            requireValueAssignable(returned ?? enumeratorReceivedType(expr, context), context, expr, expr, asyncReturns.at(-1));
           }
           // The elision condition, per return. A `return` with NO expression
           // hands back *undefined*, which is the same unproven case as falling

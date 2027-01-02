@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { evaluated, expectThrown, run } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrown, run } from '../harness.mts';
 
 /**
  * Spec: #sec-metadata-decomposition (Metadata Decomposition), #table-metadata-values. A RANGE as a metadata
@@ -40,6 +40,12 @@ meta NumberBounds {
 `;
 
 // -- the value language -------------------------------------------------------
+
+test('a range requires a metadata key even when the program has registered bounds', () => {
+  expectStaticTypeError('const x:uint8.<1..=6>=9;');
+  expectStaticTypeError('type Byte=uint8; const x:Byte.<1..=6>=9;');
+  expectStaticTypeError(`${NumberBounds} type T = float64.<1..=6>;`);
+});
 
 test('every range shape is a metadata value', () => {
   expect(evaluated(`${NumberBounds} type T = float64.<{ bounds: 0..<10 }>; "ok";`)).toBe('ok');

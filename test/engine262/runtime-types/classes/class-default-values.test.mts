@@ -28,3 +28,14 @@ test('value type classes, declared zeros, nullable unions and dynamic arrays hav
   expect(evaluated(`${Q} let q: Q | null; String(q);`)).toBe('null');
   expect(evaluated(`${Q} let d: [].<Q>; String(d.length);`)).toBe('0');
 });
+
+test('applying a generic reference class does not supply a default', () => {
+  const box = 'class Box<T:type>{x:T;} ';
+  expectStaticTypeError(box + 'function unused(){let b:Box.<uint8>;}');
+  expectStaticTypeError(box + 'let b:[2].<Box.<uint8>>;');
+  expectStaticTypeError(box + 'let b:Box.<object>;');
+  expect(evaluated(box + 'let b:Box.<uint8>|null; String(b);')).toBe('null');
+  expect(evaluated(box + 'let b:[].<Box.<uint8>>; String(b.length);')).toBe('0');
+  expect(evaluated('value class Box<T:type extends value>{x:T;} let b:Box.<uint8>; String(b.x);')).toBe('0');
+  expect(evaluated('class Box<T:type>{x:T;static default=new Box.<uint8>();} let b:Box.<uint8>; String(b.x);')).toBe('0');
+});

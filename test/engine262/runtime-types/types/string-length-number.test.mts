@@ -24,3 +24,19 @@ test('a Number counter against it is unchanged', () => {
 test('a function\'s length is a number too', () => {
   expectStaticTypeError('function f(a, b) {} const t: string = f.length;');
 });
+
+test('only an established own character rules out an inherited setter', () => {
+  expectStaticTypeError('function f(){const s:"abc"="abc";s[1]="x";}');
+  expect(evaluated(`
+    let result = "";
+    Object.defineProperty(String.prototype, "2", {set(v) { result = v; }});
+    function put(s:string, i:uint32) { s[i]="x"; }
+    put("a", 2); result;
+  `)).toBe('x');
+  expect(evaluated(`
+    let result = 0;
+    Object.defineProperty(Number.prototype, "x", {set(v) { result = v; }});
+    function put(n:uint8) { n.x=1; }
+    put(5); String(result);
+  `)).toBe('1');
+});

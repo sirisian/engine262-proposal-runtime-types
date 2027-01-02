@@ -133,7 +133,22 @@ test('a collection is a reference, so it has no layout and cannot be an SoA elem
 // ---------------------------------------------------------------------------
 
 test('a range-bounded key type, and a range iterated into a collection', () => {
-  expect(ok('let m: Map.<uint8.<1..=6>, string> = new Map(); m.set(3, "x");')).toBe(true);
+  expectStaticTypeError('let m: Map.<uint8.<1..=6>, string> = new Map(); m.set(3, "x");');
+  const bounds = `
+    type Bounds = { bounds?: RangeBounds.<any> };
+    meta Bounds {
+      default = {};
+      subtype(sub, sup) {
+        if (sup.bounds === undefined) return true;
+        return sub.bounds !== undefined && sup.bounds.contains(sub.bounds);
+      }
+      validate(value, c) { return c.bounds === undefined || c.bounds.contains(Number(value)); }
+    }
+    primitive uint8 { operator uint8.<Bounds>() { return this; } }
+    let m: Map.<uint8.<{bounds:1..=6}>, string> = new Map();
+  `;
+  expect(evaluated(bounds + 'm.set(3, "x"); String(m.size);')).toBe('1');
+  expect(evaluated(bounds + 'try { m.set(8, "x"); } catch (e) { e.constructor.name; }')).toBe('TypeError');
   // The loop variable is ANNOTATED, and the annotation reads the range literal
   // as a range of `uint32` - #sec-contextual-types gives a literal iterable in
   // a `for`-`of` head the binding's type. Without it, `i` is a `number` and

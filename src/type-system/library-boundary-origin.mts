@@ -7,7 +7,7 @@ import { OriginalLibraryFunction } from './library-operation-origin.mts';
 
 export type LibraryBoundary =
   | { kind: 'replacement', callback: ParseNode, match: string, whole: string, position: number }
-  | { kind: 'stringConversion' | 'prototype', operand: ParseNode }
+  | { kind: 'stringConversion' | 'bigIntConversion' | 'prototype', operand: ParseNode }
   // Several operands converted in order, each at an established stage.
   | { kind: 'stringConversions', operands: readonly ParseNode[] }
   // Every element of a fresh receiver converted with ToString, as `join` does.
@@ -161,14 +161,17 @@ export function ProvenLibraryBoundaries(root: ParseNode, realm: Realm,
   // intrinsic, as `undefined` is proved above.
   const originalGlobal = (name: string): boolean => global(name)
     && intrinsicData(realm.GlobalObject, Value(name)) === (realm.Intrinsics as unknown as Record<string, unknown>)[`%${name}%`];
-  // Each converts its first argument with ToString before anything else it
-  // does (#sec-proved-library-operations: an established implicit ToString stage).
-  const convertingGlobals = ['parseInt', 'parseFloat', 'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent'];
+  // BigInt uses a numeric conversion. The others begin by converting
+  // their first argument with ToString (#sec-proved-library-operations).
+  const convertingGlobals = ['BigInt', 'parseInt', 'parseFloat', 'encodeURI', 'encodeURIComponent', 'decodeURI', 'decodeURIComponent'];
   for (const node of nodes) {
     if (node.type === 'CallExpression' && topLevel(node) && node.CallExpression.type === 'IdentifierReference'
         && convertingGlobals.includes(node.CallExpression.name) && node.Arguments.length >= 1
         && node.Arguments.every((arg) => scalar(arg) || annotated(arg)) && originalGlobal(node.CallExpression.name)) {
-      results.set(node, { kind: 'stringConversion', operand: node.Arguments[0] });
+      results.set(node, {
+        kind: node.CallExpression.name === 'BigInt' ? 'bigIntConversion' : 'stringConversion',
+        operand: node.Arguments[0],
+      });
       selected.add(node);
       continue;
     }
@@ -295,7 +298,7 @@ export function ProvenLibraryBoundaries(root: ParseNode, realm: Realm,
         && !scalar(node.AssignmentExpression))
       || (node.type === 'CallExpression' && !safe(node)) || node.type === 'NewExpression'
       || (node.type === 'AssignmentExpression' && node.LeftHandSideExpression.type === 'MemberExpression'
-        && ['Object', 'String', 'Array', 'Symbol'].includes(node.LeftHandSideExpression.IdentifierName?.name
+        && ['Object', 'String', 'Array', 'Symbol', 'BigInt'].includes(node.LeftHandSideExpression.IdentifierName?.name
           ?? (node.LeftHandSideExpression.Expression?.type === 'StringLiteral' ? node.LeftHandSideExpression.Expression.value : ''))))
       || !intrinsicSourceIsStable(root, realm, safe)) return new Map();
   return results;

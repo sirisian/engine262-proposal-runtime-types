@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { evaluated, expectThrownKind, observeScript } from '../harness.mts';
+import { evaluated, expectStaticTypeError, expectThrownKind, observeScript } from '../harness.mts';
 
 const fields = 'interface I { x: uint8; } interface R { readonly x: uint8; }';
 const wide = '9007199254740993';
@@ -85,7 +85,7 @@ test('a nested tuple retains defaults, a rest supplies positions and the suffix 
     String(Composite.isComposite(c.a)) + "," + String(c.a[0]) + "," + String(c.a[1]) + "," +
       String(c.b[0]) + "," + String(c.b[1]) + "," + String(c.b[2]) + "," + c.b[3];
   `)).toBe(`true,1,${wide},1,300,400,ok`);
-  expectThrownKind('interface S { v: [uint8] } Composite.<S>({ v: [1, 2] });', 'TypeError');
+  expectStaticTypeError('interface S { v: [uint8] } Composite.<S>({ v: [1, 2] });');
 });
 
 test('primitive numerics represented by interpreter objects keep their types', () => {
@@ -173,7 +173,7 @@ test('checking a frozen input preserves extra keys and absence even at a default
     String(Composite.<B>(p) === p) + "," + String(C(p) === q) + "," + String((p := Composite.<B>) === v) +
       "," + String("page" in q) + "," + String(v.page) + "," + String(p.y) + "," + String(C({ x: 2 }).page);
   `)).toBe('true,true,true,false,undefined,3,5');
-  expectThrownKind(`${fields} Composite.<I>({ x: 2, y: 3 });`, 'TypeError');
+  expectStaticTypeError(`${fields} Composite.<I>({ x: 2, y: 3 });`);
 });
 
 test.each(['const q: I = v;', 'v := I;', 'const q: { x: uint8 } = v;', 'const q: { readonly x: uint16 } = v;',
@@ -241,7 +241,7 @@ test('the frozen tuple checks a concrete sequence against multiple scalar rests'
 });
 
 test('a fixed extent constrains formation and membership', () => {
-  expectThrownKind('Composite.<[2].<uint8>>([1]);', 'TypeError');
+  expectStaticTypeError('Composite.<[2].<uint8>>([1]);');
   expect(evaluated(`
     function check(v) { return String(v is Composite.<[2].<uint8>>); }
     check(Composite([uint8(1)])) + "," + check(Composite.<[2].<uint8>>([1, 2]));

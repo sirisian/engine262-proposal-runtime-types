@@ -30,10 +30,12 @@ test('a member is converted, not assigned', () => {
   // A value still converts from what it holds.
   expect(evaluated('interface S { v: decimal128 } let n = 0.1; String(Composite.<S>({ v: n }).v);'))
     .toBe('0.1000000000000000055511151231257827');
-  // What cannot convert is still refused - by the creation itself, at run time,
-  // as CompositeFromShape raises a member that fails and a required absence.
-  expectThrownKind('interface S { v: uint8 } Composite.<S>({ v: "x" });', 'TypeError');
-  expectThrownKind('interface S { v: uint8 } Composite.<S>({});', 'TypeError');
+  // The literal establishes the failed conversion or absence. Stored
+  // sources are still checked by CompositeFromShape at evaluation.
+  expectStaticTypeError('interface S { v: uint8 } Composite.<S>({ v: "x" });');
+  expectStaticTypeError('interface S { v: uint8 } Composite.<S>({});');
+  expectThrownKind('interface S { v: uint8 } const a:any={v:"x"}; Composite.<S>(a);', 'TypeError');
+  expectThrownKind('interface S { v: uint8 } const a:any={}; Composite.<S>(a);', 'TypeError');
   // And an annotation still assigns, refusing before the program runs.
   expectStaticTypeError('interface S { v: uint8 } let s: S = { v: 300 };');
 });
@@ -51,4 +53,14 @@ test('a tuple member is read position by position, and past them at the rest', (
   expect(evaluated('interface T { v: [decimal128, uint64] } String(Composite.<T>({ v: [0.1, 9007199254740993] }).v[0]);')).toBe('0.1');
   expect(evaluated('interface T { v: [decimal128, uint64] } String(Composite.<T>({ v: [0.1, 9007199254740993] }).v[1]);')).toBe('9007199254740993');
   expect(evaluated('interface T { v: [uint8, ...[].<rational64>] } String(Composite.<T>({ v: [1, 0.1, 0.1] }).v[2]);')).toBe('1/10');
+});
+
+test('only determined source entries are judged, with explicit nested conversions', () => {
+  expectStaticTypeError('const k:Composite.<{x:{n:uint8}}>=Composite({x:{n:"bad"}});');
+  expectStaticTypeError('const k:Composite.<[uint8]>=Composite(["x"]);');
+  expect(evaluated('const k:Composite.<{x:uint8}>=Composite({x:"bad",x:300}); String(k.x);')).toBe('44');
+  expect(evaluated('const k:Composite.<{x?:uint8}>=Composite({}); String("x" in k);')).toBe('false');
+  expectThrownKind('const obj:any={x:"bad"}; const k:Composite.<{x:uint8}>=Composite({...obj});', 'TypeError');
+  expectThrownKind('const k:Composite.<{x:uint8}>=Composite({get x(){return "bad";}});', 'TypeError');
+  expectThrownKind('const k:Composite.<{x:uint8}>=Composite({["x"]:"bad"});', 'TypeError');
 });

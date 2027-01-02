@@ -112,3 +112,16 @@ test("omitted start differs from undefined", () => {
 test("unknown union preserves check", () => {
   expect(ok("function f(x:symbol|object){return x..;}")).toBe(true);
 });
+
+test('a participating range needs a possible common ordering', () => {
+  expectStaticTypeError('function f(xs:[].<uint8>){for(const i of 0..<xs){}}');
+  expectStaticTypeError('function f(xs:[uint8,uint8]){return ..=xs;}');
+  expectStaticTypeError('function f(s:string){return s..<10;}');
+  expectStaticTypeError('function f(n:bigint){return 0..<n;}');
+  expectStaticTypeError('function f(s:string|bigint,n:uint8){return s..<n;}');
+  expect(ok('function f(xs:[].<uint8>){for(const i of 0..<xs.length){}}')).toBe(true);
+  expect(ok('function f(n:uint8,x:float64){return n..<x;}')).toBe(true);
+  expect(ok('function f(n:string|number){return n..<5;}')).toBe(true);
+  expect(ok('function f(n:bigint){const r:ClosedOpenRange.<bigint>=0..<n;} f(3n);')).toBe(true);
+  expectThrownKind('function f(x:any){return 1..<x;} f("x");', 'TypeError');
+});
