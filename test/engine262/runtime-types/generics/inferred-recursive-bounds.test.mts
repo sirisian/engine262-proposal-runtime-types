@@ -91,7 +91,7 @@ test('removing a referenced element during argument evaluation fails before entr
   `)).toBe('true0');
 });
 
-test('the constraint is evaluated in the imported declaration’s environment', async () => {
+test('the constraint uses the environment of the imported declaration', async () => {
   const dep = same + 'export { same, Point, Other };';
   const main = (name: string) => `
     import { same, ${name} } from "dep";
