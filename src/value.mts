@@ -1306,11 +1306,8 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
         }
       }
     }
-    // proposal-runtime-types soa.md: a field read through a `ref` into an SoA is
-    // "an indexed load from a column whose base offset is known at compile
-    // time". The reference names a column set and an index, so the read is
-    // computed rather than looked up - and it is deliberately NOT what `s[i]`
-    // gives, which is a copy.
+    // #sec-soa-references. A field target and a row borrow both address the
+    // selected column. An ordinary element read gathers a detached value below.
     if (surroundingAgent.feature('runtime-types') && P instanceof JSStringValue) {
       const elementBacking = SoAElementBackingOf(this as unknown as object);
       if (elementBacking !== undefined) {
@@ -1508,8 +1505,7 @@ export class ObjectValue extends Value implements ObjectInternalMethods<ObjectVa
       if (elementBacking !== undefined && P instanceof JSStringValue) {
         // A field write through a reference is one indexed store into that
         // field's column, and the store check runs first as it does anywhere.
-        Q(yield* WriteSoAField(elementBacking, P.stringValue(), V));
-        return Value.true;
+        return Value(Q(yield* WriteSoAField(elementBacking, P.stringValue(), V)));
       }
       const soaStorage = SoAStorageOf(Receiver as unknown as object);
       if (soaStorage !== undefined && P instanceof JSStringValue) {

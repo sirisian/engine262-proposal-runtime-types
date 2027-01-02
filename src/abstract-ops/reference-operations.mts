@@ -4,7 +4,7 @@ import { CheckWhereDependencies } from '../type-system/where-predicates.mts';
 import type { ConstructionSelections } from '../type-system/result-dependencies.mts';
 import { SetPendingCalleeContext } from '../type-system/runtime.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
-import { SoAGather, SoAScatter, SoAElementBackingOf, SoAStorageOf, RequireSoAReferenceLive } from '../intrinsics/SoA.mts';
+import { SoAGather, SoAScatter, SoAElementReference, SoAElementBackingOf, SoAStorageOf, RequireSoAReferenceLive } from '../intrinsics/SoA.mts';
 import {
   ReferenceRecord,
   Value,
@@ -118,7 +118,7 @@ function RequirePresentIndex(base: ObjectValue, key: Value) {
   return undefined;
 }
 
-export function* GetValue(V: ReferenceRecord | Value): PlainEvaluator<Value> {
+export function* GetValue(V: ReferenceRecord | Value, locationBase = false): PlainEvaluator<Value> {
   const invalidPredicate = CheckWhereDependencies();
   if (invalidPredicate) return invalidPredicate;
   // `refs[k]` and `refs.length` on a ref run read through the location.
@@ -205,6 +205,20 @@ export function* GetValue(V: ReferenceRecord | Value): PlainEvaluator<Value> {
     if (!IsPropertyKey(V.ReferencedName)) {
       Q(RequirePresentIndex(baseObj, V.ReferencedName as Value));
       V.ReferencedName = Q(yield* ToPropertyKey(V.ReferencedName as Value));
+    }
+    // #sec-soa-references. Capture the same row as an explicit borrow
+    // after converting the index, before evaluating the next key or RHS.
+    // Missing indices still read as undefined and primitives have no fields.
+    if (locationBase && V.ReferencedName instanceof JSStringValue) {
+      const storage = SoAStorageOf(baseObj);
+      if (storage?.Element.Kind === 'nominal') {
+        const key = V.ReferencedName.stringValue();
+        const index = Number(key);
+        if (String(index) === key && Number.isInteger(index) && index >= 0 && index < storage.Length) {
+          if (collecting()) return refused();
+          return yield* SoAElementReference(storage, index);
+        }
+      }
     }
     // c. Return ? baseObj.[[Get]](V.[[ReferencedName]], GetThisValue(V)).
     const result = EnsureCompletion(yield* baseObj.Get(V.ReferencedName, GetThisValue(V)));

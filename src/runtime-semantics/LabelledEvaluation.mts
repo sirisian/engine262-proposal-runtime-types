@@ -34,7 +34,7 @@ import { CreateRefBinding } from '../execution-context/Environment.mts';
 import { TypeNodeToTypeRecord } from '../type-system/runtime.mts';
 import { RequireType } from '../abstract-ops/runtime-types.mts';
 import { EnforceInferredBinding } from '../type-system/inferred-binding.mts';
-import { InferredLoopBindingType } from '../type-system/check.mts';
+import { InferredLoopBindingType, IterationRequestOf } from '../type-system/check.mts';
 import { SoAStorageOf } from '../intrinsics/SoA.mts';
 import { ReferenceArrayOwner } from '../abstract-ops/array-view.mts';
 import { PinReferenceLoop } from '../type-system/reference-loop.mts';
@@ -602,7 +602,7 @@ function* ForInOfHeadEvaluation(uninitializedBoundNames: readonly JSStringValue[
     // c. Else, let iteratorHint be sync.
     const iteratorHint = iterationKind === 'async-iterate' ? 'async' : 'sync';
     // d. Return ? GetIterator(exprValue, iteratorHint).
-    const record = Q(yield* GetIterator(exprValue, iteratorHint));
+    const record = Q(yield* GetIterator(exprValue, iteratorHint, iterationKind === 'iterate' ? IterationRequestOf(expr) : undefined));
     RetainIteratorSource(record, exprValue, source);
     return record;
   }

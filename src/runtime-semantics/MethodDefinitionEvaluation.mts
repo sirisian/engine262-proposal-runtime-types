@@ -4,6 +4,8 @@ import {
 import {
   Q, X,
 } from '../completion.mts';
+import { currentTypeParameterFrame } from '../type-system/runtime.mts';
+import { RegisterIterationMethod } from '../type-system/iteration-construction.mts';
 import { OutOfRange } from '../utils/language.mts';
 import type { ParseNode } from '../parser/ParseNode.mts';
 import type { PlainEvaluator } from '../evaluator.mts';
@@ -358,10 +360,17 @@ function createGeneratorMethod(method: ParseNode.GeneratorMethod | ParseNode.Ope
  * operator's declared element boundary.
  * https://sirisian.github.io/proposal-runtime-types/#sec-operator-declarations
  */
-export function* DefineIterationOperator(method: ParseNode.OperatorDefinition, object: ObjectValue): PlainEvaluator<void> {
+export function* DefineIterationOperator(method: ParseNode.OperatorDefinition, object: ObjectValue,
+  first?: FunctionObject): PlainEvaluator<FunctionObject> {
   const key = wellKnownSymbols.iterator;
   const closure = createGeneratorMethod(method, object, key, [], method.GeneratorBody!);
-  Q(yield* DefineMethodProperty(key, object, closure, Value.false));
+  if (!first) Q(yield* DefineMethodProperty(key, object, closure, Value.false));
+  const context = surroundingAgent.runningExecutionContext;
+  RegisterIterationMethod(first ?? closure, closure, method.TypeAnnotation, {
+    Environment: context.LexicalEnvironment, PrivateEnvironment: context.PrivateEnvironment,
+    TypeParameterFrame: currentTypeParameterFrame(), Realm: context.Realm, ScriptOrModule: context.ScriptOrModule,
+  });
+  return first ?? closure;
 }
 
 /** https://tc39.es/ecma262/#sec-generator-function-definitions-runtime-semantics-propertydefinitionevaluation */

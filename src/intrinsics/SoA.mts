@@ -7,8 +7,8 @@ import {
 import type { Realm } from '../execution-context/Realm.mts';
 import type { TypeRecord } from '../type-system/records.mts';
 import { LayoutOf, SoAColumnsOf, SoAColumnsRefusalOf, type SoAColumn } from '../type-system/layout.mts';
-import { BufferElementType, SetPlacementBacking, WritePlacedField } from '../abstract-ops/placement.mts';
-import { RecordClassConstructors, SealTypedInstance } from '../abstract-ops/function-operations.mts';
+import { BufferElementType, PlacedInstance, WritePlacedField } from '../abstract-ops/placement.mts';
+import { RecordLayoutClass, SealTypedInstance } from '../abstract-ops/function-operations.mts';
 import { IsLengthPinned } from '../type-system/reference-loop.mts';
 import { SubclassAddsStorageOver } from '../type-system/layout.mts';
 import { RuntimeTypeOf } from '../type-system/runtime.mts';
@@ -333,26 +333,9 @@ function* readColumnElement(storage: SoAStorage, columnIndex: number, index: num
     }
     return raw instanceof NumberValue ? new TypedNumberValue(R(raw) as number, column.type) : raw;
   }
-  if (column.type.Kind === 'nominal') {
-    const ctor = (column.type as { Constructor?: ObjectValue }).Constructor as { InstanceLayout?: ClassLayout | null } | undefined;
-    const layout = ctor?.InstanceLayout;
-    if (layout) {
-      const proto = Q(yield* Get(ctor as unknown as ObjectValue, Value('prototype')));
-      const nested = OrdinaryObjectCreate(proto instanceof ObjectValue ? proto : Value.null);
-      RecordClassConstructors(nested, ctor);
-      SetPlacementBacking(nested as unknown as object, {
-        Buffer: storage.Buffer, ByteOffset: at, ByteLength: column.layout.byteLength, Layout: layout,
-        CheckLive: borrow === undefined ? undefined : () => requireUnmoved(borrow),
-      });
-      const typed = new Map<unknown, { TypeRecord: TypeRecord }>();
-      for (const field of layout.fields) {
-        typed.set(field.key, { TypeRecord: field.type });
-      }
-      (nested as { TypedProperties?: Map<unknown, { TypeRecord: TypeRecord }> }).TypedProperties = typed;
-      X(nested.PreventExtensions());
-      return nested;
-    }
-  }
+  const nested = Q(yield* PlacedInstance(column.type, storage.Buffer, at, column.layout.byteLength,
+    borrow === undefined ? undefined : () => requireUnmoved(borrow)));
+  if (nested) return nested;
   return Throw.TypeError('a column of this type cannot be read');
 }
 
@@ -454,8 +437,8 @@ export function* SoAGather(storage: SoAStorage, index: number): ValueEvaluator {
   const proto = Q(yield* Get(ctor, Value('prototype')));
   const instance = OrdinaryObjectCreate(proto instanceof ObjectValue ? proto : Value.null);
   // A gathered element is a value of its class, built here and by no
-  // constructor (RecordClassConstructors).
-  RecordClassConstructors(instance, ctor);
+  // constructor (RecordLayoutClass).
+  RecordLayoutClass(instance, ctor);
   const typed = new Map<unknown, { TypeRecord: TypeRecord }>();
   for (let i = 0; i < storage.Columns.length; i += 1) {
     const column = storage.Columns[i]!;
@@ -465,10 +448,7 @@ export function* SoAGather(storage: SoAStorage, index: number): ValueEvaluator {
     X(CreateDataProperty(instance, Value(column.key), value));
     typed.set(column.key, { TypeRecord: column.type });
   }
-  // The gathered value carries its field types, so a store into it is checked
-  // exactly as one into a constructed instance is - even though the write is
-  // then lost, which is what makes the copy semantics visible rather than
-  // silent. It is sealed as a copy of the instance is.
+  // A detached row retains the field types and sealing of a constructed instance.
   (instance as { TypedProperties?: Map<unknown, { TypeRecord: TypeRecord }> }).TypedProperties = typed;
   if ((ctor as { SealInstances?: boolean }).SealInstances) {
     Q(yield* SealTypedInstance(instance));
@@ -772,7 +752,7 @@ export function* SoAElementReference(storage: SoAStorage, index: number): ValueE
   const ctor = element.Kind === 'nominal' ? (element as { Constructor?: ObjectValue }).Constructor : undefined;
   const proto = ctor ? Q(yield* Get(ctor, Value('prototype'))) : Value.null;
   const view = OrdinaryObjectCreate(proto instanceof ObjectValue ? proto : Value.null);
-  RecordClassConstructors(view, ctor);
+  RecordLayoutClass(view, ctor);
   elementBackings.set(view as unknown as object, {
     Storage: storage, Index: index, Generation: storage.Generation,
     ElementIdentity: elementIdentity(storage, index),

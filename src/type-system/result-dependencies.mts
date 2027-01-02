@@ -996,8 +996,8 @@ export function ForwardResultDependency<T extends object>(from: object, to: T, e
 }
 
 /** Read once and preserve only the contract of the value actually obtained. */
-export function* GetResultValue(result: NormalCompletion<ReferenceRecord | Value>): ValueEvaluator {
-  const read = EnsureCompletion(yield* GetValue(result.Value));
+export function* GetResultValue(result: NormalCompletion<ReferenceRecord | Value>, locationBase = false): ValueEvaluator {
+  const read = EnsureCompletion(yield* GetValue(result.Value, locationBase));
   if (read.Type !== 'normal') return read;
   // A binding read supplies its own evidence after TDZ/reference checks. Do not
   // transfer metadata from a reference evaluated before the value was read.
@@ -1011,10 +1011,10 @@ export function* GetResultValue(result: NormalCompletion<ReferenceRecord | Value
 }
 
 /** Value-preserving expression evaluation, including ordinary GetValue. */
-export function* EvaluateResultValue(node: ParseNode.AssignmentExpressionOrHigher): ValueEvaluator {
+export function* EvaluateResultValue(node: ParseNode.AssignmentExpressionOrHigher, locationBase = false): ValueEvaluator {
   const result = EnsureCompletion(yield* Evaluate(node));
   if (result.Type !== 'normal') return result;
-  const value = EnsureCompletion(yield* GetResultValue(result));
+  const value = EnsureCompletion(yield* GetResultValue(result, locationBase));
   if (value.Type === 'normal' && value.Value instanceof ObjectValue && !constructViews.has(value)) {
     const view = ConstructOperandView(node);
     if (view) {

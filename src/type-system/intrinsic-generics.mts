@@ -45,6 +45,23 @@ export function intrinsicParameters(name: string): readonly IntrinsicParameter[]
   }
 }
 
+/** A bare name can supply a constant only in a value slot. Keep type
+ * arguments, standalone annotations, and shadowing declarations distinct. */
+export function isWidthArgument(node: ParseNode.Type, shadowed: (head: ParseNode.IdentifierReference) => boolean): boolean {
+  while (node.parent?.type === 'ParenthesizedType') node = node.parent;
+  const list = node.parent;
+  if (list?.type !== 'TypeArguments') return false;
+  const use = list.parent;
+  const head = use?.type === 'TypeReference' && !use.TypeName.MemberNames.length ? use.TypeName.IdentifierReference
+    : use?.type === 'TypeArgumentsExpression' && use.Expression.type === 'IdentifierReference' ? use.Expression : undefined;
+  if (!head) return false;
+  const params = intrinsicParameters(head.name);
+  if (!params || shadowed(head)) return false;
+  const name = (node as { ArgumentName?: string }).ArgumentName;
+  const parameter = name === undefined ? params[list.TypeArgumentList.indexOf(node)] : params.find((p) => p.Name === name);
+  return parameter?.Domain === 'width' || parameter?.Domain === 'width-or-bigint' || parameter?.Domain === 'count';
+}
+
 export function missingIntrinsicArgument(name: string, parameterName: string): string {
   const hint = name === 'rational' ? '; choose rational64, another explicit width, or rational.<bigint>'
     : name === 'Range' ? '; use Range.<T> for two endpoints or RangeBounds.<T> for any range shape' : '';

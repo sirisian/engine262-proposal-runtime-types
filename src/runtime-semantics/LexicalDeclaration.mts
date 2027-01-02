@@ -20,7 +20,7 @@ import {
 import { IsOfTypeNode } from '../abstract-ops/runtime-types.mts';
 import { CounterTypeOf, EnforceInferredBinding } from '../type-system/inferred-binding.mts';
 import { InferredConstTypeOf, ImmutableCallableTypeOf, StringConstantEvidenceOf } from '../type-system/check.mts';
-import { IsCallableStorage, PublishConstantEvidence } from '../type-system/published-constants.mts';
+import { IsCallableStorage, PublishConstantEvidence, RetainFixedInteger } from '../type-system/published-constants.mts';
 import { AddDisposableResource, type DisposableResourceKind } from '../abstract-ops/disposable-operations.mts';
 import { pushContextualType, popContextualType } from '../type-system/runtime.mts';
 import type { TypeRecord } from '../type-system/records.mts';
@@ -87,6 +87,7 @@ function* evaluateInitialValue(node: ParseNode.LexicalBinding) {
   const bindingId = StringValue(BindingIdentifier!);
   let value: Value;
   let valueResult;
+  let source: ReferenceRecord | undefined;
   // 3. If IsAnonymousFunctionDefinition(Initializer) is true, then
   if (IsAnonymousFunctionDefinition(Initializer)) {
     // a. Let value be NamedEvaluation of Initializer with argument bindingId.
@@ -164,6 +165,7 @@ function* evaluateInitialValue(node: ParseNode.LexicalBinding) {
       popContextualType();
     }
     if (rhs.Type !== 'normal') return rhs;
+    if (rhs.Value instanceof ReferenceRecord) source = rhs.Value;
     valueResult = EnsureCompletion(yield* GetResultValue(rhs));
     if (valueResult.Type !== 'normal') return valueResult;
     value = valueResult.Value;
@@ -189,7 +191,7 @@ function* evaluateInitialValue(node: ParseNode.LexicalBinding) {
   if (copiesOnBinding(Initializer)) {
     value = Q(yield* CopyValueClassInstance(value));
   }
-  return { value, inferred, valueResult };
+  return { value, inferred, valueResult, source };
 }
 
 function* demand(node: ParseNode.LexicalBinding): ValueEvaluator {
@@ -255,10 +257,11 @@ function* Evaluate_LexicalBinding_BindingIdentifier(node: ParseNode.LexicalBindi
     const bindingId = StringValue(BindingIdentifier!);
     // 2. Let lhs be ResolveBinding(bindingId).
     const lhs = X(ResolveBinding(bindingId, undefined, strict));
-    const { value, inferred, valueResult } = Q(yield* evaluateInitialValue(node));
+    const { value, inferred, valueResult, source } = Q(yield* evaluateInitialValue(node));
     Q(yield* AcquireResource(lhs, value, kind));
     // 5. Return InitializeReferencedBinding(lhs, value).
     const initialized = Q(yield* InitializeReferencedBinding(lhs, value));
+    if (source && node.parent?.type === 'LexicalDeclaration' && node.parent.LetOrConst === 'const') RetainFixedInteger(lhs, source);
     RetainSymbolBinding(lhs, node, value);
     RetainClassExpressionBinding(lhs, Initializer);
     if (TypeAnnotation) {

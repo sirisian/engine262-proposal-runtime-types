@@ -187,9 +187,9 @@ import {
   libraryConstructParameters, iteratorHelperType, isPromiseAggregate, promiseContribution, promiseAggregateResult, type PromiseAggregateName, type PromiseContribution,
 } from './std-signatures.mts';
 import { ordinaryTypedMethod, declaredFamilyMethod, memberKind, normalizedMemberType, addMemberContract, abstractMemberViolation, ImplementsMethodSignature, callableOnReceiver, replacementMethodMismatch, type MemberContract, sameFieldContract, type FieldContract } from './member-contracts.mts';
-import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, isLaneType, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
+import { AbstractMethodDeclaration, ImplementedAbstractMethods, fixedAbstractMethod, preferredLanes, intrinsicDeclarationRecord, ArgumentWeight, GROWING_APPLICATION_LIMIT } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyPatternError, hasDeferredFamilyDefault, inFamilyPattern, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault } from './family-patterns.mts';
-import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument } from './intrinsic-generics.mts';
+import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument, isWidthArgument } from './intrinsic-generics.mts';
 import { declaredConstraintOf, rememberDeclaredConstraint, rememberDeclaredDefault, rememberGenericTypeCaptures, unknownType } from './records.mts';
 import { ArgumentContexts, CompositeSourceArgument, FreshArraySpreadSource, SpreadArgumentReceivers } from './argument-construction.mts';
 import { constructAlternatives, constructGroups, operationBody, appendOperations, constructResult, type OperationSlots, type FunctionRecord } from './records.mts';
@@ -1167,6 +1167,12 @@ export function FreshObjectLiteralTarget(node: object): TypeRecord | undefined {
   return freshObjectLiteralTargets.get(node);
 }
 
+const constantArguments = new WeakSet<object>();
+
+export function IsIntegerConstantBinding(binding: object): boolean {
+  return constantArguments.has(binding);
+}
+
 /**
  * Uses of a `const` bound to a compile-time numeric constant. The binary
  * operator asks its OPERAND NODE whether it is a literal - `isNumericLiteralOperand`
@@ -1215,6 +1221,13 @@ export function BigIntContextLiteralValue(node: object): bigint | undefined {
  * double the two are indistinguishable.
  */
 const decimalLiterals = new WeakMap<object, 32 | 64 | 128>();
+
+const iterationRequests = new WeakMap<object, TypeRecord>();
+
+/** Only an explicit, closed destination requests a yield overload. */
+export function IterationRequestOf(source: object): TypeRecord | undefined {
+  return iterationRequests.get(source);
+}
 
 /**
  * The type an unannotated `for`-`of` binding was INFERRED to have, keyed by its
@@ -12927,7 +12940,10 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       }
     }
     if (!type || mentionsTypeParameter(type)) return undefined;
-    if (key === 'preferredLanes') return isLaneType(type) ? { key, value: 1 } : undefined;
+    if (key === 'preferredLanes') {
+      const lanes = preferredLanes(type);
+      return lanes === undefined ? undefined : { key, value: lanes };
+    }
     const declaration = classDeclarationOf(type) as ParseNode.ClassDeclaration | ParseNode.ClassExpression | undefined;
     if (declaration && firstUnreadableControl(declaration.Decorators)) return undefined;
     let layout = ReportedLayoutOf(type);
@@ -22288,8 +22304,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
   // #sec-type-references: a computed argument for a value parameter is a
   // builder call whose result is the argument itself, not a type, so it is
   // no closed type annotation; the application binds it.
-  const computedArgumentParameter = (node: ParseNode.Type): DeferredTypeCheck['argumentParameter'] | 'receiver' => {
-    if (node.type !== 'ComputedType') return undefined;
+  const receivingParameter = (node: ParseNode.Type): DeferredTypeCheck['argumentParameter'] | 'receiver' => {
     while (node.parent?.type === 'ParenthesizedType') node = node.parent;
     if (node.parent?.type !== 'TypeArguments') return undefined;
     const list = node.parent, application = list.parent;
@@ -22553,7 +22568,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
     if (open) unresolvedTypes.delete(node);
     if (!open && !defaultSource && ['TypeReference', 'ComputedType', 'ArrayType', 'KeyOfType', 'IndexedAccessType', 'ParameterizedType'].includes(node.type)) {
       const obligation = deferredTypeCheck(node);
-      const parameter = computedArgumentParameter(node);
+      const parameter = node.type === 'ComputedType' ? receivingParameter(node) : undefined;
       // An erased receiver can denote a different family on its next read.
       // The actual application owns both the kind and the builder evaluation.
       if (parameter === 'receiver') return result;
@@ -22625,6 +22640,16 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       case 'TypeReference': {
         const intrinsicName = node.TypeName.IdentifierReference.name;
         const lexicalBinding = ResolveBindingDeclaration(node.TypeName.IdentifierReference, intrinsicName);
+        if (lexicalBinding?.kind === 'const' && !node.TypeArguments && !node.TypeName.MemberNames.length) {
+          const value = deferredConstants.get(lexicalBinding.node);
+          if (value) {
+            const slot = receivingParameter(node);
+            if (isWidthArgument(node, (head) => !!ResolveBindingDeclaration(head, head.name))
+                || (typeof slot === 'object' && slot.IsValueParameter)) {
+              return { Kind: 'literal', Value: value, Base: makePrimitive('number') };
+            }
+          }
+        }
         const parameterInScope = typeParameterInScope(intrinsicName)
           && (!lexicalBinding || lexicalBinding.kind === 'type-parameter');
         const inNamespace = namespaceTypeDeclaration(node.TypeName, true);
@@ -28237,6 +28262,7 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       const binding = ResolveBindingDeclaration(initializer, name);
       if (binding?.kind === 'const' && exact <= BigInt(Number.MAX_SAFE_INTEGER) && exact >= BigInt(Number.MIN_SAFE_INTEGER)) {
         deferredConstants.set(binding.node, Value(Number(exact)));
+        journalMembership(constantArguments, binding.node, true);
       }
     }
     // An integer the initializer denotes exactly is its decimal too, `/`
@@ -59371,6 +59397,22 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
       } | undefined);
       const loopAnnotation = annotationNode?.ForBinding?.TypeAnnotation ?? annotationNode?.TypeAnnotation;
       const declaredLoopType = loopAnnotation ? resolveType(loopAnnotation.Type) : null;
+      if (source && (node as ParseNode).type === 'ForOfStatement') {
+        const loop = node as ParseNode.ForOfStatement;
+        const binding = loop.ForDeclaration?.ForBinding ?? loop.ForBinding;
+        const pattern = binding?.BindingPattern;
+        let requested = declaredLoopType;
+        if (!loopAnnotation && pattern?.type === 'ArrayBindingPattern' && !pattern.BindingRestElement
+            && pattern.BindingElementList.length > 0) {
+          const elements = pattern.BindingElementList.map((element) => element.type === 'SingleNameBinding'
+            && !element.Ref && !element.Initializer && element.TypeAnnotation ? resolveType(element.TypeAnnotation.Type) : null);
+          if (elements.every((type): type is TypeRecord => !!type && type.Kind !== 'any')) {
+            requested = { Kind: 'tuple', Elements: elements.map((Type) => ({ Type, Rest: false, Initial: 'none' })) };
+          }
+        }
+        if (requested && requested.Kind !== 'any' && !mentionsTypeParameter(requested)) journalSet(iterationRequests, source, requested);
+        else journalDelete(iterationRequests, source);
+      }
       // AN UNANNOTATED BINDING OVER A LITERAL ITERABLE TAKES THE TYPE ITS USES ASK
       // FOR, as though annotated. In `for (const i of 0..<3) s.add(i)` for a
       // `Set.<uint32>`, `i` is a `uint32`: the one use asks for it.
@@ -61342,6 +61384,18 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
                 journalDelete(immutableCallableTypes, n);
               }
             }
+            // #sec-vector-widths. A saved layout constant can supply a value
+            // parameter. Preserve the binding identity across alias chains.
+            if (!n.Ref) {
+              const init = patternExpression(n.Initializer);
+              const origin = init?.type === 'IdentifierReference' ? ResolveBindingDeclaration(init, init.name) : undefined;
+              const fixed = init?.type === 'MemberExpression' ? fixedLayoutProperty(init) : undefined;
+              const value = fixed ? Value(fixed.value) : origin?.kind === 'const' ? deferredConstants.get(origin.node) : undefined;
+              if (value && (!n.TypeAnnotation || declared && isIntegerValueType(declared))) {
+                deferredConstants.set(n, value);
+                journalMembership(constantArguments, n, true);
+              }
+            }
             const key = !n.Ref ? memberKey({ Expression: n.Initializer }) : undefined;
             if (key !== undefined) bindingFrame.constPropertyKeys.set(n.BindingIdentifier.name, key);
             const literal = n.TypeAnnotation || n.Ref ? null : literalExpressionType(n.Initializer);
@@ -61366,7 +61420,12 @@ function CheckStatementList(statementList: readonly ParseNode[] | null, root: Pa
           if (!delayed && isConstDeclaration && n.TypeAnnotation && n.Initializer && declared && isIntegerValueType(declared as TypeRecord)) {
             const exact = exactIntegerOperand(n.Initializer);
             if (exact !== null) {
-              frames[frames.length - 1].constTypedValues.set(n.BindingIdentifier.name, BigInt(wrapToType(exact, declared as TypeRecord)));
+              const stored = BigInt(wrapToType(exact, declared as TypeRecord));
+              frames[frames.length - 1].constTypedValues.set(n.BindingIdentifier.name, stored);
+              if (!n.Ref && stored >= BigInt(Number.MIN_SAFE_INTEGER) && stored <= BigInt(Number.MAX_SAFE_INTEGER)) {
+                deferredConstants.set(n, Value(Number(stored)));
+                journalMembership(constantArguments, n, true);
+              }
             }
           }
           // A `const` cannot be reassigned, so a call through it reaches the

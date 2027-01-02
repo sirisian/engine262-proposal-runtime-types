@@ -1984,6 +1984,7 @@ export abstract class StatementParser extends TypeParser {
       const refNode = this.startNode<ParseNode.RefExpression>();
       this.next();
       refNode.Expression = this.parseLeftHandSideExpression();
+      this.markLocationPath(refNode.Expression);
       node.Expression = this.finishNode(refNode, 'RefExpression');
       this.semicolon();
     } else {

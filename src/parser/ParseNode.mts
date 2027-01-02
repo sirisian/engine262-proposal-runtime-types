@@ -427,6 +427,7 @@ export namespace ParseNode {
     readonly Expression: Expression | null;
     readonly IdentifierName: IdentifierName | null;
     readonly PrivateIdentifier: PrivateIdentifier | null;
+    readonly LocationPath?: boolean;
   }
 
   // SuperProperty :

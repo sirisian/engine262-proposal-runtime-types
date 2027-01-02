@@ -18,9 +18,10 @@ import type { PlainEvaluator } from '#self';
 /** https://tc39.es/ecma262/#sec-property-accessors-runtime-semantics-evaluation */
 //   MemberExpression : MemberExpression `[` Expression `]`
 //   CallExpression : CallExpression `[` Expression `]`
-function* Evaluate_MemberExpression_Expression({ strict, MemberExpression, Expression }: ParseNode.MemberExpression): PlainEvaluator<ReferenceRecord> {
+function* Evaluate_MemberExpression_Expression(node: ParseNode.MemberExpression): PlainEvaluator<ReferenceRecord> {
+  const { strict, MemberExpression, Expression } = node;
   // 1. Let baseReference be the result of evaluating |MemberExpression|.
-  const baseResult = EnsureCompletion(yield* EvaluateResultValue(MemberExpression));
+  const baseResult = EnsureCompletion(yield* EvaluateResultValue(MemberExpression, node.LocationPath));
   if (baseResult.Type !== 'normal') return baseResult;
   // 2. Let baseValue be ? GetValue(baseReference).
   // proposal-runtime-types (references extension): the base of a property
@@ -39,7 +40,7 @@ function* Evaluate_MemberExpression_Expression({ strict, MemberExpression, Expre
 function* Evaluate_MemberExpression_IdentifierName(node: ParseNode.MemberExpression): PlainEvaluator<ReferenceRecord> {
   const { strict, MemberExpression, IdentifierName } = node;
   // 1. Let baseReference be the result of evaluating |MemberExpression|.
-  const baseResult = EnsureCompletion(yield* EvaluateResultValue(MemberExpression));
+  const baseResult = EnsureCompletion(yield* EvaluateResultValue(MemberExpression, node.LocationPath));
   if (baseResult.Type !== 'normal') return baseResult;
   // 2. Let baseValue be ? GetValue(baseReference).
   // proposal-runtime-types (references extension): see the expression-key

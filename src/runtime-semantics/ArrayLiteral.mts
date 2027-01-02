@@ -50,7 +50,7 @@ function* ArrayAccumulation(ElementList: ParseNode.ElementList, array: ObjectVal
         Q(yield* Set(array, Value('length'), F(postIndex), Value.true));
         break;
       case 'SpreadElement':
-        postIndex = Q(yield* ArrayAccumulation_SpreadElement(element, array, postIndex));
+        postIndex = Q(yield* ArrayAccumulation_SpreadElement(element, array, postIndex, context?.Kind === 'array' ? context.Element : undefined));
         break;
       default:
         // A direct element consumes its own destination. After the last
@@ -83,13 +83,13 @@ function* ArrayAccumulation(ElementList: ParseNode.ElementList, array: ObjectVal
 }
 
 // SpreadElement : `...` AssignmentExpression
-function* ArrayAccumulation_SpreadElement({ AssignmentExpression }: ParseNode.SpreadElement, array: ObjectValue, nextIndex: number): PlainEvaluator<number> {
+function* ArrayAccumulation_SpreadElement({ AssignmentExpression }: ParseNode.SpreadElement, array: ObjectValue, nextIndex: number, elementType?: TypeRecord): PlainEvaluator<number> {
   // 1-2. Evaluate the spread and get its value once.
   const source = EnsureCompletion(yield* EvaluateResultValue(AssignmentExpression));
   if (source.Type !== 'normal') return source;
   const spreadObj = source.Value;
   // 3. Let iteratorRecord be ? GetIterator(spreadObj).
-  const iteratorRecord = Q(yield* GetIterator(spreadObj, 'sync'));
+  const iteratorRecord = Q(yield* GetIterator(spreadObj, 'sync', elementType));
   RetainIteratorSource(iteratorRecord, spreadObj, source);
   // 4. Repeat,
   while (true) {

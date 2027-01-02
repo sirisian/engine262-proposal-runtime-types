@@ -1,10 +1,50 @@
+import type { ParseNode } from '../parser/ParseNode.mts';
+import type { FunctionObject } from '../abstract-ops/function-operations.mts';
+import { Q } from '../completion.mts';
+import { Throw } from '../host-defined/error-messages.mts';
 import { ObjectValue, type Value, type PropertyKeyValue } from '../value.mts';
 import { Call } from '../abstract-ops/object-operations.mts';
-import type { ValueEvaluator } from '../evaluator.mts';
+import type { PlainEvaluator, ValueEvaluator } from '../evaluator.mts';
 import type { IteratorRecord } from '../abstract-ops/iterator-operations.mts';
+import { generatorDeclaredType, generatorParameters, mentionsTypeParameter, type TypeRecord } from './records.mts';
+import { TypeNodeToTypeRecordInContext, type CapturedTypeContext } from './runtime.mts';
+import { resolveOverload, type OverloadSignature } from './overloads.mts';
 import {
   CheckedArrayResult, ProjectResultDependency, type ArraySpreadInputs, SpreadConstructionOf, CaptureSpreadDataResult, ConstructionSelectionsOf, TransferResultDependency,
 } from './result-dependencies.mts';
+
+// #sec-operator-declarations. Key by the ordinary protocol method. A getter,
+// override or replacement still gets the one ordinary Symbol.iterator lookup.
+interface IterationMethod {
+  method: FunctionObject;
+  annotation: ParseNode.TypeAnnotation | null;
+  context: CapturedTypeContext;
+}
+
+const iterations = new WeakMap<FunctionObject, IterationMethod[]>();
+
+export function RegisterIterationMethod(first: FunctionObject, method: FunctionObject,
+  annotation: ParseNode.TypeAnnotation | null, context: CapturedTypeContext): void {
+  const entries = iterations.get(first);
+  const entry = { method, annotation, context };
+  if (entries) entries.push(entry);
+  else iterations.set(first, [entry]);
+}
+
+export function* SelectIterationMethod(first: FunctionObject, target: TypeRecord): PlainEvaluator<FunctionObject> {
+  const entries = iterations.get(first);
+  if (!entries || entries.length === 1 || target.Kind === 'any' || mentionsTypeParameter(target)) return first;
+  const candidates: OverloadSignature[] = [];
+  for (const { method, annotation, context } of entries) {
+    const declared = annotation && Q(yield* TypeNodeToTypeRecordInContext(annotation.Type, context));
+    const result = declared && generatorParameters(generatorDeclaredType(declared, false));
+    candidates.push({ Parameters: [], Function: method, ReturnType: result?.Yield, Untyped: !annotation });
+  }
+  const choice = resolveOverload(candidates, [], target);
+  if (choice.Kind === 'ambiguous') return Throw.TypeError('ambiguous iteration operator for this element type');
+  if (choice.Kind === 'none') return Throw.TypeError('no iteration operator yields the requested element type');
+  return choice.Signature.Function as FunctionObject;
+}
 
 const intrinsicNextMethods = new WeakSet<ObjectValue>();
 type Capture = {

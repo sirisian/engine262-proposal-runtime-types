@@ -956,6 +956,11 @@ export function validateVectorType(t: TypeRecord): string | null {
   return validateVectorType(laneType);
 }
 
+/** #sec-vector-widths. The scalar interpreter executes a single lane. */
+export function preferredLanes(type: TypeRecord): number | undefined {
+  return isLaneType(type) ? 1 : undefined;
+}
+
 /**
  * A lane type is an integer type, a binary floating-point type, or a vector type
  * (spec sec-vector-types).

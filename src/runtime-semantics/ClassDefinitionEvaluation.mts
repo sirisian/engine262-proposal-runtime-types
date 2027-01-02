@@ -982,8 +982,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
   // 19. Perform CreateMethodProperty(proto, "constructor", F).
   X(CreateMethodProperty(proto, Value('constructor'), F));
   // 20. If ClassBody is not present, let elements be a new empty List.
-  // Untyped iteration uses the first declaration on this class.
-  let iterationDefined = false;
+  let iterationMethod: FunctionObject | undefined;
   let elements: ParseNode.ClassElement[];
   if (!ClassBody) {
     elements = [];
@@ -1063,8 +1062,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
     // 25. For each ClassElement e of elements, do
     for (const e of elements) {
       if (e.type === 'OperatorDefinition' && e.OperatorGenerator && e.GeneratorBody) {
-        if (!iterationDefined) Q(yield* DefineIterationOperator(e, e.static ? F : proto));
-        iterationDefined = true;
+        iterationMethod = Q(yield* DefineIterationOperator(e, proto, iterationMethod));
         continue;
       }
       if (e.type === 'OperatorDefinition' || e.type === 'AbstractMethodDefinition') {
@@ -1357,8 +1355,7 @@ export function* ClassDefinitionEvaluation(ClassTail: ParseNode.ClassTail, class
         continue;
       }
       if (e.type === 'OperatorDefinition' && e.OperatorGenerator && e.GeneratorBody) {
-        if (!iterationDefined) Q(yield* DefineIterationOperator(e, e.static ? F : proto));
-        iterationDefined = true;
+        iterationMethod = Q(yield* DefineIterationOperator(e, proto, iterationMethod));
         continue;
       }
       if (e.type === 'OperatorDefinition' || e.type === 'AbstractMethodDefinition') {

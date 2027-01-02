@@ -835,6 +835,7 @@ export abstract class ExpressionParser extends FunctionParser {
             && node.MemberExpression.PropertyDefinitionList.some((p) => p.type === 'CoverInitializedName')) {
           break;
         }
+        this.markLocationPath(node);
         return;
       case 'SuperProperty':
         return;
@@ -1488,6 +1489,23 @@ export abstract class ExpressionParser extends FunctionParser {
     return argument;
   }
 
+  // #sec-soa-references. Only the bases along a target's member chain
+  // can name columns. Calls, comma expressions and the keys themselves
+  // consume values as usual, including a detached row on an ordinary read.
+  protected markLocationPath(target: ParseNode) {
+    if (!surroundingAgent.feature('runtime-types')) return;
+    let node = target;
+    while (node.type === 'ParenthesizedExpression' || node.type === 'MemberExpression') {
+      if (node.type === 'ParenthesizedExpression') {
+        node = node.Expression;
+      } else {
+        if (node.PrivateIdentifier || node.LocationPath) break;
+        (node as Mutable<ParseNode.MemberExpression>).LocationPath = true;
+        node = node.MemberExpression;
+      }
+    }
+  }
+
   /**
    * proposal-runtime-types #sec-location-consuming-contexts: a call that
    * returns a borrow may occupy a position that consumes a location, where the
@@ -1504,6 +1522,7 @@ export abstract class ExpressionParser extends FunctionParser {
    */
   markLocationConsuming(node: ParseNode): boolean {
     if (node.type === 'ParenthesizedExpression') return this.markLocationConsuming(node.Expression);
+    if (node.type === 'MemberExpression') this.markLocationPath(node);
     if (!surroundingAgent.feature('runtime-types') || node.type !== 'CallExpression') {
       return false;
     }

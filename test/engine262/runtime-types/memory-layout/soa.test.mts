@@ -113,10 +113,7 @@ test('soa: the element boundary gathers and scatters', () => {
   expect(evaluated(`${one} String(Number(s[1].a)) + "/" + String(Number(s[1].b));`)).toBe('7/2.5');
   expect(evaluated(`${one} String(Number(s[0].a)) + "/" + String(Number(s[2].a));`)).toBe('0/0');
 
-  // A GATHER IS A COPY, because a value type copies. `s[0].x = 5` therefore
-  // writes to that copy and is lost - which is the ordinary rule for `[N].<T>`
-  // too, and is why `ref` exists. It will be the first thing someone trips
-  // over, so it is asserted rather than left to be discovered.
+  // Extracting a value detaches it. A direct field target writes the column.
   expect(evaluated(`${one} const c = s[1]; c.a = 9; String(Number(s[1].a)) + "/" + String(Number(c.a));`)).toBe('7/9');
 
   // The store check applies PER COLUMN, against that column's declared type.
@@ -153,6 +150,110 @@ test('soa: push, pop, fill, and toArray', () => {
   // A fixed extent has nothing to reallocate.
   expectThrown(`${pad} new SoA.<Pad, 2>().push({ a: 1, b: 1 });`);
   expectThrown(`${pad} new SoA.<Pad, 2>().pop();`);
+});
+
+const pair = 'value class Pair { x:uint8; y:uint8; } const s=new SoA.<Pair,2>();s[0]={x:1,y:2}; ';
+const growing = 'value class P { x:uint8; } const s=SoA.withCapacity.<P>(4);s.push({x:1}); ';
+
+test('field targets update just the chosen column in evaluation order', () => {
+  expect(evaluated(`${pair}
+    let log = "";
+    function rows() { log+="r"; return s; }
+    function index() { log+="i"; return 0; }
+    function key() { log+="k"; return "x"; }
+    function rhs() { log+="v"; s[0].y=9; return 4; }
+    const result = ((rows()[index()])[key()] += rhs());
+    [log,result,s[0].x,s.fields.x[0],s[0].y,s[1].x].join();
+  `)).toBe('rikv,5,5,5,9,0');
+  expect(evaluated(`${pair}
+    const old = s[0].x++;
+    const next = ++s[0].x;
+    s[1].x ||= 8;
+    s[0].x ||= 7;
+    [old,next,s[0].x,s[1].x].join();
+  `)).toBe('1,3,3,8');
+  expect(evaluated(`${pair}
+    [s[0].x]=[5]; ({a:s[0].y}={a:6});
+    const x = s[0].x;
+    for (s[0].x of [1,4]) {}
+    [x,s[0].x,s[0].y].join();
+  `)).toBe('5,4,6');
+});
+
+test('a nested target retains the row while value expressions produce detached copies', () => {
+  expect(evaluated(`
+    value class Pt { x:uint8; y:uint8; }
+    value class Row { pos:Pt; z:uint8; }
+    const s=new SoA.<Row,1>();
+    s[0]={pos:{x:1,y:2},z:3};
+    const snapshot=s[0].pos;
+    s[0].pos.x=4;
+    const saved=s[0];
+    s[0]["pos"].y+=5;
+    snapshot.x=9;
+    saved.pos.y=8;
+    [s[0].pos.x,s[0].pos.y,s[0].z,saved.pos.x,snapshot.y].join();
+  `)).toBe('4,7,3,4,2');
+  expect(evaluated(`${pair}
+    function copy(){return s[0];}
+    copy().x=8;
+    (0,s[0]).x=7;
+    String(s[0].x);
+  `)).toBe('1');
+});
+
+test('field borrows name the storage through calls, returns and rebinding', () => {
+  expect(evaluated(`${pair}
+    function write(ref v:uint8) { v=3; }
+    function get():ref uint8 { return ref s[0].y; }
+    write(ref s[0].x);
+    get()=4;
+    let ref r=s[1].x;
+    r=5;
+    ref r=s[1].y;
+    r=6;
+    [s[0].x,s[0].y,s[1].x,s[1].y].join();
+  `)).toBe('3,4,5,6');
+  expectThrownKind(`${growing}let ref x=s[0].x;s.pop();s.push({x:2});x=7;`, 'TypeError');
+});
+
+test('a field target cannot follow a reused position, a moved column or an uncovered view', () => {
+  expect(evaluated(`${growing}
+    function remove() { s.pop();s.push({x:9});return 3; }
+    let error="";
+    try { s[0].x=remove(); } catch(e) { error=e.name; }
+    [error,s[0].x].join();
+  `)).toBe('TypeError,9');
+  expectThrownKind(`${growing}function key(){s.pop();s.push({x:9});return "x";}s[0][key()]=7;`, 'TypeError');
+  expectThrownKind(`${growing}function move(){s.reserve(16);return 1;}s[0].x+=move();`, 'TypeError');
+  expectThrownKind(`
+    value class P{x:uint8;} value class Row{p:P;}
+    const s=SoA.withCapacity.<Row>(2);s.push({p:{x:1}});
+    function move(){s.reserve(8);return 1;}
+    s[0].p.x=move();
+  `, 'TypeError');
+  expectThrownKind(`
+    value class P{x:uint8;}
+    const buf=new ArrayBuffer(2,{maxByteLength:4});
+    const s=SoA.<P,2>(buf,0);
+    function shrink(){buf.resize(1);return 4;}
+    s[0].x=shrink();
+  `, 'TypeError');
+  expect(evaluated(`${growing}
+    function replace(){s.push({x:8});s[0]={x:4};return 5;}
+    s[0].x+=replace();
+    [s[0].x,s[1].x].join();
+  `)).toBe('6,8');
+});
+
+test('a field store still checks its type, permissions and bounds through erasure', () => {
+  expectThrownKind(`${pair}let v:any=310; s[0].x=v;`, 'RangeError');
+  expectThrownKind(`${pair}const a:any=s; a[9].x=2;`, 'TypeError');
+  expectThrownKind(`${pair}const a:any=s; a["01"].x=2;`, 'TypeError');
+  expectThrownKind(`"use strict";${pair}const a:any=s; a[0].other=2;`, 'TypeError');
+  const readonly = 'value class K { readonly x:uint8=0; } const s=new SoA.<K,1>(); ';
+  expectThrownKind(`${readonly}const a:any=s; a[0].x=6;`, 'TypeError');
+  expectThrownKind(`${readonly}const a:any=s[0]; a.x=6;`, 'TypeError');
 });
 
 test('soa: a ref into an SoA is a column set and an index', () => {

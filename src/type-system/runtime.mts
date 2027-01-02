@@ -4,7 +4,7 @@ import type { ExecutionContext } from '../execution-context/ExecutionContext.mts
 import { Assert } from '../abstract-ops/notational-conventions.mts';
 import { GenericMapTypeOf } from '../abstract-ops/generic-map.mts';
 import type { PrivateEnvironmentRecord } from '../execution-context/PrivateEnvironment.mts';
-import { EnvironmentRecord, DeclarativeEnvironmentRecord, FunctionEnvironmentRecord, DeclarativeBindingIdentity, UninitializedBindingIdentity } from '../execution-context/Environment.mts';
+import { EnvironmentRecord, DeclarativeEnvironmentRecord, FunctionEnvironmentRecord, RefBindingHolder, DeclarativeBindingIdentity, UninitializedBindingIdentity } from '../execution-context/Environment.mts';
 import { TypeNameEnvironmentFor } from '../execution-context/TypeNames.mts';
 import { isRationalObject, rationalWidthOf } from '../intrinsics/Rational.mts';
 import { ApplyClassToRecords, ExtendAppliedInterface, FamilyCasesOf, InterfaceOpenApplicationsOf, InterfaceOpenBasesOf, SpecializedClassConstructor, ResolveInterfaceDeclaration, InterfaceTypeContextOf, IsPendingInterfaceShape } from '../runtime-semantics/RuntimeTypesDeclarations.mts';
@@ -54,11 +54,12 @@ import { CompositeMembership } from './composite-membership.mts';
 import { BuilderOperand, WithBuilderCalls } from './recursive-builders.mts';
 import { PrimitiveDeclaresParameters } from './specialization-patterns.mts';
 import { evaluatedNumberFits, type OverloadSignature } from './overloads.mts';
-import { DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
+import { IsIntegerConstantBinding, DefaultInitializerFor, EvaluatedDefaultValue, IntegerDefaultValue, PublishedReturnTypeOf, SelectedObjectLiteralContext, TypePatternLiteralOf } from './check.mts';
 import { EvaluateGenericSource } from './check-pass.mts';
 import type { GenericTypeCapture, TypeParameterRecord } from './records.mts';
 import { FirstNonEvaluableValue } from './evaluable-fragment.mts';
 import { BuilderEvaluabilityViolation } from './builder-evaluability.mts';
+import { HasFixedInteger } from './published-constants.mts';
 import { DecidingClauses, ResolveBindingDeclaration } from './compile-time-evaluability.mts';
 import { BeginFragmentEvaluation, EndFragmentEvaluation } from './fragment-library.mts';
 import type { ParameterRecord, SignatureRecord, TupleElementRecord, TypeRecord } from './records.mts';
@@ -107,7 +108,7 @@ import { IsConstructViewSubtype, IsSubtype } from './relations.mts';
 import { CloseInferredNominal } from './inferred-nominals.mts';
 import { intrinsicDeclarationRecord, intrinsicDeclarationName } from './records.mts';
 import { prepareFamilyPattern, finishFamilyPattern, FamilyWildcardName, FamilyPatternError, enterFamilyPattern, leaveFamilyPattern, deferredFamilyDefault, deferredDeclarationDefault, deferredOverUnboundParameter } from './family-patterns.mts';
-import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument, isIntrinsicNamespace } from './intrinsic-generics.mts';
+import { bindIntrinsicArguments, intrinsicParameters, isHigherKindedArgument, isWidthArgument, isIntrinsicNamespace } from './intrinsic-generics.mts';
 import { rememberDeclaredConstraint } from './records.mts';
 import { matchesFamilyPattern } from './family-patterns.mts';
 import { SameTypeStructural } from './relations.mts';
@@ -7049,11 +7050,33 @@ export function ResolveTypeParameterSource(node: ParseNode.Type,
     ? ResolveWrittenTypeArgument(node, parameter) : TypeNodeToTypeRecord(node);
 }
 
+// Read a saved constant from its actual binding, without re-evaluating
+// its initializer. A type parameter still requires a type denotation.
+function* integerArgument(node: ParseNode.Type): PlainEvaluator<TypeRecord | undefined> {
+  if (node.type !== 'TypeReference' || node.TypeArguments || node.TypeName.MemberNames.length) return undefined;
+  const head = node.TypeName.IdentifierReference;
+  const declaration = ResolveBindingDeclaration(head, head.name);
+  if (declaration?.kind !== 'const') return undefined;
+  const name = Value(head.name);
+  const ref = Q(yield* ResolveTypeName(name));
+  if (!(ref.Base instanceof EnvironmentRecord)) return undefined;
+  const binding = RefBindingHolder(ref.Base, name)?.bindings.get(name);
+  if (!binding || binding.mutable || binding.indirect || binding.refLocation
+      || !(IsIntegerConstantBinding(declaration.node) || HasFixedInteger(binding))) return undefined;
+  const value = Q(yield* GetValue(ref));
+  if (!(value instanceof NumberValue || value instanceof TypedNumberValue)) return undefined;
+  return literalTypeOf(value);
+}
+
 /** Evaluate the written argument in its caller. When distribution is pending,
  * record the builder result's kind and let the actual receiving slot check it. */
 export function* ResolveWrittenTypeArgument(argument: ParseNode.Type, parameter?: ParseNode.TypeParameter,
   recordKind?: (value: boolean) => void): PlainEvaluator<TypeRecord> {
   const core = typeArgumentCore(argument);
+  if (parameter?.IsValueParameter) {
+    const saved = Q(yield* integerArgument(core));
+    if (saved) return saved;
+  }
   if (parameter && core.type === 'TypeReference' && !core.TypeArguments) {
     // An erased receiver can select either role. A false answer must also
     // override a same-spelled declaration at the use site.
@@ -7229,6 +7252,11 @@ function* TypeNodeToTypeRecordUnchecked(node: ParseNode.Type, asDeclaration: boo
   }
   switch (node.type) {
     case 'TypeReference': {
+      if (!node.TypeArguments && !node.TypeName.MemberNames.length
+          && isWidthArgument(node, (head) => !!ResolveBindingDeclaration(head, head.name))) {
+        const saved = Q(yield* integerArgument(node));
+        if (saved) return saved;
+      }
       let qualifiedClass: ReturnType<typeof NamespaceClassDenotation>;
       // proposal-runtime-types #sec-higher-kinded-parameters: "Within the
       // declaration that introduces it, a higher-kinded parameter may appear

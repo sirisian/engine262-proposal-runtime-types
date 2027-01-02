@@ -1,4 +1,5 @@
-import { CallIteratorNext } from '../type-system/iteration-construction.mts';
+import type { TypeRecord } from '../type-system/records.mts';
+import { CallIteratorNext, SelectIterationMethod } from '../type-system/iteration-construction.mts';
 import { ArgumentResultOf, RetainIteratorArgument, TakeIteratorArgument } from '../type-system/result-dependencies.mts';
 import {
   BooleanValue,
@@ -89,7 +90,7 @@ export function* GetIteratorFromMethod(obj: Value, method: FunctionObject): Plai
 }
 
 /** https://tc39.es/ecma262/#sec-getiterator */
-export function* GetIterator(obj: Value, kind: 'sync' | 'async'): PlainEvaluator<IteratorRecord> {
+export function* GetIterator(obj: Value, kind: 'sync' | 'async', elementType?: TypeRecord): PlainEvaluator<IteratorRecord> {
   // proposal-runtime-types `sec-composite-getiterator`: a TUPLE COMPOSITE is
   // iterated BY KIND rather than through a `Symbol.iterator`. Its prototype is
   // deliberately *null*, so there is nowhere for the method to live - which is
@@ -134,6 +135,7 @@ export function* GetIterator(obj: Value, kind: 'sync' | 'async'): PlainEvaluator
   if (method instanceof UndefinedValue) {
     return Throw.TypeError('$1 is not iterable', obj);
   }
+  if (kind === 'sync' && elementType) method = Q(yield* SelectIterationMethod(method, elementType));
   return yield* GetIteratorFromMethod(obj, method);
 }
 

@@ -9,7 +9,7 @@ import type { TypeRecord } from '../type-system/records.mts';
 import { IsPlainData, ReportedLayoutOf, SoAColumnsOf } from '../type-system/layout.mts';
 import { IsOfType, fitsNumericType } from '../type-system/runtime.mts';
 import { wrapToType } from '../type-system/arithmetic.mts';
-import { canonicalTypeText, isLaneType } from '../type-system/records.mts';
+import { canonicalTypeText } from '../type-system/records.mts';
 import { CreateComplexValue } from './Complex.mts';
 import { ReadRationalLiteral, RationalApproximateAt } from './Rational.mts';
 import { bootstrapPrototype } from './bootstrap.mts';
@@ -600,13 +600,6 @@ function* TypeProto_elementByteLengthGetter(_args: Arguments, { thisValue }: Fun
   return Value(total);
 }
 
-/** https://sirisian.github.io/proposal-runtime-types/#sec-vector-widths */
-function* TypeProto_preferredLanesGetter(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
-  const type = TypeObjectOfDenotation(thisValue);
-  // #sec-vector-widths. This interpreter executes one lane at a time.
-  return type && isLaneType(type.TypeRecord) ? Value(1) : Value.undefined;
-}
-
 /** https://sirisian.github.io/proposal-runtime-types/#sec-layout-properties */
 function* TypeProto_bitLengthGetter(_args: Arguments, { thisValue }: FunctionCallContext): ValueEvaluator {
   return layoutOfThis(thisValue, 'bitLength');
@@ -911,7 +904,6 @@ export function bootstrapTypePrototype(realmRec: Realm) {
     ['parse', TypeProto_parse, 1],
     ['tryParse', TypeProto_tryParse, 1],
     ['approximate', TypeProto_approximate, 2],
-    ['preferredLanes', [TypeProto_preferredLanesGetter]],
     ['bitLength', [TypeProto_bitLengthGetter]],
     ['elementByteLength', [TypeProto_elementByteLengthGetter]],
     ['byteLength', [TypeProto_byteLengthGetter]],

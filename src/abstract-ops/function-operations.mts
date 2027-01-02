@@ -651,11 +651,7 @@ export function* InitializeInstanceElements(O: ObjectValue, constructor: ECMAScr
       // rejected unless that constructor is the one executing. The field has just
       // been initialized (its own initializer is the one permitted assignment
       // outside a constructor); every assignment after this is checked.
-      if ((fieldRecord as { Readonly?: boolean }).Readonly && !(fieldRecord.Name instanceof PrivateName)) {
-        const key = fieldRecord.Name as PropertyKeyValue;
-        const map = ((O as { ReadonlyFields?: Map<unknown, unknown> }).ReadonlyFields ??= new Map());
-        map.set(key instanceof JSStringValue ? key.stringValue() : key, constructor);
-      }
+      recordReadonlyField(O, constructor, fieldRecord);
     }
   }
   // https://tc39.es/proposal-pattern-matching/#sec-initializeinstance
@@ -696,6 +692,21 @@ export function RecordClassConstructors(O: ObjectValue, constructor: unknown): v
     c = OrdinaryGetPrototypeOf(c as never) as unknown;
   }
   (O.ConstructedBy as unknown[]).push(...chain);
+}
+
+function recordReadonlyField(instance: ObjectValue, constructor: ObjectValue, field: ClassFieldDefinitionRecord): void {
+  if (!(field as { Readonly?: boolean }).Readonly || field.Name instanceof PrivateName) return;
+  const key = field.Name as PropertyKeyValue;
+  const map = ((instance as { ReadonlyFields?: Map<unknown, unknown> }).ReadonlyFields ??= new Map());
+  map.set(key instanceof JSStringValue ? key.stringValue() : key, constructor);
+}
+
+/** A gathered or placed value bypasses field initialization, but retains its store permissions. */
+export function RecordLayoutClass(instance: ObjectValue, constructor: unknown): void {
+  RecordClassConstructors(instance, constructor);
+  for (const owner of instance.ConstructedBy) {
+    for (const field of owner.Fields) recordReadonlyField(instance, owner, field);
+  }
 }
 
 /** Install the declared methods and accessors on a fresh value built without InitializeInstanceElements. */

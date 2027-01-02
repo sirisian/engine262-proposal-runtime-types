@@ -506,27 +506,40 @@ test('an alias of a vector type has its accessors and a wrapping class does not'
   expect(evaluated(`${C}String(w.x);`)).toBe('undefined');
 });
 
-/**
- * `vector.preferredLanes(T)` is NOT implemented, and the reason is a CONVENTION
- * rather than a gap - which is a correction to what an earlier note here said.
- *
- * `vector` is not a binding, so there is no base to read the property from. The
- * earlier note called that an anomaly, on the grounds that a type is a value in
- * this design. Measured, it is the rule: `typeof uint` and `typeof int` are
- * `undefined` too, because builtinTypeRecord answers null for a bare
- * parameterized primitive and a record only for an applied one. `vector`
- * behaves exactly as its four siblings do, and binding it alone would make it
- * the odd one out.
- *
- * So reaching the operation means either binding all five - a design change
- * nothing asks for - or giving preferredLanes a home that does not need
- * `vector` to be a value. The second is a decision #sec-vector-widths has not
- * made, and it is the real blocker.
- */
+test('a lane type owns its fixed preferred count', () => {
+  expect(evaluated(`
+    const d=Object.getOwnPropertyDescriptor(float32,"preferredLanes");
+    [d.value,d.writable,d.enumerable,d.configurable,Reflect.set(float32,"preferredLanes",4)].join();
+  `)).toBe('1,false,false,false,false');
+  expectThrown('Object.defineProperty(float32,"preferredLanes",{value:4});');
+});
+
+test('a saved lane count preserves the specialization in type and expression position', () => {
+  expect(evaluated(`
+    const W=float32.preferredLanes;
+    const N=W;
+    type Batch=vector.<N:(N),T:float32>;
+    const v=vector.<float32,W>(1);
+    [Batch===type vector.<float32,1>,v[0]].join();
+  `)).toBe('true,1');
+  expect(evaluated('const W:uint32=2;const N=W;String(type vector.<float32,N>);')).toBe('vector.<float32, 2>');
+  expect(evaluated('const N:uint32=float32.preferredLanes; String(type vector.<float32,N>);')).toBe('vector.<float32, 1>');
+  expect(evaluated('function width<N:uint32>():uint32{return N;} const W=float32.preferredLanes; String(width.<W>());')).toBe('1');
+  expect(evaluated('function f(){const W=float32.preferredLanes;return String(type vector.<float32,W>);}f();')).toBe('vector.<float32, 1>');
+  expect(evaluated('const W=float32.preferredLanes;function f(){const W=2;return String(type vector.<float32,W>);}f();')).toBe('vector.<float32, 2>');
+});
+
+test('a width is a value argument and needs an immutable constant source', () => {
+  expectThrown('const W=float32.preferredLanes;String(type W);');
+  expectThrown('const W=float32.preferredLanes;String(type Map.<W,string>);');
+  expectThrown('let W=float32.preferredLanes;String(type vector.<float32,W>);');
+  expectThrown('let m=1;const ref W=m;String(type vector.<float32,W>);');
+  expectThrown('const fake={preferredLanes:1};const W=fake.preferredLanes;String(type vector.<float32,W>);');
+  expectThrown('const W=0;String(type vector.<float32,W>);');
+  expectThrown('String(type vector.<float32,W>);const W=float32.preferredLanes;');
+});
 
 test('a bare parameterized primitive is not a value', () => {
-  // The convention the note above describes, asserted so that a later change
-  // to it is deliberate rather than accidental.
   // In an ADMITTING text, so that the distinction being asserted is the bare
   // versus applied one and not whether the text opted in at all: without the
   // annotation every line below answers 'undefined' and the test would pass

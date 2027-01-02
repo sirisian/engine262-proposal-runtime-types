@@ -1,9 +1,31 @@
-import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, RefBindingHolder, type EnvironmentRecord } from '../execution-context/Environment.mts';
+import { DeclarativeEnvironmentRecord, GlobalEnvironmentRecord, RefBindingHolder, EnvironmentRecord } from '../execution-context/Environment.mts';
 import type { AbstractModuleRecord } from '../modules.mts';
-import { Value, SymbolValue, type JSStringValue } from '../value.mts';
+import { JSStringValue, ObjectValue, ReferenceRecord, Value, SymbolValue } from '../value.mts';
 import type { TypeRecord } from './records.mts';
 import { currentTypeParameterFrame, instantiateTypeInFrame } from './runtime.mts';
+import { IsLayoutProperty } from './layout-properties.mts';
 import { InstantiateCheckedBindings } from './checked-bindings.mts';
+
+// #sec-vector-widths. Only the actual read of an installed constant or
+// an immutable alias carries this evidence, including in a generic body.
+const fixedIntegers = new WeakSet<object>();
+
+export function RetainFixedInteger(target: ReferenceRecord, source: ReferenceRecord): void {
+  if (!(target.Base instanceof EnvironmentRecord) || !(target.ReferencedName instanceof JSStringValue)
+      || !(source.ReferencedName instanceof JSStringValue)) return;
+  if (source.Base instanceof ObjectValue) {
+    if (!IsLayoutProperty(source.Base, source.ReferencedName.stringValue())) return;
+  } else if (source.Base instanceof EnvironmentRecord) {
+    const from = RefBindingHolder(source.Base, source.ReferencedName)?.bindings.get(source.ReferencedName);
+    if (!from || !fixedIntegers.has(from)) return;
+  } else return;
+  const binding = RefBindingHolder(target.Base, target.ReferencedName)?.bindings.get(target.ReferencedName);
+  if (binding?.initialized && !binding.mutable && !binding.refLocation && !binding.indirect) fixedIntegers.add(binding);
+}
+
+export function HasFixedInteger(binding: object): boolean {
+  return fixedIntegers.has(binding);
+}
 
 // Literal-name evidence and a binding's enforced contract are distinct. Neither
 // is obtained by inspecting the runtime value or invoking environment methods.

@@ -185,3 +185,12 @@ test.each(['rational64(3, 4)', 'complex128(2, 3)', 'float32x4(1, 2, 3, 4)'])('st
   expectThrownKind(`JSON.stringify(${value});`, 'TypeError');
   expect(evaluated(`JSON.stringify(${value}, () => 'custom');`)).toBe('"custom"');
 });
+
+test('the replacer sees the original numeric value and chooses the final encoding', () => {
+  expect(evaluated(`
+    const wide=JSON.parse.<uint64>("18446744073709551615");
+    const amount=decimal128.parse("12345678901234567890.1200");
+    const value={wide,amount,ratio:rational64(1,3)};
+    JSON.stringify(value,(k,v)=>k==="ratio"?"1/3":v);
+  `)).toBe('{"wide":18446744073709551615,"amount":12345678901234567890.1200,"ratio":"1/3"}');
+});

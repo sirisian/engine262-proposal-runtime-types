@@ -26,9 +26,8 @@ test('a bare parameterized primitive is not a value, and an applied one is', () 
   // from admitting, so without the annotation each line answers 'undefined' and the test
   // would pass while measuring nothing.
   //
-  // A bare parameterized primitive is not a value, which is the convention that makes
-  // `vector.preferredLanes` unreachable and that #sec-vector-widths records as an unsettled
-  // spelling. It is asserted across the family so that a change to it is deliberate.
+  // #sec-vector-widths. The preferred width belongs to the lane type.
+  expect(evaluated('String(float32.preferredLanes);')).toBe('1');
   expect(evaluated('type _ = uint8; String(typeof uint);')).toBe('undefined');
   expect(evaluated('type _ = uint8; String(typeof int);')).toBe('undefined');
   expect(evaluated('type _ = uint8; String(typeof vector);')).toBe('undefined');

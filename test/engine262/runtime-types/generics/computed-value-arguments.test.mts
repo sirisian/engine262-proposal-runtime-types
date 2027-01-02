@@ -1,11 +1,10 @@
 import { test, expect } from 'vitest';
-import { evaluated, observeScript } from '../harness.mts';
+import { evaluated, expectEarlyError, expectThrownKind, observeScript } from '../harness.mts';
 import { observeModuleSequence } from '../module-observer.mts';
 
-// #sec-type-references: a computed value argument is written as a builder
-// call, evaluated once its parameters are bound, and for a value parameter
-// its result is the argument; a name in that position is a type reference
-// unless it names a value generic parameter.
+// #sec-type-references and #sec-bindtypearguments. Builder calls supply
+// their computed result. A saved integer constant supplies a value only
+// when the receiving parameter expects one.
 
 test('a builder call supplies a value parameter its computed value', () => {
   expect(evaluated('function Inc(n: uint32): uint32 { return n + 1; } function g<N: uint32>(): string { return String(N); } g.<Inc(150)>();')).toBe('151');
@@ -19,8 +18,18 @@ test('a builder call still supplies a type parameter its type', () => {
   expect(evaluated("function T(): type { return uint8; } function h<U: type>(): string { return 'ok'; } h.<T()>();")).toBe('ok');
 });
 
-test('a constant name in the argument position is a type reference', () => {
-  expect(observeScript('const K: uint32 = 151; function g<N: uint32>(): string { return String(N); } g.<K>();').completion.Type).toBe('throw');
+test('a saved integer supplies a value parameter in positional and named applications', () => {
+  const source = 'const K:uint32=151; function g<N:uint32>():string{return String(N);} ';
+  expect(evaluated(`${source}g.<K>();`)).toBe('151');
+  expect(evaluated(`${source}g.<N:(K)>();`)).toBe('151');
+});
+
+test('a saved argument still needs a constant source, a value parameter and a matching domain', () => {
+  const g = 'function g<N:uint32>():string{return String(N);} g.<K>();';
+  expectThrownKind(`let K:uint32=151;${g}`, 'TypeError');
+  expectThrownKind(`const K=(()=>151)();${g}`, 'TypeError');
+  expectThrownKind('const K:uint32=151;function g<T:type>():string{return String(T);}g.<K>();', 'TypeError');
+  expectEarlyError('const K:uint32=300;function g<N:uint8>():string{return String(N);}g.<K>();', 'StaticTypeError');
 });
 
 const nine = 'function Nine(): uint8 { return 9; } ';
